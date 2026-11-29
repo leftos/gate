@@ -117,6 +117,8 @@ const HINT_MIN_WALL: Duration = Duration::from_secs(10);
 /// bound of a finished local build's one waiting take of the key, which no drain marker holds off
 /// ([`KeyTake::Bounded`]).
 const KEY_WAIT: Duration = Duration::from_secs(90);
+/// How long past its usual run time a work folder's holder may still be waited for at the key-wait bound ([`holder_ends_soon`]).
+const HOLDER_GRACE: Duration = Duration::from_secs(30);
 /// How long a passing build here retries the work folder's key to write its built-here record, as another write here
 /// holds it for milliseconds ([`Run::try_folder_key`]).
 const BRIEF_KEY_WAIT: Duration = Duration::from_secs(2);
@@ -1875,6 +1877,66 @@ impl Beat {
     /// The time waited so far.
     fn waited(&self) -> Duration {
         self.begun.elapsed()
+    }
+}
+
+/// What a routed run's wait for its work folder reads of the key's holder once the wait is past its bound
+/// ([`Run::waited_key`]): it waits on while the holder ends soon by its usual run time ([`holder_ends_soon`]), up to the
+/// bound and the run's own ceiling, and falls back busy as before for a holder with no claim or no usual.
+struct PastBound<'p> {
+    /// The work folder's key, whose holder's live claim the wait reads.
+    key: &'p str,
+    /// The builder's alias, which the past-bound line names.
+    host: &'p str,
+    /// Whether the wait may go past its bound at all: not for a run that never runs here (a desktop, --lock or pinned
+    /// run, [`Run::not_here`]), which ends rather than run here.
+    allowed: bool,
+    /// The run's own ceiling.
+    ceiling: Duration,
+    /// How long the whole wait may last: its bound and the run's ceiling.
+    cap: Duration,
+    /// What the holder had left of its usual run time when last read; `None` for no claim or no usual.
+    left: Option<f64>,
+    /// Whether `left` stands for this pass: it is read again at the first pass past the bound and each heartbeat after.
+    read: bool,
+    /// Whether the past-bound line was said.
+    said: bool,
+    /// The reader of the live claims, each problem in reading them said once a wait.
+    survey: Survey,
+}
+
+impl PastBound<'_> {
+    /// Whether a wait of `waited`, past its bound, waits on for the key's holder under `state`, read when no read of it
+    /// stands; the first time it does, the wait says so.
+    fn waits_on(&mut self, waited: Duration, state: &Path, console: &mut Console) -> bool {
+        if !self.allowed || waited >= self.cap {
+            return false;
+        }
+        if !self.read {
+            self.left = holder_usual_left(&mut self.survey, state, self.key, console);
+            self.read = true;
+        }
+        let left = self.left;
+        if !holder_ends_soon(left, self.ceiling) {
+            return false;
+        }
+        say_once(console, &mut self.said, &past_bound_line(self.host, left));
+        true
+    }
+
+    /// Has the next pass past the bound read the holder again, as each heartbeat does.
+    fn read_again(&mut self) {
+        self.read = false;
+    }
+}
+
+/// The line a wait for the work folder on the builder `host` says once it goes past its bound for a holder with `left`
+/// of its usual run time: what is left, by the gate's figure rule ([`span_text`]), while some is.
+fn past_bound_line(host: &str, left: Option<f64>) -> String {
+    let head = format!("gate: waiting past the work folder wait on {host}");
+    match left.filter(|left| *left > 0.0) {
+        Some(left) => format!("{head}: the run holding it usually ends in about {}", span_text(left)),
+        None => format!("{head}: the run holding it is past its usual time"),
     }
 }
 
@@ -4077,9 +4139,9 @@ impl<'r> Run<'r> {
     }
 
     /// The wait of the routed run `remote` for a work folder once it said it waits: slice by slice ([`Run::key_slice`])
-    /// until one is held, a Ctrl+C, or `bound` is spent, which a live drain marker holds off, saying the still-waiting
-    /// line each heartbeat; a warm-up that took the worktree's own folder meanwhile ends it for a run that keeps the short
-    /// wait. How it ended, and how long it waited.
+    /// until one is held, a Ctrl+C, or `bound` is spent, which a live drain marker holds off and a holder about to end
+    /// lengthens ([`PastBound`]), saying the still-waiting line each heartbeat; a warm-up that took the worktree's own
+    /// folder meanwhile ends it for a run that keeps the short wait. How it ended, and how long it waited.
     fn waited_key<'k>(
         &self,
         call: &RemoteCall<'k>,
@@ -4089,6 +4151,7 @@ impl<'r> Run<'r> {
         console: &mut Console,
     ) -> (KeyEnd, Duration) {
         let mut beat = Beat::new(self.request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
+        let mut past = self.past_bound(call.key, remote, bound.limit);
         loop {
             if let Some(end) = self.key_slice(call, plan.lanes) {
                 return (end, beat.waited());
@@ -4099,10 +4162,11 @@ impl<'r> Run<'r> {
             }
             // A run of the worktree waiting behind a builder's drain may hold the key, which is the worktree's on every
             // builder: a live marker of any of them holds the bound off.
-            if bound.spent(beat.waited(), &self.root.path, console) {
+            if bound.spent(beat.waited(), &self.root.path, console) && !past.waits_on(beat.waited(), &self.root.path, console) {
                 return (KeyEnd::Busy, beat.waited());
             }
             if let Some(waited) = beat.due() {
+                past.read_again();
                 // A warm-up that took the key during the wait is not waited for either, but by a run that waits its ceiling.
                 if warm_up_sends_busy(plan.patient, || {
                     warm_up_holds(&self.root.path, &remote.key, console, &mut plan.probe_said)
@@ -4115,6 +4179,23 @@ impl<'r> Run<'r> {
                     waited.as_secs()
                 ));
             }
+        }
+    }
+
+    /// What the wait for the work folder of `key` of the routed run `remote`, whose bound is `limit`, reads of the key's
+    /// holder once past that bound ([`PastBound`]): a run that never runs here never waits past it.
+    fn past_bound<'p>(&self, key: &'p str, remote: &'p RemoteRun, limit: Duration) -> PastBound<'p> {
+        let ceiling = Duration::from_secs(self.request.timeout.floor());
+        PastBound {
+            key,
+            host: &remote.builder.alias,
+            allowed: self.not_here(remote).is_none(),
+            ceiling,
+            cap: limit + ceiling,
+            left: None,
+            read: false,
+            said: false,
+            survey: Survey::new(&self.gate),
         }
     }
 
@@ -6576,6 +6657,24 @@ fn key_wait_left(claim: &v1::Claim, now: Timestamp) -> Option<String> {
     (left > 0.0).then(|| span_text(left))
 }
 
+/// What the holder of the work folder of `key` under `state` has left of its usual run time by its live claim, in
+/// seconds, below zero once past it: `None` when no live claim names `key` or its claim carries no usual.
+fn holder_usual_left(survey: &mut Survey, state: &Path, key: &str, console: &mut Console) -> Option<f64> {
+    let claims = survey.live_claims(state, console).ok()?;
+    wait::usual(holder_claim(&claims, key)?, Timestamp::now()).map(|usual| usual.left)
+}
+
+/// Whether a key wait at its bound keeps waiting for a holder with `usual_left` left of its usual run time, for a run
+/// whose own ceiling is `ceiling`: while that time plus [`HOLDER_GRACE`] is above zero and at most the ceiling; never for a
+/// holder with no usual.
+fn holder_ends_soon(usual_left: Option<f64>, ceiling: Duration) -> bool {
+    let Some(left) = usual_left else {
+        return false;
+    };
+    let grace_left = left + HOLDER_GRACE.as_secs_f64();
+    grace_left > 0.0 && grace_left <= ceiling.as_secs_f64()
+}
+
 /// Whether a warm-up of the work folder of `key` under `state` holds the key's lock, by the warm-up lock beside it: a
 /// run whose holder is a warm-up falls back at once rather than wait for a warm-up to end. A lock that cannot be
 /// probed reads as no warm-up, said once through `said`, and the wait goes on.
@@ -7158,8 +7257,8 @@ mod tests {
 
     use super::{
         Ends, Judged, Pass, Stopper, Timing, brought_everything_back, cores_hint_for, cores_line, drain_waiting_line, dropped_line, earlier,
-        holder_claim, interrupted, judging_globs, key_wait_left, key_wait_line, kill, log_in_state_root, passed_line, records_after, routed_env,
-        stop, takes_own_slot,
+        holder_claim, holder_ends_soon, interrupted, judging_globs, key_wait_left, key_wait_line, kill, log_in_state_root, passed_line,
+        past_bound_line, records_after, routed_env, stop, takes_own_slot,
     };
     use crate::console::Console;
     use crate::environment::Variables;
@@ -8309,6 +8408,38 @@ mod tests {
             "89.5 s left is whole minutes"
         );
         assert_eq!(key_wait_left(&claim(Some(610.0)), at(10)), Some("10 min".to_owned()), "600 s left");
+    }
+
+    #[test]
+    fn a_holder_ends_soon_only_inside_its_grace_and_the_ceiling() {
+        let long = Duration::from_secs(600);
+
+        assert!(!holder_ends_soon(None, long), "a holder with no usual is never waited for");
+        assert!(holder_ends_soon(Some(10.0), long), "10 s left is inside the ceiling");
+        assert!(holder_ends_soon(Some(0.0), long), "a holder at its usual end is inside its grace");
+        assert!(holder_ends_soon(Some(-29.0), long), "29 s past its usual is inside the 30 s grace");
+        assert!(!holder_ends_soon(Some(-30.0), long), "30 s past its usual is the grace's end");
+        assert!(!holder_ends_soon(Some(-31.0), long), "31 s past its usual is past the grace");
+        assert!(holder_ends_soon(Some(570.0), long), "570 s left plus the grace is the ceiling");
+        assert!(!holder_ends_soon(Some(571.0), long), "571 s left plus the grace passes the ceiling");
+        assert!(
+            !holder_ends_soon(Some(50.0), Duration::from_secs(60)),
+            "50 s left plus the grace passes a 60 s ceiling"
+        );
+    }
+
+    #[test]
+    fn the_past_bound_line_says_the_time_left_only_while_some_is() {
+        let past = "gate: waiting past the work folder wait on builder: the run holding it is past its usual time";
+
+        assert_eq!(
+            past_bound_line("builder", Some(10.0)),
+            "gate: waiting past the work folder wait on builder: the run holding it usually ends in about 10 s",
+            "10 s left is said by the figure rule"
+        );
+        assert_eq!(past_bound_line("builder", Some(0.0)), past, "none left at the usual's end");
+        assert_eq!(past_bound_line("builder", Some(-5.0)), past, "past the usual");
+        assert_eq!(past_bound_line("builder", None), past, "no usual read");
     }
 
     #[test]

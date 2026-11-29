@@ -447,7 +447,7 @@ Routed runs go to the builder from a new worktree's first run, warm or not: the 
 
 ## A repo that fans out many routed runs at once
 
-A worktree has one work folder on each builder, and its routed runs take turns on it: a second run says `gate: waiting for this worktree's work folder on <host>, which another of its runs holds` until the first ends ([design.md](design.md#routing)). So a script that starts many short routed runs in parallel from one worktree runs them one at a time, each paying its own push and fetch.
+A worktree has one work folder on each builder, and its routed runs take turns on it: a second run says `gate: waiting for this worktree's work folder on <host>, which another of its runs holds` until the first ends, and a run that would fall back `busy` at its bound waits on when the first is due to end by its usual time (within 30 s) inside the second's own `--timeout`, saying `gate: waiting past the work folder wait on <host>: ...` ([design.md](design.md#routing)). So a script that starts many short routed runs in parallel from one worktree runs them one at a time, each paying its own push and fetch.
 
 To fan out, loop over the runs inside one gate call (a tracked wrapper script the repo routes), which keeps one warm folder and pays one push. A fan-out of long, independent runs can use one worktree per lane instead, each lane a cold folder on its first run. The gate gives one worktree no second work folder, since each would be a cold build and its own disk on the builder.
 

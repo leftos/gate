@@ -1953,6 +1953,132 @@ fn a_second_routed_run_of_one_worktree_falls_back_busy_past_the_bound() {
     assert_eq!(calls(&first_steps), ["preflight", "run"]);
 }
 
+/// The line a routed run pinned to the builder says when its work folder stays busy past the bound.
+const PIN_BUSY: &str = "gate: remote builder busy; --builder given, so not running here";
+/// The start of every line a routed run says when its wait for the work folder goes past its bound.
+const PAST_BOUND: &str = "gate: waiting past the work folder wait on builder";
+
+/// A case whose one routed run warmed the builder's work folder and whose command's usual is 3000 s (`seed_warm`), and
+/// its first run of the command, holding the work folder's key until the go file is made: the holder's claim carries
+/// that usual. The first run, its steps, the go file and the command.
+fn holder_with_usual(name: &str) -> (Case, Running, PathBuf, Go, [&'static str; 3]) {
+    let case = client_case_of(name, 1);
+    let steps = ssh_steps(&case, "seed", &["ok"; 12]);
+    let command = [r".\tool.exe", "out", "ran"];
+    let outcome = finish(client_gate(&case, "history.log", &steps, &command));
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    seed_warm(&case, " out ran", 3000.0, None);
+    let go = Go(case.folder().join("ssh").join("go"));
+    let first_steps = ssh_steps(&case, "first", &["ok", &format!("hold {}", shown(go.path()))]);
+    let mut first = start(client_gate(&case, "first.log", &first_steps, &command));
+    let taken = first.wait_for_stderr_while_running("the first run's push", |stderr| stderr.contains("gate: pushed snapshot"));
+    assert_expected(&taken);
+    first.wait_until("the first run's run call", || calls(&first_steps).len() == 2);
+    (case, first, first_steps, go, command)
+}
+
+#[test]
+fn a_second_routed_run_of_one_worktree_waits_past_the_bound_for_a_holder_about_to_end() {
+    // The holder's claim carries a usual of 3000 s, inside the second run's 3600 s ceiling with its grace: at its bound, which this
+    // run crosses at once, the second keeps waiting for the holder, takes the key once it is let go and routes.
+    let (case, first, first_steps, go, command) = holder_with_usual("client-key-past-bound");
+    let second_steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "100", "--test-remote-wait-ms", "3600000", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+    let mut second = start(client_gate_tuned(&case, "second.log", &second_steps, &tuned, &command));
+    let pid = second.id();
+    second.wait_for_stderr_while_running("the line saying the wait goes past its bound", |stderr| {
+        stderr.lines().any(|line| line.starts_with(PAST_BOUND))
+    });
+
+    fs::write(go.path(), "").expect("the go file can be made");
+    let first = first.finish();
+    let second = second.finish();
+
+    assert_eq!(first.code, Some(0), "{first:?}");
+    assert_eq!(second.code, Some(0), "{second:?}");
+    assert!(
+        !second.stderr.contains(BUSY_LINE),
+        "a holder about to end is waited for past the bound, so the run did not fall back: {second:?}"
+    );
+    assert_eq!(
+        second.stderr.matches(PAST_BOUND).count(),
+        1,
+        "the past-bound line is said once: {second:?}"
+    );
+    assert_eq!(calls(&first_steps), ["preflight", "run"]);
+    assert_eq!(calls(&second_steps), ["preflight", "run"], "the second run routed: {second:?}");
+    assert_eq!(fallbacks(&own(&case, pid)), Vec::<&str>::new(), "the second run fell back for nothing");
+}
+
+#[test]
+fn a_second_routed_run_of_one_worktree_falls_back_busy_when_its_holder_outlasts_its_ceiling() {
+    // The holder's usual of 3000 s, and its grace, run past the second run's 60 s ceiling: the second falls back at its
+    // bound as it did before it read the holder's usual.
+    let (case, first, first_steps, go, command) = holder_with_usual("client-key-outlasts");
+    let second_steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let tuned = Tuned {
+        timeout: "60",
+        extra: &["--test-key-wait-ms", "100", "--test-remote-wait-ms", "3600000", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+
+    let (pid, second) = finish_with_pid(client_gate_tuned(&case, "second.log", &second_steps, &tuned, &command));
+
+    assert_eq!(second.code, Some(0), "{second:?}");
+    assert_in_order(&second.stderr, &[KEY_WAITING, BUSY_LINE]);
+    assert!(
+        !second.stderr.contains(PAST_BOUND),
+        "a holder that outlasts the run's ceiling is not waited for past the bound: {second:?}"
+    );
+    assert!(second.stdout.contains("ran"), "it ran here: {second:?}");
+    assert_eq!(calls(&second_steps), Vec::<String>::new(), "the second run made no ssh call");
+    assert_eq!(fallbacks(&own(&case, pid)), ["busy"]);
+    fs::write(go.path(), "").expect("the go file can be made");
+    let first = first.finish();
+    assert_eq!(first.code, Some(0), "{first:?}");
+    assert_eq!(calls(&first_steps), ["preflight", "run"]);
+}
+
+#[test]
+fn a_pinned_routed_run_of_one_worktree_never_waits_past_the_bound() {
+    // A run pinned with `--builder` ends rather than run here, so it never waits past its bound for a holder about to
+    // end: at the bound it ends as a pinned run whose work folder is busy.
+    let (case, first, first_steps, go, command) = holder_with_usual("client-key-pinned");
+    let second_steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &[
+            "--test-key-wait-ms",
+            "100",
+            "--test-remote-wait-ms",
+            "3600000",
+            "--test-lanes",
+            "1",
+            "--builder",
+            "builder",
+        ],
+        ..Tuned::default()
+    };
+    let second = start(client_gate_tuned(&case, "second.log", &second_steps, &tuned, &command));
+    let said = second.wait_for_stderr_where("the pinned run's end or the past-bound line", |stderr| {
+        stderr.contains(PIN_BUSY) || stderr.contains(PAST_BOUND)
+    });
+    assert!(!said.contains(PAST_BOUND), "a pinned run never waits past its bound: {said}");
+
+    let second = second.finish();
+
+    assert_eq!(second.code, Some(1), "{second:?}");
+    assert!(second.stderr.contains(PIN_BUSY), "{second:?}");
+    assert!(!second.stderr.contains(PAST_BOUND), "a pinned run never waits past its bound: {second:?}");
+    assert_eq!(calls(&second_steps), Vec::<String>::new(), "the pinned run made no ssh call");
+    fs::write(go.path(), "").expect("the go file can be made");
+    let first = first.finish();
+    assert_eq!(first.code, Some(0), "{first:?}");
+    assert_eq!(calls(&first_steps), ["preflight", "run"]);
+}
+
 #[test]
 fn a_second_routed_run_of_one_worktree_waits_for_its_holder_and_routes() {
     // The bound is far longer than the wait: once the first run lets the key go, the second takes it and routes.
