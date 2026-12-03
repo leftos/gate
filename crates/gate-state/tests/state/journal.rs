@@ -5,7 +5,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use gate_state::{CommandSummary, HeavyLight, History, HistoryRun, JournalCache, MachineSnapshot, OtherClaim, RunState, normalize_command};
+use gate_state::{
+    CommandSummary, HeavyLight, History, HistoryRun, JournalCache, MachineSnapshot, OtherClaim, ReadWindow, RunState, normalize_command,
+};
 use jiff::SignedDuration;
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -1235,6 +1237,304 @@ fn covered_rows_are_capped_at_50() {
         "the 50 newest covered runs are listed, the 70 older ones are not"
     );
     assert_eq!(history.runs.len(), 100);
+}
+
+/// `minutes` before [`NOW`] as a moment.
+fn before_now(minutes: i64) -> jiff::Timestamp {
+    ts(NOW) - SignedDuration::from_mins(minutes)
+}
+
+/// The rows a fresh cache's cutoff read of `dir`'s unprefixed journal gives, `minutes` before [`NOW`] as its cutoff,
+/// no gate live. The read is made at [`NOW`].
+fn read_since_fresh(dir: &Path, minutes: i64) -> Vec<HistoryRun> {
+    let window = ReadWindow {
+        now: ts(NOW),
+        cutoff: before_now(minutes),
+    };
+    JournalCache::default()
+        .read_since(dir, "", window, not_live, last_segment)
+        .expect("the journal can be read")
+}
+
+/// The pids of `rows`, in their order.
+fn row_pids(rows: &[HistoryRun]) -> Vec<u32> {
+    rows.iter().map(|row| row.pid).collect()
+}
+
+#[test]
+fn read_since_returns_every_run_in_the_window_past_the_50_cap() {
+    let mut lines = Vec::new();
+    for pid in 1..=60_u32 {
+        lines.extend(Gate::new(pid, START, COMMAND).run(i64::from(pid), 1.0, json!(0)));
+    }
+    let dir = journal_dir("read_since_returns_every_run_in_the_window_past_the_50_cap");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    assert_eq!(rows.len(), 60, "every run of the window, past the 50 cap");
+    assert_eq!(row_pids(&rows), (1..=60).collect::<Vec<u32>>(), "newest first");
+}
+
+#[test]
+fn read_since_returns_a_run_that_took_before_the_cutoff_and_ended_after_it() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [gate.queue(&ago(180)), gate.take(&ago(170), 1.0), gate.release(&ago(60), 109.0, json!(0))];
+    let dir = journal_dir("read_since_returns_a_run_that_took_before_the_cutoff_and_ended_after_it");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    assert_eq!(row_pids(&rows), [1], "the run ended inside the window");
+}
+
+#[test]
+fn read_since_drops_a_run_that_ended_before_the_cutoff() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [gate.queue(&ago(200)), gate.take(&ago(190), 1.0), gate.release(&ago(150), 39.0, json!(0))];
+    let dir = journal_dir("read_since_drops_a_run_that_ended_before_the_cutoff");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    assert!(rows.is_empty(), "the run both started and ended before the cutoff: {:?}", row_pids(&rows));
+}
+
+#[test]
+fn read_since_returns_an_open_run_older_than_the_cutoff() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [gate.queue(&ago(300)), gate.take(&ago(299), 1.0)];
+    let dir = journal_dir("read_since_returns_an_open_run_older_than_the_cutoff");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+    let window = ReadWindow {
+        now: ts(NOW),
+        cutoff: before_now(120),
+    };
+    let live = |pid: u32, process_start: &str| (pid, process_start) == (1, START);
+
+    let rows = JournalCache::default()
+        .read_since(&dir, "", window, live, last_segment)
+        .expect("the journal can be read");
+
+    assert_eq!(row_pids(&rows), [1], "an open run is in the window however old it is");
+    assert_eq!(rows[0].state, RunState::Running);
+}
+
+#[test]
+fn read_since_drops_an_unrecorded_run_older_than_the_cutoff() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [gate.queue(&ago(300)), gate.take(&ago(299), 1.0)];
+    let dir = journal_dir("read_since_drops_an_unrecorded_run_older_than_the_cutoff");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    assert!(rows.is_empty(), "a run with no end whose gate is gone is out: {:?}", row_pids(&rows));
+}
+
+#[test]
+fn read_since_returns_a_run_abandoned_after_the_cutoff_that_queued_before_it() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [gate.queue(&ago(300)), gate.abandon(&ago(30), 270.0)];
+    let dir = journal_dir("read_since_returns_a_run_abandoned_after_the_cutoff_that_queued_before_it");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    assert_eq!(row_pids(&rows), [1], "the run was abandoned inside the window");
+    assert_eq!(rows[0].state, RunState::Abandoned);
+}
+
+#[test]
+fn read_since_returns_covered_runs_past_the_covered_cap() {
+    let parent = Gate::new(100, START, "git commit -F .tmp/msg.txt");
+    let mut lines = vec![parent.queue(&ago(500)), parent.take(&ago(499), 0.5)];
+    lines.extend(covered_flood(200, 60, 100, 400));
+    lines.push(parent.release(&ago(60), 439.0, json!(0)));
+    let dir = journal_dir("read_since_returns_covered_runs_past_the_covered_cap");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    let mut covered: Vec<u32> = rows.iter().filter(|row| row.state == RunState::Covered).map(|row| row.pid).collect();
+    covered.sort_unstable();
+    assert_eq!(covered, (200..260).collect::<Vec<u32>>(), "every covered run, past the covered cap");
+}
+
+#[test]
+fn read_since_clamps_a_cutoff_older_than_7_days() {
+    let lines = Gate::new(1, START, COMMAND).run(8 * 24 * 60, 1.0, json!(0));
+    let dir = journal_dir("read_since_clamps_a_cutoff_older_than_7_days");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+    let window = ReadWindow {
+        now: ts(NOW),
+        cutoff: before_now(30 * 24 * 60),
+    };
+    let mut cache = JournalCache::default();
+
+    let rows = cache
+        .read_since(&dir, "", window, not_live, last_segment)
+        .expect("the journal can be read");
+    assert!(rows.is_empty(), "a cutoff is clamped to 7 days before the read: {:?}", row_pids(&rows));
+
+    let history = cache
+        .read(&dir, "", ts(NOW), not_live, last_segment)
+        .expect("the journal can be read again");
+    assert_eq!(row_pids(&history.runs), [1], "the history still lists the run");
+}
+
+#[test]
+fn read_since_reads_across_a_roll_between_reads() {
+    let dir = journal_dir("read_since_reads_across_a_roll_between_reads");
+    let journal = dir.join("events.jsonl");
+    let old = text(&Gate::new(1, START, "cargo build").run(60, 5.0, json!(0)));
+    fs::write(&journal, &old).expect("the journal can be written");
+    let mut cache = JournalCache::default();
+    let window = ReadWindow {
+        now: ts(NOW),
+        cutoff: before_now(120),
+    };
+
+    let before = cache
+        .read_since(&dir, "", window, not_live, last_segment)
+        .expect("the journal can be read");
+    assert_eq!(row_pids(&before), [1]);
+
+    fs::rename(&journal, dir.join("events.1.jsonl")).expect("the journal can be rolled");
+    fs::write(&journal, text(&Gate::new(2, START, "cargo clippy").run(10, 7.0, json!(0)))).expect("the new journal can be written");
+
+    let after = cache
+        .read_since(&dir, "", window, not_live, last_segment)
+        .expect("the rolled journal can be read");
+    assert_eq!(row_pids(&after), [2, 1], "runs from both files, newest first");
+}
+
+#[test]
+fn read_since_rows_match_history_rows() {
+    let mut lines = Vec::new();
+    for pid in 1..=5_u32 {
+        lines.extend(Gate::new(pid, START, COMMAND).run(10 * i64::from(pid), 1.0, json!(0)));
+    }
+    let dir = journal_dir("read_since_rows_match_history_rows");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+    let window = ReadWindow {
+        now: ts(NOW),
+        cutoff: before_now(120),
+    };
+    let mut cache = JournalCache::default();
+
+    let rows = cache
+        .read_since(&dir, "", window, not_live, last_segment)
+        .expect("the journal can be read");
+    let history = cache
+        .read(&dir, "", ts(NOW), not_live, last_segment)
+        .expect("the journal can be read again");
+
+    let row = rows.iter().find(|row| row.pid == 3).expect("pid 3 is in the window");
+    let listed = history.runs.iter().find(|run| run.pid == 3).expect("pid 3 is listed");
+    assert_eq!(row, listed, "a cutoff read's row is a history row");
+}
+
+#[test]
+fn read_since_covered_rows_match_history_rows() {
+    let parent = Gate::new(100, START, "cargo test");
+    let covered = Gate::new(200, START, "cargo fmt --check");
+    let lent_parent = Gate::new(9, START, "cargo build");
+    let child = Gate::new(1, START, COMMAND);
+    let mut lines = vec![parent.queue(&ago(60)), parent.take(&ago(59), 0.5)];
+    lines.push(covered.line("covered", &ago(30), json!({"parentPid": 100})));
+    lines.extend([lent_parent.queue(&ago(40)), lent_parent.take(&ago(39), 0.5)]);
+    lines.extend(on_parent_lines(&child));
+    lines.push(with_fields(
+        &lent_parent.release(&ago(20), 1140.0, json!(0)),
+        &json!({"verdict": "passed", "wallSeconds": 900.0}),
+    ));
+    lines.push(with_fields(
+        &parent.release(&ago(10), 2940.0, json!(0)),
+        &json!({"verdict": "passed", "wallSeconds": 3000.0}),
+    ));
+    let dir = journal_dir("read_since_covered_rows_match_history_rows");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+    let window = ReadWindow {
+        now: ts(NOW),
+        cutoff: before_now(120),
+    };
+    let mut cache = JournalCache::default();
+
+    let rows = cache
+        .read_since(&dir, "", window, not_live, last_segment)
+        .expect("the journal can be read");
+    let history = cache
+        .read(&dir, "", ts(NOW), not_live, last_segment)
+        .expect("the journal can be read again");
+
+    for (pid, state, status, held, verdict, wall) in [
+        (200_u32, RunState::Covered, Some(0), Some(2940.0), Some("passed"), Some(3000.0)),
+        (1, RunState::Parent, Some(0), Some(1140.0), Some("passed"), Some(900.0)),
+    ] {
+        let row = rows.iter().find(|row| row.pid == pid).expect("the run is in the window");
+        let listed = history.runs.iter().find(|run| run.pid == pid).expect("the run is listed");
+        assert_eq!(row, listed, "pid {pid}'s cutoff row is its history row");
+        assert_eq!(
+            (row.state, row.status, row.held_seconds, row.verdict.as_deref(), row.wall_seconds),
+            (state, status, held, verdict, wall),
+            "pid {pid} ends as its parent's run ended"
+        );
+    }
+}
+
+#[test]
+fn read_since_returns_a_run_that_starts_exactly_at_the_cutoff() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [gate.queue(&ago(300)), gate.take(&ago(120), 1.0)];
+    let dir = journal_dir("read_since_returns_a_run_that_starts_exactly_at_the_cutoff");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    assert_eq!(row_pids(&rows), [1], "a take exactly at the cutoff is inside the window");
+    assert_eq!(rows[0].state, RunState::Unrecorded);
+}
+
+#[test]
+fn read_since_returns_a_run_that_ends_exactly_at_the_cutoff() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [gate.queue(&ago(300)), gate.take(&ago(299), 1.0), gate.release(&ago(120), 179.0, json!(0))];
+    let dir = journal_dir("read_since_returns_a_run_that_ends_exactly_at_the_cutoff");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    assert_eq!(row_pids(&rows), [1], "a release exactly at the cutoff is inside the window");
+}
+
+#[test]
+fn read_since_keeps_a_run_inside_7_days_under_an_older_cutoff() {
+    let lines = Gate::new(1, START, COMMAND).run(6 * 24 * 60, 1.0, json!(0));
+    let dir = journal_dir("read_since_keeps_a_run_inside_7_days_under_an_older_cutoff");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 30 * 24 * 60);
+
+    assert_eq!(row_pids(&rows), [1], "the clamped cutoff keeps a run of the last 7 days");
+    assert_eq!(rows[0].state, RunState::Ok);
+}
+
+#[test]
+fn read_since_takes_a_runs_start_from_its_take() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [gate.queue(&ago(200)), gate.take(&ago(60), 1.0)];
+    let dir = journal_dir("read_since_takes_a_runs_start_from_its_take");
+    fs::write(dir.join("events.jsonl"), text(&lines)).expect("the journal can be written");
+
+    let rows = read_since_fresh(&dir, 120);
+
+    assert_eq!(
+        row_pids(&rows),
+        [1],
+        "the run took its slot inside the window, though it queued before it"
+    );
+    assert_eq!(rows[0].state, RunState::Unrecorded);
 }
 
 #[test]

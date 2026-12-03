@@ -231,6 +231,17 @@ pub struct JournalCache {
     runs: HashMap<RunKey, Run>,
 }
 
+/// The moment a cutoff read is made and the earliest moment it reads from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadWindow {
+    /// The moment the read is made: a `cutoff` more than 7 days before it is clamped to 7 days before it, as the prune
+    /// of every read does.
+    pub now: Timestamp,
+    /// The earliest moment it reads from: a run is read when its start or its end is at or after this, or when it has no
+    /// end and its gate is live.
+    pub cutoff: Timestamp,
+}
+
 /// A run's key: its gate's pid and that process's start time as the journal wrote it.
 type RunKey = (u32, String);
 
@@ -294,6 +305,9 @@ struct Run {
     wall_seconds: Option<f64>,
     adjusted_seconds: Option<f64>,
     end: Option<End>,
+    /// The time of the line that ended the run, its `release` or its abandon line: what a cutoff read takes its end
+    /// from. `None` until one is read; a `fallback` does not end it.
+    ended: Option<Timestamp>,
     /// The parent gate's pid and the time of the run's `parent` or `covered` line, once it read one naming a parent:
     /// after its `fallback`, after its `queue` when it was lent the slot as it waited, or alone when it was lent it before
     /// it queued or ran covered.
@@ -403,13 +417,69 @@ impl JournalCache {
         is_live: impl Fn(u32, &str) -> bool,
         repo_of: impl Fn(&str) -> Option<String>,
     ) -> io::Result<History> {
+        let listed = self.load(dir, prefix, now, &is_live)?;
+        Ok(self.history(now, &listed, &is_live, &repo_of))
+    }
+
+    /// Every run of `dir`'s journals in `window`, newest first, each row built as a [`History::runs`] row: a run whose
+    /// start, or whose end, is at or after the window's cutoff (clamped to 7 days before its `now`), and a run with no
+    /// end whose gate is live by `is_live`. Covered runs are read without the caps [`History::runs`] applies.
+    ///
+    /// The read refreshes the cache and prunes it as [`Self::read`] does, so a later [`Self::read`] reads only what was
+    /// appended since. It runs over the cache's 7 days: a run that took its slot more than 7 days before the read is
+    /// pruned and not read, even when it ended at or after the clamped cutoff. A row carries the same fields as its
+    /// [`History::runs`] row, and the two lists may differ only in which runs they hold.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a journal file exists but cannot be read; the cache then starts again at the next read.
+    pub fn read_since(
+        &mut self,
+        dir: &Path,
+        prefix: &str,
+        window: ReadWindow,
+        is_live: impl Fn(u32, &str) -> bool,
+        repo_of: impl Fn(&str) -> Option<String>,
+    ) -> io::Result<Vec<HistoryRun>> {
+        self.load(dir, prefix, window.now, &is_live)?;
+        let cutoff = window.cutoff.max(window.now - SUMMARY_WINDOW);
+        let mut rows = Vec::new();
+        for (key, run) in newest_first(&self.runs) {
+            let started_in = run.started_at_or_after(cutoff);
+            // A run on its parent's slot can be in the window only by its parent's end once its own start is before it,
+            // so the parent is looked up here only when its end decides, and below only for a row that is emitted.
+            let mut parent = None;
+            let mut parent_read = false;
+            if run.on_parent() && !started_in {
+                parent = self.released_parent_of(run);
+                parent_read = true;
+            }
+            if !run.in_window(started_in, cutoff, key, &is_live, parent.and_then(|parent| parent.ended)) {
+                continue;
+            }
+            if run.on_parent() && !parent_read {
+                parent = self.released_parent_of(run);
+            }
+            rows.push(run.row(key, &is_live, run.repo(&repo_of), parent));
+        }
+        Ok(rows)
+    }
+
+    /// The run `run` ran under, when it ran on its parent's slot and that run released its slot.
+    fn released_parent_of(&self, run: &Run) -> Option<&Run> {
+        run.parent.and_then(|parent| self.released_parent(parent)).map(|(_, run)| run)
+    }
+
+    /// Refreshes the cache from `dir`'s journals and prunes the runs `now` leaves out, a run being open by `is_live`;
+    /// the keys of the runs the history lists.
+    fn load(&mut self, dir: &Path, prefix: &str, now: Timestamp, is_live: &impl Fn(u32, &str) -> bool) -> io::Result<Vec<RunKey>> {
         if let Err(error) = self.refresh(dir, prefix) {
             *self = Self::default();
             return Err(error);
         }
         let listed = listed(&self.runs);
-        self.prune(now, &listed, &is_live);
-        Ok(self.history(now, &listed, &is_live, &repo_of))
+        self.prune(now, &listed, is_live);
+        Ok(listed)
     }
 
     fn refresh(&mut self, dir: &Path, prefix: &str) -> io::Result<()> {
@@ -621,6 +691,7 @@ impl Run {
             wall_seconds: None,
             adjusted_seconds: None,
             end: None,
+            ended: None,
             parent: None,
             covered: false,
             abandoned: Vec::new(),
@@ -662,6 +733,7 @@ impl Run {
                 self.adjusted_seconds = line.adjusted_seconds;
                 self.cold = line.cold;
                 self.end = Some(End::Released);
+                self.ended = Some(stamp.at);
                 // A release line that says `remote` marks a run whose queue and take rolled out of the journal; one that
                 // does not leaves the run as its take left it.
                 if line.remote {
@@ -692,6 +764,7 @@ impl Run {
             _ => {
                 self.waited_seconds = line.waited_seconds;
                 self.end = Some(End::Abandoned);
+                self.ended = Some(stamp.at);
             }
         }
     }
@@ -726,6 +799,32 @@ impl Run {
     /// ([`Self::on_parent`]), and its gate is live by `is_live`.
     fn is_open(&self, pid: u32, process_start: &str, is_live: &impl Fn(u32, &str) -> bool) -> bool {
         self.started.is_some() && self.end.is_none() && !self.on_parent() && is_live(pid, process_start)
+    }
+
+    /// Whether the run started at or after `cutoff`: its take's time, else its first line's, the rule `prune` uses.
+    fn started_at_or_after(&self, cutoff: Timestamp) -> bool {
+        self.started.as_ref().map_or(self.first, |started| started.at) >= cutoff
+    }
+
+    /// Whether the run is in a cutoff read's window: `started_in` says it started at or after the cutoff, or else its
+    /// end is at or after it (its own, or `parent_end`, its parent's ended run's, when it ran on its parent's slot), or
+    /// it has no end by that rule and its gate is live by `is_live`.
+    fn in_window(
+        &self,
+        started_in: bool,
+        cutoff: Timestamp,
+        (pid, process_start): &RunKey,
+        is_live: &impl Fn(u32, &str) -> bool,
+        parent_end: Option<Timestamp>,
+    ) -> bool {
+        if started_in {
+            return true;
+        }
+        let end = if self.on_parent() { parent_end } else { self.ended };
+        match end {
+            Some(end) => end >= cutoff,
+            None => is_live(*pid, process_start),
+        }
     }
 
     fn state(&self, (pid, process_start): &RunKey, is_live: &impl Fn(u32, &str) -> bool) -> RunState {

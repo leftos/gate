@@ -10,7 +10,7 @@ use proc_table::win32::{OwnedHandle, open_process, read_parameters_string};
 use windows_sys::Win32::System::Threading::{IsWow64Process, OpenMutexW, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, SYNCHRONIZATION_SYNCHRONIZE};
 
 use crate::claims::claim_started_by;
-use crate::journal::{History, JournalCache};
+use crate::journal::{History, HistoryRun, JournalCache, ReadWindow};
 use crate::model::{CwdReader, Generation, MutexProbe, StateInputs};
 
 /// The offset of the `CurrentDirectory` path's `UNICODE_STRING` in 64-bit `RTL_USER_PROCESS_PARAMETERS`.
@@ -108,9 +108,48 @@ pub fn live_history(
     processes: &[ProcessInfo],
     repo_of: impl Fn(&str) -> Option<String>,
 ) -> Result<History, LiveHistoryError> {
+    let (inputs, dir) = journal_place()?;
+    cache
+        .read(&dir, &inputs.slot_prefix, inputs.now, gate_is_live(processes), repo_of)
+        .map_err(|source| LiveHistoryError::Journal { dir, source })
+}
+
+/// The gate journal's runs in a cutoff read's window on this machine now, read through `cache` from the state folder of
+/// the generation [`live_inputs`] gives, with the `GATE_TEST_SLOT_PREFIX` it reads: every run started or ended at or
+/// after `cutoff`, clamped to 7 days before the read's moment, and every run with no end whose gate is live, newest
+/// first and uncapped. Covered runs are included without the history's caps. Rows are built as [`live_history`] builds
+/// them, and a run's gate is live by the same rule. The read runs over the cache's 7 days: a run that took its slot more
+/// than 7 days before the read is pruned and not read, even when it ended at or after the clamped cutoff. It blocks on
+/// the file reads, so an async caller runs it on a blocking thread.
+///
+/// # Errors
+///
+/// The [`LiveInputsError`] of [`live_inputs`], or [`LiveHistoryError::Journal`] when a journal file exists but cannot
+/// be read.
+pub fn live_history_since(
+    cache: &mut JournalCache,
+    processes: &[ProcessInfo],
+    cutoff: Timestamp,
+    repo_of: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<HistoryRun>, LiveHistoryError> {
+    let (inputs, dir) = journal_place()?;
+    let window = ReadWindow { now: inputs.now, cutoff };
+    cache
+        .read_since(&dir, &inputs.slot_prefix, window, gate_is_live(processes), repo_of)
+        .map_err(|source| LiveHistoryError::Journal { dir, source })
+}
+
+/// The live inputs, and the folder of the gate journal their generation names.
+fn journal_place() -> Result<(StateInputs, PathBuf), LiveHistoryError> {
     let inputs = live_inputs()?;
     let dir = inputs.generation.state_dir(&inputs.local_app_data);
-    let is_live = |pid: u32, process_start: &str| {
+    Ok((inputs, dir))
+}
+
+/// Whether a gate the journal records is live: its pid is in `processes`, the caller's snapshot, and it started within
+/// 2 s of the `processStart` the journal records.
+fn gate_is_live(processes: &[ProcessInfo]) -> impl Fn(u32, &str) -> bool + '_ {
+    |pid: u32, process_start: &str| {
         let Ok(recorded) = process_start.parse::<Timestamp>() else {
             return false;
         };
@@ -119,10 +158,7 @@ pub fn live_history(
             .rfind(|process| process.pid == pid)
             .and_then(|process| process.created)
             .is_some_and(|created| claim_started_by(recorded, created))
-    };
-    cache
-        .read(&dir, &inputs.slot_prefix, inputs.now, is_live, repo_of)
-        .map_err(|source| LiveHistoryError::Journal { dir, source })
+    }
 }
 
 fn required_variable(name: &'static str) -> Result<std::ffi::OsString, LiveInputsError> {

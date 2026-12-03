@@ -41,7 +41,7 @@ pub use durations::{
     abandon_rebuild, begin_rebuild, duration_key, durations_path, normalize_for_durations, place_by_shape, read_store, rebuild_store,
     rebuilding_path, record_run, swap_rebuilt, write_store,
 };
-pub use journal::{CommandSummary, History, HistoryRun, JournalCache, RemoteTake, RunState, normalize_command, split_words};
+pub use journal::{CommandSummary, History, HistoryRun, JournalCache, ReadWindow, RemoteTake, RunState, normalize_command, split_words};
 pub use journal_writer::{
     Appended, FallbackReason, HeavyLight, Held, JOURNAL_CAP_BYTES, JOURNAL_FILE, JOURNAL_WAIT, JournalEvent, JournalIdentity, JournalLock,
     JournalNote, LockError, LowDiskFacts, LowDiskPrune, MachineSnapshot, OtherClaim, ROLLED_JOURNAL_FILE, RemoteTag, RoutingFacts, RunFacts,
@@ -55,4 +55,4 @@ pub use root::{KernelObject, PoolId, StateRoot, default_root, key_hash, log_hash
 pub use state::dashboard_state;
 pub use verdict::Verdict;
 #[cfg(all(windows, target_pointer_width = "64"))]
-pub use win32::{LiveHistoryError, LiveInputsError, Win32CwdReader, Win32MutexProbe, live_history, live_inputs};
+pub use win32::{LiveHistoryError, LiveInputsError, Win32CwdReader, Win32MutexProbe, live_history, live_history_since, live_inputs};

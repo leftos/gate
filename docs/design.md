@@ -1740,6 +1740,10 @@ A run fallen back onto or lent its parent's slot counts toward the 50; a covered
 
 The history also carries `open`, every [open run](GLOSSARY.md#open-run) uncapped, newest take first, then by pid and process start, each in the same row shape as `runs`. A run can be in both lists, so a reader dedupes them by `pid` and `processStart`.
 
+A reader that needs every run in a time window, past the caps, takes a cutoff read (`JournalCache::read_since`, or `live_history_since` for this machine's journal): every run whose start (its take, else its first line) or whose end (its `release` or `abandon` line; for a run on its parent's slot, the released parent's) is at or after the cutoff, and every run with no end whose gate is live. Its rows are `runs` rows in `runs` order, one per run, covered runs uncapped.
+
+A cutoff older than 7 days is read as 7 days before the read, and the read runs over the same pruned cache, so a run that took its slot more than 7 days before is not read even when it ended later.
+
 The prune keeps an open run whatever its age, until its gate stops being live. An open run whose `take` has rolled out of both journal files is not found: every roll makes the cache read both files again from the start. On a busy PC the two files hold about a day of runs, so an open run older than that drops out of `open`.
 
 It also carries `pid` (a number), `processStart` (the ISO string from the journal) and `running` (a bool, true while the run's gate is live by the same pid-and-start check as the tickets', for every run): a covered run's `state` stays `covered` while it runs.
