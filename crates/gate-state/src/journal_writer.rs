@@ -385,6 +385,8 @@ pub enum FallbackReason {
     Push,
     /// The builder could not give the run the `--lock` it holds.
     Lock,
+    /// The builder answers, but its work volume does not.
+    Wedged,
 }
 
 impl FallbackReason {
@@ -410,6 +412,7 @@ impl FallbackReason {
             FallbackReason::Root => "root",
             FallbackReason::Push => "push",
             FallbackReason::Lock => "lock",
+            FallbackReason::Wedged => "wedged",
         }
     }
 }

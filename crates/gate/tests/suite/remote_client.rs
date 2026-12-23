@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use gate_router::{DROPPED_NO_BUILD_LINE, DROPPED_UNSENT_LINE, repo_name, work_folder_key};
-use gate_state::{KernelObject, StateRoot};
-use gate_win32::{NamedMutex, OwnedMutexGuard};
+use gate_state::{KernelObject, StateRoot, normalize_root, root_hash};
+use gate_win32::{NamedEvent, NamedMutex, OwnedMutexGuard};
 use gate_wire::stamp::{Tag, is_process_line, unstamped};
 use proc_table::{ProcessTable as _, ProcessTree, Win32ProcessTable};
 use regex::Regex;
@@ -575,6 +575,13 @@ fn box_dotnet_folder(case: &Case) -> PathBuf {
 /// The journal lines of the latest gate `pid` ([`latest_run_of`]).
 fn own(case: &Case, pid: u32) -> Vec<Value> {
     latest_run_of(case, pid)
+}
+
+/// The name of the event that stands while a write to the work volume of the builder root `root` is stuck, as the box
+/// derives it: from the root's text alone.
+fn stuck_event_name(root: &Path) -> String {
+    let hash = root_hash(&normalize_root(&shown(root)));
+    format!(r"Local\gate-volume-stuck-{hash}")
 }
 
 /// The reasons of the `fallback` lines among `events`.
@@ -1426,6 +1433,34 @@ fn a_run_refused_before_the_cold_raise_logs_its_refusal_lines_in_its_local_log()
     );
     assert!(!log.lines().any(|line| line.starts_with("gate: remote cold:")), "{log}");
     assert!(!outcome.stderr.contains("gate: remote cold:"), "{outcome:?}");
+}
+
+/// A builder whose work volume is wedged refuses the preflight `wedged`, before any call of the run, so the run falls
+/// back here; once the event is dropped, the next run's preflight passes and its run stays on the builder.
+#[test]
+fn a_routed_run_beside_a_wedged_volume_falls_back_wedged_and_a_later_run_runs_on_the_builder() {
+    let case = client_case("client-wedged-volume");
+    let builder = case.folder().join("builder");
+    let event = NamedEvent::create(&stuck_event_name(&builder)).expect("the stuck event can be made");
+    let steps = ssh_steps(&case, "ssh", &["ok"]);
+
+    let fell = finish(client_gate(&case, "first.log", &steps, &[r".\tool.exe", "out", "ran here"]));
+
+    assert_eq!(fell.code, Some(0), "{fell:?}");
+    assert!(fell.stdout.contains("ran here"), "the command ran here: {fell:?}");
+    let line = format!("gate: remote {HOST} wedged; running here");
+    assert!(fell.stderr.lines().any(|said| said == line), "{fell:?}");
+    assert_eq!(calls(&steps), ["preflight"], "the only call made is the preflight: {fell:?}");
+    assert_eq!(fallbacks(&events(&case)), ["wedged"], "{fell:?}");
+
+    drop(event);
+    let steps = ssh_steps(&case, "ssh-next", &["ok", "ok"]);
+    let (pid, ran) = finish_with_pid(client_gate(&case, "second.log", &steps, &[r".\tool.exe", "out", "ran there"]));
+
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert!(ran.stdout.contains("ran there"), "the command ran on the builder: {ran:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"]);
+    assert_eq!(fallbacks(&own(&case, pid)), Vec::<&str>::new(), "the second run stayed on the builder");
 }
 
 /// A run after one whose command was ended mid-run meets a work folder holding the interrupted-command record, which

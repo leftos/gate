@@ -6161,7 +6161,7 @@ fn a_run_both_builders_refuse_runs_here_after_trying_each_once() {
 #[test]
 fn every_retried_reason_from_the_first_builder_tries_the_next() {
     let case = two_builder_case("routing-retried-reasons");
-    for reason in ["full", "busy", "unreachable", "version", "parity", "install", "tools"] {
+    for reason in ["full", "busy", "unreachable", "version", "parity", "install", "tools", "wedged"] {
         let refuse = format!("refuse {reason}");
         let steps = shown(&stub(&case, &["on mac-1", &refuse, "on builder", "status 0"]));
         let log = format!("{reason}.log");

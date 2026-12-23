@@ -6716,7 +6716,7 @@ impl CheckoutSaid {
 /// What starts the box's line saying what it sent over a data channel ([`gate_wire::channel_sent_line`]).
 const CHANNEL_SENT: &str = "gate: data channel sent ";
 
-/// The start marker, the twelve refusal tags, the two kill tags, the adjusted line's prefix and the status line's prefix
+/// The start marker, the thirteen refusal tags, the two kill tags, the adjusted line's prefix and the status line's prefix
 /// of one call, made once for its readers, and the run call's checkout lines.
 struct ProtocolLines {
     drain: String,
@@ -6731,6 +6731,7 @@ struct ProtocolLines {
     install: String,
     lfs: String,
     full: String,
+    wedged: String,
     lock: String,
     timed_out: String,
     backstop: String,
@@ -6770,6 +6771,7 @@ impl ProtocolLines {
             install: refused_line(nonce, Refusal::Install),
             lfs: refused_line(nonce, Refusal::Lfs),
             full: refused_line(nonce, Refusal::Full),
+            wedged: refused_line(nonce, Refusal::Wedged),
             lock: refused_line(nonce, Refusal::Lock),
             timed_out: killed_line(nonce, BoxKill::TimedOut),
             backstop: killed_line(nonce, BoxKill::Backstop),
@@ -6813,6 +6815,7 @@ impl ProtocolLines {
             (&self.install, Protocol::Refused(FallbackReason::Install)),
             (&self.lfs, Protocol::Refused(FallbackReason::Lfs)),
             (&self.full, Protocol::Refused(FallbackReason::Full)),
+            (&self.wedged, Protocol::Refused(FallbackReason::Wedged)),
             (&self.lock, Protocol::Refused(FallbackReason::Lock)),
             (&self.drain, Protocol::Drain),
             (&self.timed_out, Protocol::Killed(BoxKill::TimedOut)),

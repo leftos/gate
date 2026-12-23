@@ -1764,7 +1764,7 @@ enum WaitEnd {
     /// A poll the drain did not refuse ended the wait, the last drain seen being `last`: the builder admitted the run
     /// when the poll's preflight `passed`, and the run's attempt meets whatever else ended the poll on its own.
     Polled { last: Drain, passed: bool },
-    /// The builder could not be reached after the last barrier lapsed: the run falls back with this outcome.
+    /// The builder could not be reached, or was wedged, after the last barrier lapsed: the run falls back with this outcome.
     Ended(Box<RemoteOutcome>),
 }
 
@@ -1829,27 +1829,31 @@ fn end_marker(marker: Option<drain::Marker>, console: &mut Console) {
 enum Answer {
     /// The drain still holds the run back, as this says.
     Waiting(Drain),
-    /// The builder could not be reached after the last barrier lapsed: the run falls back with this outcome.
+    /// The builder could not be reached, or was wedged, after the last barrier lapsed: the run falls back with this outcome.
     Ended(Box<RemoteOutcome>),
     /// The drain no longer refused the poll, whose preflight `passed` when the builder admitted the run.
     Polled { passed: bool },
 }
 
-/// What the poll that ended `polled` answered a run whose last drain seen is `drain`: an unreachable builder, or a poll
-/// the client killed, is still waiting while that drain's barrier stands, noted in the log alone.
+/// What the poll that ended `polled` answered a run whose last drain seen is `drain`: an unreachable or wedged
+/// builder, or a poll the client killed, is still waiting while that drain's barrier stands, noted in the log alone.
 fn poll_answer(polled: RemoteOutcome, drain: Drain, console: &mut Console) -> Answer {
     if let Some(standing) = polled.draining {
         return Answer::Waiting(standing);
     }
     let fallback = polled.fallback();
-    if fallback != Some(FallbackReason::Unreachable) {
-        return Answer::Polled {
-            passed: polled.status == 0 && fallback.is_none(),
-        };
-    }
+    let why = match fallback {
+        Some(FallbackReason::Unreachable) => "unreachable",
+        Some(FallbackReason::Wedged) => "wedged",
+        _ => {
+            return Answer::Polled {
+                passed: polled.status == 0 && fallback.is_none(),
+            };
+        }
+    };
     if Timestamp::now().as_second() < drain.lapses {
         console.note(&format!(
-            "gate: the builder is unreachable while its drain stands (it lapses at {} UTC); still waiting",
+            "gate: the builder is {why} while its drain stands (it lapses at {} UTC); still waiting",
             utc_clock(drain.lapses)
         ));
         return Answer::Waiting(drain);
@@ -6852,12 +6856,12 @@ fn not_here_line(host: &str, reason: FallbackReason, outcome: &RemoteOutcome, no
     }
 }
 
-/// The fallback reasons worth another builder: a builder that is full, busy, cannot be reached, or lacks the version,
+/// The fallback reasons worth another builder: a builder that is full, busy, cannot be reached, is wedged, or lacks the version,
 /// parity, install, tools or `--lock` the run needs may be one another builder has. Every other reason runs here, and an
 /// `--os`, desktop, `--lock` or `--godot` run ends instead: the PC's own failures (`client`, a copy of a user tool this PC cannot read
 /// among them, `inputs`, `lfs`, and `push`, a snapshot push that failed other than as a connection fails) and those of
 /// the worktree, the desktop or a lost run.
-const RETRIED: [FallbackReason; 8] = [
+const RETRIED: [FallbackReason; 9] = [
     FallbackReason::Full,
     FallbackReason::Busy,
     FallbackReason::Unreachable,
@@ -6866,6 +6870,7 @@ const RETRIED: [FallbackReason; 8] = [
     FallbackReason::Install,
     FallbackReason::Tools,
     FallbackReason::Lock,
+    FallbackReason::Wedged,
 ];
 
 /// A line holding a failure marker: its number, counted from 1, and its text as printed.
@@ -7292,7 +7297,7 @@ mod tests {
     use crate::environment::Variables;
     use crate::escaped::{Found, Look, Reached, Recorded};
     use crate::nesting::{Nesting, Parent};
-    use crate::remote::drain::Drain;
+    use crate::remote::drain::{Drain, utc_clock};
     use crate::remote::{RemoteOutcome, Split};
     use crate::watch::Watched;
     use gate_router::DEFAULT_OUTPUTS;
@@ -7344,6 +7349,47 @@ mod tests {
             super::not_here_line("mac-1", FallbackReason::Rebooted, &lost, super::NotHere::Os),
             "gate: remote mac-1 rebooted after the command started; it may have run there; --os given, so not running here"
         );
+    }
+
+    #[test]
+    fn poll_answer_waits_out_a_wedged_builder_as_it_does_an_unreachable_one() {
+        use gate_state::FallbackReason;
+        let now = Timestamp::now().as_second();
+        let refused = |reason| RemoteOutcome {
+            status: crate::remote::REFUSED,
+            reason: Some(reason),
+            ..RemoteOutcome::default()
+        };
+        let standing = Drain {
+            place: Some(1),
+            raised: now - 60,
+            lapses: now + 3600,
+        };
+        let lapsed = Drain {
+            place: None,
+            raised: now - 1860,
+            lapses: now - 60,
+        };
+        for (reason, why) in [(FallbackReason::Wedged, "wedged"), (FallbackReason::Unreachable, "unreachable")] {
+            let mut console = Console::new();
+            let answer = super::poll_answer(refused(reason), standing, &mut console);
+            assert!(matches!(answer, super::Answer::Waiting(_)), "{reason:?} while its drain stands");
+            assert_eq!(
+                console.take_notes(),
+                [format!(
+                    "gate: the builder is {why} while its drain stands (it lapses at {} UTC); still waiting",
+                    utc_clock(standing.lapses)
+                )]
+            );
+
+            let mut console = Console::new();
+            let ended = super::poll_answer(refused(reason), lapsed, &mut console);
+            assert!(
+                matches!(ended, super::Answer::Ended(outcome) if outcome.fallback() == Some(reason)),
+                "{reason:?} falls back past the lapse"
+            );
+            assert!(console.take_notes().is_empty(), "no note past the lapse");
+        }
     }
 
     #[test]

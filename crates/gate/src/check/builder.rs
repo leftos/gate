@@ -44,7 +44,7 @@ use crate::remote::{
 };
 use crate::route;
 use crate::tailscale;
-use gate_wire::{build_version, channel_prefix};
+use gate_wire::{WEDGED_LINE, build_version, channel_prefix};
 
 /// How long the builder's call may take before it is ended: the box's tool probes and SDK list take up to 30 s, and
 /// ssh's connection up to 10 s more.
@@ -558,10 +558,8 @@ fn refusal(host: &str, root: &str, heard: &Heard) -> Option<String> {
     if root_problem(heard).is_some() {
         return None;
     }
-    if heard.status == Some(DRAIN_REFUSED)
-        && let Some(drain) = drain::said_in(heard.errors.iter().map(String::as_str))
-    {
-        return Some(drained_line(drain));
+    if let Some(line) = wedged_said(host, heard) {
+        return Some(line);
     }
     match heard.status {
         Some(0) => {}
@@ -585,6 +583,22 @@ fn refusal(host: &str, root: &str, heard: &Heard) -> Option<String> {
     }
     let ours = build_version();
     other_build(their_version(&heard.lines), &ours).map(|theirs| format!("check: {host}: runs gate {theirs}, this PC runs {ours}; run gate push"))
+}
+
+/// The line of the builder `host` whose preflight was refused at status 75, as its call `heard` ended: the `wedged`
+/// line when its lines hold [`WEDGED_LINE`] (its work volume has not answered a write, which a reboot frees), else the
+/// drain's line when its standard error carries the drain's place and barrier lines ([`drained_line`]). `None` for any
+/// other status, or a 75 that is neither.
+fn wedged_said(host: &str, heard: &Heard) -> Option<String> {
+    if heard.status != Some(DRAIN_REFUSED) {
+        return None;
+    }
+    if heard.lines.iter().chain(&heard.errors).any(|line| line == WEDGED_LINE) {
+        return Some(format!(
+            "check: {host}: wedged: its work volume has not answered a write; a reboot of the builder frees it"
+        ));
+    }
+    drain::said_in(heard.errors.iter().map(String::as_str)).map(drained_line)
 }
 
 /// Why the builder's box refused its work root as its call `heard` ended, as the client reads the refusal: not locked
@@ -700,7 +714,7 @@ mod tests {
     use gate_router::warm::warmup_hash;
     use gate_router::work_folder_key;
     use gate_state::v1::{self, WarmRecord, WarmState};
-    use gate_wire::{build_version, root_busy_line, root_unsafe_line};
+    use gate_wire::{WEDGED_LINE, build_version, root_busy_line, root_unsafe_line};
     use jiff::Timestamp;
 
     use super::{Answer, Failure, Heard, ProbeHeard, box_slots_heard, builder_warmth, failure, probe_end, refusal, root_problem, warm_items};
@@ -1234,6 +1248,21 @@ mod tests {
             refusal(HOST, root, &drained(3, "gate: drain barrier 100 1900")),
             Some(r"check: builder-1: preparing D:\gate-remote failed (status 3): gate: drain barrier 100 1900".to_owned()),
             "another status is no drain"
+        );
+    }
+
+    #[test]
+    fn a_wedged_box_is_reported_as_wedged() {
+        let root = r"D:\gate-remote";
+        let wedged = heard(Some(75), Vec::new(), Some(WEDGED_LINE));
+        assert_eq!(
+            refusal(HOST, root, &wedged),
+            Some("check: builder-1: wedged: its work volume has not answered a write; a reboot of the builder frees it".to_owned())
+        );
+        assert_eq!(
+            refusal(HOST, root, &heard(Some(3), Vec::new(), Some(WEDGED_LINE))),
+            Some(format!(r"check: builder-1: preparing D:\gate-remote failed (status 3): {WEDGED_LINE}")),
+            "another status is no wedged refusal"
         );
     }
 

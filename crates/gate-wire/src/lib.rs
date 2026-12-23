@@ -1930,6 +1930,8 @@ pub enum Refusal {
     Channel,
     /// The run holds a `--lock` (`RunLock`) the builder cannot give it.
     Lock,
+    /// A write to the work volume begun by an earlier check has not returned.
+    Wedged,
 }
 
 impl Refusal {
@@ -1950,6 +1952,7 @@ impl Refusal {
             Refusal::Full => "full",
             Refusal::Channel => "channel",
             Refusal::Lock => "lock",
+            Refusal::Wedged => "wedged",
         }
     }
 }
@@ -2231,6 +2234,9 @@ pub const VOLUME_ANSWERS: &str = "gate: remote volume answers";
 
 /// The line `gate box volume` says while a write to the work volume has not returned.
 pub const VOLUME_STUCK: &str = "gate: remote volume stuck: a write has not returned for 20 s";
+
+/// The line a preflight says when a write to the work volume begun by an earlier check has not returned.
+pub const WEDGED_LINE: &str = "gate: remote work volume is stuck: a write begun by an earlier check has not returned";
 
 /// What the preflight's version line starts with; the client reads the build version the box says after it.
 pub const VERSION_PREFIX: &str = "gate: remote version ";
@@ -2667,6 +2673,7 @@ mod tests {
                 (Refusal::Full, "full"),
                 (Refusal::Channel, "channel"),
                 (Refusal::Lock, "lock"),
+                (Refusal::Wedged, "wedged"),
             ] {
                 assert_eq!(refusal.word(), word);
                 assert_eq!(refused_line(NONCE, refusal), format!("gate-remote-refused: {NONCE} {word}"));

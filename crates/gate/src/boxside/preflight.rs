@@ -26,8 +26,9 @@ use gate_router::escaped;
 use gate_win32::{Job, LaunchError, Make, NamedEvent, PipedConsole, PipedLaunch, Share};
 use gate_wire::floor::{PRUNE_STAMP, PruneStart, free_line, is_low, recent_start};
 use gate_wire::{
-    NEW_WORK_TREE, Pair, PathForm, Payload, ROOT_STATUS, WARM_READ_LIMIT, bare_stem, created_line, layout_text_for, names_another_layout,
-    readies_single, root_busy_line, root_unsafe_line, sdks_failure, sdks_line, trees, version_line, warm_line, warm_record_hash, work_root,
+    NEW_WORK_TREE, Pair, PathForm, Payload, ROOT_STATUS, Refusal, WARM_READ_LIMIT, WEDGED_LINE, bare_stem, created_line, layout_text_for,
+    names_another_layout, readies_single, refused_line, root_busy_line, root_unsafe_line, sdks_failure, sdks_line, trees, version_line, warm_line,
+    warm_record_hash, work_root,
 };
 use jiff::Timestamp;
 use proc_table::{ProcessTree, Win32ProcessTable};
@@ -50,6 +51,7 @@ use crate::boxside::run::{self, FILE_FLAG_OPEN_REPARSE_POINT, Stamp, StopSignal,
 use crate::boxside::slots;
 use crate::boxside::stamping;
 use crate::boxside::stop::terminate_and_wait;
+use crate::boxside::volume::stuck_event_name;
 use crate::console::Console;
 use crate::environment::Variables;
 use crate::remote::{INSTALL_STATUS, git, install_untrusted_line, launch};
@@ -119,8 +121,10 @@ pub(crate) fn git_failed(step: &str, code: i32) -> Failed {
 /// the box that is not trusted ([`helper_trusted`]), judged as the box's own image is ([`crate::boxside::judges_trust`]),
 /// so a builder whose helper any other process could replace is not routed, and `gate check --builder` says so. The
 /// version line comes first, so a PC client of another version falls back on the version rather than a bare status 1.
-/// Then, once the payload is read and before any record is read or folder readied, it makes the work root locked when
-/// it is missing and refuses one another account may write in, after its version line, with the root line and
+/// Then, once the payload is read, it refuses `wedged` when the stuck-volume event of the work root's text stands
+/// ([`wedged_refused`]), saying the version line, the `wedged` refusal tag and [`WEDGED_LINE`] with [`run::REFUSED_STATUS`],
+/// before anything on the volume is touched. Then, before any record is read or folder readied, it makes the work root
+/// locked when it is missing and refuses one another account may write in, after its version line, with the root line and
 /// [`ROOT_STATUS`] ([`held_work_root`]), holding it until the folders are readied. Under that hold it passes the drain
 /// ([`drain::admit`]), the payload's `NoTicket` saying whether a refusal takes a place in line, and holds its session
 /// until it returns; a refusal or a drain that fails says the version line, then the drain's
@@ -153,6 +157,9 @@ pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Conso
             return u32::from(USAGE_STATUS);
         }
     };
+    if let Some(status) = wedged_refused(work, payload, console) {
+        return status;
+    }
     // Held until the folders are readied, so no one can rename or remove the root meanwhile.
     let (held_root, root) = match held_work_root(work, bare, pair.is_some(), seams, console) {
         Ok(held) => held,
@@ -219,6 +226,30 @@ pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Conso
         slot.kept();
     }
     0
+}
+
+/// Refuses a preflight of the payload whose work folder `work` names a root with the stuck-volume event of an earlier
+/// check standing ([`stuck_event_name`]), before anything touches the volume: the version line, the `wedged` refusal
+/// tag for the payload's nonce, [`WEDGED_LINE`], and [`run::REFUSED_STATUS`]. `None` when no event stands, when `work`
+/// names no root (the usage line is said later), or when the look fails (one line on stderr).
+fn wedged_refused(work: &str, payload: &Payload, console: &mut Console) -> Option<u32> {
+    let root = work_root(work, PathForm::Windows)?;
+    let event = stuck_event_name(&root);
+    match NamedEvent::open_existing(&event) {
+        Ok(Some(_)) => {
+            stamping::out(console, &version_line());
+            if let Ok(nonce) = payload.nonce() {
+                stamping::protocol(console, &refused_line(nonce, Refusal::Wedged));
+            }
+            stamping::protocol(console, WEDGED_LINE);
+            Some(run::REFUSED_STATUS)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            stamping::err(console, &format!("gate: remote cannot look for the event {event}: {error}"));
+            None
+        }
+    }
 }
 
 /// The age prune's scheduled task, which a preflight starts out of schedule on a volume under its low mark; its

@@ -5,11 +5,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use gate_win32::NamedEvent;
-use serde_json::json;
+use gate_win32::{NamedEvent, NamedMutex};
+use gate_wire::WEDGED_LINE;
+use serde_json::{Value, json};
 
-use super::{BoxCall, ReadBack, box_call, payload};
-use crate::support::{Case, shown};
+use super::{BoxCall, ReadBack, box_call, payload, refused_line};
+use crate::support::{Case, FAKE_TOOL, Outcome, box_payload, build_version, shown};
 
 const ANSWERS: &str = "gate: remote volume answers";
 const STUCK: &str = "gate: remote volume stuck: a write has not returned for 20 s";
@@ -29,10 +30,20 @@ fn check(case: &Case, root: &Path, seams: &[&str]) -> BoxCall {
     box_call(case, &args, &payload(&json!({ "Root": shown(root) })))
 }
 
+/// `gate box preflight` of `request`, run to its end.
+fn preflight(case: &Case, request: &Value) -> Outcome {
+    box_call(case, &["box", "preflight"], &payload(request)).finish_read()
+}
+
+/// The name of the stuck event of the work root `root`, as the box derives it: from the root's text alone.
+fn event_name(root: &Path) -> String {
+    let hash = gate_state::root_hash(&gate_state::normalize_root(&shown(root)));
+    format!(r"Local\gate-volume-stuck-{hash}")
+}
+
 /// Whether the stuck event of the root `root` exists; the handle that found it is closed again.
 fn event_stands(root: &Path) -> bool {
-    let hash = gate_state::root_hash(&gate_state::normalize_root(&shown(root)));
-    NamedEvent::open_existing(&format!(r"Local\gate-volume-stuck-{hash}"))
+    NamedEvent::open_existing(&event_name(root))
         .expect("the event can be looked for")
         .is_some()
 }
@@ -118,4 +129,59 @@ fn a_root_that_cannot_be_written_is_an_answer() {
     assert_eq!(outcome.stderr, "", "{outcome:?}");
     assert!(!root.exists(), "the check makes no root");
     assert!(!event_stands(&root), "an error raises no event");
+}
+
+#[test]
+fn a_preflight_beside_a_stuck_volume_refuses_wedged_and_makes_nothing() {
+    let case = Case::new("a_preflight_beside_a_stuck_volume_refuses_wedged_and_makes_nothing");
+    let payload = box_payload(&case, "k", &[FAKE_TOOL, "out", "ran"]);
+    let root = case.folder().join("remote");
+    assert!(!root.exists(), "the root starts absent");
+    let event = NamedEvent::create(&event_name(&root)).expect("the stuck event can be made");
+
+    let refused = preflight(&case, &payload);
+
+    assert_eq!(refused.code, Some(75), "{refused:?}");
+    assert_eq!(refused.stdout, format!("gate: remote version {}\n", build_version(&case)), "{refused:?}");
+    assert_eq!(
+        refused.stderr,
+        format!("{}\n{WEDGED_LINE}\n", refused_line(&payload, "wedged")),
+        "{refused:?}"
+    );
+    assert!(!root.exists(), "the refused preflight makes nothing on the work volume");
+
+    drop(event);
+    let passed = preflight(&case, &payload);
+    assert_eq!(passed.code, Some(0), "{passed:?}");
+}
+
+#[test]
+fn a_preflight_that_cannot_look_for_the_stuck_event_says_so_and_passes() {
+    let case = Case::new("a_preflight_that_cannot_look_for_the_stuck_event_says_so_and_passes");
+    let payload = box_payload(&case, "k", &[FAKE_TOOL, "out", "ran"]);
+    let root = case.folder().join("remote");
+    let _look_alike = NamedMutex::open(&event_name(&root)).expect("the mutex takes the event's name");
+
+    let passed = preflight(&case, &payload);
+
+    assert_eq!(passed.code, Some(0), "{passed:?}");
+    let errors: Vec<&str> = passed.stderr.lines().collect();
+    assert_eq!(errors.len(), 1, "one line on stderr: {passed:?}");
+    assert!(errors[0].starts_with("gate: remote cannot look for the event "), "{passed:?}");
+}
+
+#[test]
+fn a_wedged_preflight_with_no_nonce_says_wedged_line_without_a_tag() {
+    let case = Case::new("a_wedged_preflight_with_no_nonce_says_wedged_line_without_a_tag");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "out", "ran"]);
+    payload.as_object_mut().expect("the payload is an object").remove("Nonce");
+    let root = case.folder().join("remote");
+    let _event = NamedEvent::create(&event_name(&root)).expect("the stuck event can be made");
+
+    let refused = preflight(&case, &payload);
+
+    assert_eq!(refused.code, Some(75), "{refused:?}");
+    assert_eq!(refused.stdout, format!("gate: remote version {}\n", build_version(&case)), "{refused:?}");
+    assert_eq!(refused.stderr, format!("{WEDGED_LINE}\n"), "the line alone, with no tag: {refused:?}");
+    assert!(!root.exists(), "the refused preflight makes nothing on the work volume");
 }
