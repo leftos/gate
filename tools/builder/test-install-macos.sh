@@ -100,7 +100,7 @@ just 1.58.0
 Git LFS 3.8.0
 Godot 4.7.2 mono
 Godot 4.8.0 mono
-Blender 5.2.2 LTS
+Blender 5.3.1
 Bun 1.4.2
 Homebrew
 FFmpeg

@@ -838,15 +838,15 @@ Invoke-Step 'VB-CABLE 45 virtual audio output' {
 # box finds under GATE_BLENDER_ROOT; the builder keeps the PC's folder so a job that names the path still runs.
 # download.blender.org answers scripted requests 403, so this comes from a mirror the Blender project lists, with the hash it
 # publishes.
-Invoke-Step 'Blender 5.2.2 LTS' {
-    $sha = '3849D17A682CBA006075AAA3F3597ECB5C9C30EC31035B2E092C53E40679B535'
-    $f = Get-File 'https://mirrors.ocf.berkeley.edu/blender/release/Blender5.2/blender-5.2.2-windows-x64.zip'
+Invoke-Step 'Blender 5.3.1' {
+    $sha = '7545C1E6E505297E8BA63D2CD6939DAEBA6C90C91946A8F6B7EF741E334B8005'
+    $f = Get-File 'https://mirrors.ocf.berkeley.edu/blender/release/Blender5.3/blender-5.3.1-windows-x64.zip'
     $got = (Get-FileHash -Path $f -Algorithm SHA256).Hash
-    if ($got -ne $sha) { throw "blender-5.2.2-windows-x64.zip SHA-256 is $got, expected $sha" }
+    if ($got -ne $sha) { throw "blender-5.3.1-windows-x64.zip SHA-256 is $got, expected $sha" }
     $tmp = Join-Path $dl 'blender-extract'
     Expand-Archive -Path $f -DestinationPath $tmp -Force
     $src = Get-ChildItem $tmp -Directory | Select-Object -First 1
-    $blenderDir = 'C:\Program Files\Blender Foundation\Blender 5.2'
+    $blenderDir = 'C:\Program Files\Blender Foundation\Blender 5.3'
     New-Item -ItemType Directory -Force $blenderDir | Out-Null
     Copy-Item -Path (Join-Path $src.FullName '*') -Destination $blenderDir -Recurse -Force
     Remove-Item $tmp -Recurse -Force
@@ -1424,7 +1424,7 @@ $checks = [ordered]@{
     'cargo' = @('--version'); 'cargo-nextest' = @('nextest', '--version'); 'just' = @('--version')
     $godotConsole472 = @('--version', '--headless'); $godotConsole480 = @('--version', '--headless')
     'ffmpeg' = @('-version'); 'ffprobe' = @('-version'); 'zstd' = @('--version'); 'bun' = @('--revision'); 'sccache' = @('--version')
-    $makensis = @('/VERSION'); 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' = @('--version')
+    $makensis = @('/VERSION'); 'C:\Program Files\Blender Foundation\Blender 5.3\blender.exe' = @('--version')
 }
 foreach ($exe in $checks.Keys) {
     $out = try { (& $exe @($checks[$exe]) 2>&1) -join ' | ' } catch { "error: $($_.Exception.Message)" }
