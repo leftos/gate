@@ -40,7 +40,7 @@ Write a commit's message to a file new to that commit and pass it with `-F`, so 
 - **Heavy:** the command itself fans out across cores: a build, `dotnet publish`, an unfiltered `dotnet test`, `cargo nextest run`, `cargo test`, a whole-repo formatter, a test run that builds first.
 - **Light:** the command keeps one or two threads busy for its whole run: a test run filtered to one class with no build, one run of a game engine with no window, a linter on a small project, a script.
 - **None:** the command only dispatches or watches remote work and keeps no core busy: `gh run watch`, a deploy that polls. It takes no slot and waits on nothing.
-- **When unsure, heavy.** A light command on a heavy slot only wastes capacity; a heavy command on a light slot oversubscribes the machine and, left there, never routes to a builder. A light command kept on heavy holds a slot others wait for, so follow the cores hint.
+- **When unsure, heavy.** A light command on a heavy slot only wastes capacity; a heavy command on a light slot oversubscribes the machine. A light command kept on heavy holds a slot others wait for, so follow the cores hint. A light run routes as a heavy one does, unless gate has learned that it is faster here.
 - **Critical:** only for a run that load would skew, such as a profiling or timing measurement, never for a test run. See [Critical requests](#critical-requests).
 
 The slot is the caller's judgement of the command's load, not of its importance. The cores hint after a run corrects it ([Reading the result](#reading-the-result)).
