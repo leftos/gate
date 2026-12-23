@@ -277,7 +277,7 @@ fn return_home(home: Option<&Home>, attached: bool) -> Result<(), String> {
 }
 
 /// The processes on this process's console; none when it has no console, where the call fails.
-fn console_processes() -> Vec<u32> {
+pub(crate) fn console_processes() -> Vec<u32> {
     let mut buffer = vec![0_u32; 64];
     loop {
         let capacity = u32::try_from(buffer.len()).unwrap_or(u32::MAX);

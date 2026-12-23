@@ -451,22 +451,26 @@ pub(crate) mod tests {
         EnvironmentBlock::new(std::env::vars_os()).expect("the block is built")
     }
 
-    #[test]
-    fn a_launch_hands_over_inheritable_copies_under_the_spawn_lock() {
-        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-        let dir = crate::test_support::temp_dir().join(format!("gate-win32-create-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("the case folder is created");
+    /// A launch with output pipes of cmd that would exit at once, were it ever resumed.
+    fn output_launch() -> Launch {
         let system = system_folder();
-        let launch = Launch {
+        Launch {
             application: system.join("cmd.exe"),
             command_line: "cmd /d /c exit 0".encode_utf16().collect(),
             directory: system,
             environment: environment(),
             output: LaunchOutput::Pipes,
             priority: None,
-        };
+        }
+    }
 
-        let suspended = launch.start_suspended().expect("the command is created");
+    #[test]
+    fn a_launch_hands_over_inheritable_copies_under_the_spawn_lock() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = crate::test_support::temp_dir().join(format!("gate-win32-create-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the case folder is created");
+
+        let suspended = output_launch().start_suspended().expect("the command is created");
 
         assert_eq!(CHECKED.take(), Some(3), "the window checked NUL and the two pipe write ends");
         assert!(!spawn_lock_held(), "the spawn lock is free once the launch returns");
@@ -603,16 +607,43 @@ pub(crate) mod tests {
             Some(4),
             "the window checked NUL, the two write ends and the desktop, none of them inheritable"
         );
-        let child = RemoteProcess::open(suspended.pid()).expect("the child opens");
-        let pulled = child.pull(copies[3]).expect("the child holds the desktop's copy");
-        // SAFETY: both handles are open for the whole call.
-        let same = unsafe { CompareObjectHandles(pulled.as_raw_handle(), desktop.owned().raw()) } != 0;
-        assert!(same, "the child's fourth handle is the hidden desktop");
-        let access = crate::adopt::granted_access(pulled.as_handle()).expect("the copy's access is read");
-        assert_eq!(
-            access, DESKTOP_READOBJECTS,
-            "the child's copy holds the desktop with read access alone, no switch right"
-        );
+        assert_only_the_fourth_is_the_desktop(suspended.pid(), &copies, &desktop);
+    }
+
+    /// Asserts that the process `pid` holds every handle of `copies`, that the fourth alone is `desktop`, and that it
+    /// carries `DESKTOP_READOBJECTS` access alone.
+    fn assert_only_the_fourth_is_the_desktop(pid: u32, copies: &[usize], desktop: &crate::HiddenDesktop) {
+        let child = RemoteProcess::open(pid).expect("the child opens");
+        for (index, &copy) in copies.iter().enumerate() {
+            let pulled = child.pull(copy).expect("the child holds each listed handle");
+            // SAFETY: both handles are open for the whole call.
+            let same = unsafe { CompareObjectHandles(pulled.as_raw_handle(), desktop.owned().raw()) } != 0;
+            assert_eq!(same, index == 3, "the child's fourth handle alone is the hidden desktop: handle {index}");
+            if same {
+                let access = crate::adopt::granted_access(pulled.as_handle()).expect("the copy's access is read");
+                assert_eq!(
+                    access, DESKTOP_READOBJECTS,
+                    "the child's copy holds the desktop with read access alone, no switch right"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_launch_started_on_a_hidden_desktop_hands_over_its_three_handles_and_the_desktop_to_read() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let desktop = crate::HiddenDesktop::create_fresh().expect("the desktop is created");
+        let launch = output_launch();
+
+        let on_it = launch.start_suspended_on(&desktop).expect("the command is created on the desktop");
+
+        assert_eq!(CHECKED.take(), Some(4), "the window checked NUL, the two pipe write ends and the desktop");
+        assert_only_the_fourth_is_the_desktop(on_it.pid(), &COPIES.take(), &desktop);
+
+        let on_none = launch.start_suspended().expect("the command is created on no desktop of its own");
+
+        assert_eq!(CHECKED.take(), Some(3), "the window checked NUL and the two pipe write ends alone");
+        assert_only_the_fourth_is_the_desktop(on_none.pid(), &COPIES.take(), &desktop);
     }
 
     #[test]

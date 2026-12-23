@@ -8,16 +8,31 @@ use windows_sys::Win32::Foundation::GENERIC_ALL;
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, GetProcessWindowStation};
 
 /// A desktop this process created in its own window station, closed (`CloseDesktop`) when dropped. Its handle is not
-/// inheritable: a [`crate::DesktopLaunch`] on it hands its command a copy made for the call, so the command holds the
-/// desktop from its creation on, and the desktop lives while any handle to it is open, this one or a command's.
+/// inheritable: a [`crate::DesktopLaunch`] on it, or a [`crate::Launch::start_suspended_on`] it, hands its command a
+/// copy made for the call, so the command holds the desktop from its creation on, and the desktop lives while any handle
+/// to it is open, this one or a command's.
 pub struct HiddenDesktop {
     /// The desktop's handle, closed by `CloseDesktop` in [`Drop`], never by the guard's own `CloseHandle`.
     handle: ManuallyDrop<OwnedHandle>,
+    /// Its own name, without the station.
+    name: String,
     /// `<station>\<name>`, as `STARTUPINFO.lpDesktop` names it.
     full_name: String,
 }
 
 impl HiddenDesktop {
+    /// Creates a desktop as [`HiddenDesktop::create`] does, under a name of its own: `gate-` and 128 random bits as 32
+    /// lower-case hex digits. `CreateDesktopW` opens a desktop that already has the name, and its documentation gives no
+    /// sign that tells the two apart, so the random bits alone make the desktop new; a look for the name before the call
+    /// would only race with whoever else makes it.
+    ///
+    /// # Errors
+    ///
+    /// The system's error when the name cannot be drawn, the station cannot be read or the desktop cannot be created.
+    pub fn create_fresh() -> io::Result<HiddenDesktop> {
+        HiddenDesktop::create(&format!("gate-{}", crate::pipe::random_hex()?))
+    }
+
     /// Creates the desktop `name` in this process's window station (`CreateDesktopW` with `GENERIC_ALL`, the default
     /// security of this process's token and a handle that is not inheritable), the station's name read first
     /// (`GetProcessWindowStation`, then `GetUserObjectInformationW` with `UOI_NAME`).
@@ -49,8 +64,15 @@ impl HiddenDesktop {
         };
         Ok(HiddenDesktop {
             handle: ManuallyDrop::new(handle),
+            name: name.to_owned(),
             full_name: format!(r"{station_name}\{name}"),
         })
+    }
+
+    /// Its own name, without the window station: what [`crate::thread_desktop_name`] gives a thread on it.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// `<station>\<name>`: the window station it was created in and its own name.
@@ -163,5 +185,35 @@ mod tests {
         drop(one);
         assert!(!exists(&first), "the first is gone once dropped");
         assert!(exists(&second), "the second lives on beside it");
+    }
+
+    #[test]
+    fn two_fresh_desktops_have_names_of_their_own() {
+        let one = HiddenDesktop::create_fresh().expect("the first desktop is created");
+        let other = HiddenDesktop::create_fresh().expect("the second desktop is created");
+
+        assert_ne!(one.name(), other.name());
+    }
+
+    #[test]
+    fn a_fresh_desktop_is_named_gate_and_32_lower_case_hex_digits() {
+        let desktop = HiddenDesktop::create_fresh().expect("the desktop is created");
+
+        let name = desktop.name();
+        let digits = name.strip_prefix("gate-").expect("the name starts with gate-");
+        assert_eq!(digits.len(), 32, "{name}");
+        assert!(digits.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')), "{name}");
+        assert!(desktop.full_name().ends_with(&format!(r"\{name}")), "{}", desktop.full_name());
+    }
+
+    #[test]
+    fn a_fresh_desktop_exists_while_it_lives_and_is_gone_once_dropped() {
+        let desktop = HiddenDesktop::create_fresh().expect("the desktop is created");
+        let name = desktop.name().to_owned();
+        assert!(exists(&name), "the desktop opens while it lives");
+
+        drop(desktop);
+
+        assert!(!exists(&name), "no desktop of the name is left");
     }
 }

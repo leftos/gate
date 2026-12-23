@@ -1,7 +1,8 @@
 //! Commands created suspended, with an explicit environment and exactly three inherited handles (stdin from `NUL`,
 //! stdout to the log and stderr to the log's `.err` file; or stdin and stdout each a pipe this process holds the other
-//! end of, and stderr this process's own), then put in a job and resumed, so what they start runs in the job, except a
-//! packaged desktop app a non-packaged descendant starts, which Windows puts in a job of its own.
+//! end of, and stderr this process's own), and a fourth that holds the desktop for a command on a hidden one, then put
+//! in a job and resumed, so what they start runs in the job, except a packaged desktop app a non-packaged descendant
+//! starts, which Windows puts in a job of its own.
 
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
@@ -23,17 +24,19 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileType, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_READOBJECTS;
 use windows_sys::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetExitCodeProcess, HIGH_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, HIGH_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
     THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
 
+use crate::console::console_processes;
 use crate::create::{Creation, DesktopPolicy, Inherited, check_launch, create_inheriting_on};
 use crate::interrupt::{Woken, wait_with};
 use crate::piped::{pipe_from_child, pipe_from_child_sized, pipe_to_child};
-use crate::{Interrupt, Job, own_handle, wait_millis, win32_message};
+use crate::{HiddenDesktop, Interrupt, Job, own_handle, wait_millis, win32_message};
 
 /// A Unicode environment block, its entries sorted by name as `CreateProcessW` wants them.
 #[derive(Clone)]
@@ -364,6 +367,29 @@ impl Launch {
     /// (an application that is relative or a batch file, or a NUL in the application, command line or working folder)
     /// or a handle or the attribute list cannot be made.
     pub fn start_suspended(&self) -> Result<Suspended, LaunchError> {
+        self.create(None)
+    }
+
+    /// Creates the command suspended as [`Launch::start_suspended`] does, but on `desktop` (`lpDesktop` its
+    /// [`HiddenDesktop::full_name`]), so a window it opens is not seen, nor one of a process it starts that names no
+    /// desktop: such a process inherits this one's. It inherits its three stdio handles, a handle to the desktop with
+    /// `DESKTOP_READOBJECTS` access alone, and no other: it holds the desktop open from its creation on, so this
+    /// process may drop `desktop` as soon as this returns, through a handle that holds no right to switch to it.
+    ///
+    /// It shares this process's console when there is one, so a console Ctrl+C still reaches it. When this process has
+    /// none, it gets a windowless console of its own (`CREATE_NO_WINDOW`): Windows would else make it one whose window
+    /// can open on the visible desktop, whatever desktop the command is on. For the same reason a descendant that asks
+    /// for a console of its own (`CREATE_NEW_CONSOLE`) is not kept off the visible desktop by this launch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Launch::start_suspended`].
+    pub fn start_suspended_on(&self, desktop: &HiddenDesktop) -> Result<Suspended, LaunchError> {
+        self.create(Some(desktop))
+    }
+
+    /// Creates the command suspended, on `desktop` or, for `None`, on this process's own.
+    fn create(&self, desktop: Option<&HiddenDesktop>) -> Result<Suspended, LaunchError> {
         check_launch(&self.command_line, &self.application, &[("working folder", self.directory.as_path())])?;
         let (pipes, (input, output, errors)) = match &self.output {
             LaunchOutput::Piped => {
@@ -385,23 +411,32 @@ impl Launch {
             environment: &self.environment,
             token: None,
         };
+        let others: Vec<(&OwnedHandle, Option<u32>)> = desktop.iter().map(|desktop| (desktop.owned(), Some(DESKTOP_READOBJECTS))).collect();
         let inherited = Inherited {
             stdio: [&input, &output, &errors],
-            others: &[],
+            others: &others,
         };
         let policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
+        let console = desktop.map_or(0, |_| hidden_console_flag(&console_processes()));
         let mut suspended = create_inheriting_on(
             &creation,
-            self.priority.map_or(0, PriorityClass::flag),
+            self.priority.map_or(0, PriorityClass::flag) | console,
             &inherited,
             DesktopPolicy::Required(policy),
-            None,
+            desktop.map(HiddenDesktop::full_name),
         )?;
         // The command holds its own copies of its ends now; with these closed, each pipe ends when the command's does.
         drop((input, output, errors));
         suspended.pipes = Some(pipes);
         Ok(suspended)
     }
+}
+
+/// The creation flag that keeps the console of a command on a hidden desktop out of sight, given the processes on this
+/// process's console: `CREATE_NO_WINDOW` when there are none, so no console for the command to share, else none, as the
+/// flag would take the command off the shared console.
+fn hidden_console_flag(on_console: &[u32]) -> PROCESS_CREATION_FLAGS {
+    if on_console.is_empty() { CREATE_NO_WINDOW } else { 0 }
 }
 
 /// A copy of this process's stderr handle, never inheritable, or a handle to `NUL` when this process has no stderr.
@@ -969,7 +1004,7 @@ mod tests {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
     };
 
-    use super::{EnvironmentBlock, Launch, LaunchOutput, same_variable_name};
+    use super::{CREATE_NO_WINDOW, EnvironmentBlock, Launch, LaunchOutput, hidden_console_flag, same_variable_name};
     use crate::{StoppableProcess, creation_time_of, pid_of_process, pid_of_thread, system_directory};
 
     /// The longest a test waits for a process to end: it never runs out unless the code is broken.
@@ -978,6 +1013,17 @@ mod tests {
     /// `text` as UTF-16 units, its NULs kept and none added.
     fn units(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_hidden_command_gets_a_windowless_console_when_this_process_has_none() {
+        assert_eq!(hidden_console_flag(&[]), CREATE_NO_WINDOW);
+    }
+
+    #[test]
+    fn a_hidden_command_shares_this_process_s_console_when_it_has_one() {
+        assert_eq!(hidden_console_flag(&[4242]), 0, "this process alone on its console");
+        assert_eq!(hidden_console_flag(&[4242, 77]), 0, "other processes beside it");
     }
 
     /// Asserts that `from_wide` refuses `block` for a reason that says `why`.
