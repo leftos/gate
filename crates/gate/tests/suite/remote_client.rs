@@ -3825,11 +3825,16 @@ fn a_box_that_refuses_its_install_at_the_run_call_falls_back_to_local() {
     assert_eq!(fallbacks(&events(&case)), ["install"]);
 }
 
+/// The most characters of a pair case's name its case folder keeps: git refuses a `--git-dir` over 220 characters, and
+/// on a builder a pair case's repository path holds the case folder's name three times.
+const PAIR_CASE_NAME: usize = 16;
+
 /// A [`client_case`] whose repo declares one sibling the routing file allows, the folder `make` makes beside the case
 /// folder, named after it, and whose routing file gives its repo the output globs `outputs`: the case, its folder name,
-/// the sibling's name and its folder. A sibling an earlier run left is removed first.
+/// the sibling's name and its folder. The case folder's name is the first [`PAIR_CASE_NAME`] characters of `name`, and
+/// a sibling an earlier run left is removed first.
 pub(super) fn pair_case(name: &str, outputs: &[&str], make: impl FnOnce(&Case, &Path)) -> (Case, String, String, PathBuf) {
-    let case = client_case(name);
+    let case = client_case(&name.chars().take(PAIR_CASE_NAME).collect::<String>());
     let leaf = case
         .folder()
         .file_name()
