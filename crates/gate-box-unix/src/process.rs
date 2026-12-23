@@ -95,7 +95,11 @@ pub enum NotRan {
     },
     /// It wrote more than the cap to its standard output.
     OverCap,
-    /// Its exit or its output could not be read, or its group record not written or removed.
+    /// Its child could not be set up, so the program was never reached: the work lock was lost, its group record
+    /// could not be readied, or a step before its exec failed.
+    Setup(String),
+    /// It ran, and its exit or its output could not be read, its group was still there after `SIGKILL`, or its group
+    /// record could not be removed.
     Failed(String),
 }
 
@@ -399,8 +403,10 @@ fn unfed(error: &io::Error, watch: &Watch<'_>) -> Why {
 ///
 /// # Errors
 ///
-/// The work lock no longer held, the record's temp file not made, or the start failing ([`NotRan::Start`]), the
-/// record and its temp file then removed.
+/// [`NotRan::Setup`] when the work lock is no longer held, the record's temp file cannot be made, or a recorded start
+/// fails with the temp file still there (a step before the exec failed); [`NotRan::Start`] for a start that fails with
+/// no record to watch or with the temp file gone (the child renamed it into place before its exec failed). The record
+/// and its temp file are removed after a start that failed.
 fn spawned_recorded(mut command: Command, watch: &Watch<'_>, fed: bool) -> Result<Child, NotRan> {
     command
         .stdin(if fed { Stdio::piped() } else { Stdio::null() })
@@ -408,13 +414,13 @@ fn spawned_recorded(mut command: Command, watch: &Watch<'_>, fed: bool) -> Resul
         .stderr(Stdio::piped())
         .process_group(0);
     if let Some(why) = watch.record.and_then(GroupRecord::lock_lost) {
-        return Err(NotRan::Failed(why));
+        return Err(NotRan::Setup(why));
     }
     let staged = watch
         .record
         .map(Staged::new)
         .transpose()
-        .map_err(|error| NotRan::Failed(format!("its group record could not be readied: {error}")))?;
+        .map_err(|error| NotRan::Setup(format!("its group record could not be readied: {error}")))?;
     if let Some(staged) = &staged {
         let child_side = staged.child_side();
         // SAFETY: the closure runs in the child between fork and exec, and calls only `getpid`, `getsid`, `write`,
@@ -424,10 +430,15 @@ fn spawned_recorded(mut command: Command, watch: &Watch<'_>, fed: bool) -> Resul
         }
     }
     let child = spawned(&mut command).map_err(|error| {
+        let before_exec = staged.as_ref().is_some_and(Staged::temp_left);
         if let Some(staged) = &staged {
             staged.abandon();
         }
-        NotRan::Start(error)
+        if before_exec {
+            NotRan::Setup(format!("could not start the child: {error}"))
+        } else {
+            NotRan::Start(error)
+        }
     })?;
     if let Some(staged) = &staged
         && let Err(why) = staged.stamped(&child)
@@ -820,6 +831,11 @@ impl<'a> Staged<'a> {
         }
     }
 
+    /// Whether its temp file is still there, looked at as itself: only a successful look counts as still there.
+    fn temp_left(&self) -> bool {
+        std::fs::symlink_metadata(&self.temp).is_ok()
+    }
+
     /// Rewrites the record the child `child` wrote before its exec with the start of `child`, its group's leader, read
     /// now ([`pid_info::start_of`]), through a temp file synced and renamed over it ([`files::replace_plain`]), while
     /// the work lock is held. Else why not: a start that cannot be read (the child already gone), the lock lost, the
@@ -1020,7 +1036,7 @@ pub fn login_shell_of(shell: &std::ffi::OsStr) -> Result<Login, String> {
         NotRan::Start(error) => format!("cannot run {shown}: {error}"),
         NotRan::TimedOut { .. } => format!("{shown} -l did not answer in {} s", LOGIN_PATH_LIMIT.as_secs()),
         NotRan::OverCap => format!("{shown} -l wrote more than {} KiB", LOGIN_PATH_CAP / 1024),
-        NotRan::Failed(why) => format!("{shown} -l failed: {why}"),
+        NotRan::Setup(why) | NotRan::Failed(why) => format!("{shown} -l failed: {why}"),
     })?;
     if !ran.status.success() {
         return Err(format!("{shown} -l exited with {}", status_text(ran.status)));
@@ -1041,6 +1057,7 @@ pub fn with_path<'c>(command: &'c mut Command, path: Option<&str>) -> &'c mut Co
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::io;
+    use std::os::unix::process::CommandExt;
     use std::process::Command;
     use std::sync::Arc;
     use std::thread;
@@ -1281,6 +1298,97 @@ mod tests {
         let _ = std::fs::remove_file(&lock_path);
         assert!(matches!(ran, Err(NotRan::Start(_))), "{ran:?}");
         assert!(left.is_empty(), "neither the record nor its temp file is left: {left:?}");
+    }
+
+    /// A watch keeping 4 bytes, with a hang guard, `record` recorded, and no output or hooks.
+    fn recorded_watch<'a>(record: &'a GroupRecord<'a>) -> Watch<'a> {
+        Watch {
+            cap: 4,
+            deadline: Some(Instant::now() + HANG_GUARD),
+            ending: Ending::Kill,
+            output: None,
+            forward: Forward::Kept,
+            ends_on_gone: false,
+            record: Some(record),
+            check: None,
+            on_started: None,
+            on_leader_exit: None,
+            processes: None,
+        }
+    }
+
+    #[test]
+    fn a_recorded_program_whose_setup_fails_before_its_exec_is_a_setup_failure_and_leaves_no_record() {
+        let folder = std::env::temp_dir().join(format!("gate-box-unix-setup-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the case folder is made");
+        // Beside the folder, so the folder holds only what the record leaves.
+        let lock_path = folder.with_extension("lock");
+        let lock = held_for_test(&lock_path);
+        let record = GroupRecord::new(folder.join("k.pgid"), "gate-remote-k-0123456789ab", &lock);
+        let watch = recorded_watch(&record);
+        let mut command = Command::new("/bin/sh");
+        // SAFETY: the closure runs in the child between fork and exec and only returns an error, allocating nothing.
+        unsafe {
+            command.pre_exec(|| Err(io::Error::from_raw_os_error(libc::EPERM)));
+        }
+        let ran = run_watched(command, &watch);
+        let left: Vec<_> = std::fs::read_dir(&folder).expect("the folder is read").collect();
+        // Best effort: a folder left behind is in the temp folder and named for this process.
+        let _ = std::fs::remove_dir_all(&folder);
+        // Best effort: as above.
+        let _ = std::fs::remove_file(&lock_path);
+        let expected = format!("could not start the child: {}", io::Error::from_raw_os_error(libc::EPERM));
+        assert!(matches!(ran, Err(NotRan::Setup(ref why)) if why == &expected), "{ran:?}");
+        assert!(left.is_empty(), "neither the record nor its temp file is left: {left:?}");
+    }
+
+    #[test]
+    fn a_recorded_program_whose_folder_is_gone_is_a_setup_failure() {
+        let folder = std::env::temp_dir().join(format!("gate-box-unix-setup-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the case folder is made");
+        // Beside the folder, so the folder holds only what the record leaves.
+        let lock_path = folder.with_extension("lock");
+        let lock = held_for_test(&lock_path);
+        let record = GroupRecord::new(folder.join("k.pgid"), "gate-remote-k-0123456789ab", &lock);
+        let watch = recorded_watch(&record);
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(folder.join("gone"));
+        let ran = run_watched(command, &watch);
+        let left: Vec<_> = std::fs::read_dir(&folder).expect("the folder is read").collect();
+        // Best effort: a folder left behind is in the temp folder and named for this process.
+        let _ = std::fs::remove_dir_all(&folder);
+        // Best effort: as above.
+        let _ = std::fs::remove_file(&lock_path);
+        assert!(
+            matches!(ran, Err(NotRan::Setup(ref why)) if why.starts_with("could not start the child: ")),
+            "{ran:?}"
+        );
+        assert!(left.is_empty(), "neither the record nor its temp file is left: {left:?}");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_readied_is_a_setup_failure() {
+        let folder = std::env::temp_dir().join(format!("gate-box-unix-setup-ready-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the case folder is made");
+        let lock = held_for_test(&folder.join("k.lock"));
+        // Its folder is not there, so the record's temp file cannot be made.
+        let record = GroupRecord::new(folder.join("missing").join("k.pgid"), "gate-remote-k-0123456789ab", &lock);
+        let watch = recorded_watch(&record);
+        let ran = run_watched(Command::new("/bin/sh"), &watch);
+        // Best effort: a folder left behind is in the temp folder and named for this process.
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(
+            matches!(ran, Err(NotRan::Setup(ref why)) if why.starts_with("its group record could not be readied: ")),
+            "{ran:?}"
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_program_whose_folder_is_gone_does_not_start() {
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(std::env::temp_dir().join(format!("gate-box-unix-unrecorded-{}", std::process::id())));
+        let ran = run_bounded(command, 4, Instant::now() + HANG_GUARD);
+        assert!(matches!(ran, Err(NotRan::Start(_))), "{ran:?}");
     }
 
     #[cfg(target_os = "macos")]

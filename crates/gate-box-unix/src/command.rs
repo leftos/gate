@@ -485,9 +485,9 @@ pub fn ran_removed(work: &str) -> io::Result<()> {
 /// ends the run as [`CommandEnd::Gone`] and nothing started; then the command runs ([`run_watched`]) with standard input
 /// null, its group written to `<work>.pgid` from the child, ended `SIGTERM` first on a gone client. The record is kept
 /// unless the command exited of itself, the client still there and no leftover holding its output; it is removed for a
-/// command that never started. Every removal looks first that the work lock is still held. Once the command started,
-/// its ran record is written unless a plain file is there already ([`ran_record`]), a failure said and the command
-/// left to run.
+/// command that never started and for one whose setup failed, no program reached. Every removal looks first that the
+/// work lock is still held. Once the command started, its ran record is written unless a plain file is there already
+/// ([`ran_record`]), a failure said and the command left to run.
 ///
 /// Once the command's readers start, the heartbeat watches its group's CPU ([`GroupCpu`]) and the box's ceiling begins
 /// ([`Ceiling`]), reading the same source; the heartbeat stops watching, and the ceiling's clock stops, once the runner
@@ -714,11 +714,11 @@ fn started_program<'a>(godot: Godot<'a>, word: &'a str) -> io::Result<&'a str> {
 }
 
 /// How the run's command, `launch`'s words, ended, having run as `ran`, its record `record` removed when the command
-/// ended clean or never started, and the line of a start that failed or of the box's own failure said, after the line
-/// of the ceiling's sampler's failure when `verdict` holds one; a command that ran is followed by the ceiling's end
-/// lines ([`said_end_lines`]). For a command the box killed, what [`killed`] gives. A client gone once the runner
-/// failed is [`CommandEnd::Gone`], never cut: the group may still be there or the lock lost, so nothing is packed; only
-/// a command that ran to an end is cut ([`end_of`]).
+/// ended clean, never started, or failed its setup, and the line of a start that failed or of the box's own failure
+/// said, after the line of the ceiling's sampler's failure when `verdict` holds one; a command that ran is followed by
+/// the ceiling's end lines ([`said_end_lines`]). For a command the box killed, what [`killed`] gives. A client gone
+/// once the runner failed is [`CommandEnd::Gone`], never cut: the group may still be there or the lock lost, so
+/// nothing is packed; only a command that ran to an end is cut ([`end_of`]).
 fn ended<S: LineSink>(launch: &Launch<'_>, record: &str, ran: Result<Ran, NotRan>, verdict: &Verdict, output: &Output<S>) -> CommandEnd {
     if let Some(kill) = verdict.kill {
         return killed(launch, kill, ran, verdict, output);
@@ -732,20 +732,13 @@ fn ended<S: LineSink>(launch: &Launch<'_>, record: &str, ran: Result<Ran, NotRan
             let _ = output.say(Stream::Err, GAT, &line);
             return CommandEnd::NotStarted;
         }
+        Err(NotRan::Setup(why)) => {
+            removed_if_held(record, launch.lock, output);
+            return not_ran_end(verdict, NotRan::Setup(why), output);
+        }
         Err(not) => {
             // The records stay: the group may still be there, or the lock is lost.
-            if output.client_gone() {
-                return CommandEnd::Gone;
-            }
-            let lines: Vec<(Stamp, String)> = verdict
-                .failed
-                .iter()
-                .cloned()
-                .chain([failed_line(&unran(not))])
-                .map(|line| (GAT, line))
-                .collect();
-            said_together(output, &lines);
-            return CommandEnd::Failed;
+            return not_ran_end(verdict, not, output);
         }
     };
     let end = end_of(&ran, output.client_gone());
@@ -754,6 +747,24 @@ fn ended<S: LineSink>(launch: &Launch<'_>, record: &str, ran: Result<Ran, NotRan
     }
     said_end_lines(launch, verdict, end, ran.leftover, output);
     end
+}
+
+/// Why the runner gave no exit, `not`: a gone client gives [`CommandEnd::Gone`], nothing said; else `verdict`'s
+/// sampler failures are said when it holds any, then the line of the box's own failure for `not` ([`failed_line`]), and
+/// [`CommandEnd::Failed`].
+fn not_ran_end<S: LineSink>(verdict: &Verdict, not: NotRan, output: &Output<S>) -> CommandEnd {
+    if output.client_gone() {
+        return CommandEnd::Gone;
+    }
+    let lines: Vec<(Stamp, String)> = verdict
+        .failed
+        .iter()
+        .cloned()
+        .chain([failed_line(&unran(not))])
+        .map(|line| (GAT, line))
+        .collect();
+    said_together(output, &lines);
+    CommandEnd::Failed
 }
 
 /// Says the ceiling's end lines after a command that ran and ended as `end`, nothing once the client is gone: the line
@@ -845,7 +856,7 @@ fn end_of(ran: &Ran, gone: bool) -> CommandEnd {
 /// Why the runner gave no exit for the command, `not`.
 fn unran(not: NotRan) -> String {
     match not {
-        NotRan::Failed(why) => why,
+        NotRan::Setup(why) | NotRan::Failed(why) => why,
         NotRan::Start(error) => error.to_string(),
         NotRan::TimedOut { group } => format!("its process group {group} ran past its deadline"),
         NotRan::OverCap => "it printed more than the box keeps".to_owned(),
@@ -1797,6 +1808,49 @@ mod tests {
         assert_eq!(job, JOB);
         assert_eq!(start.len(), "2026-10-21T12:34:56.1234567Z".len(), "{start}");
         assert!(start.ends_with('Z') && start.as_bytes().get(10) == Some(&b'T'), "{start}");
+    }
+
+    #[test]
+    fn a_command_whose_folder_is_gone_is_the_box_s_failure_and_leaves_no_record() {
+        let case = Case::new("folder-gone");
+        fs::remove_dir_all(&case.place).expect("the place folder is removed");
+        let output = recording();
+        let words = ["/bin/sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()];
+        let end = run_command(&case.launch(&words, &unwatched()), &output);
+        assert_eq!(end, CommandEnd::Failed);
+        assert_eq!(command_status(end), 1);
+        assert!(!case.record().exists(), "no command ran, so the record is removed");
+        let lines = said(&output, Stream::Err);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], started_line(NONCE));
+        assert!(
+            lines[1].starts_with("gate: the gate failed while running the command: could not start the child: "),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|line| line.contains("/bin/sh")), "no line names the program: {lines:?}");
+    }
+
+    #[test]
+    fn a_command_whose_lock_was_lost_before_its_start_keeps_its_record() {
+        let case = Case::new("setup-lock-lost");
+        let output = recording();
+        fs::write(case.record(), "ours").expect("the record is written");
+        fs::remove_file(&case.lock_path).expect("the lock's name is freed");
+        let words = ["/bin/sh".to_owned()];
+        let record = command_record(&case.work);
+        let why = format!("the work folder lock {} is no longer held", case.lock_path.display());
+        let end = ended(
+            &case.launch(&words, &unwatched()),
+            &record,
+            Err(NotRan::Setup(why.clone())),
+            &Verdict::default(),
+            &output,
+        );
+        assert_eq!(end, CommandEnd::Failed);
+        assert_eq!(command_status(end), 1);
+        assert!(case.record().exists(), "the record is kept once the lock is lost");
+        let lines = said(&output, Stream::Err);
+        assert_eq!(lines, [format!("gate: the gate failed while running the command: {why}")]);
     }
 
     #[test]

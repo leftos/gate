@@ -508,9 +508,10 @@ pub enum CommandEnd {
     /// It started, then its client went: the PC cut the run, and its failed run's set is packed for a later `outputs`
     /// call.
     Cut,
-    /// It could not be started.
+    /// Its program could not be started.
     NotStarted,
-    /// The box could not see it to its end: its exit unread, its group still there, or a record not changed.
+    /// The box failed: it could not set the command up, so its program was never reached, or it could not see it to its
+    /// end: its exit unread, its group still there, or a record not changed.
     Failed,
     /// The box killed it, for its ceiling or its backstop.
     Killed(BoxKill),

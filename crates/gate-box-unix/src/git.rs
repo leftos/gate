@@ -148,7 +148,7 @@ impl<'a> Git<'a> {
                 NotRan::Start(error) => error.to_string(),
                 NotRan::TimedOut { .. } => format!("git did not answer in {} s", GIT_LIMIT.as_secs()),
                 NotRan::OverCap => format!("git wrote more than {} MiB", GIT_OUTPUT_CAP / 1024 / 1024),
-                NotRan::Failed(why) => why,
+                NotRan::Setup(why) | NotRan::Failed(why) => why,
             };
             Failed::line(step_unran(step, &why))
         })
@@ -698,7 +698,7 @@ impl<'a, S: LineSink + 'static> RunGit<'a, S> {
                 NotRan::Start(error) => error.to_string(),
                 NotRan::TimedOut { .. } => late_git_line(limit),
                 NotRan::OverCap => format!("it printed more than {} bytes", mode.cap),
-                NotRan::Failed(why) => why,
+                NotRan::Setup(why) | NotRan::Failed(why) => why,
             };
             Failed::line(step_unran(step, &why))
         })

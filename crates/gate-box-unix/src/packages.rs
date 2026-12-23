@@ -885,7 +885,9 @@ mod restore {
         let ran = match run_watched(command, &watch) {
             Ok(ran) => ran,
             Err(NotRan::Start(error)) => return Installed::NotStarted(error.to_string()),
-            Err(NotRan::Failed(why)) if !ran_at_all.get() && !output.client_gone() => return Installed::NotStarted(why),
+            Err(NotRan::Setup(why) | NotRan::Failed(why)) if !ran_at_all.get() && !output.client_gone() => {
+                return Installed::NotStarted(why);
+            }
             Err(not) if output.client_gone() => {
                 drop(not);
                 return Installed::Ended(CLOSED_STATUS);
@@ -922,7 +924,7 @@ mod restore {
     /// Why the runner gave no exit for the install, `not`.
     fn unran(not: NotRan) -> String {
         match not {
-            NotRan::Failed(why) => why,
+            NotRan::Setup(why) | NotRan::Failed(why) => why,
             NotRan::Start(error) => error.to_string(),
             NotRan::TimedOut { group } => format!("its process group {group} ran past its deadline"),
             NotRan::OverCap => "it printed more than the box keeps".to_owned(),

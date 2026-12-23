@@ -426,7 +426,9 @@ fn restored<S: LineSink + 'static>(
     let ran = match run_watched(command, &watch) {
         Ok(ran) => ran,
         Err(NotRan::Start(error)) => return Restored::NotStarted(error.to_string()),
-        Err(NotRan::Failed(why)) if !ran_at_all.get() && !output.client_gone() => return Restored::NotStarted(why),
+        Err(NotRan::Setup(why) | NotRan::Failed(why)) if !ran_at_all.get() && !output.client_gone() => {
+            return Restored::NotStarted(why);
+        }
         Err(not) if output.client_gone() => {
             drop(not);
             return Restored::Ended(CLOSED_STATUS);
@@ -465,7 +467,7 @@ fn ended_said<S: LineSink>(ran: &Ran, called: &str, took: Duration, output: &Out
 /// Why the runner gave no exit for the restore, `not`.
 fn unran(not: NotRan) -> String {
     match not {
-        NotRan::Failed(why) => why,
+        NotRan::Setup(why) | NotRan::Failed(why) => why,
         NotRan::Start(error) => error.to_string(),
         NotRan::TimedOut { group } => format!("its process group {group} ran past its deadline"),
         NotRan::OverCap => "it printed more than the box keeps".to_owned(),

@@ -115,7 +115,7 @@ fn ran(program: &str, args: &[&str], path: Option<&str>, deadline: Instant, read
         Err(NotRan::Start(error)) => Probed::Skipped(format!("cannot run {program}: {error}")),
         Err(NotRan::TimedOut { .. }) => Probed::Skipped(no_answer(PROBE_LIMIT)),
         Err(NotRan::OverCap) => Probed::Skipped(format!("{program} {} wrote more than 16 MiB", args.join(" "))),
-        Err(NotRan::Failed(why)) => Probed::Skipped(format!("cannot run {program}: {why}")),
+        Err(NotRan::Setup(why) | NotRan::Failed(why)) => Probed::Skipped(format!("cannot run {program}: {why}")),
     }
 }
 
@@ -426,7 +426,7 @@ pub fn sdks(path: Option<&str>) -> Result<String, String> {
         Err(NotRan::Start(error)) => Err(format!("cannot run dotnet: {error}")),
         Err(NotRan::TimedOut { .. }) => Err(format!("dotnet --list-sdks did not answer in {} s", DOTNET_LIMIT.as_secs())),
         Err(NotRan::OverCap) => Err("dotnet --list-sdks wrote more than 16 MiB".to_owned()),
-        Err(NotRan::Failed(why)) => Err(format!("cannot run dotnet: {why}")),
+        Err(NotRan::Setup(why) | NotRan::Failed(why)) => Err(format!("cannot run dotnet: {why}")),
     }
 }
 
