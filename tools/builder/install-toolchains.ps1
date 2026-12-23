@@ -1372,6 +1372,46 @@ Invoke-Step 'Virtual display' {
     else { Write-InstallLog 'virtual display: the mode task set the console display to 1920x1080' }
 }
 
+# Disables one display device with pnputil and reads it back as disabled. When pnputil asks for a restart (exit 3010) the
+# device stays on until the owner reboots, since the installer never does. Throws on any other exit code or read-back.
+function Disable-AmdGraphics([string]$Id) {
+    & pnputil.exe /disable-device $Id | Out-Null
+    if ($LASTEXITCODE -eq 3010) {
+        Write-InstallLog 'AMD graphics: disabled after the next reboot; it waits for the owner'
+        return
+    }
+    if ($LASTEXITCODE) { throw "pnputil /disable-device $Id exited $LASTEXITCODE" }
+    $device = Get-PnpDevice -InstanceId $Id -ErrorAction Stop
+    if ("$($device.Problem)" -ne 'CM_PROB_DISABLED') {
+        throw "$Id reads back as $($device.Problem) after pnputil /disable-device, expected CM_PROB_DISABLED"
+    }
+    Write-InstallLog "AMD graphics: disabled $($device.FriendlyName)"
+}
+
+# AMD's display driver leaks one file object and one name buffer in its process callback, gigabytes within weeks on a
+# builder that starts millions of processes; the builder renders on its NVIDIA card and nothing uses the Ryzen
+# integrated GPU, so the unused device is disabled and its driver's callback stops running.
+Invoke-Step 'Unused AMD graphics off' {
+    $displays = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction Stop)
+    $amd = @($displays | Where-Object { $_.InstanceId -like 'PCI\VEN_1002&DEV_13C0&*' })
+    if (-not $amd.Count) {
+        Write-InstallLog 'AMD graphics: no Ryzen integrated GPU (1002:13C0) here; nothing to do'
+        return
+    }
+    $enabled = @($amd | Where-Object { "$($_.Problem)" -ne 'CM_PROB_DISABLED' })
+    if (-not $enabled.Count) { Write-InstallLog 'AMD graphics: already disabled'; return }
+    # A card without its vendor driver runs on BasicDisplay and still reads OK, but renders nothing in hardware.
+    $others = @($displays | Where-Object {
+            $_.InstanceId -like 'PCI\*' -and $_.InstanceId -notlike 'PCI\VEN_1002&DEV_13C0&*' -and $_.Status -eq 'OK' -and
+            $_.Service -ne 'BasicDisplay'
+        })
+    if (-not $others.Count) {
+        Write-InstallLog 'AMD graphics: left on, no other working GPU here; its driver leaks memory for every process that runs'
+        return
+    }
+    foreach ($device in $enabled) { Disable-AmdGraphics -Id $device.InstanceId }
+}
+
 Sync-SessionPath
 $env:Path += ';' + (Join-Path $env:USERPROFILE '.cargo\bin')
 Write-InstallLog '--- versions'

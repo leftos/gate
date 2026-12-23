@@ -7,8 +7,9 @@
 # regex over the file. The gate work root checks (its owner, DACL, mandatory label and link refusal) run on their
 # function definitions taken from the AST, fed SDDL strings, icacls lines and a scratch junction, and the sccache server
 # log's assignment is read from the AST. The Smart App Control step's block runs against a stubbed registry read and
-# write. The Godot export template cases run the installer's function under Windows PowerShell 5.1 on a small fake
-# archive with a scratch APPDATA. Prints ok/FAIL per case and exits with the failure count.
+# write, and the AMD graphics step's block against stubbed PnP devices and a stubbed pnputil.exe. The Godot export
+# template cases run the installer's function under Windows PowerShell 5.1 on a small fake archive with a scratch
+# APPDATA. Prints ok/FAIL per case and exits with the failure count.
 #
 #   pwsh -NoProfile -File tools/builder/test-install-toolchains.ps1
 param()
@@ -422,6 +423,87 @@ function Get-SmartAppControlNoChangeProblem {
     if ($Result.Sets.Count) { return "the step set $($Result.Sets -join '; ')" }
     if ($Result.Error) { return "the step threw: $($Result.Error)" }
     if (($Result.Log -join ' | ') -ne $Expect) { return "the step logged: $($Result.Log -join ' | ')" }
+    return ''
+}
+
+# One display device as Get-PnpDevice answers it: its instance id, status, problem code, friendly name and driver service.
+function New-TestDisplayDevice {
+    param(
+        [Parameter(Mandatory)][string]$InstanceId,
+        [string]$Status = 'OK',
+        [string]$Problem = 'CM_PROB_NONE',
+        [string]$Name = 'Display',
+        [string]$Service = 'nvlddmkm'
+    )
+    return [pscustomobject]@{
+        InstanceId = $InstanceId; Status = $Status; Problem = $Problem; FriendlyName = $Name; Service = $Service
+    }
+}
+
+# Runs the Unused AMD graphics off step's block against stubs: Get-PnpDevice answers $Devices for the Display class, and
+# a read-back by InstanceId returns that device with Problem $ReadBackProblem (CM_PROB_DISABLED by default); pnputil.exe
+# records its arguments and exits $PnputilExit without touching the machine; Disable-AmdGraphics comes from the AST;
+# Write-InstallLog records and prints, as the real one does. Refuses to run when pnputil.exe does not resolve to the stub
+# function. Returns the log, what the step printed, the pnputil calls, the thrown message and what pnputil.exe resolved to.
+function Invoke-AmdGraphicsStep {
+    param(
+        [Parameter(Mandatory)][object[]]$Devices,
+        [int]$PnputilExit = 0,
+        [string]$ReadBackProblem = 'CM_PROB_DISABLED'
+    )
+    $block = Get-StepBlock 'Unused AMD graphics off'
+    if (-not $block) { throw 'install-toolchains.ps1 has no Unused AMD graphics off step' }
+    . ([scriptblock]::Create((Get-InstallerFunctionText 'Disable-AmdGraphics')))
+    $log = [System.Collections.Generic.List[string]]::new()
+    $calls = [System.Collections.Generic.List[string]]::new()
+    function Write-InstallLog([string]$Message) { [void]$log.Add($Message); Write-Output $Message }
+    function Get-PnpDevice {
+        [CmdletBinding()]
+        param([string]$Class, [switch]$PresentOnly, [string]$InstanceId)
+        if (-not $InstanceId) { return @($Devices) }
+        $found = @($Devices | Where-Object { $_.InstanceId -eq $InstanceId })[0]
+        return [pscustomobject]@{
+            InstanceId = $found.InstanceId; Status = 'Error'; Problem = $ReadBackProblem
+            FriendlyName = $found.FriendlyName
+        }
+    }
+    function pnputil.exe {
+        [void]$calls.Add(($args -join ' '))
+        $global:LASTEXITCODE = $PnputilExit
+        Write-Output 'Microsoft PnP Utility'
+    }
+    $resolved = (Get-Command pnputil.exe -ErrorAction SilentlyContinue).CommandType
+    if ($resolved -ne 'Function') { throw "Get-Command pnputil.exe resolved to '$resolved', not the stub function" }
+    $errorMessage = $null
+    $printed = @()
+    try { $printed = @(& ($block.ScriptBlock.GetScriptBlock())) }
+    catch { $errorMessage = $_.Exception.Message }
+    return [pscustomobject]@{
+        Log = @($log); Printed = $printed; Calls = @($calls); Error = "$errorMessage"; PnputilResolves = "$resolved"
+    }
+}
+
+# What went wrong when the AMD graphics step's result does not match: its log must be exactly $Expect, its pnputil calls
+# exactly $Calls (none by default), its thrown message exactly $Throws (none by default), and pnputil.exe must have
+# resolved to the stub function. Returns '' on a match, else the problem.
+function Get-AmdGraphicsProblem {
+    param(
+        [Parameter(Mandatory)]$Result,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Expect,
+        [string[]]$Calls = @(),
+        [string]$Throws = ''
+    )
+    if ($Result.PnputilResolves -ne 'Function') {
+        return "Get-Command pnputil.exe resolved to $($Result.PnputilResolves), not the stub function"
+    }
+    $gotCalls = @($Result.Calls) -join ' | '
+    $wantCalls = $Calls -join ' | '
+    if ($gotCalls -ne $wantCalls) { return "pnputil was called with '$gotCalls', expected '$wantCalls'" }
+    if ($Result.Error -ne $Throws) { return "the step threw '$($Result.Error)', expected '$Throws'" }
+    $gotLog = @($Result.Log) -join ' | '
+    if ($gotLog -ne $Expect) { return "the step logged: '$gotLog'" }
+    $printed = @($Result.Printed) -join ' | '
+    if ($printed -ne $Expect) { return "the step printed '$printed', expected its log line alone" }
     return ''
 }
 
@@ -1465,6 +1547,90 @@ try {
             return "the step logged: $($r.Log -join ' | ')"
         }
         return ''
+    }
+
+    $amdRyzen = 'PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_C1\4&1A2B3C4D&0&0041'
+    $nvidiaGpu = 'PCI\VEN_10DE&DEV_2684&SUBSYS_16C21043&REV_A1\4&2B3C4D5E&0&0008'
+    $amdOther = 'PCI\VEN_1002&DEV_7551&SUBSYS_00000000&REV_00\4&3C4D5E6F&0&0042'
+    $rootDisplay = 'ROOT\DISPLAY\0000'
+    $amdLeftOn = 'AMD graphics: left on, no other working GPU here; its driver leaks memory for every process that runs'
+
+    Test-Case 'the AMD graphics step disables the Ryzen GPU when an NVIDIA card is working' {
+        $r = Invoke-AmdGraphicsStep -Devices @(
+            (New-TestDisplayDevice $amdRyzen -Name 'AMD Radeon(TM) Graphics')
+            (New-TestDisplayDevice $nvidiaGpu -Name 'NVIDIA GeForce RTX 4060')
+        )
+        if ($r.PnputilResolves -ne 'Function') {
+            return "Get-Command pnputil.exe resolved to $($r.PnputilResolves), not the stub function"
+        }
+        Get-AmdGraphicsProblem -Result $r -Expect 'AMD graphics: disabled AMD Radeon(TM) Graphics' `
+            -Calls "/disable-device $amdRyzen"
+    }
+
+    Test-Case 'the AMD graphics step leaves an already disabled Ryzen GPU alone with no other GPU' {
+        $r = Invoke-AmdGraphicsStep -Devices @(
+            (New-TestDisplayDevice $amdRyzen -Problem 'CM_PROB_DISABLED' -Name 'AMD Radeon(TM) Graphics')
+        )
+        Get-AmdGraphicsProblem -Result $r -Expect 'AMD graphics: already disabled'
+    }
+
+    Test-Case 'the AMD graphics step leaves the Ryzen GPU on when only the virtual display is beside it' {
+        $r = Invoke-AmdGraphicsStep -Devices @(
+            (New-TestDisplayDevice $amdRyzen -Name 'AMD Radeon(TM) Graphics')
+            (New-TestDisplayDevice $rootDisplay -Name 'usbmmidd')
+        )
+        Get-AmdGraphicsProblem -Result $r -Expect $amdLeftOn
+    }
+
+    Test-Case 'the AMD graphics step leaves the Ryzen GPU on when the other GPU reports an error' {
+        $r = Invoke-AmdGraphicsStep -Devices @(
+            (New-TestDisplayDevice $amdRyzen -Name 'AMD Radeon(TM) Graphics')
+            (New-TestDisplayDevice $nvidiaGpu -Status 'Error' -Name 'NVIDIA GeForce RTX 4060')
+        )
+        Get-AmdGraphicsProblem -Result $r -Expect $amdLeftOn
+    }
+
+    Test-Case 'the AMD graphics step leaves the Ryzen GPU on when the other GPU runs on the basic display driver' {
+        $r = Invoke-AmdGraphicsStep -Devices @(
+            (New-TestDisplayDevice $amdRyzen -Name 'AMD Radeon(TM) Graphics')
+            (New-TestDisplayDevice $nvidiaGpu -Service 'BasicDisplay' -Name 'Microsoft Basic Display Adapter')
+        )
+        Get-AmdGraphicsProblem -Result $r -Expect $amdLeftOn
+    }
+
+    Test-Case 'the AMD graphics step does nothing for another AMD device id' {
+        $r = Invoke-AmdGraphicsStep -Devices @(
+            (New-TestDisplayDevice $amdOther -Name 'AMD Radeon RX 7600')
+            (New-TestDisplayDevice $nvidiaGpu -Name 'NVIDIA GeForce RTX 4060')
+        )
+        Get-AmdGraphicsProblem -Result $r -Expect 'AMD graphics: no Ryzen integrated GPU (1002:13C0) here; nothing to do'
+    }
+
+    Test-Case 'the AMD graphics step logs the pending reboot when pnputil exits 3010' {
+        $r = Invoke-AmdGraphicsStep -PnputilExit 3010 -Devices @(
+            (New-TestDisplayDevice $amdRyzen -Name 'AMD Radeon(TM) Graphics')
+            (New-TestDisplayDevice $nvidiaGpu -Name 'NVIDIA GeForce RTX 4060')
+        )
+        Get-AmdGraphicsProblem -Result $r -Expect 'AMD graphics: disabled after the next reboot; it waits for the owner' `
+            -Calls "/disable-device $amdRyzen"
+    }
+
+    Test-Case 'the AMD graphics step throws when pnputil fails with another exit code' {
+        $r = Invoke-AmdGraphicsStep -PnputilExit 5 -Devices @(
+            (New-TestDisplayDevice $amdRyzen -Name 'AMD Radeon(TM) Graphics')
+            (New-TestDisplayDevice $nvidiaGpu -Name 'NVIDIA GeForce RTX 4060')
+        )
+        Get-AmdGraphicsProblem -Result $r -Expect '' -Calls "/disable-device $amdRyzen" `
+            -Throws "pnputil /disable-device $amdRyzen exited 5"
+    }
+
+    Test-Case 'the AMD graphics step throws when the device reads back as not disabled' {
+        $r = Invoke-AmdGraphicsStep -ReadBackProblem 'CM_PROB_NONE' -Devices @(
+            (New-TestDisplayDevice $amdRyzen -Name 'AMD Radeon(TM) Graphics')
+            (New-TestDisplayDevice $nvidiaGpu -Name 'NVIDIA GeForce RTX 4060')
+        )
+        Get-AmdGraphicsProblem -Result $r -Expect '' -Calls "/disable-device $amdRyzen" `
+            -Throws "$amdRyzen reads back as CM_PROB_NONE after pnputil /disable-device, expected CM_PROB_DISABLED"
     }
 
     Test-Case 'the Playwright 1.64.1 and 1.65.1 steps come directly after the Playwright 1.63.0 step' {
