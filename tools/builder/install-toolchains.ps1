@@ -653,22 +653,27 @@ Invoke-Step 'Bun 1.4.2' {
 }
 # The gate runs a repo's pinned Godot from GATE_GODOT_ROOT\<x.y.z>\Godot_console.exe, one folder per version, and refuses
 # a root, version folder or exe that is a reparse point. The console exe starts its sibling Godot.exe by name.
-$godotVersionDir = Join-Path $godotRoot '4.7.2'
-Invoke-Step 'Godot 4.7.2 mono' {
-    # From https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/SHA512-SUMS.txt
-    $sha = '79229FD112B0C9CBEAB82363A4EF7BE18EA70F1CAF86BF912789335B136FBE7E01DB0053A33461438C5DA1C680C17BBB10040BD09BEDC51221CD4423D0367757'
-    $f = Get-File 'https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_mono_win64.zip'
+function Install-Godot {
+    param(
+        [Parameter(Mandatory = $true)][string]$Version,
+        [Parameter(Mandatory = $true)][string]$Release,
+        [Parameter(Mandatory = $true)][string]$Sha512
+    )
+    $zip = "Godot_v${Release}_mono_win64.zip"
+    $f = Get-File "https://github.com/godotengine/godot-builds/releases/download/$Release/$zip"
     $got = (Get-FileHash -Path $f -Algorithm SHA512).Hash
-    if ($got -ne $sha) { throw "Godot_v4.7.2-stable_mono_win64.zip SHA-512 is $got, expected $sha" }
-    $tmp = Join-Path $dl 'godot-extract'
+    if ($got -ne $Sha512) { throw "$zip SHA-512 is $got, expected $Sha512" }
+    $tmp = Join-Path $dl "godot-extract-$Version"
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
     Expand-Archive -Path $f -DestinationPath $tmp -Force
     $src = Get-ChildItem $tmp -Directory | Select-Object -First 1
+    $versionDir = Join-Path $godotRoot $Version
     Remove-BuilderWriteDeny $godotRoot
-    New-Item -ItemType Directory -Force $godotVersionDir | Out-Null
-    Copy-Item -Path (Join-Path $src.FullName '*') -Destination $godotVersionDir -Recurse -Force -Exclude 'Godot_v*.exe'
+    New-Item -ItemType Directory -Force $versionDir | Out-Null
+    Copy-Item -Path (Join-Path $src.FullName '*') -Destination $versionDir -Recurse -Force -Exclude 'Godot_v*.exe'
     $exes = Get-ChildItem $src.FullName -Filter 'Godot_v*.exe'
-    Copy-Item -Path ($exes | Where-Object Name -Like '*_console.exe').FullName -Destination (Join-Path $godotVersionDir 'Godot_console.exe') -Force
-    Copy-Item -Path ($exes | Where-Object Name -NotLike '*_console.exe').FullName -Destination (Join-Path $godotVersionDir 'Godot.exe') -Force
+    Copy-Item -Path ($exes | Where-Object Name -Like '*_console.exe').FullName -Destination (Join-Path $versionDir 'Godot_console.exe') -Force
+    Copy-Item -Path ($exes | Where-Object Name -NotLike '*_console.exe').FullName -Destination (Join-Path $versionDir 'Godot.exe') -Force
     # The earlier layout put one install flat in the root; only the names it wrote there are deleted.
     $flat = @(Get-ChildItem $src.FullName | Where-Object Name -NotLike 'Godot_v*.exe' | ForEach-Object Name) + @('Godot.exe', 'Godot_console.exe')
     foreach ($name in $flat) {
@@ -679,12 +684,22 @@ Invoke-Step 'Godot 4.7.2 mono' {
     Remove-MachinePath 'C:\Godot'
     $env:GATE_GODOT_ROOT = $godotRoot
     [Environment]::SetEnvironmentVariable('GATE_GODOT_ROOT', $godotRoot, 'Machine')
-    foreach ($item in $godotRoot, $godotVersionDir, (Join-Path $godotVersionDir 'Godot_console.exe')) {
+    foreach ($item in $godotRoot, $versionDir, (Join-Path $versionDir 'Godot_console.exe')) {
         if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "$item is a reparse point; the gate refuses a Godot install that is one"
         }
     }
     Add-BuilderWriteDeny $godotRoot
+}
+Invoke-Step 'Godot 4.7.2 mono' {
+    # From https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/SHA512-SUMS.txt
+    Install-Godot -Version '4.7.2' -Release '4.7.2-stable' `
+        -Sha512 '79229FD112B0C9CBEAB82363A4EF7BE18EA70F1CAF86BF912789335B136FBE7E01DB0053A33461438C5DA1C680C17BBB10040BD09BEDC51221CD4423D0367757'
+}
+Invoke-Step 'Godot 4.8.0 mono' {
+    # From https://github.com/godotengine/godot-builds/releases/download/4.8-stable/SHA512-SUMS.txt
+    Install-Godot -Version '4.8.0' -Release '4.8-stable' `
+        -Sha512 '949D5E8CB5C6E59D6C62BA925E41EB944500A11F5BF3F1959BFC6ADF7B416B61229814DE9A9AB6F834F40DB6324C7A7DD76C16BDD631A7829D1E128C234FCA79'
 }
 # Godot falls back to its Dummy audio driver when no audio render endpoint is active, and the builder's sound cards have
 # nothing plugged in, so a routed Godot run would hear nothing. VB-CABLE adds a virtual render endpoint that is active
@@ -1248,12 +1263,14 @@ Invoke-Step 'Virtual display' {
 Sync-SessionPath
 $env:Path += ';' + (Join-Path $env:USERPROFILE '.cargo\bin')
 Write-InstallLog '--- versions'
-$godotConsole = Join-Path $godotVersionDir 'Godot_console.exe'
+$godotConsole472 = Join-Path $godotRoot '4.7.2\Godot_console.exe'
+$godotConsole480 = Join-Path $godotRoot '4.8.0\Godot_console.exe'
 $checks = [ordered]@{
     'git' = @('--version'); 'pwsh' = @('--version'); 'dotnet' = @('--list-sdks'); 'node' = @('--version')
     'pnpm.cmd' = @('--version'); 'uv' = @('--version'); 'prek' = @('--version')
     'python' = @('--version'); 'python3' = @('--version'); 'rustup' = @('toolchain', 'list')
-    'cargo' = @('--version'); 'cargo-nextest' = @('nextest', '--version'); 'just' = @('--version'); $godotConsole = @('--version', '--headless')
+    'cargo' = @('--version'); 'cargo-nextest' = @('nextest', '--version'); 'just' = @('--version')
+    $godotConsole472 = @('--version', '--headless'); $godotConsole480 = @('--version', '--headless')
     'ffmpeg' = @('-version'); 'ffprobe' = @('-version'); 'zstd' = @('--version'); 'bun' = @('--revision'); 'sccache' = @('--version')
     $makensis = @('/VERSION'); 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' = @('--version')
 }

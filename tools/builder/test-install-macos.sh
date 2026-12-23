@@ -98,6 +98,7 @@ cargo-nextest 0.9.148
 just 1.58.0
 Git LFS 3.8.0
 Godot 4.7.2 mono
+Godot 4.8.0 mono
 Blender 5.2.2 LTS
 Bun 1.4.2
 Homebrew
@@ -455,9 +456,9 @@ case_root_step_beside_system_refused() {
 case_list_homebrew() {
     run --list
     expect rc_is 0 &&
-        expect [ "$(sed -n '16p' "$scratch/out")" = 'Homebrew' ] &&
-        expect [ "$(sed -n '17p' "$scratch/out")" = 'FFmpeg' ] &&
-        expect [ "$(sed -n '18p' "$scratch/out")" = 'Login PATH' ]
+        expect [ "$(sed -n '17p' "$scratch/out")" = 'Homebrew' ] &&
+        expect [ "$(sed -n '18p' "$scratch/out")" = 'FFmpeg' ] &&
+        expect [ "$(sed -n '19p' "$scratch/out")" = 'Login PATH' ]
 }
 
 # The dry run comes before the steps may change the machine: it prints both steps' commands and logs SKIP for both.

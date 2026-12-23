@@ -335,11 +335,10 @@ step_git_lfs() {
 }
 
 # The gate's macOS Godot support reads GATE_GODOT_ROOT/<x.y.z>/Godot.app; this step only installs it.
-step_godot() {
-    local dest="$prefix/godot/4.7.2" app
-    # From https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/SHA512-SUMS.txt
-    fetch 'https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_mono_macos.universal.zip'
-    check_sum 512 "$fetched" '0862c53d7158c7a67f745e2e46f90b68cf5343cbe8b95d6d4333c469e42ca104af9c121d1746a50e5d221a99d09d82ef7016495f8e0d09255842884ed0502795'
+install_godot() {
+    local dest="$prefix/godot/$1" app
+    fetch "$2"
+    check_sum 512 "$fetched" "$3"
     unpack_zip "$fetched" godot
     for app in "$unpacked"/*.app; do
         [ -d "$app" ] || fail "no .app bundle at the top of ${fetched##*/}"
@@ -349,6 +348,19 @@ step_godot() {
         break
     done
     rm -rf "$unpacked"
+}
+step_godot_472() {
+    # From https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/SHA512-SUMS.txt
+    install_godot 4.7.2 \
+        'https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_mono_macos.universal.zip' \
+        '0862c53d7158c7a67f745e2e46f90b68cf5343cbe8b95d6d4333c469e42ca104af9c121d1746a50e5d221a99d09d82ef7016495f8e0d09255842884ed0502795'
+}
+step_godot_480() {
+    # 4.8 ships no universal zip; the installer's other tools are arm64 builds already.
+    # From https://github.com/godotengine/godot-builds/releases/download/4.8-stable/SHA512-SUMS.txt
+    install_godot 4.8.0 \
+        'https://github.com/godotengine/godot-builds/releases/download/4.8-stable/Godot_v4.8-stable_mono_macos.arm64.zip' \
+        'bc0f45b37ae5ba971d2d679f6094801ed7dce044e8fe83d09079fc2d4ab5b0263a22b642e5a55c57ba5922b18028d0e52f60c13b9355bbcd8de11cf65961ef11'
 }
 
 # The gate's macOS Blender support reads GATE_BLENDER_ROOT/<x.y.z>/Blender.app; this step only installs it.
@@ -891,7 +903,8 @@ summary() {
     version_of cargo-nextest "$cargo_home/bin/cargo-nextest" nextest --version
     version_of just "$cargo_home/bin/just" --version
     version_of git-lfs "$prefix/bin/git-lfs" --version
-    version_of godot "$prefix/godot/4.7.2/Godot.app/Contents/MacOS/Godot" --headless --version
+    version_of godot-4.7.2 "$prefix/godot/4.7.2/Godot.app/Contents/MacOS/Godot" --headless --version
+    version_of godot-4.8.0 "$prefix/godot/4.8.0/Godot.app/Contents/MacOS/Godot" --headless --version
     version_of blender "$prefix/blender/5.2.2/Blender.app/Contents/MacOS/Blender" --version
     version_of bun "$prefix/bin/bun" --version
     ffmpeg_summary
@@ -909,7 +922,8 @@ step 'Rust (stable, 1.98.1, 1.96.1, 1.89.0)' step_rust
 step 'cargo-nextest 0.9.148' step_nextest
 step 'just 1.58.0' step_just
 step 'Git LFS 3.8.0' step_git_lfs
-step 'Godot 4.7.2 mono' step_godot
+step 'Godot 4.7.2 mono' step_godot_472
+step 'Godot 4.8.0 mono' step_godot_480
 step 'Blender 5.2.2 LTS' step_blender
 step 'Bun 1.4.2' step_bun
 step 'Homebrew' step_homebrew
