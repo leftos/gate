@@ -4,10 +4,9 @@
 
 ## Do first
 
-- [ ] GATE-1291 Make the two pause cases that read 14 of 15 s of the load-adjusted clock load-proof — Urgent · Local gate
 - [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
 - [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
-- [ ] GATE-939 Fix the boxside LFS skip-download-errors case that hung its checkout for 610 s once — Urgent · Remote
+- [ ] GATE-1293 Find why the Windows builder's work volume wedges, and say a wedged builder is not unreachable — Urgent · Remote
 - [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
 - [ ] GATE-192 Turn routing back on, on the Rust remote client — High · Remote
 - [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
@@ -17,11 +16,6 @@
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
-- [ ] GATE-1211 Say a builder's pending reboot in gate check — High · Remote
-- [ ] GATE-1285 Route private repo B of the 2026-12-22 census: its tests and single-project builds — High · Remote
-- [ ] GATE-1286 Route yaat's refresh_odps.py, which reads a gitignored cache in the main checkout — High · Remote
-- [ ] GATE-1287 Route towercab-3d's vNAS builds: a private crate and the app binary — High · Remote
-- [ ] GATE-1290 Install the .NET 11 SDK on both builders, so repos without an SDK pin stop falling back — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Design
@@ -30,13 +24,9 @@
 
 ## Local gate
 
-- [ ] GATE-652 Refuse a gate.exe built with its test seams at install
-- [ ] GATE-756 Make a light run's load adjustment see contention below saturation
-- [ ] GATE-794 Count a process already ending as ended at the other refused-terminate sites
 - [ ] GATE-1096 Read the watchdog's process tree and thread states from one system snapshot
 - [ ] GATE-817 Give the job's drain thread a turn when a member outlives the command
 - [ ] GATE-941 Read process CPU from one system list per sample in the watch and the load report
-- [ ] GATE-998 Journal the process chain an orphan refusal walked
 - [ ] GATE-1037 List a stalled run's open handles in its stall capture
 - [ ] GATE-1040 Stall capture edges: prek's PREK_HOME log, and module reads with no mid-call bound
 - [ ] GATE-1041 gate remote edges: whole-list soft-problem guard, Unicode repo folding, flush before replace
@@ -44,6 +34,7 @@
 - [ ] GATE-1195 Select the remaining direct by-pid journal reads by run
 - [ ] GATE-1253 Make the never-lent critical tests wait for the route before letting the holder go
 - [ ] GATE-1267 Split the two run.rs files into modules by responsibility
+- [ ] GATE-1292 Read the pause markers off the watch thread, so a held file call cannot blind the watch
 
 ## Remote
 
@@ -411,8 +402,6 @@
 - [ ] GATE-1260 Carry -s as --source in the pre-restore for verbs where it means the source
 - [ ] GATE-1262 Give lanes to routed runs that bring outputs back
 - [ ] GATE-1263 Remove a nothing-back record only when it is the one the clear decided on
-- [ ] GATE-1284 Give the Mac builder's runs one NuGet scratch folder, so their restores lock each other
-- [ ] GATE-1289 Route yaat-server's SoakRunner and godot-xaml's packaging scripts
 
 ## Cutover sweep
 
