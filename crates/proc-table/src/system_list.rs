@@ -10,6 +10,8 @@ use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, Syst
 use windows_sys::Win32::Foundation::{STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING};
 use windows_sys::Win32::System::WindowsProgramming::{CLIENT_ID, SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION};
 
+use crate::{ProcessInfo, filetime_to_timestamp};
+
 /// What the process list is called in an error.
 pub const PROCESS_LIST: &str = "NtQuerySystemInformation(SystemProcessInformation)";
 /// Where an entry of the process list keeps its creation, user and kernel times (each an `i64` of 100 ns ticks), inside
@@ -191,6 +193,31 @@ pub fn walk<'a>(bytes: &'a [u8], keep: impl Fn(&Entry<'a>) -> bool) -> io::Resul
     }
 }
 
+/// Every process of the process list `list`, in list order: its pid, its parent's, its image name (empty for the idle
+/// process, which has none) and its start, `None` when the list gives it no creation time, as for the idle process; no
+/// command line, which the list does not hold. A process this user cannot open is listed as any other. An entry that
+/// cannot be decoded is skipped, as [`walk`] skips it.
+///
+/// # Errors
+///
+/// The error of a list that cannot be walked ([`walk`]).
+pub fn processes(list: &[u64]) -> io::Result<Vec<ProcessInfo>> {
+    let entries = walk(as_bytes(list), |_| true)?;
+    Ok(entries.iter().filter_map(process_of).collect())
+}
+
+/// The process of the list's `entry`, or `None` when one of its ids does not fit a pid.
+fn process_of(entry: &Entry<'_>) -> Option<ProcessInfo> {
+    let units: Vec<u16> = entry.name.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+    Some(ProcessInfo {
+        pid: u32::try_from(entry.pid).ok()?,
+        parent_pid: u32::try_from(entry.parent_pid).ok()?,
+        name: String::from_utf16_lossy(&units),
+        command_line: None,
+        created: (entry.create > 0).then(|| filetime_to_timestamp(entry.create)).flatten(),
+    })
+}
+
 /// The entry at `at` of the process list `bytes`, whose link to the next entry is `next` (0 for the last).
 fn entry_at(bytes: &[u8], at: usize, next: usize) -> io::Result<Entry<'_>> {
     Ok(Entry {
@@ -280,8 +307,12 @@ mod tests {
     use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    use super::{PID_AT, THREAD_COUNT_AT, THREAD_ID_AT, THREAD_SIZE, THREAD_STATE_AT, THREADS_AT, Thread, as_bytes, is_runnable, process_list, walk};
-    use crate::win32::{open_process, parent_pid_of};
+    use super::{
+        CREATE_TIME_AT, PID_AT, THREAD_COUNT_AT, THREAD_ID_AT, THREAD_SIZE, THREAD_STATE_AT, THREADS_AT, Thread, as_bytes, is_runnable, process_list,
+        processes, walk,
+    };
+    use crate::win32::{Win32ProcessTable, open_process, parent_pid_of};
+    use crate::{ProcessInfo, filetime_to_timestamp};
 
     #[test]
     fn only_a_thread_waiting_for_a_processor_is_runnable() {
@@ -437,6 +468,73 @@ mod tests {
             Some(ticks(created)),
             "the list gives the start of a process this user cannot open, as its own handle reads it"
         );
+    }
+
+    /// The entry of `pid` among `processes`, which list it once.
+    fn entry_of(pid: u32, processes: &[ProcessInfo]) -> ProcessInfo {
+        let mut found = processes.iter().filter(|process| process.pid == pid);
+        let entry = found.next().expect("the process is listed").clone();
+        assert!(found.next().is_none(), "process {pid} is listed once");
+        entry
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gate_win32::spawn depends on this crate; a test starts its child directly: what it checks is the child itself"
+    )]
+    fn the_list_s_processes_are_the_ones_the_process_table_gives() {
+        // cmd.exe reads its piped stdin, so it runs until the test ends it.
+        let mut child = Command::new("cmd.exe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("cmd.exe starts");
+        let list = process_list();
+        let table = Win32ProcessTable.try_snapshot_without_command_lines();
+        child.kill().expect("the child is ended through the handle that started it");
+        child.wait().expect("the child is waited for");
+
+        let from_list = processes(&list.expect("the process list reads unelevated")).expect("the list walks");
+        let from_table = table.expect("the snapshot is taken");
+        for pid in [std::process::id(), child.id()] {
+            let entry = entry_of(pid, &from_list);
+            assert!(entry.created.is_some(), "process {pid} has a start");
+            assert_eq!(
+                entry,
+                entry_of(pid, &from_table),
+                "the list and the table give process {pid} the same pid, parent, name and start"
+            );
+        }
+        assert_eq!(
+            entry_of(child.id(), &from_list).parent_pid,
+            std::process::id(),
+            "this process started the child"
+        );
+    }
+
+    #[test]
+    fn a_process_with_no_creation_time_has_no_start() {
+        for (create, start) in [
+            (0_i64, None),
+            (-1, None),
+            (133_000_000_000_000_000, filetime_to_timestamp(133_000_000_000_000_000)),
+        ] {
+            let mut bytes = one_entry_list(4242, 1, 77, 5);
+            bytes[CREATE_TIME_AT..CREATE_TIME_AT + 8].copy_from_slice(&create.to_le_bytes());
+            let list: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect();
+
+            let listed = processes(&list).expect("the list walks");
+
+            let want = ProcessInfo {
+                pid: 4242,
+                parent_pid: 0,
+                name: String::new(),
+                command_line: None,
+                created: start,
+            };
+            assert_eq!(listed, [want], "created at {create}, with an empty image name");
+        }
     }
 
     #[test]

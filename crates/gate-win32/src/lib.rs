@@ -85,7 +85,7 @@ pub use piped::{DesktopLaunch, OutputPipes, PipedConsole, PipedFed, PipedLaunch,
 pub use session::{ConnectState, LockState, SessionState, active_console_session, input_desktop_name, session_state, thread_desktop_name};
 pub use task::{StartedTask, TaskArgument, TaskError, TaskStart, register_task, run_task, start_task};
 pub use thread_start::{Module, process_modules, resolve_address, thread_start_address, waited_ms};
-pub use times::{ProcessTimes, SystemTimes, file_time_now, process_times, system_times, wsl_vm_cpu};
+pub use times::{ProcessTimes, SystemTimes, file_time_now, process_times, system_times, wsl_vm_cpu, wsl_vm_cpu_in};
 pub use token::{Account, Grant, NetworkGroup, RestrictedToken, TokenFacts, current_account, current_user_sid, token_facts};
 pub use traced::{ProcessSpan, TracedMember, worth_naming};
 

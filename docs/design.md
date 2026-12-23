@@ -2235,7 +2235,11 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 
 All kept, with each knob's default unchanged:
 
-- The sampler (W1): every 5 s while the command runs, it reads, in order, the pause state, the bytes the command has written to its stdout and stderr (counted by the readers of its pipes), the job's pids, one process snapshot, then the WSL VM, the system times and the job's accounting; nothing goes through WMI.
+- The sampler (W1): every 5 s while the command runs, it reads, in order, the pause state, the bytes the command has written to its stdout and stderr (counted by the readers of its pipes), the job's pids, the system's process list, the job's pids again, then the system times and the job's accounting; nothing goes through WMI.
+
+  The process tree, the members' starts, the escaped processes' CPU, the thread states and a `wsl` command's VM CPU all come from that one read of the list, so they show one instant. The kill's look, the run-end sweep and the diagnostics block take a Toolhelp snapshot instead.
+
+  A list that cannot be read leaves all of them unread for that sample, so a `wsl` command can say both the thread-states line and the WSL VM line, each once per run. The sample keeps those members of the last one that read the list which the job still holds.
 
   Each sample carries two stamps: `began`, taken before its reads, and `at`, taken after them, next to the system times and the job's accounting. The `interval`, the load-adjusted clock, the paused time, the free share and the exit use `at`; the PowerShell gate stamps once, before its reads.
 - Stall (W2): no output, no CPU (at least 1% of one core over the window), no new process in the job, no starved sample, no WSL VM CPU, no nested gate paused behind a critical request and no live nested gate in the job, for `--stall` seconds, and no job prek waiting while another prek runs on this PC (below): `gate: STALLED: ...`.
@@ -2272,7 +2276,7 @@ All kept, with each knob's default unchanged:
 
   A prek of the job that waits while another prek runs on this PC is not progress, but holds the stall kill off: prek takes one store lock shared by every repo (`$PREK_HOME\.lock`) at the start of every run and waits on it with no CPU and no output.
 
-  The sample finds it when a member of the job is `prek.exe` (matched by pid and start, ignoring ASCII case) that has started no hook (no live child started at or after it), and the same snapshot lists another `prek.exe` that is no member, no ancestor of this gate and not descended from a member (`Sample::prek_waiting`). A prek that runs a hook, hung or not, is never held, so a hung hook still dies at its stall window. A sample whose process snapshot fails keeps the previous sample's value.
+  The sample finds it when a member of the job is `prek.exe` (matched by pid and start, ignoring ASCII case) that has started no hook (no live child started at or after it), and the same read of the process list gives another `prek.exe` that is no member, no ancestor of this gate and not descended from a member (`Sample::prek_waiting`). A prek that runs a hook, hung or not, is never held, so a hung hook still dies at its stall window. A sample whose process list cannot be read keeps the previous sample's value.
 
   A held sample's interval stops the stall clock as a starved one does (`Watch::held`, reset at progress), so held time is not quiet time: when the hold ends the run gets a fresh window of unheld quiet before it is killed as STALLED, and the STALLED line's quiet leaves the held time out. The ceiling and the backstop still end the run. The stall is held off once the window has passed counting held time (`Watch::stall_held`, `Watch::unheld_quiet`).
 
@@ -2311,7 +2315,7 @@ All kept, with each knob's default unchanged:
 
   The rule watches a local run; on the box, the ceiling runs with no stall window and the WSL rule off (`boxside/ceiling.rs`), and the heartbeat applies its own VM rule to a `wsl` command (The box side, below). A kill ends `wsl.exe` but not the processes inside the VM.
 
-  The reader is `gate_win32::wsl_vm_cpu` (`times.rs`): the sum of kernel and user time over every process named `vmmemWSL`, read in-process through `NtQuerySystemInformation(SystemProcessInformation)`, never through a child process (an unelevated `OpenProcess` on the VM process is denied, and so is HCS). Plain `vmmem` is not read, since it can be any Hyper-V VM.
+  The reader is `gate_win32::wsl_vm_cpu_in` (`times.rs`): the sum of kernel and user time over every process named `vmmemWSL` in the sample's process list (`wsl_vm_cpu` reads a list of its own for the watch's start). It is read in-process through `NtQuerySystemInformation(SystemProcessInformation)`, never through a child process (an unelevated `OpenProcess` on the VM process is denied, and so is HCS). Plain `vmmem` is not read, since it can be any Hyper-V VM.
 
   The undocumented entry layout is checked: a matched entry whose create time is zero or more than a day past now, or whose times are negative, is an error.
 
@@ -2369,9 +2373,9 @@ All kept, with each knob's default unchanged:
   - On Ctrl+C the look happens as the interrupt arrives, and the terminate adds what a second look finds.
   - The watch records the escaped tree (below), and every kill of a running command also ends the recorded processes with what is under them, though the process of the job that started them has ended, and the children started after the last sample.
   - These passes wait only while a process that left the job has not ended, at most 5 s for both together. So a stall, ceiling or backstop kill takes at most about 5 s for them plus the 5 s wait for the command, and a Ctrl+C whose command still runs about 15 s in all (the 5 s it gives the command, these passes, then the 5 s wait).
-  - The watch counts the tree while the command runs. Each sample takes the processes outside the job under its members the way the kill's look does (members read before and after the snapshot), and records them in `escaped::Recorded`, in place of the last sample's record: each one's pid, creation time and the parent it was seen under.
+  - The watch counts the tree while the command runs. Each sample takes the processes outside the job under its members as the kill's look does, from the sample's process list (members read before and after it), and records them in `escaped::Recorded`, in place of the last sample's record: each one's pid, creation time and the parent it was seen under.
 
-    A recorded process the snapshot still lists as itself (by pid and start) stays recorded and the walk goes on below it after the launcher in the job has ended; one whose start, or whose parent's, is unknown is dropped. Each one's CPU is read by pid and start (`Recorded::cpu`); a read that fails once keeps the last read, so the process is neither dropped nor counted anew.
+    A recorded process the list still gives as itself (by pid and start) stays recorded and the walk goes on below it after the launcher in the job has ended; one whose start, or whose parent's, is unknown is dropped. Each one's CPU is read by pid and start (`Recorded::cpu`); a read that fails once keeps the last read, so the process is neither dropped nor counted anew.
 
     That CPU counts as the command's own, unconditionally: in the journal's `avgCores`, `peakCores` and `freeCores`, the cores line, the no-slot hint and the load-adjusted clock, which no longer takes it for other processes' load. An escaped process that lives under one sample is seen only when its launcher, a member of the job, had ended before the sample (the job's memory of its members, below).
   - The run's job (only it: the box run, box tools, push and remote launch jobs have none) remembers the members that ended before a sample could list their children, through an I/O completion port associated with the job before the first process is assigned (`Job::remember`, `Job::departed` and `Job::forget` in `crates/gate-win32/src/job.rs`).
@@ -2407,7 +2411,7 @@ All kept, with each knob's default unchanged:
 
     A process whose parent pid is a departed member counts as escaped only when it started from that member's first moment to its exit, both included, and before any new holder of the pid started, unless the holder is the member itself (a start equal to the member's). A child whose start is unknown is counted in `could not judge` only when no process holds the departed member's pid now, or the holder is the member itself.
 
-    A departed entry is forgotten once a sample or the kill's look that began after it ended has walked it (`Job::forget`, by pid, start and exit), unless that look's snapshot listed nothing, as a failed one does. Nothing of a forgotten member is kept, so the memory stays bounded.
+    A departed entry is forgotten once a sample or the kill's look that began after it ended has walked it (`Job::forget`, by pid, start and exit), unless that look's read of the processes listed nothing, as a failed one does. Nothing of a forgotten member is kept, so the memory stays bounded.
   - A stall, ceiling or Ctrl+C kill ends these processes with what is under them and counts them in the `and <m> that left it` line; a gate failure after the command's own exit ends none. The diagnostics block lists the departed members' children and their descendants.
   - The stall check adds the CPU the escaped tree gained since the last progress to the job's CPU against the 1% floor, and a new escaped process (by pid and start) is progress; both reset on progress. So a command whose work runs there is not stalled or timed out while it is busy. The other kill sites (`gate box stop`, the remote client, `gate push`) do not end them yet (GATE-140).
   - **Every kill site ends the escaped tree** (GATE-140), planned, not built: the box's stop, the remote client's kill and `gate push`'s kill end the escaped processes the way a `gate run` kill does, so the sites agree on what is ended.
@@ -2433,9 +2437,9 @@ All kept, with each knob's default unchanged:
   - stderr and the log get `gate: stall capture written to <path> (<n> processes, <m> threads)`, `gate: stall capture copied prek's log to <path>`, and `gate: stall capture failed: <why>` for a capture, a write or a prek log copy that failed; none changes the kill or the exit status.
   - A run removes its own log's `<log>.stall.txt` and `<log>.stall.prek.log` at start, so the files beside a log belong to its latest run.
 - A command still running 5 s after its job was terminated is reported: `gate: the command was still running 5 s after its job was terminated`. A job that cannot be terminated says `gate: could not terminate the command's job: <error>`. A killed run is not scanned for markers, and its release verdict is `stalled`, `timed-out` or `backstop` by the kill line that ended it.
-- What a sample reads: the job's CPU by accounting (exited members included), the job's pids created at or after the command's start (a pid that answers access denied is not a member), the bytes the command wrote to its stdout and stderr, and the system times.
+- What a sample reads: the job's CPU by accounting (exited members included), the job's pids the process list gives a start at or after the command's start (a pid the list lacks is not a member), the bytes the command wrote to its stdout and stderr, and the system times.
 
-  It also takes one process snapshot with the job's members read before and after it, and reads the CPU of the escaped tree under the members (`crates/gate/src/watch.rs`).
+  It also reads the system's process list once, with the job's members read before and after it, and takes from it the CPU of the escaped tree under the members (`crates/gate/src/watch.rs`).
 
   A critical run counts as High priority for the free share, and a light gate's demand is `min(cores, light threads)`.
 - Ctrl+C and Ctrl+Break (X5): the gate handles them itself and prints `gate: interrupted; stopping the command` during a run. The command got the same Ctrl+C through the shared console, so the gate waits up to 5 s for it to exit on its own and exits with its status, then terminates whatever is left in the job and the processes that left it. The gate takes Ctrl+C even when its starter turned it off (a process group of its own, as herdr starts each pane's shell, or `SetConsoleCtrlHandler(NULL, TRUE)`): installing its handler clears the inherited ignore flag, so the commands it starts take Ctrl+C again too.
@@ -6670,7 +6674,7 @@ A virtual Cargo workspace (`resolver = "3"`) with every crate under `crates/`, l
 | Crate | Owns | Builds on Linux |
 |---|---|---|
 | `gate-state` | Every file format in the state root (claim, ticket, counts, journal, archive, `remote.json`), their readers and writers, path and object-name rules, journal history and `normalize_command`, the dashboard state ops-tower shows. Moved from ops-tower with its history (GATE-4). | yes; a pure crate |
-| `proc-table` | The process snapshot model (`ProcessInfo`, `ProcessTable`, `ProcessTree`) and its Windows reader. Moved with `gate-state` (GATE-4). | yes; its `win32` module is Windows-only |
+| `proc-table` | The process snapshot model (`ProcessInfo`, `ProcessTable`, `ProcessTree`) and its Windows readers (a Toolhelp snapshot, and the system's process list in `system_list`). Moved with `gate-state` (GATE-4). | yes; its `win32` module is Windows-only |
 | `gate-win32` | The Win32 layer: job objects, process creation, named mutexes and events, priority, console, the registration of the desktop helper's Task Scheduler task and the start of a registered one in a given session (`task.rs`, through COM), the WSL VM's CPU reader, the samples the watchdog consumes. | no |
 | `gate-desktop` | The desktop helper exe and the pipe protocol the box speaks with it and its exit codes. | no |
 | `gate-box-unix` | The Unix box, bin `gate-box` ([The Unix box](#the-unix-box)): `box preflight`, `boot`, `run`, `stop`, `inputs`, `outputs`, `prune`, `drain` and `hold` for a macOS builder, with the builder-side slots (`slots.rs`), the process helpers, the CPU source (`cpu.rs`), the heartbeat (`heartbeat.rs`), the backstop watch (through `gate-watchdog`) and the back commit (`back.rs`). Its verbs and helpers are `cfg(unix)`; on another target the bin says `gate-box: runs only on a Unix builder` and exits 1. | yes; the verbs are Unix only |

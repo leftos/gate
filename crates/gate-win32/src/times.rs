@@ -107,8 +107,16 @@ fn ticks(time: FILETIME) -> u64 {
 /// does not read as the layout this reader expects: an entry that leaves the buffer, or a VM entry whose creation time
 /// is zero or more than a day past now, or whose CPU times are negative.
 pub fn wsl_vm_cpu() -> io::Result<Option<u64>> {
-    let list = process_list()?;
-    let vms = walk(as_bytes(&list), |entry| is_vm_image(entry.name))?;
+    wsl_vm_cpu_in(&process_list()?)
+}
+
+/// The WSL VM's cumulative CPU time as [`wsl_vm_cpu`] gives it, from the process list `list` the caller has read.
+///
+/// # Errors
+///
+/// As [`wsl_vm_cpu`], for a list that does not read as the layout this reader expects.
+pub fn wsl_vm_cpu_in(list: &[u64]) -> io::Result<Option<u64>> {
+    let vms = walk(as_bytes(list), |entry| is_vm_image(entry.name))?;
     vm_cpu_in(vms.iter().map(|vm| (vm.create, vm.kernel, vm.user)), file_time_now())
 }
 
