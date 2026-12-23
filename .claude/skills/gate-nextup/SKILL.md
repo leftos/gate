@@ -86,6 +86,7 @@ Every command runs through the launcher: `pwsh -NoProfile -File tools/gate.ps1 -
 | The diff touches | Gate commands |
 |---|---|
 | any Rust | `-Slot light -- cargo fmt --all --check`, then `-Slot heavy -TimeoutSeconds 900 -- cargo clippy --workspace --all-targets --all-features --profile test-release -- -D warnings`, then the same clippy without `--all-features` (the build `gate.exe` ships; code that names a `test-seams` item outside its `cfg` compiles only with the feature), then the tests below |
+| `crates/gate-box-unix/` | also, on the Mac builder, since its `cfg(unix)` code compiles on a Unix machine only: the crate's clippy and its tests, by the commands of [docs/test-map.md](../../../docs/test-map.md)'s gate-box-unix filterset row (clippy with `--profile test-release` added); both run clean |
 
 The tests, by test mode:
 

@@ -760,6 +760,10 @@ fn status_of(status: ExitStatus) -> u8 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "a case whose folder, count file or payload cannot be made must fail loudly"
+)]
 mod tests {
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;

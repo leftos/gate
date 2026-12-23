@@ -1548,9 +1548,7 @@ mod tests {
         let answered = answered(&root_text, DrainAction::Status, &quick_retry(), &mut console);
         drop(held);
 
-        let why = answered
-            .err()
-            .expect("a drain verb whose lock stays held fails, its status read not being a call to fall back from");
+        let why = answered.expect_err("a drain verb whose lock stays held fails, its status read not being a call to fall back from");
         assert_eq!(why, held_line(&lock), "it says the same line as today");
     }
 
