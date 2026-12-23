@@ -1148,8 +1148,8 @@ fn shown_target(target: Option<&str>) -> String {
 pub struct CrossBuild {
     /// The runtime identifier it builds for, from the entry's `crossBuild`.
     pub rid: String,
-    /// Its words, the dotnet word first: `dotnet build {target} -c {configuration} -r {rid}` and the command's property
-    /// words.
+    /// Its words, the dotnet word first: `dotnet build {target} -c {configuration} -r {rid} -p:AppHostRuntimeIdentifier={rid}`,
+    /// then the command's framework and source words, then its property words.
     pub words: Vec<String>,
 }
 
@@ -4873,9 +4873,16 @@ fn cross_verb(sent: &[String]) -> bool {
 /// words are the command's dotnet word, `build`,
 /// the target as the words name it ([`dotnet_target`], else the first word named past the values of
 /// [`CROSS_VALUES`], [`first_named`]) when there is one, `-c` and the configuration (`Debug` when the words set none),
-/// `-r` and `rid`, each framework and source word of the words with its value ([`carried_options`]: `--source` alone
-/// for a verb other than [`SOURCE_SHORT_VERB`], whose `-s` is no source), then each property word
-/// ([`carried_properties`]).
+/// `-r` and `rid`, `-p:AppHostRuntimeIdentifier=` and `rid`, each framework and source word of the words with its value
+/// ([`carried_options`]: `--source` alone for a verb other than [`SOURCE_SHORT_VERB`], whose `-s` is no source), then
+/// each property word ([`carried_properties`]), so an `AppHostRuntimeIdentifier` the caller's own words set comes later
+/// and wins.
+///
+/// The `AppHostRuntimeIdentifier` word makes restore fetch the runtime's app host pack, `Microsoft.NETCore.App.Host.<rid>`:
+/// `NuGet` leaves package imports out while restoring, so a project whose `OutputType` comes from a package such as
+/// `Microsoft.NET.Test.Sdk` restores as a library, and naming only `-r` fetches no app host, leaving the build to
+/// find an executable and fail on `apphost.exe`. It says `AppHostRuntimeIdentifier` and not `RuntimeIdentifiers`, which
+/// would also fetch the runtime packs and build every referenced project again for `rid`.
 fn cross_plan(rid: String, words: &[String], target_on_disk: impl FnOnce(Option<&str>) -> CrossTarget) -> (Option<CrossBuild>, Option<CrossBlocked>) {
     let Some(own) = dotnet_own(words) else {
         return (None, None);
@@ -4908,6 +4915,7 @@ fn cross_plan(rid: String, words: &[String], target_on_disk: impl FnOnce(Option<
     let mut cross = vec![own[0].clone(), "build".to_owned()];
     cross.extend(target);
     cross.extend(["-c".to_owned(), configuration, "-r".to_owned(), rid.clone()]);
+    cross.push(format!("-p:AppHostRuntimeIdentifier={rid}"));
     cross.extend(carried_options(own, &[&FRAMEWORK_OPTIONS[..], source].concat()));
     cross.extend(carried_properties(own));
     (Some(CrossBuild { rid, words: cross }), None)

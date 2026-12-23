@@ -8288,6 +8288,7 @@ fn a_dotnet_build_to_an_opted_in_mac_gets_a_cross_build_of_its_target_configurat
         "Release",
         "-r",
         "win-x64",
+        "-p:AppHostRuntimeIdentifier=win-x64",
         "-p:Foo=1",
         "--property",
         "Bar=2",
@@ -8348,7 +8349,16 @@ fn a_dotnet_test_to_an_opted_in_mac_gets_a_cross_build_and_debug_when_no_configu
     let run = routed(decide(&heavy(&command), &cross_facts(cross_routing(r#"{"yaat": "win-x64"}"#))));
 
     let cross = run.cross_build.clone().expect("a cross build");
-    let mut expected = words(&["dotnet", "build", "tests/A.Tests", "-c", "Debug", "-r", "win-x64"]);
+    let mut expected = words(&[
+        "dotnet",
+        "build",
+        "tests/A.Tests",
+        "-c",
+        "Debug",
+        "-r",
+        "win-x64",
+        "-p:AppHostRuntimeIdentifier=win-x64",
+    ]);
     expected.extend(stamp_words(&run));
     assert_eq!(cross.words, expected, "build, never test");
 }
@@ -8359,9 +8369,48 @@ fn a_dotnet_build_naming_no_target_gets_a_cross_build_without_one() {
     let run = routed(decide(&heavy(&command), &cross_facts(cross_routing(r#"{"yaat": "win-x64"}"#))));
 
     let cross = run.cross_build.clone().expect("a cross build");
-    let mut expected = words(&["dotnet", "build", "-c", "Debug", "-r", "win-x64"]);
+    let mut expected = words(&["dotnet", "build", "-c", "Debug", "-r", "win-x64", "-p:AppHostRuntimeIdentifier=win-x64"]);
     expected.extend(stamp_words(&run));
     assert_eq!(cross.words, expected);
+}
+
+#[test]
+fn a_cross_build_names_its_app_host_s_runtime_so_its_restore_fetches_the_app_host() {
+    assert_eq!(
+        cross_words(&["dotnet", "test", "--project", "tests/A.Tests/A.Tests.csproj", "-c", "Release"]),
+        words(&[
+            "dotnet",
+            "build",
+            "tests/A.Tests/A.Tests.csproj",
+            "-c",
+            "Release",
+            "-r",
+            "win-x64",
+            "-p:AppHostRuntimeIdentifier=win-x64",
+        ])
+    );
+    assert_eq!(
+        cross_words(&[
+            "dotnet",
+            "test",
+            "--project",
+            "tests/A.Tests/A.Tests.csproj",
+            "-c",
+            "Release",
+            "-p:AppHostRuntimeIdentifier=win-arm64",
+        ]),
+        words(&[
+            "dotnet",
+            "build",
+            "tests/A.Tests/A.Tests.csproj",
+            "-c",
+            "Release",
+            "-r",
+            "win-x64",
+            "-p:AppHostRuntimeIdentifier=win-x64",
+            "-p:AppHostRuntimeIdentifier=win-arm64",
+        ])
+    );
 }
 
 /// The output globs of [`reports_routing`]: a bin set, the test reports under the bins, crash dumps and a folder of no
@@ -8659,7 +8708,16 @@ fn a_value_of_a_known_option_is_never_the_cross_build_s_target() {
     let run = routed(decide(&heavy(&command), &cross_facts(cross_routing(r#"{"yaat": "win-x64"}"#))));
 
     let cross = run.cross_build.clone().expect("a cross build");
-    let mut expected = words(&["dotnet", "build", "tests/A.Tests", "-c", "Debug", "-r", "win-x64"]);
+    let mut expected = words(&[
+        "dotnet",
+        "build",
+        "tests/A.Tests",
+        "-c",
+        "Debug",
+        "-r",
+        "win-x64",
+        "-p:AppHostRuntimeIdentifier=win-x64",
+    ]);
     expected.extend(stamp_words(&run));
     assert_eq!(cross.words, expected, "10m is the timeout's value");
 }
@@ -8670,7 +8728,17 @@ fn a_property_list_after_a_bare_property_switch_is_no_target() {
     let run = routed(decide(&heavy(&command), &cross_facts(cross_routing(r#"{"yaat": "win-x64"}"#))));
 
     let cross = run.cross_build.clone().expect("a cross build");
-    let mut expected = words(&["dotnet", "build", "-c", "Debug", "-r", "win-x64", "--property", "Bar=2"]);
+    let mut expected = words(&[
+        "dotnet",
+        "build",
+        "-c",
+        "Debug",
+        "-r",
+        "win-x64",
+        "-p:AppHostRuntimeIdentifier=win-x64",
+        "--property",
+        "Bar=2",
+    ]);
     expected.extend(stamp_words(&run));
     assert_eq!(cross.words, expected);
 }
@@ -8697,7 +8765,16 @@ fn a_true_or_false_after_an_optional_boolean_switch_is_its_value_and_any_other_w
     ] {
         assert_eq!(
             cross_words(command),
-            words(&["dotnet", "build", target, "-c", "Debug", "-r", "win-x64"]),
+            words(&[
+                "dotnet",
+                "build",
+                target,
+                "-c",
+                "Debug",
+                "-r",
+                "win-x64",
+                "-p:AppHostRuntimeIdentifier=win-x64"
+            ]),
             "{command:?}"
         );
     }
@@ -8707,11 +8784,31 @@ fn a_true_or_false_after_an_optional_boolean_switch_is_its_value_and_any_other_w
 fn a_test_s_short_s_names_its_settings_and_is_never_carried_while_its_long_source_is() {
     assert_eq!(
         cross_words(&["dotnet", "test", "-s", "ci.runsettings", "tests/A.Tests"]),
-        words(&["dotnet", "build", "tests/A.Tests", "-c", "Debug", "-r", "win-x64"])
+        words(&[
+            "dotnet",
+            "build",
+            "tests/A.Tests",
+            "-c",
+            "Debug",
+            "-r",
+            "win-x64",
+            "-p:AppHostRuntimeIdentifier=win-x64"
+        ])
     );
     assert_eq!(
         cross_words(&["dotnet", "test", "-s:ci.runsettings", "--source", "feed", "tests/A.Tests"]),
-        words(&["dotnet", "build", "tests/A.Tests", "-c", "Debug", "-r", "win-x64", "--source", "feed"])
+        words(&[
+            "dotnet",
+            "build",
+            "tests/A.Tests",
+            "-c",
+            "Debug",
+            "-r",
+            "win-x64",
+            "-p:AppHostRuntimeIdentifier=win-x64",
+            "--source",
+            "feed"
+        ])
     );
 }
 
@@ -8719,11 +8816,20 @@ fn a_test_s_short_s_names_its_settings_and_is_never_carried_while_its_long_sourc
 fn the_words_after_the_dotnet_command_s_own_separator_are_neither_options_targets_nor_carried() {
     assert_eq!(
         cross_words(&["dotnet", "test", "tests/A.Tests", "--", "RunConfiguration.X=1"]),
-        words(&["dotnet", "build", "tests/A.Tests", "-c", "Debug", "-r", "win-x64"])
+        words(&[
+            "dotnet",
+            "build",
+            "tests/A.Tests",
+            "-c",
+            "Debug",
+            "-r",
+            "win-x64",
+            "-p:AppHostRuntimeIdentifier=win-x64"
+        ])
     );
     assert_eq!(
         cross_words(&["dotnet", "test", "--", "--made-up-switch", "-p:Foo=1"]),
-        words(&["dotnet", "build", "-c", "Debug", "-r", "win-x64"])
+        words(&["dotnet", "build", "-c", "Debug", "-r", "win-x64", "-p:AppHostRuntimeIdentifier=win-x64"])
     );
 }
 
@@ -8767,6 +8873,7 @@ fn a_cross_build_carries_the_framework_and_source_in_each_spelling() {
         "Debug",
         "-r",
         "win-x64",
+        "-p:AppHostRuntimeIdentifier=win-x64",
         "-f",
         "net8.0",
         "--source=https://a.test/v3/index.json",
