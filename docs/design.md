@@ -6357,6 +6357,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
     A record with no start that is still judged live is read again every poll for up to 10 s, then `gate: remote could not stop job <job>: its record names no leader start` with status 1.
 
+    These are the most a group is given. All the waits of one `stop` end within 22 s of its start, the `SIGTERM` waits and the wait for a start within 18 s, however many groups and records it follows, so it answers inside the PC's 30 s bound on the call; a group reached later still gets every signal, with no wait between them.
+
     A leader gone with processes left in its group or session says `gate: remote could not stop job <job>: its leader <pid> is gone; the processes left in its group are not signalled` with status 1. Off macOS a record with a start says `gate: remote could not stop job <job>: its leader <group> could not be looked at; its group is not signalled` with status 1.
 
   A record whose group is 1 or less, whose session is 0 or less, or that holds a sign or another non-digit, says `gate: remote could not stop job <name>: <record> names no process group` with status 1; the box's own group is refused.

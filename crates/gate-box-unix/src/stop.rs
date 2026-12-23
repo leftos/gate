@@ -7,7 +7,7 @@
 //! and signals nothing; once a group ends, the stop follows the record to a later group of the same job.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,19 +21,49 @@ use crate::lines::{
 };
 use crate::pid_info::{self, Process, Start};
 
-/// How long the group has to end after `SIGTERM`.
+/// The most the group has to end after `SIGTERM`, less once the stop's budget runs out.
 const TERM_WAIT: Duration = Duration::from_secs(10);
-/// How long it has to end after `SIGKILL`.
+/// The most it has to end after `SIGKILL`, less once the stop's budget runs out.
 const KILL_WAIT: Duration = Duration::from_secs(2);
+/// How long from the stop's start its `SIGTERM` waits and its wait for a record's leader start end by at the latest.
+const TERM_BUDGET: Duration = Duration::from_secs(18);
+/// How long from the stop's start any wait of it ends by at the latest: the client's 30 s bound leaves 8 s for ssh.
+const STOP_BUDGET: Duration = Duration::from_secs(22);
 /// How often the stop looks whether the group is gone.
 const POLL: Duration = Duration::from_millis(100);
 /// The most bytes of a job record read.
 const RECORD_LIMIT: u64 = 4096;
 
+/// The instants one stop's waits end by, taken when it starts: its `SIGTERM` waits and its wait for a record's leader
+/// start end by `term_by`, its `SIGKILL` waits by `stop_by`; every wait for a group or a start line is bounded by one
+/// of them. One [`POLL`] sleep in a wait may overrun its instant by [`POLL`], and the short pauses between two reads of
+/// a group's members ([`members_of`]) are bounded by [`MEMBER_PASSES`] and [`MEMBER_PAUSE`] instead.
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    /// When the stop's `SIGTERM` waits and its wait for a record's leader start end by.
+    term_by: Instant,
+    /// When the stop's `SIGKILL` waits end by.
+    stop_by: Instant,
+}
+
+impl Budget {
+    /// The budget of a stop starting at `start`.
+    fn starting(start: Instant) -> Budget {
+        Budget {
+            term_by: start + TERM_BUDGET,
+            stop_by: start + STOP_BUDGET,
+        }
+    }
+}
+
 /// Stops the payload's job, the job of its tool restore and its pre-restore, and its package restore's job; the status:
 /// 0 when each is gone or there was none, 1 when one is left or could not be stopped or the work root is refused, 2 for
 /// a payload whose `Key`, `Work` or `Job` does not fit its work folder or whose `Work` is not `<root>/work/<key>`.
+/// Every wait of the stop ends by [`STOP_BUDGET`] of its start, its `SIGTERM` waits and its wait for a record's leader
+/// start by [`TERM_BUDGET`], though one [`POLL`] sleep may overrun an instant; the pauses between two reads of a
+/// group's members are bounded by count instead.
 pub fn stop(payload: &Payload, console: &mut Console) -> u8 {
+    let budget = Budget::starting(Instant::now());
     let named = payload
         .work_folder()
         .and_then(|(key, work)| Ok((work, payload.job(key)?, work_layout(work)?)));
@@ -52,10 +82,7 @@ pub fn stop(payload: &Payload, console: &mut Console) -> u8 {
             return status;
         }
     }
-    let main = stopped(Path::new(&format!("{work}.pgid")), job, console);
-    let tools = stopped(Path::new(&format!("{work}.tools.pgid")), &format!("{job}-tools"), console);
-    let packages = stopped(Path::new(&format!("{work}.packages.pgid")), &format!("{job}-packages"), console);
-    main.max(tools).max(packages)
+    stopped_records(work, job, console, budget, live_record)
 }
 
 /// Whether the job records may be read from `parent`, the work root `root`'s `<root>/work`, judged as the preflight
@@ -103,16 +130,35 @@ pub(crate) fn open_folder_line(path: &str, why: &str, private: bool) -> String {
 /// of the same run.
 const STOP_GROUPS: usize = 3;
 
-/// Stops the process groups the record `record` holds for the job `job` ([`groups_ended`]), and says how it went:
-/// nothing for no record, another job's or a stale one, `gate: remote stopped job <job>` on stdout once the groups are
-/// gone, else why on stderr. The status.
-fn stopped(record: &Path, job: &str, console: &mut Console) -> u8 {
-    stopped_through(&JobGroups { record, job }, job, console)
+/// Stops the job `job`'s three records — its own, `<job>-tools` and `<job>-packages` — in turn, each through the view
+/// `view` makes of its record and job, all under the one `budget`: the status the three together give, the greatest of
+/// them.
+fn stopped_records<V: StopView>(work: &str, job: &str, console: &mut Console, budget: Budget, view: impl Fn(&Path, &str) -> V) -> u8 {
+    let records = [
+        (format!("{work}.pgid"), job.to_owned()),
+        (format!("{work}.tools.pgid"), format!("{job}-tools")),
+        (format!("{work}.packages.pgid"), format!("{job}-packages")),
+    ];
+    let mut status = 0;
+    for (record, job) in &records {
+        status = status.max(stopped_through(&view(Path::new(record), job), job, console, budget));
+    }
+    status
 }
 
-/// [`stopped`], reading and signalling the job `job`'s groups through `view`.
-fn stopped_through(view: &impl StopView, job: &str, console: &mut Console) -> u8 {
-    match groups_ended(view) {
+/// The live view of the job `job`'s record `record`.
+fn live_record(record: &Path, job: &str) -> JobGroups {
+    JobGroups {
+        record: record.to_path_buf(),
+        job: job.to_owned(),
+    }
+}
+
+/// Stops the process groups the record `view` reads for the job `job` ([`groups_ended`]), its waits ending by `budget`'s
+/// instants, and says how it went: nothing for no record, another job's or a stale one, `gate: remote stopped job <job>`
+/// on stdout once the groups are gone, else why on stderr. The status.
+fn stopped_through(view: &impl StopView, job: &str, console: &mut Console, budget: Budget) -> u8 {
+    match groups_ended(view, budget) {
         Ok(0) => 0,
         Ok(_) => {
             console.out(&format!("gate: remote stopped job {job}"));
@@ -176,26 +222,30 @@ trait StopView {
     /// Whether `group` has no process left: `killpg(group, 0)` fails with `ESRCH`.
     fn emptied(&self, group: i32) -> bool;
 
-    /// Whether `wait` has passed since `since`, else a pause of [`POLL`] before the next look.
-    fn waited(&self, since: Instant, wait: Duration) -> bool;
+    /// The stop's clock now: [`Instant::now`], or a test's.
+    fn now(&self) -> Instant;
+
+    /// Whether `until` has been reached, else a pause of [`POLL`] before the next look; one pause may overrun `until`
+    /// by [`POLL`].
+    fn waited(&self, until: Instant) -> bool;
 
     /// What is left of `group`, said when it could not be ended.
     fn left(&self, group: i32) -> String;
 }
 
 /// The job `job`'s record `record` and the live groups it names.
-struct JobGroups<'a> {
-    record: &'a Path,
-    job: &'a str,
+struct JobGroups {
+    record: PathBuf,
+    job: String,
 }
 
-impl StopView for JobGroups<'_> {
+impl StopView for JobGroups {
     fn current(&self) -> Result<Look, String> {
-        current_group(self.record, self.job)
+        current_group(&self.record, &self.job)
     }
 
     fn still_named(&self, named: Named) -> Result<bool, String> {
-        still_named(self.record, self.job, named)
+        still_named(&self.record, &self.job, named)
     }
 
     fn started(&self, pid: i32) -> Option<Start> {
@@ -210,8 +260,12 @@ impl StopView for JobGroups<'_> {
         matches!(signalled(group, 0), Ok(false))
     }
 
-    fn waited(&self, since: Instant, wait: Duration) -> bool {
-        if since.elapsed() >= wait {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn waited(&self, until: Instant) -> bool {
+        if self.now() >= until {
             return true;
         }
         thread::sleep(POLL);
@@ -230,10 +284,10 @@ impl StopView for JobGroups<'_> {
 /// job, that one too, up to [`STOP_GROUPS`] groups: how many the stop signalled, a group the record stopped naming
 /// before its first signal not counted. Else why not: the record not read or malformed, a group no run makes, one the
 /// stop may not signal, one not ended, or a group still named after the last.
-fn groups_ended(view: &impl StopView) -> Result<usize, String> {
+fn groups_ended(view: &impl StopView, budget: Budget) -> Result<usize, String> {
     let (mut signalled, mut looked) = (0, 0);
     let mut last = None;
-    while let Some(named) = named_now(view)? {
+    while let Some(named) = named_now(view, budget)? {
         if last == Some(named) {
             break;
         }
@@ -243,7 +297,7 @@ fn groups_ended(view: &impl StopView) -> Result<usize, String> {
                 named.group
             ));
         }
-        if ended(view, named)? {
+        if ended(view, named, budget)? {
             signalled += 1;
         }
         looked += 1;
@@ -257,18 +311,19 @@ const NO_LEADER_START: &str = "its record names no leader start";
 
 /// The group the record `view` reads names for its job now, with its leader's start: `None` when there is none to
 /// signal. A record that names no leader start while its group is still its run's is read again every [`POLL`], each
-/// read judged as the first, until it names a start, another job or group, or is gone, for up to [`TERM_WAIT`]: its
-/// run adds the start just after its leader starts. Else why the stop cannot go on, as [`current_group`] gives it, or
-/// a record that still names no leader start once the wait is over ([`NO_LEADER_START`]).
-fn named_now(view: &impl StopView) -> Result<Option<Named>, String> {
-    let since = Instant::now();
+/// read judged as the first, until it names a start, another job or group, or is gone, for at most [`TERM_WAIT`] and
+/// ending by the budget's `term_by` (one [`POLL`] sleep may overrun it): its run adds the start just after its leader
+/// starts. Else why the stop cannot go on, as [`current_group`] gives it, or a record that still names no leader start
+/// once the wait is over ([`NO_LEADER_START`]).
+fn named_now(view: &impl StopView, budget: Budget) -> Result<Option<Named>, String> {
+    let until = (view.now() + TERM_WAIT).min(budget.term_by);
     loop {
         match view.current()? {
             Look::Group(named) => return Ok(Some(named)),
             Look::NoGroup => return Ok(None),
             Look::Unstarted => {}
         }
-        if view.waited(since, TERM_WAIT) {
+        if view.waited(until) {
             return Err(NO_LEADER_START.to_owned());
         }
     }
@@ -327,18 +382,20 @@ fn still_named(record: &Path, job: &str, named: Named) -> Result<bool, String> {
 }
 
 /// Ends the process group `named` names, which the record `view` reads names for its job: `SIGTERM`, with `SIGCONT`
-/// right after it so a stopped group takes it, a wait of [`TERM_WAIT`] for it to be gone, then `SIGKILL` and a wait of
-/// [`KILL_WAIT`]. The record is read again before each signal, and a group it no longer names is not signalled: its run
-/// has reaped it, so its id may be another's; a record that cannot be read again stops the stop, nothing signalled
-/// after it. Each signal is sent only while the process whose pid is the group's id has the recorded leader's start
-/// ([`leads`]), and the group counts as gone once no process has it ([`gone_within`]), so a group whose id another's
-/// took is never signalled. A group already gone at a signal is ended. A signal refused with `EPERM` to a group the
-/// record still names counts as sent: only the run's unreaped leader is left, a zombie the box may not signal, and the
-/// group goes once the run reaps it. Whether the stop signalled the group: not when the record stopped naming it, or
-/// its recorded leader was gone, before its `SIGTERM`. Else why not: a signal refused otherwise, or the processes
-/// left.
-fn ended(view: &impl StopView, named: Named) -> Result<bool, String> {
-    for (signal, wait) in [(libc::SIGTERM, TERM_WAIT), (libc::SIGKILL, KILL_WAIT)] {
+/// right after it so a stopped group takes it, a wait of at most [`TERM_WAIT`] for it to be gone, then `SIGKILL` and a
+/// wait of at most [`KILL_WAIT`], each the lesser of its limit and the budget's `term_by` or `stop_by`, and one
+/// [`POLL`] sleep may overrun it: a group met once those instants have passed is still signalled, its waits over at
+/// once. The record is read again before each signal, and a
+/// group it no longer names is not signalled: its run has reaped it, so its id may be another's; a record that cannot
+/// be read again stops the stop, nothing signalled after it. Each signal is sent only while the process whose pid is
+/// the group's id has the recorded leader's start ([`leads`]), and the group counts as gone once no process has it
+/// ([`gone_within`]), so a group whose id another's took is never signalled. A group already gone at a signal is
+/// ended. A signal refused with `EPERM` to a group the record still names counts as sent: only the run's unreaped
+/// leader is left, a zombie the box may not signal, and the group goes once the run reaps it. Whether the stop
+/// signalled the group: not when the record stopped naming it, or its recorded leader was gone, before its `SIGTERM`.
+/// Else why not: a signal refused otherwise, or the processes left.
+fn ended(view: &impl StopView, named: Named, budget: Budget) -> Result<bool, String> {
+    for (signal, wait, by) in [(libc::SIGTERM, TERM_WAIT, budget.term_by), (libc::SIGKILL, KILL_WAIT, budget.stop_by)] {
         if !view.still_named(named)? {
             return Ok(signal != libc::SIGTERM);
         }
@@ -353,7 +410,7 @@ fn ended(view: &impl StopView, named: Named) -> Result<bool, String> {
             // The TERM's own result decides: a group gone since needs no SIGCONT.
             let _ = sent(view, named.group, libc::SIGCONT);
         }
-        if gone_within(view, named, wait) {
+        if gone_within(view, named, wait, by) {
             return Ok(true);
         }
     }
@@ -392,16 +449,17 @@ fn signalled(group: i32, signal: i32) -> io::Result<bool> {
     }
 }
 
-/// Whether `named`'s group is gone within `wait`, looked at every [`POLL`]: gone once no process has the group's id as
-/// its pid with the recorded leader's start, or no process is left in the group.
-fn gone_within(view: &impl StopView, named: Named, wait: Duration) -> bool {
-    let since = Instant::now();
+/// Whether `named`'s group is gone within `wait`, ended at the latest by `by` (one [`POLL`] sleep may overrun it), looked
+/// at every [`POLL`]: gone once no process has the group's id as its pid with the recorded leader's start, or no process
+/// is left in the group.
+fn gone_within(view: &impl StopView, named: Named, wait: Duration, by: Instant) -> bool {
+    let until = (view.now() + wait).min(by);
     loop {
         // A group the box may no longer signal is still there.
         if !leads(view, named) || view.emptied(named.group) {
             return true;
         }
-        if view.waited(since, wait) {
+        if view.waited(until) {
             return false;
         }
     }
@@ -730,6 +788,7 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
@@ -740,8 +799,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        GroupFacts, GroupView, LeaderFacts, Look, Members, Named, Record, StopView, groups_ended, members_of, own_group, record_current,
-        record_decision, started_decision, still_named, stop, stopped_through,
+        Budget, GroupFacts, GroupView, LeaderFacts, Look, Members, Named, Record, StopView, groups_ended, members_of, own_group, record_current,
+        record_decision, started_decision, still_named, stop, stopped_records, stopped_through,
     };
     use crate::console::{Console, Output, RecordingSink, Stamp};
     use crate::files::{effective_uid, held_for_test, user_name};
@@ -908,7 +967,7 @@ mod tests {
         // Group 5 outlives its TERM; before its KILL the record names the job's later group 6, which its TERM ends.
         let moved = FakeStop::new(&[Some(5), Some(6), None], &[true, false, true], &[], &[false, true]);
         let mut console = Console::captured();
-        assert_eq!(stopped_through(&moved, JOB, &mut console), 0, "{:?}", console.err);
+        assert_eq!(stopped_through(&moved, JOB, &mut console, moved.budget()), 0, "{:?}", console.err);
         assert_eq!(console.out, [format!("gate: remote stopped job {JOB}")]);
         let sent = moved.sent.borrow();
         assert!(
@@ -928,7 +987,7 @@ mod tests {
         // as its own.
         let moved = FakeStop::new(&[Some(5), None], &[true, false], &[], &[false]);
         let mut console = Console::captured();
-        assert_eq!(stopped_through(&moved, JOB, &mut console), 0, "{:?}", console.err);
+        assert_eq!(stopped_through(&moved, JOB, &mut console, moved.budget()), 0, "{:?}", console.err);
         let sent = moved.sent.borrow();
         assert!(
             !sent.contains(&(5, libc::SIGKILL)),
@@ -945,14 +1004,14 @@ mod tests {
         let line = format!("gate: remote could not stop job {JOB}: {}", record_unread(FAKE_RECORD, FAKE_READ_ERROR));
         let before_term = FakeStop::new(&[Some(5)], &[true], &[], &[true]).unreadable_after(0);
         let mut console = Console::captured();
-        assert_eq!(stopped_through(&before_term, JOB, &mut console), 1);
+        assert_eq!(stopped_through(&before_term, JOB, &mut console, before_term.budget()), 1);
         assert_eq!(console.err, std::slice::from_ref(&line));
         assert!(console.out.is_empty(), "{:?}", console.out);
         assert!(before_term.sent.borrow().is_empty(), "{:?}", before_term.sent.borrow());
 
         let before_kill = FakeStop::new(&[Some(5)], &[true], &[], &[false]).unreadable_after(1);
         let mut console = Console::captured();
-        assert_eq!(stopped_through(&before_kill, JOB, &mut console), 1);
+        assert_eq!(stopped_through(&before_kill, JOB, &mut console, before_kill.budget()), 1);
         assert_eq!(console.err, [line]);
         assert_eq!(
             *before_kill.sent.borrow(),
@@ -1353,10 +1412,13 @@ mod tests {
     /// started as `starts` says in turn ([`FakeStop::starting`]; [`FAKE_START`] unless set), whose signals fail with the
     /// `errno` paired with them in `refused` and are sent otherwise, and whose groups are found emptied at a wait's one
     /// look as `gone` says in turn, each wait over as `waits` says in turn ([`FakeStop::waiting`]; over at once unless
-    /// set), never sleeping; it counts its record's reads in `looks` and notes each signal sent.
+    /// set), never sleeping; it counts its record's reads in `looks` and its looks at its groups in `emptied_looks`,
+    /// notes each signal sent, and keeps a clock that a wait that is over moves to the wait's `until`, recording every
+    /// `until`.
     struct FakeStop {
         unstarted: usize,
         looks: Cell<usize>,
+        emptied_looks: Cell<usize>,
         waits: RefCell<Vec<bool>>,
         named: RefCell<Vec<Option<i32>>>,
         still: RefCell<Vec<bool>>,
@@ -1366,6 +1428,8 @@ mod tests {
         refused: Vec<(i32, i32)>,
         gone: RefCell<Vec<bool>>,
         sent: RefCell<Vec<(i32, i32)>>,
+        clock: Rc<Cell<Instant>>,
+        instants: RefCell<Vec<Instant>>,
     }
 
     impl FakeStop {
@@ -1373,6 +1437,7 @@ mod tests {
             FakeStop {
                 unstarted: 0,
                 looks: Cell::new(0),
+                emptied_looks: Cell::new(0),
                 waits: RefCell::new(vec![true]),
                 named: RefCell::new(named.iter().rev().copied().collect()),
                 still: RefCell::new(still.iter().rev().copied().collect()),
@@ -1382,6 +1447,21 @@ mod tests {
                 refused: refused.to_vec(),
                 gone: RefCell::new(gone.iter().rev().copied().collect()),
                 sent: RefCell::new(Vec::new()),
+                clock: Rc::new(Cell::new(Instant::now())),
+                instants: RefCell::new(Vec::new()),
+            }
+        }
+
+        /// The budget of a stop starting at its clock's present instant.
+        fn budget(&self) -> Budget {
+            Budget::starting(self.now())
+        }
+
+        /// The job whose clock is `clock`, shared with another fake.
+        fn sharing_clock(self, clock: &Rc<Cell<Instant>>) -> FakeStop {
+            FakeStop {
+                clock: Rc::clone(clock),
+                ..self
             }
         }
 
@@ -1447,15 +1527,62 @@ mod tests {
         }
 
         fn emptied(&self, _group: i32) -> bool {
+            self.emptied_looks.set(self.emptied_looks.get() + 1);
             next_of(&self.gone).unwrap_or(false)
         }
 
-        fn waited(&self, _since: Instant, _wait: Duration) -> bool {
-            next_of(&self.waits).unwrap_or(true)
+        fn now(&self) -> Instant {
+            self.clock.get()
+        }
+
+        fn waited(&self, until: Instant) -> bool {
+            self.instants.borrow_mut().push(until);
+            if self.now() >= until {
+                return true;
+            }
+            let over = next_of(&self.waits).unwrap_or(true);
+            if over {
+                self.clock.set(until);
+            }
+            over
         }
 
         fn left(&self, group: i32) -> String {
             format!("group {group} left")
+        }
+    }
+
+    impl StopView for &FakeStop {
+        fn current(&self) -> Result<Look, String> {
+            FakeStop::current(*self)
+        }
+
+        fn still_named(&self, named: Named) -> Result<bool, String> {
+            FakeStop::still_named(*self, named)
+        }
+
+        fn started(&self, pid: i32) -> Option<Start> {
+            FakeStop::started(*self, pid)
+        }
+
+        fn send(&self, group: i32, signal: i32) -> io::Result<bool> {
+            FakeStop::send(*self, group, signal)
+        }
+
+        fn emptied(&self, group: i32) -> bool {
+            FakeStop::emptied(*self, group)
+        }
+
+        fn now(&self) -> Instant {
+            FakeStop::now(*self)
+        }
+
+        fn waited(&self, until: Instant) -> bool {
+            FakeStop::waited(*self, until)
+        }
+
+        fn left(&self, group: i32) -> String {
+            FakeStop::left(*self, group)
         }
     }
 
@@ -1465,7 +1592,12 @@ mod tests {
         // The id is another process's from the TERM's look on: nothing is sent, so the stop stopped nothing.
         let before_term = FakeStop::new(&[Some(5), None], &[true], &[], &[false]).starting(&[Some(OTHER_START)]);
         let mut console = Console::captured();
-        assert_eq!(stopped_through(&before_term, JOB, &mut console), 0, "{:?}", console.err);
+        assert_eq!(
+            stopped_through(&before_term, JOB, &mut console, before_term.budget()),
+            0,
+            "{:?}",
+            console.err
+        );
         assert_eq!(
             (console.out.len(), console.err.len()),
             (0, 0),
@@ -1476,7 +1608,7 @@ mod tests {
 
         // Its id goes to another process between the TERM and the CONT: the CONT is not sent.
         let before_cont = FakeStop::new(&[Some(5), None], &[true], &[], &[false]).starting(&[Some(FAKE_START), Some(OTHER_START)]);
-        assert_eq!(groups_ended(&before_cont), Ok(1));
+        assert_eq!(groups_ended(&before_cont, before_cont.budget()), Ok(1));
         assert_eq!(*before_cont.sent.borrow(), [(5, term)]);
     }
 
@@ -1487,7 +1619,7 @@ mod tests {
             .unstarted_at_first(1)
             .waiting(&[false, true]);
         let mut console = Console::captured();
-        assert_eq!(stopped_through(&added, JOB, &mut console), 0, "{:?}", console.err);
+        assert_eq!(stopped_through(&added, JOB, &mut console, added.budget()), 0, "{:?}", console.err);
         assert_eq!(console.out, [format!("gate: remote stopped job {JOB}")]);
         assert_eq!(*added.sent.borrow(), [(5, libc::SIGTERM), (5, libc::SIGCONT)]);
         assert_eq!(
@@ -1503,7 +1635,12 @@ mod tests {
             .unstarted_at_first(usize::MAX)
             .waiting(&[false, false, true]);
         let mut console = Console::captured();
-        assert_eq!(stopped_through(&never, JOB, &mut console), FAILED_STATUS, "{:?}", console.out);
+        assert_eq!(
+            stopped_through(&never, JOB, &mut console, never.budget()),
+            FAILED_STATUS,
+            "{:?}",
+            console.out
+        );
         assert_eq!(
             console.err,
             [format!("gate: remote could not stop job {JOB}: its record names no leader start")]
@@ -1513,12 +1650,32 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_for_a_record_s_start_line_ends_by_term_by() {
+        // A record that never names its leader's start, its stop beginning one second before term_by.
+        let stop = FakeStop::new(&[Some(5), None], &[true], &[], &[true]).unstarted_at_first(usize::MAX);
+        let budget = stop.budget();
+        stop.clock
+            .set(budget.term_by.checked_sub(Duration::from_secs(1)).expect("term_by lies after its start"));
+        let mut console = Console::captured();
+        assert_eq!(stopped_through(&stop, JOB, &mut console, budget), FAILED_STATUS, "{:?}", console.out);
+        assert!(console.out.is_empty(), "{:?}", console.out);
+        assert_eq!(
+            console.err,
+            [format!("gate: remote could not stop job {JOB}: its record names no leader start")]
+        );
+        assert_eq!(*stop.instants.borrow(), [budget.term_by]);
+        assert_eq!(stop.looks.get(), 1, "the record is read once before the wait is over");
+        assert!(stop.sent.borrow().is_empty(), "{:?}", stop.sent.borrow());
+        assert_eq!(stop.now(), budget.term_by, "the wait ended at term_by");
+    }
+
+    #[test]
     fn a_group_whose_id_another_process_took_during_its_wait_counts_as_gone_and_is_never_killed() {
         let (term, cont) = (libc::SIGTERM, libc::SIGCONT);
         // The group is never found emptied; from the wait's look on its id is another process's.
         let reused = FakeStop::new(&[Some(5), None], &[true], &[], &[false]).starting(&[Some(FAKE_START), Some(FAKE_START), Some(OTHER_START)]);
         let mut console = Console::captured();
-        assert_eq!(stopped_through(&reused, JOB, &mut console), 0, "{:?}", console.err);
+        assert_eq!(stopped_through(&reused, JOB, &mut console, reused.budget()), 0, "{:?}", console.err);
         assert_eq!(console.out, [format!("gate: remote stopped job {JOB}")]);
         assert_eq!(
             *reused.sent.borrow(),
@@ -1528,7 +1685,7 @@ mod tests {
 
         // The leader with the recorded start still there, the group outlives its wait and is killed.
         let outlived = FakeStop::new(&[Some(5), None], &[true], &[], &[false, true]);
-        assert_eq!(groups_ended(&outlived), Ok(1));
+        assert_eq!(groups_ended(&outlived, outlived.budget()), Ok(1));
         assert_eq!(*outlived.sent.borrow(), [(5, term), (5, cont), (5, libc::SIGKILL)]);
     }
 
@@ -1536,26 +1693,151 @@ mod tests {
     fn a_group_left_with_only_its_unreaped_leader_refuses_signals_and_is_still_stopped() {
         let (term, cont, kill) = (libc::SIGTERM, libc::SIGCONT, libc::SIGKILL);
         let refused_term = FakeStop::new(&[Some(5), None], &[true], &[(term, libc::EPERM), (cont, libc::EPERM)], &[true]);
-        assert_eq!(groups_ended(&refused_term), Ok(1), "EPERM: only the zombie leader is left");
+        assert_eq!(
+            groups_ended(&refused_term, refused_term.budget()),
+            Ok(1),
+            "EPERM: only the zombie leader is left"
+        );
         assert_eq!(*refused_term.sent.borrow(), [(5, term), (5, cont)]);
 
         let refused_kill = FakeStop::new(&[Some(5), None], &[true], &[(kill, libc::EPERM)], &[false, true]);
-        assert_eq!(groups_ended(&refused_kill), Ok(1), "the KILL found only the zombie leader");
+        assert_eq!(
+            groups_ended(&refused_kill, refused_kill.budget()),
+            Ok(1),
+            "the KILL found only the zombie leader"
+        );
         assert_eq!(*refused_kill.sent.borrow(), [(5, term), (5, cont), (5, kill)]);
 
         let refused_otherwise = FakeStop::new(&[Some(5), None], &[true], &[(term, libc::EINVAL)], &[true]);
-        assert!(groups_ended(&refused_otherwise).is_err(), "another refusal still fails the stop");
+        assert!(
+            groups_ended(&refused_otherwise, refused_otherwise.budget()).is_err(),
+            "another refusal still fails the stop"
+        );
     }
 
     #[test]
     fn a_group_the_record_stops_naming_before_its_first_signal_is_not_counted() {
         let moved_away = FakeStop::new(&[Some(5), None], &[false], &[], &[true]);
-        assert_eq!(groups_ended(&moved_away), Ok(0), "nothing was signalled, so nothing was stopped");
+        assert_eq!(
+            groups_ended(&moved_away, moved_away.budget()),
+            Ok(0),
+            "nothing was signalled, so nothing was stopped"
+        );
         assert!(moved_away.sent.borrow().is_empty());
 
         let moved_on = FakeStop::new(&[Some(5), Some(6), None], &[false, true], &[], &[true]);
-        assert_eq!(groups_ended(&moved_on), Ok(1), "only the later group was signalled");
+        assert_eq!(groups_ended(&moved_on, moved_on.budget()), Ok(1), "only the later group was signalled");
         assert_eq!(*moved_on.sent.borrow(), [(6, libc::SIGTERM), (6, libc::SIGCONT)]);
+    }
+
+    #[test]
+    fn every_wait_of_one_stop_ends_by_its_instants() {
+        // Three records of three groups each, every group ignoring TERM and ended by KILL.
+        let groups = [5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let named: Vec<Option<i32>> = groups
+            .chunks(3)
+            .flat_map(|record| record.iter().copied().map(Some).chain([None]))
+            .collect();
+        let gone: Vec<bool> = [false, false, true].repeat(groups.len());
+        // The first two TERM waits run out; later ones are already past term_by; each KILL wait polls once before its
+        // group is found gone.
+        let waits = [true, false, true, false, false, false, false, false, false, false, false];
+        let stop = FakeStop::new(&named, &[true], &[], &gone).waiting(&waits);
+        let budget = stop.budget();
+        let jobs = [JOB.to_owned(), format!("{JOB}-tools"), format!("{JOB}-packages")];
+        for job in &jobs {
+            let mut console = Console::captured();
+            assert_eq!(stopped_through(&stop, job, &mut console, budget), 0, "{job}: {:?}", console.err);
+            assert_eq!(console.out, [format!("gate: remote stopped job {job}")]);
+        }
+        let instants = stop.instants.borrow();
+        assert_eq!(instants.len(), 2 * groups.len(), "a TERM wait and a KILL wait for each group");
+        assert!(
+            instants.iter().all(|&instant| instant <= budget.stop_by),
+            "every wait ends by stop_by: {instants:?}"
+        );
+        let (waits, rest) = instants.as_chunks::<2>();
+        assert!(rest.is_empty(), "each group waits once for TERM and once for KILL: {rest:?}");
+        for (group, [term_until, kill_until]) in groups.iter().zip(waits) {
+            assert!(*term_until <= budget.term_by, "{group}: its TERM wait ends by term_by: {term_until:?}");
+            assert!(*kill_until <= budget.stop_by, "{group}: its KILL wait ends by stop_by: {kill_until:?}");
+        }
+        assert!(stop.now() <= budget.stop_by, "the whole stop ends by stop_by: {:?}", stop.now());
+        let sent = stop.sent.borrow();
+        for group in groups {
+            let signals: Vec<i32> = sent
+                .iter()
+                .filter(|(signalled, _)| *signalled == group)
+                .map(|(_, signal)| *signal)
+                .collect();
+            assert_eq!(signals, [libc::SIGTERM, libc::SIGCONT, libc::SIGKILL], "group {group}");
+        }
+    }
+
+    #[test]
+    fn a_group_met_after_the_instants_is_still_termed_and_killed() {
+        // A stop whose clock stands past its budget's instants when it first meets its group, which is never emptied.
+        let stop = FakeStop::new(&[Some(8), None], &[true], &[], &[false]);
+        let budget = stop.budget();
+        stop.clock.set(budget.stop_by + Duration::from_secs(1));
+        let start = stop.now();
+        let mut console = Console::captured();
+        assert_eq!(stopped_through(&stop, JOB, &mut console, budget), FAILED_STATUS, "{:?}", console.out);
+        assert!(console.out.is_empty(), "{:?}", console.out);
+        assert_eq!(console.err, [format!("gate: remote could not stop job {JOB}: group 8 left")]);
+        assert_eq!(*stop.sent.borrow(), [(8, libc::SIGTERM), (8, libc::SIGCONT), (8, libc::SIGKILL)]);
+        assert_eq!(stop.emptied_looks.get(), 2, "one look for each of the TERM and KILL waits");
+        assert_eq!(*stop.instants.borrow(), [budget.term_by, budget.stop_by]);
+        assert_eq!(stop.now(), start, "no wait was taken: the clock stood still");
+    }
+
+    #[test]
+    fn one_stop_shares_one_budget_across_its_three_records() {
+        // Three records sharing one clock, each with a group that ignores TERM and is ended by KILL.
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let main = FakeStop::new(&[Some(5), None], &[true], &[], &[false, false, true])
+            .waiting(&[true, false])
+            .sharing_clock(&clock);
+        let tools = FakeStop::new(&[Some(6), None], &[true], &[], &[false, false, true])
+            .waiting(&[true, false])
+            .sharing_clock(&clock);
+        let packages = FakeStop::new(&[Some(7), None], &[true], &[], &[false, false, true])
+            .waiting(&[false])
+            .sharing_clock(&clock);
+        let budget = Budget::starting(clock.get());
+        let view = |_record: &Path, job: &str| {
+            if job == JOB {
+                &main
+            } else if job.ends_with("-tools") {
+                &tools
+            } else {
+                &packages
+            }
+        };
+        let mut console = Console::captured();
+        assert_eq!(stopped_records("w", JOB, &mut console, budget, view), 0, "{:?}", console.err);
+        assert_eq!(
+            console.out,
+            [
+                format!("gate: remote stopped job {JOB}"),
+                format!("gate: remote stopped job {JOB}-tools"),
+                format!("gate: remote stopped job {JOB}-packages"),
+            ]
+        );
+        for (fake, group) in [(&main, 5), (&tools, 6), (&packages, 7)] {
+            let instants = fake.instants.borrow();
+            assert!(!instants.is_empty(), "group {group}: its waits were recorded");
+            assert!(
+                instants.iter().all(|&instant| instant <= budget.stop_by),
+                "group {group}: every wait ends by the one stop_by: {instants:?}"
+            );
+            assert_eq!(
+                *fake.sent.borrow(),
+                [(group, libc::SIGTERM), (group, libc::SIGCONT), (group, libc::SIGKILL)],
+                "group {group}"
+            );
+        }
+        assert!(clock.get() <= budget.stop_by, "the whole stop ends by stop_by: {:?}", clock.get());
     }
 
     #[test]
