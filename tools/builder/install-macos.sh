@@ -251,8 +251,8 @@ install_dotnet_sdk() {
     fetch 'https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-install.sh'
     bash "$fetched" --version "$1" --install-dir "$prefix/dotnet" --no-path
 }
-step_dotnet_10() { install_dotnet_sdk 10.0.401; }
-step_dotnet_8() { install_dotnet_sdk 8.0.425; }
+step_dotnet_10() { install_dotnet_sdk 10.0.405; }
+step_dotnet_8() { install_dotnet_sdk 8.0.428; }
 step_wasm_tools() { "$prefix/dotnet/dotnet" workload install wasm-tools; }
 
 step_pwsh() {
@@ -911,8 +911,8 @@ summary() {
 }
 
 step 'Private home' step_private_home
-step '.NET SDK 10.0.401' step_dotnet_10
-step '.NET SDK 8.0.425' step_dotnet_8
+step '.NET SDK 10.0.405' step_dotnet_10
+step '.NET SDK 8.0.428' step_dotnet_8
 step '.NET workload wasm-tools' step_wasm_tools
 step 'PowerShell 7.6.6' step_pwsh
 step 'Node.js 24.20.0' step_node

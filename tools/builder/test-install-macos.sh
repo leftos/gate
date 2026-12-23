@@ -86,8 +86,8 @@ check() {
 }
 
 expected_steps='Private home
-.NET SDK 10.0.401
-.NET SDK 8.0.425
+.NET SDK 10.0.405
+.NET SDK 8.0.428
 .NET workload wasm-tools
 PowerShell 7.6.6
 Node.js 24.20.0
@@ -117,7 +117,7 @@ case_list() {
 
 case_only_bogus() {
     run --prefix "$scratch/p-bogus" --root "$scratch/r-bogus" --only 'uv,Bogus'
-    expect rc_is 2 && expect has "--only 'Bogus' matches no step. Steps: Private home, .NET SDK 10.0.401, " &&
+    expect rc_is 2 && expect has "--only 'Bogus' matches no step. Steps: Private home, .NET SDK 10.0.405, " &&
         expect absent "$scratch/p-bogus" && expect absent "$scratch/r-bogus"
 }
 

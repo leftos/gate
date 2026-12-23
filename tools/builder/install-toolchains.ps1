@@ -270,12 +270,12 @@ Invoke-Step 'PowerShell 7.6.6' {
     $f = Get-File 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.6/PowerShell-7.6.6-win-x64.msi'
     Invoke-Installer 'msiexec.exe' @('/i', "`"$f`"", '/qn', '/norestart', 'ADD_PATH=1', 'ENABLE_PSREMOTING=0')
 }
-Invoke-Step '.NET SDK 10.0.401' {
-    $f = Get-File 'https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.401/dotnet-sdk-10.0.401-win-x64.exe'
+Invoke-Step '.NET SDK 10.0.405' {
+    $f = Get-File 'https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-win-x64.exe'
     Invoke-Installer $f @('/install', '/quiet', '/norestart')
 }
-Invoke-Step '.NET SDK 8.0.425' {
-    $f = Get-File 'https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.425/dotnet-sdk-8.0.425-win-x64.exe'
+Invoke-Step '.NET SDK 8.0.428' {
+    $f = Get-File 'https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.428/dotnet-sdk-8.0.428-win-x64.exe'
     Invoke-Installer $f @('/install', '/quiet', '/norestart')
 }
 # UnrealBuildTool refuses to build an editor target without a .NET Framework SDK of 4.6 or later. The direct URL is where
