@@ -253,7 +253,16 @@ install_dotnet_sdk() {
 }
 step_dotnet_10() { install_dotnet_sdk 10.0.405; }
 step_dotnet_8() { install_dotnet_sdk 8.0.428; }
-step_wasm_tools() { "$prefix/dotnet/dotnet" workload install wasm-tools; }
+step_dotnet_11() { install_dotnet_sdk 11.0.101; }
+# dotnet picks the newest SDK where no global.json says otherwise, now 11; the workload targets SDK 10.0.405's band.
+step_wasm_tools() {
+    local dir rc=0
+    dir=$(mktemp -d)
+    printf '%s\n' '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' >"$dir/global.json"
+    (cd "$dir" && "$prefix/dotnet/dotnet" workload install wasm-tools) || rc=$?
+    rm -rf "$dir"
+    [ "$rc" -eq 0 ] || fail "dotnet workload install wasm-tools exited $rc"
+}
 
 step_pwsh() {
     local dir="$prefix/pwsh/7.6.6"
@@ -913,6 +922,7 @@ summary() {
 step 'Private home' step_private_home
 step '.NET SDK 10.0.405' step_dotnet_10
 step '.NET SDK 8.0.428' step_dotnet_8
+step '.NET SDK 11.0.101' step_dotnet_11
 step '.NET workload wasm-tools' step_wasm_tools
 step 'PowerShell 7.6.6' step_pwsh
 step 'Node.js 24.20.0' step_node

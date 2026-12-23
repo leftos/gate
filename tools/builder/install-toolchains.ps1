@@ -270,13 +270,28 @@ Invoke-Step 'PowerShell 7.6.6' {
     $f = Get-File 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.6/PowerShell-7.6.6-win-x64.msi'
     Invoke-Installer 'msiexec.exe' @('/i', "`"$f`"", '/qn', '/norestart', 'ADD_PATH=1', 'ENABLE_PSREMOTING=0')
 }
-Invoke-Step '.NET SDK 10.0.405' {
-    $f = Get-File 'https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-win-x64.exe'
+# Downloads a .NET SDK installer, checks its SHA-512 before running it, and installs it quietly with no restart.
+function Install-DotnetSdk([string]$Version, [string]$Sha512) {
+    $name = "dotnet-sdk-$Version-win-x64.exe"
+    $f = Get-File "https://builds.dotnet.microsoft.com/dotnet/Sdk/$Version/$name"
+    $got = (Get-FileHash -Path $f -Algorithm SHA512).Hash
+    if ($got -ne $Sha512) { throw "$name SHA-512 is $got, expected $Sha512" }
     Invoke-Installer $f @('/install', '/quiet', '/norestart')
 }
+# The hash is from Microsoft's releases.json of the 10.0 channel.
+Invoke-Step '.NET SDK 10.0.405' {
+    Install-DotnetSdk -Version '10.0.405' `
+        -Sha512 'ec357d38b3fdc215d7742902d40253b4927384c765abe0e3e066d42e0641b7bd7aa05f0b76bf1e8887e7fcb2d8796abea447c87d245c7b801262f4a354af8be3'
+}
+# The hash is from Microsoft's releases.json of the 8.0 channel.
 Invoke-Step '.NET SDK 8.0.428' {
-    $f = Get-File 'https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.428/dotnet-sdk-8.0.428-win-x64.exe'
-    Invoke-Installer $f @('/install', '/quiet', '/norestart')
+    Install-DotnetSdk -Version '8.0.428' `
+        -Sha512 '467d78366e61261813e1842da88bcee4fde520b851e290abda1dd2adb9b18f619a32f9bacbd129b79cd80444c13500cdcd57109f33cb35873cfa6a9dc7bdfb33'
+}
+# The hash is from Microsoft's releases.json of the 11.0 channel.
+Invoke-Step '.NET SDK 11.0.101' {
+    Install-DotnetSdk -Version '11.0.101' `
+        -Sha512 'dae70914bccce3340ab9673307ea2088d930df9de7f8e79a0cadd53980951b1f379ec943429c71d48e20aae897f51b2bc1a74c9324df5d5e9441111e51899c14'
 }
 # UnrealBuildTool refuses to build an editor target without a .NET Framework SDK of 4.6 or later. The direct URL is where
 # Microsoft's fwlink 2088517 redirects; Get-File names the download from the URL path. The installer is Authenticode-signed
@@ -294,8 +309,19 @@ Invoke-Step '.NET Framework 4.8 Developer Pack' {
     Invoke-Installer $f @('/q', '/norestart')
     if (-not (Test-Path -LiteralPath $netFxSdkDir)) { throw "the Developer Pack installed but $netFxSdkDir does not exist" }
 }
+# dotnet picks the newest SDK where no global.json says otherwise, now 11; the workload targets SDK 10.0.405's band.
 Invoke-Step '.NET workload wasm-tools' {
-    & 'C:\Program Files\dotnet\dotnet.exe' workload install wasm-tools
+    $dir = Join-Path ([IO.Path]::GetTempPath()) "gate-wasm-tools-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Push-Location $dir
+    try {
+        Set-Content -LiteralPath (Join-Path $dir 'global.json') -Value '{"sdk":{"version":"10.0.405","rollForward":"disable"}}'
+        & 'C:\Program Files\dotnet\dotnet.exe' workload install wasm-tools
+    }
+    finally {
+        Pop-Location
+        Remove-Item -LiteralPath $dir -Recurse -Force
+    }
     if ($LASTEXITCODE) { throw "dotnet workload install wasm-tools exited $LASTEXITCODE" }
 }
 Invoke-Step 'Node.js 24.20.0' {

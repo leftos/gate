@@ -373,6 +373,30 @@ function Invoke-VCRedistStep {
     }
 }
 
+# Runs install-toolchains.ps1's Install-DotnetSdk against stubs in a scratch download folder: Get-File answers a file
+# holding "fake dotnet sdk" without downloading, Invoke-Installer records its file and arguments, and Write-InstallLog
+# records. -WrongHash passes a hash that is not the file's; otherwise the file's own SHA-512. Returns the file, the hash
+# passed, what the installer was asked to run and the thrown message.
+function Invoke-DotnetSdkInstall {
+    param([Parameter(Mandatory)][string]$Version, [switch]$WrongHash)
+    $dir = Join-Path $root "dotnet-sdk-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $file = Join-Path $dir "dotnet-sdk-$Version-win-x64.exe"
+    Set-Content -LiteralPath $file -Value 'fake dotnet sdk'
+    $sha = (Get-FileHash -LiteralPath $file -Algorithm SHA512).Hash
+    if ($WrongHash) { $sha = '0' * 128 }
+    $installs = [System.Collections.Generic.List[object]]::new()
+    function Get-File([string]$Url) { return $file }
+    function Invoke-Installer([string]$File, [string[]]$Arguments) {
+        [void]$installs.Add([pscustomobject]@{ File = $File; Arguments = $Arguments })
+    }
+    . ([scriptblock]::Create((Get-InstallerFunctionText 'Install-DotnetSdk')))
+    $errorMessage = $null
+    try { Install-DotnetSdk -Version $Version -Sha512 $sha }
+    catch { $errorMessage = $_.Exception.Message }
+    return [pscustomobject]@{ File = $file; Sha512 = $sha; Installs = @($installs); Error = $errorMessage }
+}
+
 # Runs the Smart App Control step's block against stubs: Get-Item answers a fake CI policy key whose GetValue returns
 # $State, or $null when -NoKey; Set-ItemProperty records its arguments and throws, so a branch that would change the
 # setting stops before CiTool runs; Write-InstallLog records. Returns the log, the recorded sets and the thrown message.
@@ -1566,6 +1590,26 @@ try {
         if ($r.Runs.Count -ne 2) { return "$($r.Runs.Count) runs reported, expected 2" }
         if (@($r.Log -like '*already installed*').Count -ne 1) { return "the log says: $($r.Log -join ' | ')" }
         Get-GodotTemplateProblem $r
+    }
+
+    Test-Case 'Install-DotnetSdk throws on a wrong SHA-512 and starts no installer' {
+        $r = Invoke-DotnetSdkInstall -Version '11.0.101' -WrongHash
+        $got = (Get-FileHash -LiteralPath $r.File -Algorithm SHA512).Hash
+        $want = "dotnet-sdk-11.0.101-win-x64.exe SHA-512 is $got, expected $($r.Sha512)"
+        if ($r.Error -ne $want) { return "it threw '$($r.Error)', expected '$want'" }
+        if ($r.Installs.Count) { return "it ran the installer $($r.Installs.Count) time(s), expected none" }
+        return ''
+    }
+
+    Test-Case 'Install-DotnetSdk starts the installer with the three arguments when the SHA-512 matches' {
+        $r = Invoke-DotnetSdkInstall -Version '11.0.101'
+        if ($r.Error) { return "it threw: $($r.Error)" }
+        if ($r.Installs.Count -ne 1) { return "it ran the installer $($r.Installs.Count) time(s), expected 1" }
+        if ($r.Installs[0].File -ne $r.File) { return "it ran $($r.Installs[0].File), expected $($r.File)" }
+        if (($r.Installs[0].Arguments -join ' ') -ne '/install /quiet /norestart') {
+            return "it passed the installer: $($r.Installs[0].Arguments -join ' ')"
+        }
+        return ''
     }
 }
 finally {

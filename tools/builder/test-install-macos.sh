@@ -88,6 +88,7 @@ check() {
 expected_steps='Private home
 .NET SDK 10.0.405
 .NET SDK 8.0.428
+.NET SDK 11.0.101
 .NET workload wasm-tools
 PowerShell 7.6.6
 Node.js 24.20.0
@@ -456,9 +457,9 @@ case_root_step_beside_system_refused() {
 case_list_homebrew() {
     run --list
     expect rc_is 0 &&
-        expect [ "$(sed -n '17p' "$scratch/out")" = 'Homebrew' ] &&
-        expect [ "$(sed -n '18p' "$scratch/out")" = 'FFmpeg' ] &&
-        expect [ "$(sed -n '19p' "$scratch/out")" = 'Login PATH' ]
+        expect [ "$(sed -n '18p' "$scratch/out")" = 'Homebrew' ] &&
+        expect [ "$(sed -n '19p' "$scratch/out")" = 'FFmpeg' ] &&
+        expect [ "$(sed -n '20p' "$scratch/out")" = 'Login PATH' ]
 }
 
 # The dry run comes before the steps may change the machine: it prints both steps' commands and logs SKIP for both.

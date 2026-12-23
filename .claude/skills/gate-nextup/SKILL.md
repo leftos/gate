@@ -59,11 +59,11 @@ Merging is the agents' call too. Once every item under a feature marker has land
 
 - **Local-run watch.** Arm it as the `route-local-runs` skill says, and handle each report it gives during the run ahead of the queue.
 - **Weekly local-run census.** On a full start, when the newest `docs/research/*-local-run-census.md` is 7 or more days old, run the `local-run-census` skill (`.claude/skills/local-run-census/SKILL.md`) over the days since that note, and book its findings as the skill says, before the slice is cut. Its bookings join the queue like any **add**.
-- **Builder .NET SDK.** On a full start, read Microsoft's latest 10.0 SDK with `curl -s https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json | jq -r '."latest-sdk"'`, and compare it with the 10.0 pins in `tools/builder/install-toolchains.ps1` and `tools/builder/install-macos.sh` and with `dotnet --list-sdks` on each builder over ssh.
+- **Builder .NET SDK.** On a full start, take each .NET channel this PC has (`dotnet --list-sdks`: `10.0`, `11.0`, ...) and read Microsoft's latest SDK of it with `curl -s https://builds.dotnet.microsoft.com/dotnet/release-metadata/<channel>/releases.json | jq -r '[."latest-sdk", ."support-phase"] | @tsv'`. Leave out a channel whose phase is `eol`.
 
-  When a pin or a builder is behind, book the bump High and work it: the pins, `tools/builder/test-install-macos.sh` and `docs/routing-a-repo.md` in one commit, then the changed installer step on every builder ("Reinstall"). A fetch that fails is said in one line and skipped.
+  Compare each with the pins in `tools/builder/install-toolchains.ps1` and `tools/builder/install-macos.sh` and with `dotnet --list-sdks` on each builder over ssh. A channel this PC has and the builders lack counts as behind: a repo with no SDK pin needs this PC's newest major there.
 
-  Channel 8.0 is out of support and gets no comparison, but the builders keep SDK 8 while a caller repo still targets `net8.0`.
+  When a pin or a builder is behind, book the bump High and work it: the pins and their hashes, `tools/builder/test-install-macos.sh` and `docs/routing-a-repo.md` in one commit, then the changed installer step on every builder ("Reinstall"). A fetch that fails is said in one line and skipped. The builders keep SDK 8 while a caller repo still targets `net8.0`.
 
 ## Gates
 
