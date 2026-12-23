@@ -49,7 +49,7 @@ pub use values::{
 ///
 /// The first word picks the parser: `--version`, `--help`, `-h` and `help` first, then a subcommand name (`run`,
 /// `burn`, `expect`, `csharp`, `stop-tree`, `cutover`, `push`, `drain`, `desktop`, `prune`, `remote`, `check`, `warm`, the hidden `box`) selects the
-/// CLI and a first word starting with `-` selects the compatibility layer.
+/// CLI and a first word starting with `-` selects the compatibility layer. `help agents` asks for the caller guide.
 ///
 /// A `--help` or `-h` word before the first `--` separator of a `run`, `stop-tree`, `cutover`, `push`, `drain`, `desktop`,
 /// `prune`, `remote`, `check`, `warm`, `csharp`, `burn` or `expect` line is the usage too, whatever else the line holds.
@@ -72,7 +72,8 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, Vec<Problem>> {
     let rest: Vec<OsString> = words.collect();
     match text {
         "--version" => alone(rest.into_iter(), Invocation::Version),
-        "--help" | "-h" | "help" => alone(rest.into_iter(), Invocation::Help),
+        "--help" | "-h" => alone(rest.into_iter(), Invocation::Help),
+        "help" => help(rest),
         "run" | "stop-tree" | "cutover" | "push" | "drain" | "desktop" | "prune" | "remote" | "check" | "warm" | "burn" | "expect" | "csharp"
             if help_before_separator(&rest) =>
         {
@@ -111,6 +112,14 @@ fn help_before_separator(words: &[OsString]) -> bool {
         }
     }
     false
+}
+
+/// The words after `help`: none asks for the usage, and exactly `agents` for the caller guide.
+fn help(rest: Vec<OsString>) -> Result<Invocation, Vec<Problem>> {
+    if rest.first().and_then(|word| word.to_str()) == Some("agents") {
+        return alone(rest.into_iter().skip(1), Invocation::HelpAgents);
+    }
+    alone(rest.into_iter(), Invocation::Help)
 }
 
 fn alone(rest: impl Iterator<Item = OsString>, invocation: Invocation) -> Result<Invocation, Vec<Problem>> {

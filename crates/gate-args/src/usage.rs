@@ -17,6 +17,7 @@ usage: gate run --slot heavy|light|critical|none [--alone] [--reason \"<why>\"] 
        gate burn [--cores <n>] --seconds <s>
        gate expect [--state-dir <path>] [--slot heavy|light|critical] -- <command> [args...]
        gate csharp format [<file>...]
+       gate help agents
        gate --version | --help
 
 run options:

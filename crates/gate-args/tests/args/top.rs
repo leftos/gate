@@ -28,6 +28,15 @@ fn version_and_help_are_matched_before_the_compat_layer() {
 }
 
 #[test]
+fn help_agents_asks_for_the_guide() {
+    assert_eq!(invocation(&["help", "agents"]), Invocation::HelpAgents);
+    assert_eq!(problems(&["help", "Agents"]), ["gate: unexpected argument Agents"]);
+    assert_eq!(problems(&["help", "agents", "now"]), ["gate: unexpected argument now"]);
+    assert_eq!(problems(&["--help", "agents"]), ["gate: unexpected argument agents"]);
+    assert_eq!(problems(&["-h", "agents"]), ["gate: unexpected argument agents"]);
+}
+
+#[test]
 fn a_help_word_before_the_separator_asks_for_the_usage() {
     for words in [
         &["run", "--help"][..],

@@ -188,7 +188,7 @@ Suite = `crates/gate/tests/suite/` (binary `suite`, needs `--all-features`; test
 | suite module file `X.rs` | its own module only (`test(/^X::/)`), plus `boxside/outputs.rs`, `boxside/inputs.rs`, `boxside/channel_pc.rs`, `boxside/lfs.rs`, `boxside/drain.rs`, `boxside/prune.rs`, `boxside/slots.rs`, `boxside/register.rs`, `boxside/warm.rs` and `boxside/desktop.rs` -> `boxside::` | - | no |
 | Cargo.toml (workspace), Cargo.lock, crates/gate/Cargo.toml, rust-toolchain, .cargo/, clippy config | whole workspace | - | CENTRAL |
 | `.claude/skills/local-run-census/` (`census.py`) and `.claude/skills/route-local-runs/` (`watch_local.py`) | none of the Rust suite; each folder's own `unittest` cases (`test_census.py`, `test_watch_local.py`), run per folder with `uv run --no-project python -I -m unittest discover -s <folder> -p "test_*.py"`; the watcher asks the built `gate remote match`, so a change to `crates/gate/src/remote_cmd.rs` or the journal fields they read (`crates/gate-state/src/journal_writer.rs`) is a reason to run both | - | no |
-| docs/, README | none | - | none (no tests) |
+| docs/ except agents.md (built into `gate.exe`, and read by `cli::help_agents_prints_the_caller_guide_and_exits_0`), README | none | - | none (no tests) |
 
 Note on `checkout.rs`: it scans the suite sources for paths derived from the checkout (`crates/gate/tests/suite/checkout.rs` header); any new/edited suite file is reached by `test(/^checkout::/)`. Add it to every suite-edit filter.
 
@@ -265,6 +265,7 @@ Always add `checkout` to any change that touches a suite file or adds a seam.
 | boxside/register.rs, suite boxside/register.rs | `-E 'test(/^boxside::register::/)'` (add the `boxside::` filterset of the `mod.rs` row for a change to the verb match) |
 | boxside/warm.rs (suite), and the warm-up parts of boxside/{payload,preflight,run,packages}.rs | `-E 'test(/^boxside::warm::/)'` (add the `boxside::` filterset of the source file's row for a change to the source) |
 | tools/builder/* | no filterset: `pwsh -NoProfile -File tools/builder/test-install-toolchains.ps1`, `pwsh -NoProfile -File tools/builder/test-windows-update.ps1` and `pwsh -NoProfile -File tools/builder/test-virtual-display.ps1`, each through `tools/gate.ps1 -Slot light`; `test-build-box-macos.sh` runs on a Mac only, and a change to `MAC_SCRIPT` in push.rs runs it there; a change to `install-macos.sh` runs `bash tools/builder/test-install-macos.sh` through `tools/gate.ps1 -Slot light` on the PC and on a Mac |
+| docs/agents.md | `-E 'binary(suite) and test(/^cli::/)'` |
 | tools/gate.ps1 | `-E 'binary(suite) and test(/^(launcher\|cutover\|checkout)::/)'` |
 | tools/install.ps1 | `-E 'binary(suite) and test(/^(install\|checkout)::/)'` |
 | suite module `X.rs` only | `-E 'binary(suite) and test(/^(X\|checkout)::/)'` |

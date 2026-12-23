@@ -16,6 +16,9 @@ pub(crate) const FAILED_STATUS: u8 = 1;
 /// The status of a usage error: a missing, unknown or invalid input, or a word the command cannot take.
 pub(crate) const USAGE_STATUS: u8 = 2;
 
+/// The caller guide `gate help agents` prints, as it was when this gate was built.
+const AGENT_GUIDE: &str = include_str!("../../../docs/agents.md");
+
 /// How the gate was started: its command line without the program name, as it was given, and the folder it was started
 /// in, before any `--cd`; empty when that folder could not be read. A stale run hands both to the installed gate.
 pub(crate) struct Invoked {
@@ -40,6 +43,11 @@ pub(crate) fn answer(args: Vec<OsString>, environment: &Environment, console: &m
         }
         Ok(Invocation::Help) => {
             console.out(USAGE);
+            0
+        }
+        Ok(Invocation::HelpAgents) => {
+            // `out` ends the line itself, so the guide's own final line feed goes.
+            console.out(AGENT_GUIDE.strip_suffix('\n').unwrap_or(AGENT_GUIDE));
             0
         }
         Ok(Invocation::Run(request)) => run(&request, given, environment, console),

@@ -572,6 +572,23 @@ fn the_stop_tree_subcommand_is_handed_over_as_it_came() {
 }
 
 #[test]
+fn help_agents_is_handed_over_as_it_came() {
+    let case = Case::new("help_agents_is_handed_over_as_it_came");
+    let exe = install_gate(&case);
+    let call = ["help", "agents"];
+
+    let handed = run_launcher(&case, &call);
+    let direct = run_direct(&exe, &case, &call);
+
+    assert_eq!(handed.code, Some(0), "{handed:?}");
+    assert_eq!(
+        (handed.code, lines(&handed.stdout), lines(&handed.stderr)),
+        (direct.code, lines(&direct.stdout), lines(&direct.stderr)),
+        "not what gate.exe says to the same words"
+    );
+}
+
+#[test]
 fn with_no_gate_the_command_runs_directly_with_its_status() {
     let case = Case::new("with_no_gate_the_command_runs_directly_with_its_status");
     let failing = [FAKE_TOOL, "out", "hi", "err", "oops", "exit", "3"];
@@ -853,6 +870,21 @@ fn with_no_gate_csharp_says_it_cannot_and_fails() {
     assert_eq!(ran.code, Some(1), "{ran:?}");
     assert_eq!(ran.stdout, "", "{ran:?}");
     assert_eq!(lines(&ran.stderr), "gate: no gate.exe found; cannot run gate csharp", "{ran:?}");
+}
+
+#[test]
+fn with_no_gate_help_agents_names_the_guide_and_fails() {
+    let case = Case::new("with_no_gate_help_agents_names_the_guide_and_fails");
+
+    let ran = run_launcher(&case, &["help", "agents"]);
+
+    assert_eq!(ran.code, Some(1), "{ran:?}");
+    assert_eq!(ran.stdout, "", "{ran:?}");
+    assert_eq!(
+        lines(&ran.stderr),
+        "gate: no gate.exe found; the agent guide is at https://github.com/leftos/gate/blob/main/docs/agents.md",
+        "{ran:?}"
+    );
 }
 
 #[test]

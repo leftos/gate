@@ -21,6 +21,8 @@ pub enum Invocation {
     Version,
     /// `gate --help` or `gate help`.
     Help,
+    /// `gate help agents`: the caller guide.
+    HelpAgents,
     /// `gate run ...`, or the compatibility layer's run form.
     Run(RunRequest),
     /// `gate stop-tree <pid>`, or the compatibility layer's `-StopTree <pid>`.

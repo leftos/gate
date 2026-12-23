@@ -2,26 +2,28 @@
 
 How an agent (or a script, or a git hook) runs a busy command through gate: test suites, builds, formatters, runs of a game engine with no window (such as Godot with `--headless`), and a `git commit`, `git push` or `prek run` whose hooks build, test or format.
 
-gate gives the command a machine-wide slot, so parallel sessions take the cores in turn, watches it for stalls and runaway time, and may run it on a builder. Setting gate up is [getting-started.md](getting-started.md); the full behaviour is [design.md](design.md).
+gate gives the command a machine-wide slot, so parallel sessions take the cores in turn, watches it for stalls and runaway time, and may run it on a builder. Setting gate up is [getting-started.md](https://github.com/leftos/gate/blob/main/docs/getting-started.md); the full behaviour is [design.md](https://github.com/leftos/gate/blob/main/docs/design.md).
 
 A repo's agent instructions carry the short block at the end of this page.
 
+The installed gate prints this page: `pwsh -NoProfile -File tools/gate.ps1 help agents`.
+
 ## How to call it
 
-Always through the repo's launcher, `tools/gate.ps1`, a copy of this repo's file:
+Always through the repo's launcher, `tools/gate.ps1`, a copy of the file in gate's repo (https://github.com/leftos/gate):
 
 ```
-pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <seconds> --slot heavy|light|critical|none [--alone] [--stall <seconds>] [--tail <lines>] [--no-markers] [--env NAME[=value]] [--godot <x.y.z>] [--local] [--reason "<why>"] [--cd <folder>] [--state-dir <path>] -- <command...>
+pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <seconds> --slot heavy|light|critical|none [--alone] [--stall <seconds>] [--tail <lines>] [--no-markers] [--env NAME[=value]] [--godot <x.y.z>] [--builder <host>] [--desktop hidden] [--lock <name>] [--bring-tracked <glob>] [--local] [--reason "<why>"] [--cd <folder>] [--state-dir <path>] -- <command...>
 pwsh -NoProfile -File tools/gate.ps1 stop-tree <pid>
 ```
 
-`--log`, `--timeout`, `--slot` and the command are required. `--state-dir <path>` (or `GATE_STATE_DIR`) uses another [state root](GLOSSARY.md) than `%LOCALAPPDATA%\gate\v1`; an ordinary call leaves it out.
+`--log`, `--timeout`, `--slot` and the command are required. `--state-dir <path>` (or `GATE_STATE_DIR`) uses another [state root](https://github.com/leftos/gate/blob/main/docs/GLOSSARY.md) than `%LOCALAPPDATA%\gate\v1`; an ordinary call leaves it out.
 
 The PowerShell spelling (`-Log`, `-TimeoutSeconds`, `-Slot`) is also accepted. Nothing calls `gate.exe` directly: the launcher hands every call to the installed `gate.exe`, and on a machine or a fresh clone without one it says `gate: no gate.exe found; running the command without slots or watchdog` and runs the command itself. The launcher with no arguments prints the usage.
 
 A command the launcher runs itself runs at normal priority, with no slot, log, tail or watchdog. To lower it by hand, run `(Get-Process -Id $PID).PriorityClass = 'BelowNormal'; <command>` in PowerShell or `nice -n 10 <command>` in Bash. An MSBuild node or test server left from an earlier build keeps its own priority, so run `dotnet build-server shutdown` first when that matters.
 
-A repo with no launcher yet gets one by copying `tools/gate.ps1` from this repo into its own `tools/` folder, unchanged.
+A repo with no launcher yet gets one by copying `tools/gate.ps1` from gate's repo into its own `tools/` folder, unchanged.
 
 A routed run does not carry the caller's environment. `--env NAME=value` sets a variable for the command whether it routes or not, and a bare `--env NAME` forwards the caller's value, the form for a secret.
 
@@ -49,7 +51,7 @@ The slot is the caller's judgement of the command's load, not of its importance.
 
 Gate a command as usual and let gate decide where it runs. A command that a repo's patterns match but gate keeps here says why, `gate: not routed: <why>`; a command no pattern matches, or one in a repo `remote.json` does not list, stays here without a line, so silence never means it routed.
 
-**Never add `--local` unless that command was tried routed and failed.** Then rerun locally only what failed, with the narrowest command that reproduces it, and report the routed failure as a GitHub issue on this repo: the command, gate's lines, the log and what the local rerun showed. A command that must stay local is declared in the repo's `.gate/local.toml`, so callers never carry the flag.
+**Never add `--local` unless that command was tried routed and failed.** Then rerun locally only what failed, with the narrowest command that reproduces it, and report the routed failure as a GitHub issue on gate's repo: the command, gate's lines, the log and what the local rerun showed. A command that must stay local is declared in the repo's `.gate/local.toml`, so callers never carry the flag.
 
 A routed run brings back what the command left in the worktree: tracked edits and untracked files git does not ignore come back after the run, passed or failed. Ignored files (build output) come back only through the repo's `outputs` globs in `remote.json`. A formatter or a code generator therefore routes like any other command, and its rewrites land in the worktree.
 
@@ -60,6 +62,10 @@ A file a command writes under an ignored folder, such as `--out .tmp/report.txt`
 A repo with no `outputs` list brings back `**/bin/**` and `**/.godot/mono/temp/bin/**` (a cargo command its built exes, dlls and pdbs) and loses those defaults once it has a list, so its first `add` names the ones it needs too. `jq '.outputs["<repo>"]' "$LOCALAPPDATA/gate/remote.json"` shows the list, `null` meaning the defaults.
 
 A `--local` run, a `--slot critical` run and an `--alone` run each need `--reason "<why>"`, a free-text reason that gate records; `--reason` is accepted on any run. Every `--local` run is journalled with its reason. A missing or blank reason exits 2 with nothing queued: `gate: --local needs --reason "<why>"`, `gate: --slot critical needs --reason "<why>"`, `gate: --local and --slot critical need --reason "<why>"` or `gate: --reason must not be empty`.
+
+A command run through gate reaches a builder's work folder only when it matches one of the repo's routing patterns; a commit's hook stage and `gate warm` are the exceptions. A probe no pattern names stays here and reads or changes this PC's tree: always `git status`, since git never routes by pattern, and usually `cargo clean` or `touch`.
+
+In a routed run's log, the command's own lines carry the builder's clock.
 
 ## Worktrees and `--cd`
 
@@ -110,7 +116,7 @@ What works from pwsh:
 - splatting an array of the words (`-- dotnet build @words`);
 - putting `--%` before the `--`, which passes every later word as written, so a `$variable` after it is not expanded.
 
-A `.cmd` or `.bat` command runs through `cmd.exe` with its words quoted for it. A word holding a line break, or a `%NAME%` of a variable that is set, is refused with exit 2 before any slot is queued ([design.md, Command launching](design.md#command-launching)).
+A `.cmd` or `.bat` command runs through `cmd.exe` with its words quoted for it. A word holding a line break, or a `%NAME%` of a variable that is set, is refused with exit 2 before any slot is queued ([design.md, Command launching](https://github.com/leftos/gate/blob/main/docs/design.md#command-launching)).
 
 ## Critical requests
 
@@ -120,7 +126,7 @@ A critical gate started inside a heavy or light gate's command is refused with e
 
 `--alone` (with `--slot critical` and `--reason "<why>"`) also takes the light slots a plain critical gate leaves free: it waits for every running gate and every later gate queues behind it. It is for a profiling or timing measurement, never an ordinary test.
 
-It logs a load snapshot before and after the command, since processes outside any gate keep running. It is refused with exit 2 on any other slot (`gate: --alone needs --slot critical`) or from inside a gate's command ([design.md, Critical drain and nesting](design.md#critical-drain-and-nesting)).
+It logs a load snapshot before and after the command, since processes outside any gate keep running. It is refused with exit 2 on any other slot (`gate: --alone needs --slot critical`) or from inside a gate's command ([design.md, Critical drain and nesting](https://github.com/leftos/gate/blob/main/docs/design.md#critical-drain-and-nesting)).
 
 ## Project wrappers
 
@@ -135,13 +141,17 @@ The command's output goes to the log. The console gets gate's own lines and the 
 - `gate: passed in <s> s (...). Full output: <log>`, or `gate: passed in <s> s on <builder> (...). Full output: <log>` for a routed run;
 - `gate: FAILED (status <n>). Full output: <log>`.
 
+A run's own verdict line without `on <builder>` means its command ran on this PC, though a commit's hooks may still have run on a builder. Such a line further up in a routed run's output comes from a gate nested in its command, which ran on the builder.
+
 **The verdict reads failure markers as well as the exit status.** A command that exits 0 but whose log holds a marker line fails with status 1 and `gate: command exited 0 but its log reports a failure -> <log>`, and the marker lines are printed.
 
 The markers, matched per line ignoring case: `Build FAILED.` at the start of a line, `error CS<digits>`, `: error `, `Test run summary: Failed!`, `No test projects were found`, `failed: <n>` with `n` above 0, and gate's own `gate: TIMED OUT`, `STALLED`, `BACKSTOP`, `TRANSFER TIMED OUT` and `TRANSFER FAILED` lines.
 
 The word "fail" alone matches none of them. A passing suite whose tests print an error path's message (`<name>: error <text>`) does; such a run takes `--no-markers`, which makes the command's status the whole verdict.
 
-**The log stamps and tags every line**, routed runs included: `<time> <tag> <text>`, where the tag is `out` (the command's standard output), `err` (its standard error) or `gat` (gate's own lines and its process lines). A search of a log therefore never anchors at the line start: `rg ' gat gate: (STALLED|TIMED OUT|BACKSTOP)' <log>` finds the kill lines, and `rg ' (out|err) ' <log>` shows only the command's own output ([design.md, Log and tail](design.md#log-and-tail)).
+**The log stamps and tags every line**, routed runs included: `<time> <tag> <text>`, where the tag is `out` (the command's standard output), `err` (its standard error) or `gat` (gate's own lines and its process lines).
+
+A search of a log therefore never anchors at the line start: `rg ' gat gate: (STALLED|TIMED OUT|BACKSTOP)' <log>` finds the kill lines, and `rg ' (out|err) ' <log>` shows only the command's own output ([design.md, Log and tail](https://github.com/leftos/gate/blob/main/docs/design.md#log-and-tail)).
 
 The process lines are `gate pid= ppid=`, `spawn pid= ppid= <image>` and `exit pid= code= ran=`, one for each process of the command. Standard error is interleaved in the log where it happened, so there is no `<log>.err` file. The console output carries no stamps and no process lines.
 
@@ -178,11 +188,11 @@ A command the machine starves of CPU is not idle, so it is not stalled; one star
 | 127 | The command could not be started. |
 | `0xC000013A` | Ctrl+C stopped the gate or its command. |
 
-The full table is [design.md, Exit codes](design.md#exit-codes).
+The full table is [design.md, Exit codes](https://github.com/leftos/gate/blob/main/docs/design.md#exit-codes).
 
 ## For a repo's CLAUDE.md or AGENTS.md
 
-Paste this block into the repo's agent instructions. It assumes the repo carries `tools/gate.ps1`; a repo without one copies it from this repo first.
+Paste this block into the repo's agent instructions. It assumes the repo carries `tools/gate.ps1`; a repo without one copies it from gate's repo first.
 
 ````markdown
 ## Busy commands run through gate
@@ -198,5 +208,5 @@ pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <second
 - A worktree's command is gated with `--cd <worktree root>`.
 - The verdict is the last line, and the whole output is in the log; act on a cores hint by moving the command to the slot it names.
 - Wait for a background gate's completion notice; never sleep or poll its log.
-- The full rules: https://github.com/leftos/gate/blob/main/docs/agents.md
+- The full rules: `pwsh -NoProfile -File tools/gate.ps1 help agents`, or https://github.com/leftos/gate/blob/main/docs/agents.md
 ````

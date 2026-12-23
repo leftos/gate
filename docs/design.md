@@ -45,6 +45,7 @@ A `--help` or `-h` before the `--` of a `run`, `stop-tree`, `cutover`, `push`, `
 | `gate csharp format` | Format C# files as a repo's pre-commit hook does: restore their projects, format, stage the fixes, check the dead stores ([`gate csharp format`](#gate-csharp-format)). |
 | `gate warm` | Warm the builder's work folder of the worktree the gate is started in, by running its `.gate/warmup.toml` commands there ([`gate warm`](#gate-warm)). |
 | `gate box` | Hidden: the builder side of a routed run. |
+| `gate help agents` | Print the caller guide, `docs/agents.md` as it was when this gate was built, on stdout and exit 0. |
 | `gate --version` | Print `gate <package version>+<build id>` and exit 0 ([Build id](#build-id)). |
 | `gate --help`, `gate -h`, `gate help`, `gate <subcommand> --help` | Print the usage on stdout and exit 0. |
 
@@ -6521,6 +6522,7 @@ The launcher is this repo's `tools/gate.ps1` (`#requires -Version 7.3`), a slim 
   - A `-Cd` folder that cannot be entered gives `gate: cannot enter the -Cd folder <folder>: <reason>` and exit 2.
   - A command that is not found or throws gives `gate: <message>` and exit 1.
   - `csharp` as the first word gives `gate: no gate.exe found; cannot run gate csharp` and exit 1.
+  - `help agents`, exactly those two words, gives `gate: no gate.exe found; the agent guide is at https://github.com/leftos/gate/blob/main/docs/agents.md` and exit 1.
   - A `run` call naming `--lock` (or `--lock=<name>`) before its command gives `gate: --lock needs gate.exe: a --lock run runs only on a builder` and exit 2; `lock` is in the launcher's list of options that take a value.
   - One naming `--godot` (or `--godot=<x.y.z>`) gives `gate: --godot needs gate.exe: a --godot run runs only on a builder` and exit 2, or `--lock`'s line when it names both; `godot` is in that list too.
   - `-StopTree <pid>`, `-StopTree:<pid>` and `stop-tree <pid>` give `gate: no gate.exe found; cannot stop the tree of <pid>` and exit 1.

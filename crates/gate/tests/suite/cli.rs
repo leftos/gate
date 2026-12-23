@@ -1,5 +1,8 @@
 //! The first word, the usage and a valid run.
 
+use std::fs;
+
+use crate::install::checked_in;
 use crate::support::{Case, FAKE_TOOL, Outcome, USAGE, assert_in_order, shown};
 
 #[test]
@@ -49,6 +52,17 @@ fn help_and_help_subcommand_print_usage_on_stdout_exit_0() {
         assert_eq!(outcome.stdout, USAGE, "{words:?}");
         assert_eq!(outcome.stderr, "", "{words:?}");
     }
+}
+
+#[test]
+fn help_agents_prints_the_caller_guide_and_exits_0() {
+    let guide = fs::read_to_string(checked_in("../docs/agents.md")).expect("the checked-in caller guide can be read");
+
+    let outcome = Case::new("help_agents_prints_the_caller_guide").run(&["help", "agents"]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    assert_eq!(outcome.stdout, guide);
 }
 
 #[test]

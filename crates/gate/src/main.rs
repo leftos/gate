@@ -1,7 +1,7 @@
 //! `gate.exe`: runs a heavy command under a machine-wide queue of CPU slots. This build reads its command line,
-//! resolves the state root and the log path, answers `--version` and `--help`, decides whether a heavy command routes
-//! to a builder, and runs a command under a slot in a job of its own, watched for a stall, its ceiling and the
-//! backstop, saying each line as it goes. A routed command runs on the builder through the remote client, and falls back
+//! resolves the state root and the log path, answers `--version`, `--help` and `gate help agents`, decides whether a
+//! heavy command routes to a builder, and runs a command under a slot in a job of its own, watched for a stall, its
+//! ceiling and the backstop, saying each line as it goes. A routed command runs on the builder through the remote client, and falls back
 //! to running here when the builder turns it away. It stops a process tree with the gates in it, moves the machine from
 //! the PowerShell gate to itself (`gate cutover`), copies the installed exe to the builders (`gate push`), and checks
 //! what this machine lacks for the repo it is run in (`gate check`). On a

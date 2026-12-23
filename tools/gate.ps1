@@ -30,7 +30,8 @@ that is neither an option nor an option's value, a -name: word split from its va
 -Cd/--cd, the command's working folder, and -Env/--env NAME=VALUE, a variable set for the command and restored after
 it, are used; a GATE_ name is refused with exit 2. There is no log, no tail, no failure markers, no slot and no
 watchdog. The launcher exits with the command's status: a program's own, 0 for a PowerShell command that succeeded and
-1 for one that failed. -StopTree, stop-tree and csharp cannot run without gate.exe: they say so and exit 1. A run naming
+1 for one that failed. -StopTree, stop-tree and csharp cannot run without gate.exe: they say so and exit 1. Nor can
+`help agents`, which says where the agent guide is on the web and exits 1. A run naming
 --lock <name> or --godot <x.y.z> runs only on a builder, so without gate.exe it says `gate: --lock needs gate.exe: a
 --lock run runs only on a builder`, or the same of --godot when no --lock is given, and exits 2, running nothing.
 With no command words the launcher prints its usage and exits 2. -Reason/--reason "<why>" is required by gate.exe with -Local/--local,
@@ -424,10 +425,21 @@ function Invoke-Direct {
     }
 }
 
-# With no gate.exe: a stop-tree or csharp call refused, a run naming --lock or --godot refused (it runs only on a
-# builder, which only gate.exe reaches), a --lock before a --godot, the usage for a call with no
-# command, a GATE_ -Env name refused, else the command run directly in its -Cd folder with its -Env pairs, which are put
-# back after it; exits with the status.
+# The line for a call only gate.exe can answer, a csharp one or exactly `help agents`, or $null for any other. gate.exe
+# reads `help agents` case-sensitively, so it is matched that way here.
+function Get-FirstWordRefusal {
+    param([object[]]$Words)
+    if ($Words.Count -gt 0 -and [string]$Words[0] -eq 'csharp') { return 'gate: no gate.exe found; cannot run gate csharp' }
+    if ($Words.Count -eq 2 -and [string]$Words[0] -ceq 'help' -and [string]$Words[1] -ceq 'agents') {
+        return 'gate: no gate.exe found; the agent guide is at https://github.com/leftos/gate/blob/main/docs/agents.md'
+    }
+    return $null
+}
+
+# With no gate.exe: a stop-tree, csharp or `help agents` call refused, a run naming --lock or --godot refused (it runs
+# only on a builder, which only gate.exe reaches), a --lock before a --godot, the usage for a call with no command, a
+# GATE_ -Env name refused, else the command run directly in its -Cd folder with its -Env pairs, which are put back after
+# it; exits with the status.
 function Invoke-WithoutGate {
     param([object[]]$Words)
     $target = Get-StopTreeTarget -Words $Words
@@ -435,8 +447,9 @@ function Invoke-WithoutGate {
         Write-Gate "gate: no gate.exe found; cannot stop the tree of $target"
         exit 1
     }
-    if ($Words.Count -gt 0 -and [string]$Words[0] -eq 'csharp') {
-        Write-Gate 'gate: no gate.exe found; cannot run gate csharp'
+    $refusal = Get-FirstWordRefusal -Words $Words
+    if ($refusal) {
+        Write-Gate $refusal
         exit 1
     }
     $plan = Read-DirectCommand -Words $Words
