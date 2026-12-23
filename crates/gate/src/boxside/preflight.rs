@@ -6,6 +6,7 @@
 //! a line for each user tool its `UserTools` names, and the path line when no trusted Git `bin` was found for the command's `PATH`.
 
 use std::cell::Cell;
+use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -626,13 +627,13 @@ fn create_bare(git: &Git, bare: &str, name: Option<&str>, console: &mut Console)
         return Ok(());
     }
     let lock = format!("{bare}.lock");
-    let held = lock_waited(
-        || run::take_lock(&lock, "bare lock", Stamp::NoUse, console),
+    let waited = lock_waited(
+        || run::take_lock(&lock, "bare lock", Stamp::NoUse, console).map(Turn::<_, Infallible>::of),
         BARE_LOCK_WAIT,
         BARE_LOCK_POLL,
     )
     .map_err(Failed::without_status)?;
-    let Some(_held) = held else {
+    let Waited::Held(_held) = waited else {
         return Err(Failed::without_status(format!(
             "gate: remote {bare} is being made by another preflight and was not whole within {} s",
             BARE_LOCK_WAIT.as_secs()
@@ -659,16 +660,50 @@ const BARE_LOCK_POLL: Duration = Duration::from_millis(100);
 /// still lets the waiter find the bare whole.
 const BARE_LOCK_WAIT: Duration = GIT_SHORT_LIMIT.saturating_add(Duration::from_secs(30));
 
-/// What `open` gives once it gives a held lock, opened again every `poll` while it says the lock is held (`Ok(None)`),
-/// until `bound` has passed: `Ok(None)` when the lock was still held then; an open's error as it came.
-fn lock_waited<T>(mut open: impl FnMut() -> Result<Option<T>, String>, bound: Duration, poll: Duration) -> Result<Option<T>, String> {
+/// What one turn of a wait for a lock ([`lock_waited`]) found.
+pub(super) enum Turn<T, E> {
+    /// The lock was free and is now held.
+    Held(T),
+    /// Another process holds the lock.
+    Busy,
+    /// The wait is over without the lock, for this reason.
+    Ended(E),
+}
+
+impl<T, E> Turn<T, E> {
+    /// The turn of a take that gave `taken` ([`run::take_lock`]): held, or busy when it gave none.
+    pub(super) fn of(taken: Option<T>) -> Turn<T, E> {
+        taken.map_or(Turn::Busy, Turn::Held)
+    }
+}
+
+/// How a wait for a lock ([`lock_waited`]) ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Waited<T, E> {
+    /// The lock is held.
+    Held(T),
+    /// Another process still held the lock once the bound had passed.
+    RanOut,
+    /// A turn ended the wait, for this reason.
+    Ended(E),
+}
+
+/// Takes a turn, again every `poll` while it says the lock is busy, until one holds the lock or ends the wait, or until
+/// `bound` has passed; a turn's error as it came. The first turn is always taken.
+pub(super) fn lock_waited<T, E>(
+    mut turn: impl FnMut() -> Result<Turn<T, E>, String>,
+    bound: Duration,
+    poll: Duration,
+) -> Result<Waited<T, E>, String> {
     let deadline = Instant::now() + bound;
     loop {
-        if let Some(held) = open()? {
-            return Ok(Some(held));
+        match turn()? {
+            Turn::Held(held) => return Ok(Waited::Held(held)),
+            Turn::Ended(why) => return Ok(Waited::Ended(why)),
+            Turn::Busy => {}
         }
         if Instant::now() >= deadline {
-            return Ok(None);
+            return Ok(Waited::RanOut);
         }
         thread::sleep(poll);
     }
@@ -1977,7 +2012,7 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
     use super::{
-        Bound, DRAIN_GUARD, Git, GitClass, GitFailure, GitStep, NAMED_AT_BOUND, Shared, Streams, TreeAt, could_not_list, fresh_config,
+        Bound, DRAIN_GUARD, Git, GitClass, GitFailure, GitStep, NAMED_AT_BOUND, Shared, Streams, TreeAt, Turn, Waited, could_not_list, fresh_config,
         fresh_config_written, git_failed, git_launch, git_ran, lock_waited, readers, ready_tree, refused_folders, replace_config, still_ran_lines,
         waited,
     };
@@ -2119,26 +2154,47 @@ mod tests {
         let taken = lock_waited(
             || {
                 calls += 1;
-                Ok((calls == 3).then_some(calls))
+                Ok(Turn::<_, ()>::of((calls == 3).then_some(calls)))
             },
             Duration::from_hours(1),
             Duration::ZERO,
         );
 
-        assert_eq!(taken, Ok(Some(3)));
+        assert_eq!(taken, Ok(Waited::Held(3)));
         assert_eq!(calls, 3, "the lock is opened until it is taken, and no more");
     }
 
     #[test]
     fn the_bare_lock_wait_gives_up_after_its_bound() {
-        let taken = lock_waited(|| Ok(None::<()>), Duration::ZERO, Duration::ZERO);
+        let taken = lock_waited(|| Ok(Turn::<(), ()>::Busy), Duration::ZERO, Duration::ZERO);
 
-        assert_eq!(taken, Ok(None));
+        assert_eq!(taken, Ok(Waited::RanOut));
+    }
+
+    #[test]
+    fn a_lock_wait_a_turn_ends_takes_no_further_turn() {
+        let mut calls = 0;
+
+        let ended = lock_waited(
+            || {
+                calls += 1;
+                Ok(if calls == 2 { Turn::<(), _>::Ended("stopped") } else { Turn::Busy })
+            },
+            Duration::from_hours(1),
+            Duration::ZERO,
+        );
+
+        assert_eq!(ended, Ok(Waited::Ended("stopped")));
+        assert_eq!(calls, 2, "the turn that ends the wait is the last");
     }
 
     #[test]
     fn the_bare_lock_wait_passes_an_open_error_on() {
-        let taken = lock_waited(|| Err::<Option<()>, _>("cannot open".to_owned()), Duration::from_hours(1), Duration::ZERO);
+        let taken = lock_waited(
+            || Err::<Turn<(), ()>, _>("cannot open".to_owned()),
+            Duration::from_hours(1),
+            Duration::ZERO,
+        );
 
         assert_eq!(taken, Err("cannot open".to_owned()));
     }

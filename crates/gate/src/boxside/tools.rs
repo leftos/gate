@@ -7,6 +7,10 @@
 //! restore that fails refuses the run with status 75, as the PowerShell wrapper's `Update-ToolRestore` does, so the
 //! gate falls back to a local run.
 //!
+//! One tool restore runs at a time on a builder: two that fetch one new package at once collide in the builder user's
+//! shared package folder. Each holds the builder's `tools.lock` from before it starts until its job holds no process
+//! ([`restore_lock`]), and one whose lock cannot be had in time refuses the run rather than run without it.
+//!
 //! A run of a sent build also restores each project of that build the work folder holds, the same way but in a job of its
 //! own ([`sent_restore_job_name`]) and with the command's token and environment, as it evaluates the repo's `MSBuild`:
 //! the restore files a send leaves in a cold folder name the PC's package folder, so `dotnet test` would find no test
@@ -24,20 +28,21 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use gate_router::{build_settings, escaped};
 use gate_win32::{Job, PipedConsole, PipedLaunch, PipedSuspended, RestrictedToken};
-use gate_wire::ordinal_upper;
+use gate_wire::{PathForm, ordinal_upper, work_root};
 
 use crate::boxside::forward::{DRAIN, Forwarders, OutputLock};
+use crate::boxside::heartbeat;
 use crate::boxside::inputs;
-use crate::boxside::preflight::locate;
+use crate::boxside::preflight::{Turn, Waited, locate, lock_waited};
 use crate::boxside::run::{
-    Beat, FAILED_STATUS, FILE_FLAG_OPEN_REPARSE_POINT, REFUSED_STATUS, Request, Stopper, WaitEnd, Watched, Watching, before_the_job, box_variables,
-    command_base_variables, end_job, refused_sent, said_stopped,
+    Beat, CLOSED_STATUS, FAILED_STATUS, FILE_FLAG_OPEN_REPARSE_POINT, HeldWorkLock, REFUSED_STATUS, Request, Stamp, Stopper, WaitEnd, Watched,
+    Watching, before_the_job, box_variables, command_base_variables, end_job, refused_sent, said_stopped, take_lock,
 };
 use crate::boxside::stamping;
 use crate::boxside::stop::{restore_job_name, sent_restore_job_name, terminate_and_wait};
@@ -59,6 +64,14 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 pub(super) const TOOLS_SUFFIX: &str = ".tools";
 /// What the box does instead when it cannot read the stop signal just before it starts the restore.
 const STARTING_RESTORE: &str = "starting the restore";
+/// The builder's dotnet tool restore lock, a file in its work root that is never deleted ([`restore_lock`]).
+const RESTORE_LOCK_FILE: &str = "tools.lock";
+/// What the box's lines call that lock.
+const RESTORE_LOCK: &str = "dotnet tool restore lock";
+/// How often a run opens the restore lock again while another run holds it.
+const RESTORE_LOCK_POLL: Duration = Duration::from_millis(100);
+/// How long a run waits for the restore lock another run holds before it is refused.
+const RESTORE_LOCK_WAIT: Duration = Duration::from_mins(5);
 
 use gate_wire::pre_restore_line;
 pub(crate) use gate_wire::tools_line;
@@ -186,6 +199,21 @@ enum Restored {
     /// The run ended while the restore ran — a stop before or during it, or a client that closed the connection — with
     /// the status to answer, its line already said. No record is written.
     Ended(u32),
+    /// The restore of a [`OneRestore`] that is `emptied` left processes in its job that could not be ended, its line
+    /// already said. The run is refused whatever the restore's status was, and no record is written. Holds the message of
+    /// a restore that could not be started, `None` for one that ran.
+    Left(Option<String>),
+}
+
+/// How the restore's `dotnet`, once started, ended ([`ran`]).
+enum Ran {
+    /// It exited with `code` after `took`, its output drained.
+    Exited { code: u32, took: Duration },
+    /// The box could not wait for it: the status to answer, its line already said.
+    Unwatched(u32),
+    /// A stop or a client that closed the connection ended it, its job ended and waited for: the status to answer, its
+    /// line already said.
+    Ended(u32),
 }
 
 /// The context a restore starts in.
@@ -207,6 +235,8 @@ struct OneRestore<'a> {
     job: String,
     /// The context it starts in.
     context: RestoreContext,
+    /// Whether it is over only once its job holds no process, as the tool restore is, whose lock is let go then.
+    emptied: bool,
 }
 
 /// The environment and the token a restore of `context` starts with, in the job named `job`; else why they cannot be made.
@@ -246,7 +276,8 @@ fn restore_launch(request: &Request<'_>, place: &Path, one: &OneRestore<'_>) -> 
 /// saying how long it ran, or [`Restored::Ended`] when a stop set the run's signal before or while it ran, when the box
 /// could not wait for it, or when a write to the box's own output failed, the client's connection gone. `Err` carries the
 /// message of a restore that could not be started. Its job kills on close, so a box that dies or is killed ends it, and
-/// is terminated on every way out of here, so nothing dotnet started outlives the restore.
+/// is terminated on every way out of here, so nothing dotnet started outlives the restore. One that is `emptied` also
+/// has its job waited for, and is [`Restored::Left`] when that still holds a process, whether or not it could be started.
 fn restore(request: &Request<'_>, place: &Path, one: &OneRestore<'_>, beat: &Beat<'_>, console: &mut Console) -> Result<Restored, String> {
     // A stop that came while the snapshot was checked out ends the run here, before dotnet is even looked for.
     if let Err(status) = before_the_job(beat.stop.look(STARTING_RESTORE), request.job, beat.lock, console) {
@@ -256,51 +287,82 @@ fn restore(request: &Request<'_>, place: &Path, one: &OneRestore<'_>, beat: &Bea
     let name = &one.job;
     let job = Job::create_kill_on_close(name).map_err(|error| format!("cannot create its job {name}: {error}"))?;
     let _stopper = Stopper { job: &job, armed: true };
+    let ran = ran(&launch, one, &job, beat, console);
+    let left = one.emptied && !matches!(ran, Ok(Ran::Ended(_))) && !emptied(&job, beat, console);
+    if let Ok(Ran::Exited { took, .. }) = &ran {
+        // Said after the restore's own output and before any line saying it failed.
+        stamping::err(console, &format!("gate: {} took {:.1} s", one.called, took.as_secs_f64()));
+    }
+    if left {
+        return Ok(Restored::Left(ran.err()));
+    }
+    Ok(match ran? {
+        Ran::Exited { code, .. } => Restored::Status(code.cast_signed()),
+        Ran::Unwatched(status) | Ran::Ended(status) => Restored::Ended(status),
+    })
+}
+
+/// Starts `launch`, the `dotnet` of `one`, in `job` and sees it to its end; `Err` as [`restore`] says. A process it left
+/// in `job` when it exited is ended here, after the line saying it held the output, unless `one` is `emptied`, whose
+/// job [`restore`] ends and waits for.
+fn ran(launch: &PipedLaunch, one: &OneRestore<'_>, job: &Job, beat: &Beat<'_>, console: &mut Console) -> Result<Ran, String> {
     let started = Instant::now();
-    let PipedSuspended { suspended, stdout, stderr } = launch.start_suspended(&job).map_err(|error| error.to_string())?;
-    suspended.assign(&job).map_err(|error| error.to_string())?;
+    let PipedSuspended { suspended, stdout, stderr } = launch.start_suspended(job).map_err(|error| error.to_string())?;
+    suspended.assign(job).map_err(|error| error.to_string())?;
     let running = suspended.resume().map_err(|error| error.to_string())?;
-    let forwarders = match Forwarders::start(
-        stdout,
-        stderr,
-        stamping::forwarded(),
-        crate::boxside::forward::Sink::Own {
-            lock: beat.lock,
-            gone: beat.gone,
-        },
-    ) {
-        Ok(forwarders) => forwarders,
-        Err(error) => {
-            end_job(&job, console);
-            return Err(format!("cannot read its output: {error}"));
-        }
+    let sink = crate::boxside::forward::Sink::Own {
+        lock: beat.lock,
+        gone: beat.gone,
     };
+    let forwarders = Forwarders::start(stdout, stderr, stamping::forwarded(), sink).map_err(|error| {
+        end_unless_emptied(one, job, console);
+        format!("cannot read its output: {error}")
+    })?;
     let watched = Watched {
-        job: &job,
+        job,
         running: &running,
         forwarders,
         watching: Watching::Restore,
     };
     // No ceiling watches the restore, so no kill ends its wait.
     Ok(match watched.wait(Some(&beat.stop), |_| None::<Infallible>, console) {
-        WaitEnd::Failed { status, .. } => Restored::Ended(status),
-        WaitEnd::ClientGone => Restored::Ended(watched.client_gone(console)),
-        WaitEnd::Exited { stopped: true, .. } => Restored::Ended(stopped(watched, beat.lock, console)),
+        WaitEnd::Failed { status, .. } => Ran::Unwatched(status),
+        WaitEnd::ClientGone => Ran::Ended(watched.client_gone(console)),
+        WaitEnd::Exited { stopped: true, .. } => Ran::Ended(stopped(watched, beat.lock, console)),
         WaitEnd::Exited { code, stopped: false } => {
             let took = started.elapsed();
             let drained = watched.drained(console);
-            // A process the restore left running ends here, after the line saying it held the output.
-            end_job(&job, console);
+            end_unless_emptied(one, job, console);
             match drained {
-                Ok(()) => {
-                    // Said after the restore's own output and before any line saying it failed.
-                    stamping::err(console, &format!("gate: {} took {:.1} s", one.called, took.as_secs_f64()));
-                    Restored::Status(code.cast_signed())
-                }
-                Err(status) => Restored::Ended(status),
+                Ok(()) => Ran::Exited { code, took },
+                Err(status) => Ran::Ended(status),
             }
         }
     })
+}
+
+/// Terminates the job of `one`, saying a terminate that failed, unless `one` is `emptied`, whose job [`emptied`] ends.
+fn end_unless_emptied(one: &OneRestore<'_>, job: &Job, console: &mut Console) {
+    if !one.emptied {
+        end_job(job, console);
+    }
+}
+
+/// Ends every process of `job` and waits until it holds none ([`terminate_and_wait`]); whether it holds none. One that
+/// still holds a process, or that could not be ended, is said.
+fn emptied(job: &Job, beat: &Beat<'_>, console: &mut Console) -> bool {
+    match terminate_and_wait(job).map(|ending| beat.restore_ending(ending)) {
+        Ok(ending) if ending.left == 0 => true,
+        Ok(ending) => {
+            let _held = beat.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            ending.say(job.name(), console);
+            false
+        }
+        Err(error) => {
+            beat.say(console, &format!("gate: remote could not stop job {}: {error}", job.name()));
+            false
+        }
+    }
 }
 
 /// Ends a restore a stop came during: its job terminated and waited for, then its readers drained and stopped, so no
@@ -313,11 +375,12 @@ fn stopped(watched: Watched<'_>, lock: &OutputLock, console: &mut Console) -> u3
 
 /// Restores the work folder's dotnet tools before the command runs: the manifests `dotnet` would read for `place`,
 /// hashed and compared with the work folder's `<work>.tools` record, so nothing runs when there is no manifest or the
-/// record already holds the hash, and `dotnet tool restore` runs in `place` when it must. `Ok` when nothing ran, the
-/// restore passed, or the record skipped it; else `Err` with the status the run ends on, its lines already said: 75
-/// when the restore failed or could not start; 1 when a manifest could not be read, the record could not be written,
-/// a stop came before or during the restore, or the box could not wait for it; 255 when the client closed the
-/// connection during it.
+/// record already holds the hash, and `dotnet tool restore` runs in `place` when it must, one at a time on the builder
+/// ([`restored_alone`]). `Ok` when nothing ran, the restore passed, or the record skipped it; else `Err` with the status
+/// the run ends on, its lines already said: 75 when the restore failed, could not start, left a process that could not
+/// be ended, or could not have its lock; 1 when a manifest could not be read, the record could not be written, a stop
+/// came before or during the restore or the wait for its lock, or the box could not wait for the restore; 255 when the
+/// client closed the connection during either.
 pub(crate) fn update(request: &Request<'_>, work: &Path, place: &Path, beat: &Beat<'_>, console: &mut Console) -> Result<(), u32> {
     let paths = manifests(work, place);
     if paths.is_empty() {
@@ -338,26 +401,106 @@ pub(crate) fn update(request: &Request<'_>, work: &Path, place: &Path, beat: &Be
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => stamping::err(console, &format!("gate: remote could not read {record}: {error}; restoring the tools")),
     }
+    restored_alone(request, place, beat, console)?;
+    write_record(&record, &digest, console)
+}
+
+/// Runs `dotnet tool restore` in `place` holding the builder's restore lock ([`restore_lock`]), let go once the restore's
+/// job holds no process. `Ok` when it passed; else `Err` with the status the run ends on, its lines already said, as
+/// [`update`] says.
+fn restored_alone(request: &Request<'_>, place: &Path, beat: &Beat<'_>, console: &mut Console) -> Result<(), u32> {
+    let lock = restore_lock(request, beat, console)?;
     let words: Vec<OsString> = RESTORE_WORDS.into_iter().map(OsString::from).collect();
     let one = OneRestore {
         words: &words,
         called: TOOL_RESTORE,
         job: restore_job_name(request.job),
         context: RestoreContext::OfTheBox,
+        emptied: true,
     };
-    let status = match restore(request, place, &one, beat, console) {
+    let restored = restore(request, place, &one, beat, console);
+    drop(lock);
+    let status = match restored {
+        Ok(Restored::Status(0)) => return Ok(()),
         Ok(Restored::Status(status)) => status,
         Ok(Restored::Ended(status)) => return Err(status),
+        Ok(Restored::Left(unstarted)) => {
+            if let Some(message) = unstarted {
+                stamping::err(console, &unstarted_line(&message));
+            }
+            return Err(refused_tools(request, &tools_line(request.key), beat, console));
+        }
         Err(message) => {
-            stamping::err(console, &format!("gate: remote could not start the dotnet tool restore: {message}"));
+            stamping::err(console, &unstarted_line(&message));
             FAILED_STATUS.cast_signed()
         }
     };
-    if status == 0 {
-        return write_record(&record, &digest, console);
-    }
     stamping::err(console, &format!("gate: remote tool restore failed (status {status})"));
     Err(refused_tools(request, &tools_line(request.key), beat, console))
+}
+
+/// The line saying the tool restore could not be started, for the reason `message`.
+fn unstarted_line(message: &str) -> String {
+    format!("gate: remote could not start the dotnet tool restore: {message}")
+}
+
+/// Takes the builder's dotnet tool restore lock, `{root}\tools.lock` ([`take_lock`]), waiting up to [`RESTORE_LOCK_WAIT`]
+/// while another run's restore holds it; a box that dies lets it go. `Err` with the status the run ends on, its lines
+/// already said: as [`ended_waiting`] says when a stop or a gone client ended the wait, else 75 with the `tools` tag, as
+/// the restore never runs without the lock.
+fn restore_lock(request: &Request<'_>, beat: &Beat<'_>, console: &mut Console) -> Result<HeldWorkLock, u32> {
+    let why = match work_root(request.work, PathForm::Windows) {
+        None => format!("gate: remote could not tell the builder's root of {}", escaped(request.work)),
+        Some(root) => {
+            let path = Path::new(&root).join(RESTORE_LOCK_FILE);
+            let bound = beat.lock_wait(RESTORE_LOCK_WAIT);
+            let mut said = false;
+            let turn = || lock_turn(&path.to_string_lossy(), request.job, (beat, &mut said), console);
+            match lock_waited(turn, bound, RESTORE_LOCK_POLL) {
+                Ok(Waited::Held(lock)) => return Ok(lock),
+                Ok(Waited::Ended(status)) => return Err(status),
+                Ok(Waited::RanOut) => format!("gate: remote the {RESTORE_LOCK} stayed held past {} s; nothing ran", bound.as_secs()),
+                Err(line) => line,
+            }
+        }
+    };
+    beat.say(console, &why);
+    Err(refused_tools(request, &tools_line(request.key), beat, console))
+}
+
+/// One turn of the wait for the restore lock at `path`: ended when a stop or a gone client ends the run of the job `job`
+/// ([`ended_waiting`]), looked at before the lock is opened and again once it is taken, so nothing starts after either;
+/// else held or busy, the first busy turn, which sets `said`, saying the run waits.
+fn lock_turn(path: &str, job: &str, (beat, said): (&Beat<'_>, &mut bool), console: &mut Console) -> Result<Turn<HeldWorkLock, u32>, String> {
+    if let Some(status) = ended_waiting(job, beat, console) {
+        return Ok(Turn::Ended(status));
+    }
+    let turn = Turn::of(take_lock(path, RESTORE_LOCK, Stamp::NoUse, console)?);
+    if matches!(turn, Turn::Held(_))
+        && let Some(status) = ended_waiting(job, beat, console)
+    {
+        return Ok(Turn::Ended(status));
+    }
+    if matches!(turn, Turn::Busy) && !std::mem::replace(said, true) {
+        beat.say(console, &format!("gate: remote waiting for the {RESTORE_LOCK}"));
+    }
+    Ok(turn)
+}
+
+/// The status the run of the job `job` ends on while it waits for the restore lock, its line said: 1 when a stop came, 255
+/// when a probe of the box's stderr, or any write before it, found the client gone; `None` when it goes on.
+fn ended_waiting(job: &str, beat: &Beat<'_>, console: &mut Console) -> Option<u32> {
+    if let Err(status) = before_the_job(beat.stop.look(STARTING_RESTORE), job, beat.lock, console) {
+        return Some(status);
+    }
+    heartbeat::probe_stderr(beat.lock, beat.gone);
+    beat.client_gone().then(|| {
+        beat.say(
+            console,
+            &format!("gate: remote the client closed the connection while waiting for the {RESTORE_LOCK}"),
+        );
+        CLOSED_STATUS
+    })
 }
 
 /// Refuses the run with the `tools` tag, so the PC runs the command itself: the tag, then `line`, the line saying what
@@ -391,11 +534,14 @@ pub(crate) fn update_pre(request: &Request<'_>, place: &Path, beat: &Beat<'_>, c
         called: PRE_RESTORE,
         job: sent_restore_job_name(request.job),
         context: RestoreContext::OfTheCommand,
+        emptied: false,
     };
     match restore(request, place, &one, beat, console) {
         Ok(Restored::Status(0)) => return Ok(()),
         Ok(Restored::Status(status)) => stamping::err(console, &format!("gate: remote {PRE_RESTORE} failed (status {status})")),
         Ok(Restored::Ended(status)) => return Err(status),
+        // Only an `emptied` restore is left, its line said.
+        Ok(Restored::Left(_)) => {}
         Err(message) => stamping::err(console, &format!("gate: remote could not start the {PRE_RESTORE}: {message}")),
     }
     Err(refused_tools(request, &pre_restore_line(request.key), beat, console))
@@ -470,11 +616,14 @@ fn restore_project(request: &Request<'_>, place: &Path, (project, file): (&str, 
         called: &format!("dotnet restore of {shown}"),
         job: sent_restore_job_name(request.job),
         context: RestoreContext::OfTheCommand,
+        emptied: false,
     };
     match restore(request, place, &one, beat, console) {
         Ok(Restored::Status(0)) => return Ok(()),
         Ok(Restored::Status(status)) => stamping::err(console, &format!("gate: remote restore of {shown} failed (status {status})")),
         Ok(Restored::Ended(status)) => return Err(status),
+        // Only an `emptied` restore is left, its line said.
+        Ok(Restored::Left(_)) => {}
         Err(message) => stamping::err(console, &format!("gate: remote could not start the dotnet restore of {shown}: {message}")),
     }
     let line = format!(

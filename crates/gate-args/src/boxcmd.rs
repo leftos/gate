@@ -281,13 +281,15 @@ enum Seam {
     DrainLapseMs,
     /// `--test-box-drain-lock-ms <n>`: how long a call waits for the drain lock another call holds.
     DrainLockMs,
-    /// `--test-box-lock-wait-ms <n>`: how long a run waits for its `--lock` another run holds.
+    /// `--test-box-lock-wait-ms <n>`: how long a run waits for a lock another run holds: its `--lock`, or the builder's
+    /// dotnet tool restore lock.
     LockWaitMs,
     /// `--test-box-now <unix s>`: the fixed time the drain judges its barrier, tickets and sessions at.
     Now,
     /// `--test-box-drain-readable-only true|false`: the drained test counts only processes whose command line it reads.
     DrainReadableOnly,
-    /// `--test-box-kill-leaves <n>`: how many processes the ending of a job the ceiling killed reports left.
+    /// `--test-box-kill-leaves <n>`: how many processes the ending of a job the ceiling killed, and of the
+    /// Windows box's dotnet tool restore's job, reports left.
     KillLeaves,
     /// `--test-box-start-shift-ms <i64>`: how far `gate box run` shifts its recorded start, earlier when positive.
     StartShiftMs,

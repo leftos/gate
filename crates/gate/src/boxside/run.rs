@@ -929,6 +929,22 @@ impl Beat<'_> {
         self.gone.load(Ordering::SeqCst)
     }
 
+    /// How long the run waits for the dotnet tool restore lock: `usual`, or what `--test-box-lock-wait-ms` says.
+    pub(super) fn lock_wait(&self, usual: Duration) -> Duration {
+        self.seams.lock_wait_ms.map_or(usual, Duration::from_millis)
+    }
+
+    /// `ending`, the dotnet tool restore's job's, with the processes `--test-box-kill-leaves` says it left when that is given.
+    pub(super) fn restore_ending(&self, ending: Ending) -> Ending {
+        match self.seams.kill_leaves {
+            Some(left) => Ending {
+                left: usize::try_from(left).unwrap_or(usize::MAX),
+                ..ending
+            },
+            None => ending,
+        }
+    }
+
     /// Has the heartbeat count the CPU of `job` from now on, and the WSL VM's too for a `wsl` command.
     fn watch(&self, job: &Arc<Job>, wsl: bool) {
         if let Some(pump) = self.pump {

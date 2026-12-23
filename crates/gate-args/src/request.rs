@@ -119,8 +119,8 @@ pub struct BoxSeams {
     /// How long, in milliseconds, a call waits for the drain lock another call holds, in place of 10 s; `None` without
     /// the feature.
     pub drain_lock_ms: Option<u64>,
-    /// How long, in milliseconds, a run waits for its `--lock` another run holds, in place of its `RunLockWait`;
-    /// `None` without the feature.
+    /// How long, in milliseconds, a run waits for a lock another run holds: its `--lock`, in place of its `RunLockWait`,
+    /// and on both boxes the builder's dotnet tool restore lock, in place of its 300 s; `None` without the feature.
     pub lock_wait_ms: Option<u64>,
     /// The time, in whole seconds since the Unix epoch, the drain's barrier, tickets and sessions are judged at, in
     /// place of the clock's; `None` without the feature.
@@ -128,8 +128,8 @@ pub struct BoxSeams {
     /// Which processes the drained test counts: every one, or only those whose command line it can read, leaving out
     /// a git, gate or pwsh image it cannot read; [`ProcessScan::All`] without the feature.
     pub drain_readable_only: ProcessScan,
-    /// How many processes the ending of a job `gate box run`'s ceiling killed reports left, in place of what the job
-    /// holds after it; `None` without the feature.
+    /// How many processes the ending of a job `gate box run`'s ceiling killed, and of its dotnet tool restore's job,
+    /// reports left, in place of what the job holds after it; `None` without the feature.
     pub kill_leaves: Option<u64>,
     /// How far, in milliseconds, `gate box run` shifts the start it records, earlier when positive and later when
     /// negative, which moves its estimate of the PC's backstop as far; `None` without the feature.
