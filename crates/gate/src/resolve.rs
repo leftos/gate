@@ -56,6 +56,7 @@ impl Environment {
 }
 
 /// A state root: its absolute path as the gate uses it, and its identity.
+#[derive(Clone)]
 pub(crate) struct ResolvedRoot {
     pub path: PathBuf,
     pub root: StateRoot,

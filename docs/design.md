@@ -2200,11 +2200,19 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 - **The pause marker (N3).** A gate waiting for a slot under a parent gate's marker that does not cover it keeps the empty file `paused\<parent pid>-<parent start>-<pid>-<start>.pause` in the state root. It writes the file on every pass of the wait while a live critical ticket that arrived before its own exists (the barrier), setting its last-write time explicitly each time, so the file's age shows the gate is alive.
 
   It deletes the file when that stops and however the wait ends: take, lend, timeout, Ctrl+C or a panic. A write or delete that fails is said once per wait, each, and the wait goes on.
-- **Reading the pause markers.** `PauseReader` (`pause.rs`) answers on each watchdog sample whether a gate under this one waits behind a critical request. No `paused` folder means no pause.
+- **Reading the pause markers.** `PauseWatch` (`pause.rs`) answers on each watchdog sample whether a gate under this one waits behind a critical request. No `paused` folder means no pause.
 
   A marker counts when its name parses, names a parent the gate reads for (below), its child gate still runs with the start in the name (a start that cannot be read counts as not running), it was written at most 30 s ago (exactly 30 s is live) and the child's ticket exists. A marker gone while it is read is skipped. On the first marker that counts, the answer is whether a critical request is pending (a live critical ticket, else the critical mutex open).
 
-  A folder, the waiting tickets or the critical mutex that cannot be read is an error the caller says once, and the parent pauses nothing: the watchdog says it once per watch, counts that sample as not paused, and reads again on the next.
+  A folder, the waiting tickets or the critical mutex that cannot be read is an error the caller says once, and the parent pauses nothing: the watchdog says it once per watch, counts that read's answer as not paused, and reads again on a later sample.
+
+  A detached thread named `pause-markers`, started at the first read, makes the reads, so a call the volume holds in the pause folder stops neither the samples nor a kill. A sample waits at most 1 s for the read it asks for, and while a read is in hand later samples neither wait nor ask for another.
+
+  Until that read answers, the last answer stands: "paused" for at most 30 s from when it was asked for, after which the time counts as the command's own. A late answer is taken by the next sample, and counts as paused only within 30 s of its own ask.
+
+  A late read's error line is said by the sample that collects it, or as the watch ends. A read still in hand then is not waited for, and its line is lost.
+
+  If the thread cannot start, the watch reads inline; if it panics, the run goes on as not paused and nothing more is read.
 
   A gate reads for itself (its own pid and start) and, when its parent's slot covers it, also for that parent, since the gates under its command name their markers after the parent whose marker the command gets.
 
@@ -2237,7 +2245,7 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 
 All kept, with each knob's default unchanged:
 
-- The sampler (W1): every 5 s while the command runs, it reads, in order, the pause state, the bytes the command has written to its stdout and stderr (counted by the readers of its pipes), the job's pids, the system's process list, the job's pids again, then the system times and the job's accounting; nothing goes through WMI.
+- The sampler (W1): every 5 s while the command runs, it reads, in order, the pause state (read on a thread of its own, see [Reading the pause markers](#critical-drain-and-nesting)), the bytes the command has written to its stdout and stderr (counted by the readers of its pipes), the job's pids, the system's process list, the job's pids again, then the system times and the job's accounting; nothing goes through WMI.
 
   The process tree, the members' starts, the escaped processes' CPU, the thread states and a `wsl` command's VM CPU all come from that one read of the list, so they show one instant. The kill's look, the run-end sweep and the diagnostics block take a Toolhelp snapshot instead.
 

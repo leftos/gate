@@ -29,15 +29,18 @@ use crate::durations::{Usual, hang_hint};
 use crate::escaped::{self, Departed, Look, Recorded};
 use crate::late::Late;
 use crate::nesting::Parent;
-use crate::pause::PauseReader;
+use crate::pause::PauseWatch;
 use crate::resolve::ResolvedRoot;
 use crate::run::CONTROL_C_EXIT;
-use crate::slots::{Pool, Takes, ThisGate, epoch_ms};
+use crate::slots::{Pool, Takes, ThisGate};
 use crate::stall_capture::{self, Capture, PREK_IMAGE, STALL_CAPTURE_BUDGET_MS};
 use crate::trace;
 
 /// How long the watch waits for the command between two samples.
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
+/// How long a sample waits for its read of the pause markers: long enough for a healthy volume's answer to count in the
+/// sample that asked, and short enough that a held one costs the kill check next to nothing.
+const PAUSE_WAIT: Duration = Duration::from_secs(1);
 /// The phase a local command's hang hint names.
 const RUNNING_HERE: &str = "running here";
 /// The failure every sample has under `--test-sampler-fail`.
@@ -135,7 +138,7 @@ pub(crate) struct Watcher<'a> {
     members: BTreeMap<u32, u64>,
     /// The pause markers of the gates under this one: a gate under it waiting behind a critical request is the run's
     /// progress.
-    pause: PauseReader<'a>,
+    pause: PauseWatch,
     /// The watch of the parent gate whose slot covers this one, and the slot it takes once that parent ends ([`Late`]);
     /// `None` for any other run.
     late: Option<Late<'a>>,
@@ -665,7 +668,7 @@ impl<'a> Watcher<'a> {
             wsl,
             vm_said: false,
             members: BTreeMap::new(),
-            pause: PauseReader::new(root, gate, hands_on),
+            pause: PauseWatch::new(root, gate, hands_on, PAUSE_WAIT),
             late,
             sampled: Instant::now(),
             runs_as,
@@ -699,13 +702,15 @@ impl<'a> Watcher<'a> {
     /// Waits for the command to exit, sampling it every period, until it exits, is killed or the console is
     /// interrupted. A sample that fails is said once, and the watch goes on by wall time alone. Each wake also looks at
     /// the covering parent gate, or takes a pass of the wait for a slot once it has ended ([`Late::step`]); while that
-    /// wait goes on, the watch wakes on its poll, and a wait still going when the watch ends ends with it.
+    /// wait goes on, the watch wakes on its poll, and a wait still going when the watch ends ends with it. A read of the
+    /// pause markers that failed since the last sample is said as the watch ends, however it ends.
     ///
     /// # Errors
     ///
     /// The system's error when the wait fails, or when the job's processes cannot be counted for a kill.
     pub(crate) fn until_end(&mut self, console: &mut Console) -> io::Result<Watched> {
         let watched = self.watch_to_end(console);
+        self.pause.last_line(|line| console.err(line));
         if let Some(late) = &mut self.late {
             late.end(console);
         }
@@ -1098,15 +1103,12 @@ impl<'a> Watcher<'a> {
         start_instant(self.since).is_some_and(|since| info.created.is_some_and(|created| created >= since))
     }
 
-    /// Whether a gate under this one waits behind a critical request now ([`PauseReader::sample`]); a read that fails
-    /// counts as not paused, and the first of the watch is said, as the WSL VM's unreadable line is.
+    /// Whether a gate under this one waits behind a critical request now ([`PauseWatch::sample`]), read off this thread so
+    /// that a pause folder the volume holds stops neither the samples nor the kill; a read that fails counts as not
+    /// paused, and the first of the watch is said, as the WSL VM's unreadable line is.
     fn paused(&mut self, console: &mut Console) -> bool {
         let job = self.job;
-        let (paused, line) = self.pause.sample(epoch_ms(Timestamp::now()), &|| job.process_ids());
-        if let Some(line) = line {
-            console.err(&line);
-        }
-        paused
+        self.pause.sample(Instant::now(), || job.process_ids(), |line| console.err(line))
     }
 
     /// The facts of one sample that began at `began`: the bytes the command wrote to its stdout and its stderr, the

@@ -1,12 +1,15 @@
 //! The pause markers: the empty file a gate waiting behind a critical request keeps under the pause folder while it
 //! waits, so the gate whose slot it runs under can tell a wait that is progress from one that has stalled, and the
-//! reader that gate's watchdog calls back into.
+//! reader that gate's watchdog asks, which reads on a thread of its own: a call the volume holds must not hold the watch.
 
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use gate_state::KernelObject;
 use gate_state::v1::{self, Ticket};
@@ -133,10 +136,181 @@ pub(crate) trait PauseFacts {
     fn in_job(&mut self, pid: u32) -> Result<bool, String>;
 }
 
-/// The watchdog's reads of the pause markers of the gates under this one, and whether a read that failed has been said
-/// this watch, which it says once.
-pub(crate) struct PauseReader<'a> {
-    root: &'a ResolvedRoot,
+/// What the watch asks one read of the pause markers with, all of it read on the watch's own thread.
+struct Ask {
+    /// The wall clock, in Unix epoch milliseconds, the markers' ages are counted to.
+    now_ms: u64,
+    /// The processes in this gate's job, or why they could not be listed; `None` for a gate that hands its command no
+    /// parent's marker, whose read never asks for them.
+    members: Option<Result<Vec<u32>, String>>,
+}
+
+/// What one read answers: whether a gate under this one waits behind a critical request, and the line to say, if any.
+type Answer = (bool, Option<String>);
+
+/// One read of the pause markers, as the reader thread makes it.
+type Read = Box<dyn FnMut(Ask) -> Answer + Send>;
+
+/// The watch's view of the pause markers of the gates under this one. The reads are made by a thread of its own, started
+/// at the first one, so a file call the volume holds costs the watch one wait of [`PauseWatch::sample`] and never a
+/// sample. While a read is in hand the last answer stands for it, for at most [`PAUSE_STALE`] from when that answer was
+/// asked for: a pause nobody can confirm may not stop the clocks without bound. The thread is never joined, since that
+/// would hold the run's end on the same call; it writes nothing, and ends once its read is over and the watch is gone.
+pub(crate) struct PauseWatch {
+    reader: Reader,
+    /// Whether an ask carries the job's processes ([`Ask::members`]).
+    lists_members: bool,
+    /// How long a sample waits for the answer to the read it asked for.
+    wait: Duration,
+    /// When the read in hand was asked for; `None` with none in hand.
+    in_hand: Option<Instant>,
+    /// When the last answer was asked for, if it was paused; `None` when it was not, or there is none.
+    paused_as_of: Option<Instant>,
+}
+
+/// Who makes the reads of a [`PauseWatch`].
+enum Reader {
+    /// Nobody yet: the first sample starts the thread.
+    NotStarted(Read),
+    /// The thread, which answers each ask in turn.
+    Thread { asks: Sender<Ask>, answers: Receiver<Answer> },
+    /// The caller's own thread, the reader's having failed to start.
+    Inline(Read),
+    /// Nobody any more: the thread panicked, which was reported as it happened.
+    Gone,
+}
+
+impl PauseWatch {
+    /// The watch of the markers under `root` of the gates under `gate`, which hands its command the marker of
+    /// `hands_on` when it runs on that parent's slot; each sample waits at most `wait` for its answer.
+    pub(crate) fn new(root: &ResolvedRoot, gate: &ThisGate, hands_on: Option<&Parent>, wait: Duration) -> PauseWatch {
+        let mut reader = PauseReader::new(root.clone(), gate, hands_on);
+        PauseWatch::of(move |ask| reader.sample(&ask), hands_on.is_some(), wait)
+    }
+
+    /// The watch whose reads are made by `read`, which is given the job's processes when it `lists_members`.
+    fn of(read: impl FnMut(Ask) -> Answer + Send + 'static, lists_members: bool, wait: Duration) -> PauseWatch {
+        PauseWatch {
+            reader: Reader::NotStarted(Box::new(read)),
+            lists_members,
+            wait,
+            in_hand: None,
+            paused_as_of: None,
+        }
+    }
+
+    /// Whether a gate under this one waits behind a critical request, for the sample at `now`. A late answer is taken
+    /// first; then, with no read in hand, one is asked for, `members` listing the job's processes for it, and its answer
+    /// waited for. A read that failed counts as not paused, and its line is said through `say` even when it came late.
+    pub(crate) fn sample(&mut self, now: Instant, members: impl FnOnce() -> io::Result<Vec<u32>>, mut say: impl FnMut(&str)) -> bool {
+        self.collect(Duration::ZERO, &mut say);
+        if self.in_hand.is_none() && !matches!(self.reader, Reader::Gone) {
+            let ask = Ask {
+                now_ms: slots::epoch_ms(Timestamp::now()),
+                members: self.lists_members.then(|| members().map_err(|error| error.to_string())),
+            };
+            self.ask(now, ask, &mut say);
+        }
+        self.paused_as_of.is_some_and(|asked| now.saturating_duration_since(asked) <= PAUSE_STALE)
+    }
+
+    /// Says through `say` the line of a read that failed since the last sample, as the watch ends with no sample left to
+    /// say it. A read still in hand is not waited for, and its line is lost with it.
+    pub(crate) fn last_line(&mut self, mut say: impl FnMut(&str)) {
+        self.collect(Duration::ZERO, &mut say);
+    }
+
+    /// Has the read `ask` made at `now`, the thread started first when this is the watch's first, and takes its answer
+    /// if it comes within the wait.
+    fn ask(&mut self, now: Instant, ask: Ask, say: &mut impl FnMut(&str)) {
+        self.reader = match mem::replace(&mut self.reader, Reader::Gone) {
+            Reader::NotStarted(read) => Reader::started(read, on_its_own_thread),
+            reader => reader,
+        };
+        match &mut self.reader {
+            Reader::Thread { asks, .. } => {
+                // A thread that is gone takes no ask, and the answer's channel says so as it is collected.
+                let _ = asks.send(ask);
+                self.in_hand = Some(now);
+                self.collect(self.wait, say);
+            }
+            Reader::Inline(read) => {
+                let answer = read(ask);
+                self.book(now, answer, say);
+            }
+            Reader::NotStarted(_) | Reader::Gone => {}
+        }
+    }
+
+    /// Takes the answer to the read in hand, if there is one and it comes within `wait`. A thread that panicked leaves
+    /// the watch not paused.
+    fn collect(&mut self, wait: Duration, say: &mut impl FnMut(&str)) {
+        let (Some(asked), Reader::Thread { answers, .. }) = (self.in_hand, &self.reader) else {
+            return;
+        };
+        match answers.recv_timeout(wait) {
+            Ok(answer) => {
+                self.in_hand = None;
+                self.book(asked, answer, say);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                self.reader = Reader::Gone;
+                self.in_hand = None;
+                self.paused_as_of = None;
+            }
+        }
+    }
+
+    /// Has the answer to the read asked for at `asked` stand in place of the last one, and says its line.
+    fn book(&mut self, asked: Instant, (paused, line): Answer, say: &mut impl FnMut(&str)) {
+        self.paused_as_of = paused.then_some(asked);
+        if let Some(line) = line {
+            say(&line);
+        }
+    }
+}
+
+impl Reader {
+    /// The thread that makes each read asked for by `read`, started by `start`; the caller's own when it cannot be.
+    fn started(read: Read, start: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>) -> Reader {
+        let (asks, asked) = channel();
+        let (answer, answers) = channel();
+        let (hand, handed) = channel::<Read>();
+        let serve = move || {
+            if let Ok(read) = handed.recv() {
+                answer_all(read, &asked, &answer);
+            }
+        };
+        if start(Box::new(serve)).is_err() {
+            return Reader::Inline(read);
+        }
+        // The read is handed over only once the thread runs: one moved into a thread that failed to start is lost.
+        match hand.send(read) {
+            Ok(()) => Reader::Thread { asks, answers },
+            Err(SendError(read)) => Reader::Inline(read),
+        }
+    }
+}
+
+/// Starts the reader thread on `serve`, and leaves it to end by itself.
+fn on_its_own_thread(serve: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    thread::Builder::new().name("pause-markers".to_owned()).spawn(serve).map(drop)
+}
+
+/// The reader thread: answers each ask by `read`, one at a time, until the watch is gone.
+fn answer_all(mut read: Read, asked: &Receiver<Ask>, answer: &Sender<Answer>) {
+    for ask in asked {
+        if answer.send(read(ask)).is_err() {
+            return;
+        }
+    }
+}
+
+/// The reads of the pause markers of the gates under this one, and whether a read that failed has been said this watch,
+/// which it says once.
+struct PauseReader {
+    root: ResolvedRoot,
     /// This gate, as its ticket names it, which is never a child's.
     own: (u32, u64),
     /// The parent whose marker this gate hands its command, as its pid and start, when that parent's slot covers it:
@@ -145,10 +319,10 @@ pub(crate) struct PauseReader<'a> {
     said: bool,
 }
 
-impl<'a> PauseReader<'a> {
+impl PauseReader {
     /// The reader of the markers under `root` of the gates under `gate`, which hands its command the marker of
     /// `hands_on` when it runs on that parent's slot; it has said nothing yet.
-    pub(crate) fn new(root: &'a ResolvedRoot, gate: &ThisGate, hands_on: Option<&Parent>) -> Self {
+    fn new(root: ResolvedRoot, gate: &ThisGate, hands_on: Option<&Parent>) -> Self {
         PauseReader {
             root,
             own: (gate.pid, gate.start_ms),
@@ -157,16 +331,21 @@ impl<'a> PauseReader<'a> {
         }
     }
 
-    /// One sample's read at the wall clock `now_ms`, `members` listing the processes in this gate's job: whether a gate
-    /// under this one waits behind a critical request ([`live_child_pause_with`]), and the line to say when this is the
-    /// first read of the watch that failed. A read that fails counts as not paused, and the next sample reads again.
-    pub(crate) fn sample(&mut self, now_ms: u64, members: &dyn Fn() -> io::Result<Vec<u32>>) -> (bool, Option<String>) {
+    /// The read `ask` asks for: whether a gate under this one waits behind a critical request
+    /// ([`live_child_pause_with`]), and the line to say when this is the first read of the watch that failed. A read that
+    /// fails counts as not paused, and the next ask reads again.
+    fn sample(&mut self, ask: &Ask) -> Answer {
+        let members = || match &ask.members {
+            Some(Ok(members)) => Ok(members.clone()),
+            Some(Err(error)) => Err(io::Error::other(error.clone())),
+            None => Ok(Vec::new()),
+        };
         let mut disk = Disk {
-            root: self.root,
+            root: &self.root,
             own: self.own,
-            now_ms,
+            now_ms: ask.now_ms,
             listed: None,
-            members,
+            members: &members,
         };
         match live_child_pause_with(&mut disk, self.own, self.hands_on) {
             Ok(paused) => (paused, None),
@@ -335,15 +514,19 @@ fn written_ms(path: &Path) -> Option<u64> {
     reason = "a test that cannot build its state root, its markers or its facts must fail loudly"
 )]
 mod tests {
+    use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
     use std::fs::{self, File};
+    use std::mem;
+    use std::panic::resume_unwind;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use gate_state::StateRoot;
     use gate_state::v1;
 
-    use super::{Disk, PauseFacts, live_child_pause_with};
+    use super::{Answer, Ask, Disk, PAUSE_STALE, PauseFacts, PauseWatch, Reader, live_child_pause_with};
     use crate::resolve::ResolvedRoot;
 
     /// The gate the reader answers for and the child gate of the marker under it, each with its start in Unix epoch
@@ -658,5 +841,233 @@ mod tests {
             fs::metadata(&path).expect("the marker is there").modified().expect("it has a write time"),
             written
         );
+    }
+
+    /// How long a test waits for the reader thread before it fails as hung.
+    const HANG_GUARD: Duration = Duration::from_mins(5);
+    /// The shortest time past the stale window.
+    const JUST_PAST: Duration = Duration::from_millis(1);
+    /// The line of a read that failed.
+    const FAILED: &str = "gate: could not read the pause markers";
+
+    /// A read the test holds: the read, the asks it began on, and the sender of its answers. A read is held until an
+    /// answer is sent, and one whose answer was sent before it began is not held at all.
+    fn held() -> (impl FnMut(Ask) -> Answer + Send + 'static, Receiver<Ask>, Sender<Answer>) {
+        let (began, has_begun) = channel();
+        let (answer, answers) = channel();
+        let read = move |ask| {
+            began.send(ask).expect("the test keeps the asks");
+            answers.recv_timeout(HANG_GUARD).expect("the test answers the read")
+        };
+        (read, has_begun, answer)
+    }
+
+    /// The `say` of a read that did not fail.
+    fn nothing_said(line: &str) {
+        assert_eq!(line, "", "a read that succeeds says nothing");
+    }
+
+    /// A sample at `now` whose read is answered at once with `answer`.
+    fn answered(pause: &mut PauseWatch, now: Instant, answers: &Sender<Answer>, answer: Answer) -> (bool, Vec<String>) {
+        answers.send(answer).expect("the reader waits for its answer");
+        pause.wait = HANG_GUARD;
+        let sampled = sampled(pause, now);
+        pause.wait = Duration::ZERO;
+        sampled
+    }
+
+    /// A sample at `now` in a job that holds no process: its answer and the lines it said.
+    fn sampled(pause: &mut PauseWatch, now: Instant) -> (bool, Vec<String>) {
+        let mut said = Vec::new();
+        let paused = pause.sample(now, no_members, |line| said.push(line.to_owned()));
+        (paused, said)
+    }
+
+    /// The first sample at `now` that finds the late answer to the read in hand, with every line said until then. The
+    /// answer comes from the reader thread, so samples are taken until one has it.
+    fn sampled_once_late_answer_came(pause: &mut PauseWatch, now: Instant) -> (bool, Vec<String>) {
+        let asked = pause.in_hand.expect("a read is in hand");
+        let hung = Instant::now() + HANG_GUARD;
+        let mut all = Vec::new();
+        loop {
+            let (paused, said) = sampled(pause, now);
+            all.extend(said);
+            if pause.in_hand != Some(asked) {
+                return (paused, all);
+            }
+            assert!(Instant::now() < hung, "the late answer never came");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_held_first_read_is_not_paused_and_no_second_one_is_asked() {
+        let (read, begun, answers) = held();
+        let mut pause = PauseWatch::of(read, true, Duration::ZERO);
+        let start = Instant::now();
+        let listings = Cell::new(0);
+
+        // Each job lists the second its sample is taken at, which tells the asks apart.
+        let sample_at = |pause: &mut PauseWatch, second: u32| {
+            let list = || {
+                listings.set(listings.get() + 1);
+                Ok(vec![second])
+            };
+            pause.sample(start + Duration::from_secs(second.into()), list, nothing_said)
+        };
+
+        // Each sample returns with the read still held: only the answer below lets it go.
+        for second in [0, 5, 10] {
+            assert!(!sample_at(&mut pause, second), "nothing was ever read, {second} s in");
+        }
+        let first = begun.recv_timeout(HANG_GUARD).expect("the first read begins");
+        assert_eq!(first.members, Some(Ok(vec![0])), "the job's processes travel in the ask");
+
+        // The thread takes the asks in order, so one made behind the held read would begin before the next sample's.
+        answers.send((false, None)).expect("the read is still held");
+        pause.collect(HANG_GUARD, &mut nothing_said);
+        assert_eq!(pause.in_hand, None, "the held answer is collected");
+        assert!(!sample_at(&mut pause, 15), "the second read is held");
+        let second = begun.recv_timeout(HANG_GUARD).expect("the second read begins");
+        assert_eq!(
+            second.members,
+            Some(Ok(vec![15])),
+            "one read alone had begun, or been asked for, before the release"
+        );
+        assert_eq!(listings.get(), 2, "the job is listed for an ask alone");
+        answers.send((false, None)).expect("the second read is still held");
+    }
+
+    #[test]
+    fn a_read_held_after_a_paused_answer_stays_paused_until_that_answer_is_stale() {
+        let (read, _begun, answers) = held();
+        let mut pause = PauseWatch::of(read, false, Duration::ZERO);
+        let start = Instant::now();
+        assert_eq!(answered(&mut pause, start, &answers, (true, None)), (true, vec![]));
+
+        let next = start + Duration::from_secs(5);
+        assert_eq!(sampled(&mut pause, next), (true, vec![]), "the last answer stands for the held read");
+        assert_eq!(pause.in_hand, Some(next), "the second read is held");
+        assert_eq!(sampled(&mut pause, start + PAUSE_STALE), (true, vec![]));
+        let stale = sampled(&mut pause, start + PAUSE_STALE + JUST_PAST);
+        assert_eq!(stale, (false, vec![]), "the answer's age counts from its own ask, not from the later one");
+        answers.send((false, None)).expect("the read is still held");
+    }
+
+    #[test]
+    fn a_read_held_after_a_failed_one_is_not_paused_and_the_failure_is_said_once() {
+        let (read, _begun, answers) = held();
+        let mut pause = PauseWatch::of(read, false, Duration::ZERO);
+        let start = Instant::now();
+        assert_eq!(answered(&mut pause, start, &answers, (true, None)), (true, vec![]));
+
+        let failed = answered(&mut pause, start + Duration::from_secs(1), &answers, (false, Some(FAILED.to_owned())));
+        assert_eq!(failed, (false, vec![FAILED.to_owned()]), "a failed read ends the pause before it");
+        for seconds in [2, 3] {
+            let after = sampled(&mut pause, start + Duration::from_secs(seconds));
+            assert_eq!(after, (false, vec![]), "held {seconds} s in");
+        }
+        answers.send((false, None)).expect("the read is still held");
+    }
+
+    #[test]
+    fn a_late_answer_is_booked_only_within_the_stale_window_and_its_line_is_said_either_way() {
+        for (age, expected) in [(PAUSE_STALE, true), (PAUSE_STALE + JUST_PAST, false)] {
+            let (read, _begun, answers) = held();
+            let mut pause = PauseWatch::of(read, false, Duration::ZERO);
+            let start = Instant::now();
+            assert_eq!(sampled(&mut pause, start), (false, vec![]), "the first read is held");
+
+            answers.send((true, Some(FAILED.to_owned()))).expect("the read is still held");
+            let late = sampled_once_late_answer_came(&mut pause, start + age);
+
+            assert_eq!(late, (expected, vec![FAILED.to_owned()]), "an answer asked for {age:?} ago");
+            answers.send((false, None)).expect("the read asked for since is held");
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_after_the_last_sample_has_its_line_said_at_the_end() {
+        let (read, _begun, answers) = held();
+        let mut pause = PauseWatch::of(read, false, Duration::ZERO);
+        assert_eq!(sampled(&mut pause, Instant::now()), (false, vec![]));
+
+        // It returns with the read still held: only the answer below lets it go.
+        pause.last_line(nothing_said);
+        assert!(pause.in_hand.is_some(), "the read is still in hand");
+
+        answers.send((false, Some(FAILED.to_owned()))).expect("the read is still held");
+        let hung = Instant::now() + HANG_GUARD;
+        let mut said = Vec::new();
+        // The answer comes from the reader thread, so the end is asked until it has come.
+        while pause.in_hand.is_some() {
+            assert!(Instant::now() < hung, "the late answer never came");
+            pause.last_line(|line| said.push(line.to_owned()));
+            std::thread::yield_now();
+        }
+        pause.last_line(nothing_said);
+        assert_eq!(said, [FAILED]);
+    }
+
+    #[test]
+    fn a_read_that_panics_leaves_the_watch_not_paused_and_nothing_more_is_asked() {
+        let (began, begun) = channel();
+        let mut paused_once = false;
+        let read = move |_: Ask| {
+            began.send(()).expect("the test keeps the reads");
+            if mem::replace(&mut paused_once, true) {
+                // Unlike a panic, this runs no panic hook, so nothing is printed among the other tests' output.
+                resume_unwind(Box::new("the read panics"));
+            }
+            (true, None)
+        };
+        let mut pause = PauseWatch::of(read, true, HANG_GUARD);
+        let start = Instant::now();
+        let listings = Cell::new(0);
+        let mut sample_at = |second: u64| {
+            let list = || {
+                listings.set(listings.get() + 1);
+                Ok(Vec::new())
+            };
+            pause.sample(start + Duration::from_secs(second), list, nothing_said)
+        };
+
+        assert!(sample_at(0), "the first read answers paused");
+        for second in [1, 2, 3] {
+            assert!(!sample_at(second), "the pause before the panic does not stand, {second} s in");
+        }
+
+        assert_eq!(begun.try_iter().count(), 2, "no read after the one that panicked");
+        assert_eq!(listings.get(), 2, "nor an ask for one");
+    }
+
+    #[test]
+    fn the_end_of_the_watch_does_not_wait_for_a_held_read() {
+        let (read, begun, answers) = held();
+        let mut pause = PauseWatch::of(read, false, Duration::ZERO);
+        assert_eq!(sampled(&mut pause, Instant::now()), (false, vec![]));
+        begun.recv_timeout(HANG_GUARD).expect("the read begins");
+
+        drop(pause);
+
+        answers.send((true, None)).expect("the read is still held after the watch is gone");
+    }
+
+    #[test]
+    fn a_reader_whose_thread_cannot_start_reads_on_the_caller_s_thread() {
+        let (read_on, was_read_on) = channel();
+        let read = move |_: Ask| {
+            read_on.send(std::thread::current().id()).expect("the test keeps the thread ids");
+            (true, None)
+        };
+        let mut pause = PauseWatch::of(read, false, Duration::ZERO);
+        let Reader::NotStarted(read) = pause.reader else {
+            unreachable!("no thread before the first sample");
+        };
+        pause.reader = Reader::started(read, |_| Err(std::io::Error::other("no thread")));
+
+        assert_eq!(sampled(&mut pause, Instant::now()), (true, vec![]));
+
+        assert_eq!(was_read_on.try_recv(), Ok(std::thread::current().id()), "read before the sample returned");
     }
 }
