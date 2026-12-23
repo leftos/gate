@@ -77,7 +77,7 @@ A reason work can remove never makes a family truly local: it is a blocker to bo
 
 | State | Booked as |
 |---|---|
-| ready to route | The `remote.json` change (back the file up first, change only the repo's keys, as routing-a-repo.md says), or an Urgent or High step under GATE-192. |
+| ready to route | The `remote.json` change (back the file up first, change only the repo's keys, as routing-a-repo.md says), or a High issue in the project `Remote`. |
 | blocked on work | A GATE issue, High, on the gate repo's routing path, citing the runs (repo, family, counts, window). |
 | truly local | The repo's `.gate/local.toml` pattern, or a row in routing-a-repo.md's table, with the reason. `git`, and a `prek` that names no files, need neither: they stay local silently. A `prek run --files` or `--all-files` routes on a pattern like any command. A `git commit (ungated hooks)` row is never truly local: it is booked like any blocked-on-work family, in the repo whose hooks run ungated. |
 
