@@ -16,7 +16,7 @@ use gate_state::{KernelObject, StateRoot, key_hash};
 use gate_win32::NamedMutex;
 use serde_json::{Value, json};
 
-use crate::nesting::{LOOK_OFTEN, commit_with_hook_gate, end_parent, first_event, marked, orphaned_as, spawned, test_marker};
+use crate::nesting::{LOOK_OFTEN, commit_with_hook_gate, end_parent, first_event, marked, orphaned_as, spawned, test_marker, wait_for_line_of};
 
 use crate::remote_client::{PREK_SHIM, STAGE_COMMIT, Tuned, client_case, client_gate, client_gate_tuned, fallbacks};
 use crate::support::{
@@ -2034,8 +2034,25 @@ fn a_run_to_a_builders_entry_takes_a_slot_of_that_builders_own_pool() {
         let go = case.folder().join(format!("go-{claim}"));
         let steps = stub(&case, &[&format!("wait {}", shown(&go))]);
         let log = format!("{claim}.log");
+        let journal_lines = || -> Vec<Value> {
+            match fs::read_to_string(case.root().join("events.jsonl")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                read => read
+                    .expect("the journal can be read")
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).expect("a journal line is JSON"))
+                    .collect(),
+            }
+        };
+        let before = journal_lines().len();
         let running = case.start(&routed_words(&log, &shown(&steps), &[], &[program, "out", "hi"]));
-        wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, running.id()));
+        let pid = running.id();
+        running.wait_until("the routed run's take line", || {
+            journal_lines()
+                .iter()
+                .skip(before)
+                .any(|event| event["event"] == "take" && event["pid"] == pid)
+        });
         let held = (slots.join(claim).exists(), slots.join(other).exists());
         let_go(&go);
         let outcome = running.finish();
@@ -4512,8 +4529,8 @@ fn a_light_no_build_under_a_light_stand_in_runs_under_the_heavy_slot_its_own_gat
     let (outer, a) = orphaned_as(&case, "heavy", &a_words, release);
     let b = spawned(&case, b_pid);
     end_parent(outer, release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, a.pid));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, b.pid));
+    wait_for_line_of(&case, &a, "take");
+    wait_for_line_of(&case, &b, "take");
 
     // B's command starts G, a light dotnet test under P's marker whose --no-build is dropped, so it runs as a heavy gate:
     // under B's heavy slot, not queued behind it as a gate A's light slot does not cover.
@@ -5208,8 +5225,12 @@ fn a_ctrl_c_in_the_local_wait_after_a_fallback_abandons_without_the_remote_field
 /// The journal lines of the gate that wrote the journal's last line.
 fn events_of_last(case: &Case) -> Vec<Value> {
     let events = events(case);
-    let pid = events.last().expect("the journal has lines")["pid"].clone();
-    events.into_iter().filter(|event| event["pid"] == pid).collect()
+    let last = events.last().expect("the journal has lines");
+    let (pid, start) = (last["pid"].clone(), last["processStart"].clone());
+    events
+        .into_iter()
+        .filter(|event| event["pid"] == pid && event["processStart"] == start)
+        .collect()
 }
 
 #[test]
@@ -6447,8 +6468,7 @@ fn a_ctrl_c_as_the_next_builder_is_built_ends_the_run_without_saying_where_it_go
         "{listed_outcome:?}"
     );
     assert!(!listed_outcome.stderr.contains("waiting for a remote slot"), "{listed_outcome:?}");
-    // `own` names the first run's lines here.
-    let listed_own: Vec<Value> = events(&case).into_iter().filter(|event| event["pid"] == listed_pid).collect();
+    let listed_own = latest_run_of(&case, listed_pid);
     assert_eq!(names(&listed_own), ["queue", "release"], "no wait to abandon: {listed_own:#?}");
 }
 

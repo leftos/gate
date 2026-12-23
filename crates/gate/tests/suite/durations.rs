@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::routing::{heavy_words_with_limit, routed_case};
 use crate::support::{
-    Case, FAKE_TOOL, LOCAL_REASON, Outcome, USAGE, assert_in_order, critical_words, events, finish, git, git_init, heavy_words, log_texts,
-    none_words, run_words, shown, wait_for_file, wait_until, write_counts,
+    Case, FAKE_TOOL, LOCAL_REASON, Outcome, USAGE, assert_in_order, critical_words, events, finish, git, git_init, heavy_words, latest_run_of,
+    log_texts, none_words, run_words, shown, wait_for_file, wait_until, write_counts,
 };
 
 /// `FILE_SHARE_READ`: a handle that lets others read the file, but not write, move or delete it.
@@ -109,7 +109,7 @@ fn a_gate_says_the_expected_time_when_it_takes_its_slot() {
     // The command writes nothing until the go file comes, so a line said while it waits came before its output.
     running.wait_for_stderr_while_running("the expected-time line", |stderr| stderr.contains("gate: expected"));
     let pid = running.id();
-    let took = events(&case).iter().any(|event| event["event"] == "take" && event["pid"] == pid);
+    let took = latest_run_of(&case, pid).iter().any(|event| event["event"] == "take");
     fs::write(&go, "").expect("the go file can be made");
     let outcome = running.finish();
 

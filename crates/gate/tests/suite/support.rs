@@ -1055,22 +1055,33 @@ fn bytes(buffer: &Buffer) -> Vec<u8> {
     buffer.lock().expect("no reader panicked holding the buffer").clone()
 }
 
+/// The text of `root`'s journal, a missing journal read as no lines yet.
+fn journal_text(root: &Path) -> String {
+    match fs::read_to_string(root.join("events.jsonl")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        read => read.expect("the journal can be read"),
+    }
+}
+
+/// Returns once `holds` holds over `root`'s journal; fails after the hang guard with `what` and the journal so far.
+pub fn wait_for_journal_line_where(root: &Path, what: &str, holds: impl Fn() -> bool) {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        if holds() {
+            return;
+        }
+        let lines = journal_text(root);
+        assert!(Instant::now() < deadline, "{what}; the journal so far:\n{lines}");
+        thread::sleep(LOOK_AGAIN);
+    }
+}
+
 /// Returns once a line of `root`'s journal contains `needle`, a missing journal read as no lines yet; fails with the
 /// journal so far after the hang guard.
 pub fn wait_for_journal_line(root: &Path, needle: &str) {
-    let journal = root.join("events.jsonl");
-    let deadline = Instant::now() + HANG_GUARD;
-    loop {
-        let lines = match fs::read_to_string(&journal) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            read => read.expect("the journal can be read"),
-        };
-        if lines.lines().any(|line| line.contains(needle)) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "no line has {needle:?}; the journal so far:\n{lines}");
-        thread::sleep(LOOK_AGAIN);
-    }
+    wait_for_journal_line_where(root, &format!("no line has {needle:?}"), || {
+        journal_text(root).lines().any(|line| line.contains(needle))
+    });
 }
 
 /// Returns once `check` holds; fails naming `what` after the hang guard.

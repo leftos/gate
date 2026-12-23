@@ -14,7 +14,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::durations::seed;
-use crate::nesting::{marked, test_marker};
+use crate::nesting::{first_event, marked, test_marker};
 use crate::routing::{
     BUSY_LINE, GIT_HANG_GUARDS, HOST, UNDER_PARENT_LINE, balance_case, declarations_holding, declare_desktop, declare_marking_desktop,
     has_no_remote_fields, has_remote_tag, hold_marker, name_declarations, names, own, repo, routed_case, routed_words, seed_faster_here, stub,
@@ -49,10 +49,10 @@ fn sequence(case: &Case) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// Where the line of `event` by the gate `pid` stands in the journal; fails when there is none.
+/// Where the last line of `event` by the gate `pid` stands in the journal; fails when there is none.
 fn at(case: &Case, event: &str, pid: u32) -> usize {
     let sequence = sequence(case);
-    let found = sequence.iter().position(|(name, of)| name == event && *of == pid);
+    let found = sequence.iter().rposition(|(name, of)| name == event && *of == pid);
     assert!(found.is_some(), "no {event} line of gate {pid} in {sequence:?}");
     found.expect("checked above")
 }
@@ -628,6 +628,9 @@ fn a_heavy_desktop_hidden_run_under_a_light_parent_while_a_critical_request_drai
     extra.extend(GIT_HANG_GUARDS);
     let marker = test_marker(&case, "light");
     let hidden = start(marked(&case, &heavy_words("hidden.log", &extra, &[r".\tool.exe", "argv", "a"]), &marker));
+    hidden.wait_until("the hidden run's queue line, written after its lend check", || {
+        has_queued(&case, "hidden.log")
+    });
     let_go(&go);
     let hidden = hidden.finish();
 
@@ -671,6 +674,7 @@ fn assert_never_lent(name: &str, option: [&str; 2], key: &str) {
     extra.extend(GIT_HANG_GUARDS);
     let marker = test_marker(&case, "light");
     let routed = start(marked(&case, &heavy_words("routed.log", &extra, &[r".\tool.exe", "argv", "a"]), &marker));
+    routed.wait_until("the run's queue line, written after its lend check", || has_queued(&case, "routed.log"));
     let_go(&go);
     let routed = routed.finish();
 
@@ -2190,15 +2194,9 @@ fn a_heavy_gate_nested_in_a_lent_gate_runs_covered_after_the_critical_gate_close
     assert_passed(&held.finish());
     wait_until("the critical gate closing its lends", || lends_closed(&case, critical_pid));
     let_go(&nested_go);
-    wait_for_file(&pid_file);
-    let nested_pid: u32 = fs::read_to_string(&pid_file)
-        .expect("the pid file can be read")
-        .trim()
-        .parse()
-        .expect("the pid file holds a pid");
     // The nested gate's first journal line says how it runs: a covered gate journals `covered`, a queued one `queue`.
-    wait_until("the nested gate journalling", || !events_of(&case, nested_pid).is_empty());
-    assert_eq!(events_of(&case, nested_pid), ["covered"], "the nested gate is neither lent nor queued");
+    let (nested, first) = first_event(&case, &pid_file);
+    assert_eq!(first["event"], "covered", "the nested gate is neither lent nor queued: {first}");
     let nested_log = || log_texts(&case.folder().join("nested.log"));
     wait_until("the nested gate passing", || nested_log().contains("gate: passed in "));
     let log = nested_log();
@@ -2210,7 +2208,7 @@ fn a_heavy_gate_nested_in_a_lent_gate_runs_covered_after_the_critical_gate_close
         log.contains(&format!("heavy:{lent_pid}:")),
         "its command has the lent gate's marker: {log}"
     );
-    assert_eq!(events_of(&case, nested_pid), ["covered"], "the nested gate is neither lent nor queued");
+    assert_eq!(events_of(&case, nested.pid), ["covered"], "the nested gate is neither lent nor queued");
     // The nested gate has ended and the lent gate still runs, so the critical gate holding nothing yet pins that it
     // holds the machine only after both end.
     assert_eq!(events_of(&case, critical_pid), ["queue"], "the critical gate waits for the lent gate");

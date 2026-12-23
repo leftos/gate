@@ -23,8 +23,9 @@ use serde_json::Value;
 
 use crate::routing::{HOST, UNDER_PARENT_LINE, declare_desktop, heavy_words_with_limit, repo, routed_case, with_submodule};
 use crate::support::{
-    Case, Escapee, FAKE_TOOL, GATE, Outcome, POLL, Running, assert_in_order, critical_words, events, events_of, finish, heavy_words, log_texts,
-    none_words, run_words, said_pid, shown, start, take_of, tool, wait_for_file, wait_for_journal_line, wait_until, write_counts, write_remote_json,
+    Case, Escapee, FAKE_TOOL, GATE, Outcome, POLL, Running, assert_in_order, critical_words, events, events_of, finish, heavy_words, latest_run_of,
+    log_texts, none_words, run_words, said_pid, shown, start, take_of, tool, wait_for_file, wait_for_journal_line, wait_for_journal_line_where,
+    wait_until, write_counts, write_remote_json,
 };
 
 /// The line a covered gate says when its command matches the routing pattern `*tool*`.
@@ -757,11 +758,12 @@ fn a_gate_under_cmd_and_pwsh_in_its_parents_command_is_covered() {
 pub(crate) const LOOK_OFTEN: [&str; 6] = ["--test-sample-ms", "100", "--test-poll-ms", "20", "--test-heartbeat-ms", "3600000"];
 
 /// A covered gate the outer gate's command started and left running: its process, opened while that command still
-/// held it, so its pid is pinned, and its pid. Dropping it while the gate still runs ends it, so no failure leaves it
+/// held it, so its pid and start time are pinned. Dropping it while the gate still runs ends it, so no failure leaves it
 /// waiting.
 pub(crate) struct Orphan {
     process: StoppableProcess,
     pub(crate) pid: u32,
+    started: Timestamp,
 }
 
 impl Orphan {
@@ -826,7 +828,7 @@ fn orphaned_by(case: &Case, outer_kind: &str, inner: &[&str], release: &Path, st
 /// its `covered` line.
 pub(crate) fn spawned(case: &Case, pid_file: &Path) -> Orphan {
     let orphan = started_gate(pid_file);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"covered","pid":{},"#, orphan.pid));
+    wait_for_line_of(case, &orphan, "covered");
     orphan
 }
 
@@ -838,14 +840,15 @@ fn started_gate(pid_file: &Path) -> Orphan {
     let process = StoppableProcess::open(pid)
         .expect("the spawned gate can be opened")
         .expect("the spawned gate its starter holds is running");
-    Orphan { process, pid }
+    let started = process.created().expect("the spawned gate's start time can be read");
+    Orphan { process, pid, started }
 }
 
 /// The gate a fake-tool `spawn-pid` step started, its pid read from `pid_file`, and the first event it journalled,
 /// once it has journalled one: `covered` when it runs under a parent's slot, `queue` when it queues for its own.
 pub(crate) fn first_event(case: &Case, pid_file: &Path) -> (Orphan, Value) {
     let orphan = started_gate(pid_file);
-    let first = || events_or_none_of(case).into_iter().find(|event| event["pid"] == orphan.pid);
+    let first = || lines_of(case, &orphan).into_iter().next();
     wait_until("the spawned gate's first journal line", || first().is_some());
     let event = first().expect("checked above");
     (orphan, event)
@@ -860,11 +863,38 @@ fn events_or_none_of(case: &Case) -> Vec<Value> {
     }
 }
 
-/// The pids of the gates that journalled a `take`, in order, but `but`'s.
-fn takers_but(case: &Case, but: u32) -> Vec<u64> {
+/// The journal lines of `gate`'s own run: those of its pid whose `processStart` is the start `gate` was opened at, so a
+/// line of an earlier process the OS gave the same pid never matches.
+fn lines_of(case: &Case, gate: &Orphan) -> Vec<Value> {
+    events_or_none_of(case)
+        .into_iter()
+        .filter(|line| line["pid"] == gate.pid)
+        .filter(|line| {
+            let start: Timestamp = line["processStart"]
+                .as_str()
+                .expect("a journal line has its gate's start")
+                .parse()
+                .expect("a journal line's start is a time");
+            start == gate.started
+        })
+        .collect()
+}
+
+/// Waits until `gate`'s own run journalled a line of `event`; fails after the hang guard naming the event, the gate's
+/// pid and the journal so far.
+pub(crate) fn wait_for_line_of(case: &Case, gate: &Orphan, event: &str) {
+    wait_for_journal_line_where(&case.root(), &format!("no {event} line of gate {}", gate.pid), || {
+        lines_of(case, gate).iter().any(|line| line["event"] == event)
+    });
+}
+
+/// The pids of the gates that journalled a `take`, in order, but the first one's: the outer gate takes its slot before
+/// its command starts the gates that take after it.
+fn takers_after_outer(case: &Case) -> Vec<u64> {
     events(case)
         .into_iter()
-        .filter(|event| event["event"] == "take" && event["pid"] != but)
+        .filter(|event| event["event"] == "take")
+        .skip(1)
         .filter_map(|event| event["pid"].as_u64())
         .collect()
 }
@@ -927,14 +957,14 @@ fn a_gate_started_after_two_parents_ended_runs_covered_by_the_gate_that_took_the
 
     // The outer gate ends, so A takes the one heavy slot; then A's command starts C, covered by A.
     let (outer, a) = orphaned(&case, &a_words, release);
-    let outer_pid = end_parent(outer, release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, a.pid));
+    end_parent(outer, release);
+    wait_for_line_of(&case, &a, "take");
     let_go(a_go);
     let c = spawned(&case, c_pid);
     // A's command ends, leaving C running, so C takes the slot A lets go.
     let_go(c_release);
     assert_eq!(a.ended(), 0);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, c.pid));
+    wait_for_line_of(&case, &c, "take");
 
     // C's command starts E, still under the outer gate's marker, while C holds the one slot.
     let_go(c_go);
@@ -949,7 +979,7 @@ fn a_gate_started_after_two_parents_ended_runs_covered_by_the_gate_that_took_the
     assert_eq!(c.ended(), 0);
     assert_eq!(events_of(&case, e.pid), ["covered"]);
     assert_eq!(events_of(&case, c.pid), ["covered", "take", "release"]);
-    assert_eq!(takers_but(&case, outer_pid), [u64::from(a.pid), u64::from(c.pid)], "one slot at a time");
+    assert_eq!(takers_after_outer(&case), [u64::from(a.pid), u64::from(c.pid)], "one slot at a time");
 }
 
 #[test]
@@ -966,13 +996,13 @@ fn a_critical_gate_under_a_gate_standing_in_for_an_ended_critical_parent_is_refu
     // Pc (critical) > A (heavy): Pc's command ends, so A takes a heavy slot of its own for the rest of its run.
     let (outer, a) = orphaned_as(&case, "critical", &a_words, release);
     end_parent(outer, release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, a.pid));
+    wait_for_line_of(&case, &a, "take");
 
     // A's command starts D, a critical gate under Pc's marker, inside A's command, whose heavy slot would never free
     // for D's request for the machine.
     let_go(a_go);
     let d = started_gate(d_pid);
-    let journalled = || events_or_none_of(&case).into_iter().any(|event| event["pid"] == d.pid);
+    let journalled = || !lines_of(&case, &d).is_empty();
     wait_until("D ending or journalling", || d.has_ended() || journalled());
     assert!(!journalled(), "D never queues for the machine behind A's slot");
     assert_eq!(d.ended(), 2, "D is refused");
@@ -1013,7 +1043,7 @@ fn a_nested_chain_whose_stand_in_ends_too_holds_one_slot() {
     let c = spawned(&case, c_pid);
     wait_for_file(c_started);
     let outer_pid = end_parent(outer, release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, a.pid));
+    wait_for_line_of(&case, &a, "take");
     // Each gate's lines reach the `.err` file of the gate whose command it runs as.
     let (a_err, b_err) = (case.folder().join("a.log"), case.folder().join("b.log"));
     let under_a = format!("gate: the parent gate {outer_pid} ended; running under the heavy slot of gate {}", a.pid);
@@ -1029,14 +1059,14 @@ fn a_nested_chain_whose_stand_in_ends_too_holds_one_slot() {
         format!("gate: the parent gate {} ended; running under the heavy slot of gate {}", a.pid, b.pid),
         "C finds B, though B's marker names O and not A"
     );
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, b.pid));
+    wait_for_line_of(&case, &b, "take");
     assert_eq!(claimant(&case, KernelObject::HeavySlot(0)), b.pid, "one claim: B's");
 
     let_go(c_go);
     assert_eq!(c.ended(), 0);
     let_go(c_release);
     assert_eq!(b.ended(), 0);
-    assert_eq!(takers_but(&case, outer_pid), [u64::from(a.pid), u64::from(b.pid)], "one slot at a time");
+    assert_eq!(takers_after_outer(&case), [u64::from(a.pid), u64::from(b.pid)], "one slot at a time");
     assert_eq!(events_of(&case, c.pid), ["covered"], "C took no slot of its own");
 }
 
@@ -1092,12 +1122,12 @@ fn a_heavy_gate_under_a_light_covered_gate_takes_its_own_slot_when_their_parent_
     let outer_pid = end_parent(outer, release);
     let c_line = err_line_with(&case.folder().join("a.log"), &format!("gate: the parent gate {outer_pid} ended;"));
     assert_eq!(c_line, parent_ended_line(outer_pid, "heavy"), "A's light slot does not cover C");
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, c.pid));
+    wait_for_line_of(&case, &c, "take");
     assert_eq!(
         take_of(&case, c.pid)["slots"],
         Value::from(vec![slot_name(&case, KernelObject::HeavySlot(0))])
     );
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, a.pid));
+    wait_for_line_of(&case, &a, "take");
     assert_eq!(
         take_of(&case, a.pid)["slots"],
         Value::from(vec![slot_name(&case, KernelObject::LightSlot(0))])
@@ -1127,7 +1157,7 @@ fn a_gate_started_after_the_parent_ended_runs_covered_by_the_late_gate() {
     let (outer, late) = orphaned(&case, &inner, &release);
     wait_for_file(&started);
     let outer_pid = end_parent(outer, &release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, late.pid));
+    wait_for_line_of(&case, &late, "take");
 
     // The late gate's command now starts a heavy gate under the ended outer gate's marker, and waits for it to end.
     let_go(&child_go);
@@ -1138,9 +1168,9 @@ fn a_gate_started_after_the_parent_ended_runs_covered_by_the_late_gate() {
         "the gate the late gate's command started ran without waiting for a slot"
     );
     assert_eq!(events_of(&case, child.pid), ["covered"], "it took no slot of its own");
-    let line = events(&case)
+    let line = latest_run_of(&case, child.pid)
         .into_iter()
-        .find(|event| event["event"] == "covered" && event["pid"] == child.pid)
+        .find(|event| event["event"] == "covered")
         .expect("checked above");
     assert_eq!(line["parentPid"], Value::from(late.pid), "it runs under the late gate, not the ended one");
     assert_eq!(claimant(&case, KernelObject::HeavySlot(0)), late.pid, "one claim: the late gate's");
@@ -1173,7 +1203,7 @@ fn a_late_take_s_release_line_carries_the_parent_pid_its_take_named() {
     let (outer, late) = orphaned(&case, &inner, &release);
     wait_for_file(&started);
     let outer_pid = end_parent(outer, &release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, late.pid));
+    wait_for_line_of(&case, &late, "take");
 
     let take = take_of(&case, late.pid);
     assert_eq!(take["parentPid"], Value::from(outer_pid), "{take}");
@@ -1212,7 +1242,7 @@ fn a_nested_chain_whose_parent_ended_holds_one_slot() {
         .expect("the nested gate is covered too");
 
     let outer_pid = end_parent(outer, &release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, late.pid));
+    wait_for_line_of(&case, &late, "take");
     // The nested gate runs as the late gate's command, so its lines reach the late gate's log, as its command's
     // stderr, as it says them.
     let err = case.folder().join("inner.log");
@@ -1285,7 +1315,7 @@ fn a_covered_gate_takes_a_slot_when_its_parent_gate_ends_as(name: &str, kind: &s
     wait_for_file(&started);
 
     let outer_pid = end_parent(outer, &release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, orphan.pid));
+    wait_for_line_of(&case, &orphan, "take");
     let take = take_of(&case, orphan.pid);
     assert_eq!(
         (&take["slots"], &take["parentPid"]),
@@ -1349,7 +1379,7 @@ fn a_parent_s_run_end_ends_its_plain_child_and_spares_its_covered_gate() {
     let plain_ended = Escapee::exit_code_once_ended(&plain);
     // The plain child is let go before any assertion, so a failing case leaves no helper waiting.
     let_go(&plain_go);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, orphan.pid));
+    wait_for_line_of(&case, &orphan, "take");
     let take = take_of(&case, orphan.pid);
     let_go(&go);
 
@@ -1402,7 +1432,7 @@ fn a_covered_gate_waits_for_a_slot_without_pausing_its_command() {
 
     let_go(&holder_go);
     assert_passed(&holder.finish());
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, orphan.pid));
+    wait_for_line_of(&case, &orphan, "take");
     let take = take_of(&case, orphan.pid);
     assert_eq!(take["parentPid"], Value::from(outer_pid));
     assert!(take["waitedSeconds"].as_f64().expect("a take has its wait") > 0.0, "{take}");
@@ -1522,7 +1552,7 @@ fn a_covered_gate_whose_critical_parent_ended_lowers_its_command() {
     assert_eq!(class_of(command), Some(Priority::High), "the command runs as critical");
 
     end_parent(outer, &release);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, orphan.pid));
+    wait_for_line_of(&case, &orphan, "take");
     wait_until("the command lowered from High at the take", || {
         class_of(command) == Some(Priority::BelowNormal)
     });
