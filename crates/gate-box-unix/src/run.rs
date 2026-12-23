@@ -15,8 +15,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use gate_args::BoxSeams;
+use gate_inputs::OUTPUT_CAP;
 use gate_inputs::failure::Caps;
-use gate_inputs::lfs::{ATTRIBUTES_FILES, NO_STORAGE_CHECKOUT, RECHECKOUT_OUTPUT, pointers_of};
+use gate_inputs::lfs::{
+    ATTRIBUTES_FILES, NO_STORAGE_CHECKOUT, Pointer, RECHECKOUT_OUTPUT, UNSENT_LISTING, UNSENT_STATUS, pointers_of, unsent_line, unsent_pointers,
+};
 use gate_inputs::manifest::{Listing, Manifest};
 use gate_wire::drain::refused_lines;
 use gate_wire::{
@@ -39,7 +42,7 @@ use crate::git::{
 };
 use crate::heartbeat::{self, Periods};
 use crate::inputs::{self, Unmatched};
-use crate::lfs::{NotCheckedOut, RunLfs, post_checked};
+use crate::lfs::{NotCheckedOut, RunLfs, deleted_files, post_checked, small_file};
 use crate::lines::{
     Along, CommandEnd, FAILED_STATUS, FolderFlaw, Godot, Login, OwnerFlaw, Translation, USAGE_STATUS, WRITABLE_BY_OTHERS, command_status,
     lfs_no_scratch, lfs_not_the_snapshots, login_path_line, owner_flaw, recorded_group, rosetta_lines, signal_guard, translation, work_layout,
@@ -2634,26 +2637,50 @@ fn snapshot_names_lfs<S: LineSink>(git: &RunGit<'_, S>, repo: &Repo<'_>) -> Resu
 
 /// The fetched snapshot of `repo` checked out by its commit over whatever the last run left, every step pinned to the
 /// repo's LFS scratch folder when it has one, else to the storage below the lock ([`RunGit::storing_in`]); each LFS
-/// file then checked ([`lfs_post_check`]), and untracked files removed, ignored ones (build output) kept. The commit,
-/// never the ref's tip, is what is checked out, so a later push of the key changes nothing this run runs. A checkout
-/// that fails says why as the Windows box says it ([`checkout_failed`]). Each step is named for the repo on a pair run
-/// ([`Repo::step`]).
+/// file then checked ([`lfs_post_check`]), untracked files removed, ignored ones (build output) kept, and, for a repo
+/// with a scratch folder, no pointer whose content the run did not send left ([`unsent_check`]): the checkout of one
+/// with no covered pointers has git-lfs skip ([`RunLfs::skip_pins`]). The commit, never the ref's tip, is what is
+/// checked out, so a later push of the key changes nothing this run runs. A checkout that fails says why as the Windows box says it
+/// ([`checkout_failed`]). Each step is named for the repo on a pair run ([`Repo::step`]).
 fn repo_checked_out<S: LineSink>(git: &RunGit<'_, S>, repo: &Repo<'_>, lfs: &RunLfs, output: &Output<S>) -> Result<(), NotCheckedOut> {
     let storage = lfs.storage_of(&repo.tree);
     let git = git.storing_in(storage);
     let tree = repo.git_tree();
     let step = repo.step("checkout");
-    let ran = git.tree_ran(
-        &step,
-        &tree.args(&["checkout", "-q", "--force", "--detach", repo.snapshot]),
-        GitClass::Long,
-    )?;
+    let words = [lfs.skip_pins(&repo.tree), &["checkout", "-q", "--force", "--detach", repo.snapshot]].concat();
+    let ran = git.tree_ran(&step, &tree.args(&words), GitClass::Long)?;
     if !ran.status.success() {
         return Err(checkout_failed(&git, (repo, storage.is_some()), (&step, &ran), output).into());
     }
     lfs_post_check(&git, repo, lfs)?;
     git.tree_step(&repo.step("clean"), &tree.args(&["clean", "-fdq"]), GitClass::Long)?;
+    if storage.is_some() {
+        unsent_check(&git, repo, lfs.pointers_in(&repo.tree))?;
+    }
     Ok(())
+}
+
+/// The files of `repo`'s tree under the LFS filter checked once its checkout is done and its untracked files are
+/// cleaned, as the Windows box's `unsent_check` checks them: listed in the tree itself ([`UNSENT_LISTING`]), those still
+/// a pointer, the `covered` ones left out ([`unsent_pointers`]), are deleted, so no pointer text is left as content, and
+/// fail the checkout with their line ([`unsent_line`]) and git's status for a failed one. A covered repo is checked too:
+/// a skipped checkout that was cut off leaves pointer text no later checkout writes again. Else the listing's failure,
+/// or the checkout's when a pointer cannot be deleted.
+fn unsent_check<S: LineSink>(git: &RunGit<'_, S>, repo: &Repo<'_>, covered: &[Pointer]) -> Result<(), Failed> {
+    let (tree, step, listing) = (repo.git_tree(), repo.step("checkout"), repo.step("lfs pointer listing"));
+    // git reads the attributes files from the folder it runs in.
+    let words = [&["-C", repo.tree.as_str()][..], &UNSENT_LISTING].concat();
+    let listed = git.fed(&listing, &tree.args(&words), (None, OUTPUT_CAP), GitClass::Short)?;
+    let unsent = unsent_pointers(&listed, covered, |path| small_file(&repo.tree, path))
+        .map_err(|why| Failed::line(format!("gate: remote {listing} failed: {why}")))?;
+    let Some(line) = unsent_line(&step, &unsent) else {
+        return Ok(());
+    };
+    let deleted = deleted_files(&repo.tree, &unsent.iter().collect::<Vec<_>>());
+    Err(Failed {
+        lines: vec![deleted.map_or_else(|why| format!("gate: remote {step} failed: {why}"), |()| line)],
+        status: UNSENT_STATUS,
+    })
 }
 
 /// The failure of `repo`'s checkout `step`, which `ran` to a non-zero exit, as the Windows box's `checkout_failed`

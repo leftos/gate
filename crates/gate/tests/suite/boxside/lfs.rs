@@ -703,7 +703,7 @@ fn assert_checkout_failed(payload: &Value, outcome: &Outcome) {
 }
 
 /// A tracked `.lfsconfig` that leaves every path out of the smudge does not have a run with no `LfsDigest` write
-/// pointer text: its pin (`lfs.fetchexclude=`) wins, and the missing object fails the checkout.
+/// pointer text: the pointer whose content was not sent fails the checkout.
 #[test]
 fn a_tracked_lfsconfig_fetch_exclude_does_not_leave_pointers_without_a_digest() {
     let case = Case::new("box_lfs_run_fetch_exclude");
@@ -714,8 +714,8 @@ fn a_tracked_lfsconfig_fetch_exclude_does_not_leave_pointers_without_a_digest() 
     assert_checkout_failed(&payload, &outcome);
 }
 
-/// A tracked `.lfsconfig` that skips download errors does not have a run with no `LfsDigest` write pointer text: its
-/// pin (`lfs.skipdownloaderrors=false`) wins, and the missing object fails the checkout.
+/// A tracked `.lfsconfig` that skips download errors does not have a run with no `LfsDigest` write pointer text: the
+/// pointer whose content was not sent fails the checkout.
 #[test]
 fn a_tracked_lfsconfig_skip_download_errors_does_not_leave_pointers_without_a_digest() {
     let case = Case::new("box_lfs_run_skip_errors");
@@ -1512,7 +1512,7 @@ const UNDECLARED: &str = "gate: remote checkout failed: a file under the LFS fil
 
 /// The box's listing reads an attributes file whatever the case of its name, as NTFS opens `sub\.GitAttributes` as
 /// `sub\.gitattributes` once a run has left it on disk: a tracked `sub/.GitAttributes` naming the LFS filter makes the
-/// run's scratch folder, so a pointer whose object the store lacks fails the checkout with git's own line, and the object
+/// run's scratch folder, so a pointer whose content the run did not send fails the checkout, which names it, and the object
 /// planted in the work folder's `.git\lfs` at its pointer's path is never read.
 #[test]
 fn a_case_variant_attributes_file_makes_the_scratch_folder_and_never_reads_the_work_folder_s_lfs() {
@@ -1527,11 +1527,195 @@ fn a_case_variant_attributes_file_makes_the_scratch_folder_and_never_reads_the_w
     let outcome = run_box(&case, &second);
 
     assert_planted_untouched(&second, "sub/a.bin", &outcome);
-    assert!(
-        outcome.stderr.contains("gate: remote checkout failed (status "),
-        "git's own line, as a run with its scratch folder fails: {outcome:?}"
-    );
+    assert_unsent(&second, &outcome, &unsent_line("checkout", "sub/a.bin"), &["sub/a.bin"]);
     assert!(!outcome.stderr.contains(UNDECLARED), "the run had its scratch folder: {outcome:?}");
+}
+
+/// What the checkout step `step` says of the one pointer `path` whose content the run did not send.
+fn unsent_line(step: &str, path: &str) -> String {
+    format!("gate: remote {step} failed: {path} is an LFS pointer whose content this run did not send")
+}
+
+/// Asserts `outcome` is a run of `payload` whose checkout failed saying `line` once, with git's status for a failed
+/// checkout, before its command and with git-lfs never asked to fetch, none of the pointers at `paths` left in the
+/// work folder and no scratch folder.
+fn assert_unsent(payload: &Value, outcome: &Outcome, line: &str, paths: &[&str]) {
+    assert_eq!(outcome.code, Some(128), "{outcome:?}");
+    assert_eq!(outcome.stdout, "", "the command never ran: {outcome:?}");
+    assert_eq!(
+        lines(&outcome.stderr).iter().filter(|said| **said == line).count(),
+        1,
+        "{line}: {outcome:?}"
+    );
+    assert!(
+        !outcome.stderr.contains("Downloading "),
+        "git-lfs is never asked to fetch what the run did not send: {outcome:?}"
+    );
+    for path in paths {
+        assert!(!work_file(payload, path).exists(), "{path} is removed: {outcome:?}");
+    }
+    assert!(scratch_left(payload).is_empty(), "no scratch folder is left: {outcome:?}");
+}
+
+/// The second run of `case`, its snapshot holding a pointer at each of `paths` under a tracked `sub/.GitAttributes`
+/// the first run left on disk, no content sent; its payload, and what it did.
+fn run_with_unsent(case: &Case, paths: &[&str]) -> (Value, Outcome) {
+    let attributes = ("sub/.GitAttributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    let first = pushed_snapshot(case, &[attributes, ("a.txt", "a\n")], &[]);
+    let ran = run_box(case, &first);
+    assert_eq!(ran.code, Some(0), "the first run leaves sub/.GitAttributes on disk: {ran:?}");
+    let pointer = planted_pointer(&first);
+    let raw: Vec<(&str, &str)> = paths.iter().map(|path| (*path, pointer.as_str())).collect();
+    let second = renamed(&pushed_snapshot(case, &[], &raw), 1);
+    let outcome = run_box(case, &second);
+    (second, outcome)
+}
+
+/// A run whose snapshot holds a pointer it sent no content for never has git-lfs's transfer queue look for it: that
+/// queue can end before git-lfs registers its own watcher, and the checkout then waits for ever.
+#[test]
+fn a_pointer_the_run_sent_no_content_for_never_reaches_git_lfs_s_transfer_queue() {
+    let case = Case::new("box_lfs_run_no_queue");
+
+    let (second, outcome) = run_with_unsent(&case, &["sub/a.bin"]);
+
+    assert_planted_untouched(&second, "sub/a.bin", &outcome);
+    assert_unsent(&second, &outcome, &unsent_line("checkout", "sub/a.bin"), &["sub/a.bin"]);
+}
+
+/// Several pointers whose content the run did not send are counted, the first in git's order named, and all removed.
+#[test]
+fn two_pointers_the_run_sent_no_content_for_are_counted_and_both_removed() {
+    let case = Case::new("box_lfs_run_two_unsent");
+
+    let (second, outcome) = run_with_unsent(&case, &["sub/b.bin", "sub/a.bin"]);
+
+    let line = "gate: remote checkout failed: 2 files are LFS pointers whose content this run did not send, sub/a.bin among them";
+    assert_unsent(&second, &outcome, line, &["sub/a.bin", "sub/b.bin"]);
+}
+
+/// The work folder of a run that failed over a pointer it sent no content for serves the next run, whose snapshot no
+/// longer holds the pointer.
+#[test]
+fn the_run_after_an_unsent_pointer_passes_once_its_snapshot_drops_it() {
+    let case = Case::new("box_lfs_run_after_unsent");
+    let (second, outcome) = run_with_unsent(&case, &["sub/a.bin"]);
+    assert_unsent(&second, &outcome, &unsent_line("checkout", "sub/a.bin"), &["sub/a.bin"]);
+    let source = case.folder().join("source");
+    let source_text = source.to_str().expect("the case folder is Unicode");
+    git(&["-C", source_text, "rm", "-q", "-f", "--cached", "--", "sub/a.bin"]);
+    let third = renamed(&pushed_snapshot(&case, &[("c.txt", "c\n")], &[]), 2);
+
+    let next = run_box(&case, &third);
+
+    assert_eq!(next.code, Some(0), "{next:?}");
+    assert_eq!(next.stdout, "ran\n", "{next:?}");
+}
+
+/// An attributes file naming the filter only in a comment gives it to no file: pointer text committed beside it is a
+/// file like any other, kept as its bytes, and the run passes.
+#[test]
+fn pointer_text_beside_a_comment_naming_the_filter_is_kept_and_the_run_passes() {
+    let case = Case::new("box_lfs_run_comment");
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 7\n", "ab".repeat(32));
+    let payload = pushed_snapshot(&case, &[(".gitattributes", "# *.bin filter=lfs\n")], &[("a.bin", &pointer)]);
+
+    let outcome = run_box(&case, &payload);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stdout, "ran\n", "{outcome:?}");
+    assert_eq!(
+        fs::read_to_string(work_file(&payload, "a.bin")).expect("the file is checked out"),
+        pointer,
+        "{outcome:?}"
+    );
+}
+
+/// A pointer with an extension line, which the PC's listing takes for no pointer, is one to git-lfs: with no content
+/// sent, it fails the checkout and is removed as any other.
+#[test]
+fn a_pointer_with_an_extension_line_and_no_content_sent_fails_the_checkout() {
+    let case = Case::new("box_lfs_run_unsent_ext");
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\next-0-case sha256:{}\noid sha256:{}\nsize 7\n",
+        "cd".repeat(32),
+        "ab".repeat(32)
+    );
+    let payload = pushed_snapshot(&case, &[ATTRIBUTES], &[("a.bin", &pointer)]);
+
+    let outcome = run_box(&case, &payload);
+
+    assert_unsent(&payload, &outcome, &unsent_line("checkout", "a.bin"), &["a.bin"]);
+}
+
+/// An untracked attributes file a failed command left, naming the filter over a tracked file of pointer text the
+/// snapshot gives no filter, is removed before the pointers are listed: the next run passes, the file its bytes.
+#[test]
+fn a_leftover_nested_attributes_file_over_tracked_pointer_text_does_not_fail_the_next_run() {
+    let case = Case::new("box_lfs_run_leftover_nested");
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 7\n", "ab".repeat(32));
+    let payload = pushed_snapshot(&case, &[(".gitattributes", "*.psd filter=lfs -text\n")], &[("sub/t.bin", &pointer)]);
+    let first = run_box(&case, &payload);
+    assert_eq!(first.code, Some(0), "{first:?}");
+    let leftover = work_file(&payload, "sub/.gitattributes");
+    fs::write(&leftover, "*.bin filter=lfs -text\n").expect("a leftover attributes file can be planted");
+
+    let outcome = run_box(&case, &renamed(&payload, 1));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stdout, "ran\n", "{outcome:?}");
+    assert!(!leftover.exists(), "the leftover is removed: {outcome:?}");
+    assert_eq!(
+        fs::read_to_string(work_file(&payload, "sub/t.bin")).expect("the file is kept"),
+        pointer,
+        "{outcome:?}"
+    );
+}
+
+/// Pointer text a cut-off skip checkout left, which the index holds as unchanged so no later checkout writes it again,
+/// fails a run covered for another pointer and is removed. `git update-index` of the planted text stands in for that
+/// checkout: it records the file's stat for the entry the index already holds.
+#[test]
+fn pointer_text_an_earlier_checkout_left_fails_a_run_covered_for_another_pointer() {
+    let case = Case::new("box_lfs_run_left_covered");
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 7\n", "ab".repeat(32));
+    // The PC reads no attributes file of another letter case, so it covers a.bin alone.
+    let filtered = [
+        (".gitattributes", "/a.bin filter=lfs -text\n"),
+        ("sub/.GitAttributes", "*.bin filter=lfs -text\n"),
+        ("a.bin", CONTENT),
+    ];
+    let payload = pushed_snapshot(&case, &filtered, &[("sub/left.bin", &pointer)]);
+    put_all(&case, &payload, &[CONTENT.as_bytes()]);
+    let first = run_box(&case, &payload);
+    assert_eq!(
+        first.code,
+        Some(128),
+        "nothing sent, so the index is the snapshot's and a.bin is removed: {first:?}"
+    );
+    fs::write(work_file(&payload, "sub/left.bin"), &pointer).expect("the pointer text can be planted");
+    let no_lfs = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
+    git(&[&["-C", field(&payload, "Work")][..], &no_lfs, &["update-index", "--", "sub/left.bin"]].concat());
+
+    let covered = renamed(&digested(&payload, &[CONTENT.as_bytes()]), 1);
+    let outcome = run_box(&case, &covered);
+
+    assert_unsent(&covered, &outcome, &unsent_line("checkout", "sub/left.bin"), &["sub/left.bin"]);
+}
+
+/// A pair run whose sibling alone holds a pointer the run sent no content for fails that sibling's checkout by name.
+#[test]
+fn a_pair_run_whose_sibling_holds_an_unsent_pointer_fails_its_checkout_by_name() {
+    let case = Case::new("box_lfs_run_pair_unsent");
+    let payload = lfs_pair(&case, false);
+
+    let outcome = run_box(&case, &payload);
+
+    assert_unsent(&payload, &outcome, &unsent_line("checkout lib", "b.bin"), &[]);
+    assert!(
+        !Path::new(&pair_tree(&payload, "lib")).join("b.bin").exists(),
+        "the pointer is removed: {outcome:?}"
+    );
 }
 
 /// The second run of `case`: its first checkout leaves the work folder with a `.gitattributes` naming the LFS filter,

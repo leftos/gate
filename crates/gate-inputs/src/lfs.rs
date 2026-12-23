@@ -70,6 +70,22 @@ pub const CHECKOUT_PINS: [&str; 20] = [
     "filter.lfs.required=true",
 ];
 
+/// The pins the checkout of a repo with a scratch folder and no covered pointers takes after every other, and no other
+/// git call: git-lfs writes a pointer's text as it is and passes any other bytes through, so it never looks for content
+/// the run did not send. Its transfer queue can end before git-lfs registers its own watcher, and git-lfs, and git on
+/// it, then wait for ever. Pointer text is no content, so the listing [`UNSENT_LISTING`] follows.
+pub const SKIP_PINS: [&str; 2] = ["-c", "filter.lfs.process=git-lfs filter-process --skip"];
+
+/// The git call listing each file of a tree under the LFS filter, made of every repo with a scratch folder once its
+/// checkout is done and its untracked files are cleaned, so no attributes file a command left is read. It runs in the
+/// tree itself, whose attributes files it reads, one under a name of another letter case among them where the file
+/// system opens it.
+pub const UNSENT_LISTING: [&str; 4] = ["ls-files", "-z", "--", ":(attr:filter=lfs)"];
+
+/// The status of a checkout failed over a pointer whose content the run did not send: git's own for a checkout whose
+/// filter fails.
+pub const UNSENT_STATUS: u8 = 128;
+
 /// One pointer of a commit's tree: its `/`-separated path, and the oid and size of the object it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pointer {
@@ -513,6 +529,81 @@ pub fn is_wrong_file(size: Option<u64>, pointer: &Pointer, head: impl FnOnce() -
     })
 }
 
+/// The files of [`UNSENT_LISTING`]'s answer `listing` that are still a pointer ([`unsent_pointer`]), in git's order,
+/// those at a path of `covered` left out: their content was sent and is checked on its own ([`is_wrong_file`]), and may
+/// itself be pointer text. `small_file` reads the file at a `/`-separated path of the tree, given as git's bytes: its
+/// bytes when it is a plain file, no link followed, of at most [`POINTER_MOST`] bytes, else `None`. A file missing on
+/// disk is passed over. Else why a file cannot be read, or that one holding pointer text has a path that is not UTF-8.
+pub fn unsent_pointers(
+    listing: &[u8],
+    covered: &[Pointer],
+    small_file: impl Fn(&[u8]) -> io::Result<Option<Vec<u8>>>,
+) -> Result<Vec<Pointer>, String> {
+    let covered: HashSet<&[u8]> = covered.iter().map(|pointer| pointer.path.as_bytes()).collect();
+    let mut unsent = Vec::new();
+    for path in listing
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty() && !covered.contains(path))
+    {
+        let shown = || escaped(&String::from_utf8_lossy(path));
+        let bytes = match small_file(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("cannot read {}: {error}", shown())),
+        };
+        if let Some((oid, size)) = bytes.as_deref().and_then(unsent_pointer) {
+            let path = std::str::from_utf8(path).map_err(|_| format!("the tree holds an LFS pointer at a path that is not UTF-8: {}", shown()))?;
+            unsent.push(Pointer {
+                path: path.to_owned(),
+                oid,
+                size,
+            });
+        }
+    }
+    Ok(unsent)
+}
+
+/// The oid and size of the pointer `bytes` holds as git-lfs reads and writes back one: a spec-v1 pointer
+/// ([`parsed_pointer`]) of at most [`POINTER_MOST`] bytes, with any extension lines between its version and its oid, no
+/// two of one priority ([`extension_priority`]); `None` for any other bytes.
+fn unsent_pointer(bytes: &[u8]) -> Option<(String, u64)> {
+    if u64::try_from(bytes.len()).ok()? > POINTER_MOST {
+        return None;
+    }
+    let mut rest = std::str::from_utf8(bytes).ok()?.strip_prefix(VERSION_LINE)?;
+    let mut priorities = HashSet::new();
+    while rest.starts_with("ext-") {
+        let (line, after) = rest.split_once('\n')?;
+        if !priorities.insert(extension_priority(line)?) {
+            return None;
+        }
+        rest = after;
+    }
+    parsed_pointer(format!("{VERSION_LINE}{rest}").as_bytes())
+}
+
+/// The priority of a pointer's extension line `line`, `ext-<one digit>-<name> sha256:<64 lower-case hex>`, the name
+/// starting with a letter, a digit or `_`; `None` for any other line.
+fn extension_priority(line: &str) -> Option<char> {
+    let (key, oid) = line.split_once(" sha256:")?;
+    let mut key = key.strip_prefix("ext-")?.chars();
+    let priority = key.next().filter(char::is_ascii_digit)?;
+    let name = key.as_str().strip_prefix('-')?;
+    let named = name.starts_with(|first: char| first.is_ascii_alphanumeric() || first == '_') && !name.contains(' ');
+    (named && is_lower_hex(oid, SHA256_DIGITS)).then_some(priority)
+}
+
+/// What the checkout `step` that left the pointers `unsent` says as it fails, the first of them named; `None` when
+/// there are none. Both boxes say it.
+#[must_use]
+pub fn unsent_line(step: &str, unsent: &[Pointer]) -> Option<String> {
+    let first = escaped(&unsent.first()?.path);
+    Some(match unsent.len() {
+        1 => format!("gate: remote {step} failed: {first} is an LFS pointer whose content this run did not send"),
+        count => format!("gate: remote {step} failed: {count} files are LFS pointers whose content this run did not send, {first} among them"),
+    })
+}
+
 /// `lfs.storage=<lock><separator>lfs`, below the run's held lock file `lock`, a folder git-lfs cannot make: the
 /// `lfs.storage` of a run with no LFS scratch folder, so a smudge or a clean there fails rather than reading or writing
 /// the work folder's own LFS storage.
@@ -545,7 +636,7 @@ pub const ATTRIBUTES_FILES: &str = ":(glob,icase)**/.gitattributes";
 mod tests {
     #[cfg(not(feature = "test-seams"))]
     use super::SLICE_CAP;
-    use super::{Blob, no_storage, pointers_of, small_blobs};
+    use super::{Blob, VERSION_LINE, no_storage, pointers_of, small_blobs, unsent_pointers};
     #[cfg(not(feature = "test-seams"))]
     use crate::OUTPUT_CAP;
 
@@ -609,6 +700,63 @@ mod tests {
             "a large attributes file at any depth counts"
         );
         assert!(super::is_attributes(".gitattributes") && !super::is_attributes("x.gitattributes"));
+    }
+
+    /// The paths [`unsent_pointers`] gives of a listing of `files`, each a path and its bytes on disk; else why not.
+    fn unsent_of(files: &[(&[u8], &[u8])]) -> Result<Vec<String>, String> {
+        let listing: Vec<u8> = files.iter().flat_map(|(path, _)| path.iter().copied().chain([0])).collect();
+        let read = |path: &[u8]| Ok(files.iter().find(|(name, _)| *name == path).map(|(_, bytes)| bytes.to_vec()));
+        unsent_pointers(&listing, &[], read).map(|unsent| unsent.into_iter().map(|pointer| pointer.path).collect())
+    }
+
+    /// Pointer text with the lines `exts` between its version and its oid.
+    fn pointer_with(exts: &str) -> String {
+        format!("{VERSION_LINE}{exts}oid sha256:{}\nsize 7\n", "ab".repeat(32))
+    }
+
+    /// An extension line of the key `key`.
+    fn ext_line(key: &str) -> String {
+        format!("{key} sha256:{}\n", "cd".repeat(32))
+    }
+
+    #[test]
+    fn pointer_text_with_no_one_or_two_extension_lines_is_an_unsent_pointer() {
+        let (plain, one) = (pointer_with(""), pointer_with(&ext_line("ext-0-a")));
+        let two = pointer_with(&(ext_line("ext-0-a") + &ext_line("ext-9-b.c")));
+
+        let unsent = unsent_of(&[(b"plain", plain.as_bytes()), (b"one", one.as_bytes()), (b"two", two.as_bytes())]);
+
+        assert_eq!(unsent, Ok(vec!["plain".to_owned(), "one".to_owned(), "two".to_owned()]));
+    }
+
+    #[test]
+    fn a_file_that_only_resembles_a_pointer_is_not_an_unsent_pointer() {
+        let empty = String::new();
+        let long_key = |length: usize| pointer_with(&ext_line(&format!("ext-0-{}", "a".repeat(length))));
+        let over = long_key(1025 - long_key(0).len());
+        assert_eq!(over.len(), 1025, "one byte more than a pointer holds");
+        let malformed = [
+            ext_line("ext-10-a"),
+            ext_line("ext-0-"),
+            ext_line("ext-a-a"),
+            ext_line("ext-0-a") + &ext_line("ext-0-b"),
+            "ext-0-a sha256:cd\n".to_owned(),
+            "ext-0-a\n".to_owned(),
+        ]
+        .map(|exts| pointer_with(&exts));
+
+        for text in malformed.iter().chain([&over, &empty]) {
+            assert_eq!(unsent_of(&[(b"a.bin", text.as_bytes())]), Ok(Vec::new()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_not_utf8_fails_the_listing_only_when_its_file_holds_pointer_text() {
+        let path: &[u8] = b"caf\xe9.bin";
+
+        assert_eq!(unsent_of(&[(path, b"raw bytes\n")]), Ok(Vec::new()), "a file of its own bytes");
+        let refused = unsent_of(&[(path, pointer_with("").as_bytes())]).expect_err("pointer text cannot be named");
+        assert!(refused.contains("not UTF-8"), "{refused}");
     }
 
     #[test]

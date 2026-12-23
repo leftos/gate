@@ -4449,6 +4449,10 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
     `lfs.url=http://127.0.0.1:0/` (a URL that needs no name lookup, is never proxied and nothing can listen on), `lfs.remote.searchall=false`, empty `lfs.fetchinclude` and `lfs.fetchexclude`, `lfs.skipdownloaderrors=false`, `lfs.standalonetransferagent=`, git-lfs's own `filter.lfs.process`, `smudge` and `clean`, and `filter.lfs.required=true`, with `GIT_LFS_SKIP_SMUDGE` and `GIT_LFS_SKIP_DOWNLOAD_ERRORS` stripped from the box's git environment (`GIT_REDIRECTS`).
 
+    The one change to these pins is for the checkout alone of a repo with a scratch folder and no covered pointers: it takes `filter.lfs.process=git-lfs filter-process --skip` last (`SKIP_PINS` of `gate_inputs::lfs`), and no other git call does.
+
+    git-lfs then writes a pointer's text as it is and passes other bytes through, so it never enters its transfer queue for content the run did not send; a race in git-lfs can hang a checkout there for ever. The pointer listing after the clean ([The box side](#the-box-side), LFS checkout) catches the pointer text left behind.
+
     The tree's attributes are read as the builder's checkout does, with `-c core.attributesFile=` and `GIT_ATTR_NOSYSTEM=1` on the PC's listing and the box's git calls.
   - **The command.** A run with an `LfsDigest` or a `SiblingLfsDigests` never falls back to the box's own token when the restricted start fails; it fails the start, as the pnpm and bun installs do.
 
@@ -5009,15 +5013,23 @@ Built verbs:
 
   A file of 1024 bytes or less counts as wrong only when its text is that path's own pointer, so an object whose content is pointer text naming another object is its content.
 
+  In a run with a scratch folder, each repo's checkout and post-check are followed by the clean and then the step `lfs pointer listing`: `git ls-files` of the files under `filter=lfs`, run in the tree, so no attributes file a command left is read. It checks covered and uncovered repos alike.
+
+  A listed file still a pointer (extension lines included) at a path the run did not cover is deleted and fails the checkout with status 128, before the command, whether or not the store holds its object: `gate: remote checkout failed: {path} is an LFS pointer whose content this run did not send`.
+
+  Several say `gate: remote checkout failed: {n} files are LFS pointers whose content this run did not send, {path} among them`; a pair run names the repo in the step as other steps do. A file missing on disk is passed over.
+
+  A path that is not UTF-8 is skipped by this box, which cannot tell the name git made the file under.
+
   A run without a scratch folder pins `lfs.storage=<lock>\lfs`, which cannot be made.
 
   A checkout that fails there with the tree's attributes (tracked or not, ignored folders passed over) naming the filter removes the tree's untracked files (`clean -fdq`), so a leftover attributes file cannot fail every later run in the folder, and says `gate: remote checkout failed: a file under the LFS filter was found that the run's snapshot does not declare in a tracked .gitattributes; run it with --local`, with git's status.
 
   Otherwise the line is git's own `gate: remote checkout failed (status <n>)`.
 
-  The steps are the layout, fetch, the commit probe, checkout, clean and the back ref reset (each of the three git steps once per repo on a pair run, the main repo first), the broken `.venv` clear (below), the dotnet tool restore, the sent project restore of a run with a `SentDigest`, the framework override's restore of a run with a `PreRestore`, the package restore (pnpm, bun or npm), a commit stage's preparation (below), then the command, then the sync-back.
+  The steps are the layout, fetch, the commit probe, checkout, clean, `lfs pointer listing` (with a scratch folder) and back ref reset (the git steps once per repo on a pair run, main first), the broken `.venv` clear (below), the dotnet tool restore, the sent project restore of a run with a `SentDigest`, the framework override's restore of a run with a `PreRestore`, the package restore (pnpm, bun or npm), a commit stage's preparation (below), then the command, then the sync-back.
 
-  A failing step prints `gate: remote <fetch|checkout|clean|back ref reset|reset|head ref delete> failed (status <n>)` and exits `n`.
+  A failing step prints `gate: remote <fetch|checkout|clean|lfs pointer listing|back ref reset|reset|head ref delete> failed (status <n>)` and exits `n`.
 
   The clean is `git clean -fdq`, with no `-x`, so a work folder keeps its ignored files between runs; a Godot project's `.godot` folder is one, so it persists from one routed run to the next.
 
@@ -5983,6 +5995,10 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   Every git step of the run carries the checkout pins (`CHECKOUT_PINS` of `gate_inputs::lfs`: `lfs.url` at an address nothing listens on, `filter.lfs.required` and the rest), then `lfs.storage` at the repo's scratch folder (with a digest, or with none when its snapshot names the filter) or at the no-storage path `<lock>/lfs` (otherwise), and `core.hooksPath=<lock>/hooks`, so the hooks git-lfs installs never run. The pins override a hostile `~/.gitconfig` (`filter.lfs.*`, `lfs.url`), and the git environment carries no `GIT_LFS_*` variable.
 
   After the checkout the gate's own pointer check reads the tree (the post-check): files still pointers get one re-checkout (step `lfs checkout`, `git --literal-pathspecs checkout -q --force <snapshot> --pathspec-from-file=- --pathspec-file-nul`, the Windows box's step), and the re-check alone decides. The re-checkout is a plain `git checkout`, never `git lfs checkout`: the probe found that `git lfs checkout` exits 0 over a skipped object and `git status` stays clean, so no git status decides and only the gate's own check is read; a missing object, and a storage that cannot be made, both make the pinned checkout exit 128. A check that cannot run says `gate: remote leftover-LFS check could not run: <why>`.
+
+  As on the Windows box, the checkout of a repo with a scratch folder and no covered pointers also takes `SKIP_PINS`, so git-lfs never enters its transfer queue for it, and after the post-check and the clean, each repo with a scratch folder has its `lfs pointer listing`, with the same failure lines and status 128.
+
+  One difference: a path that is not UTF-8 is read on this box, and fails the listing only when its file holds pointer text: `gate: remote lfs pointer listing failed: the tree holds an LFS pointer at a path that is not UTF-8: {path}`.
 
   With no scratch folder, a tree whose snapshot does not name the LFS filter but whose own untracked `.gitattributes` does (a `grep` step with `--untracked`, `grep <name>` on a pair run, searching the tree only, as the Windows box does; a client gone during it ends the run as client gone) fails closed when its checkout fails: `gate: remote checkout failed: a file under the LFS filter was found that the run's snapshot does not declare in a tracked .gitattributes; run it with --local`; and a command that adds a file under the filter fails the sync-back with `gate: remote sync-back failed: the command added a file under the LFS filter, which a run without LFS content cannot bring back; run it with --local`. Both texts are `gate_inputs::lfs`'s `NO_STORAGE_CHECKOUT` and `NO_STORAGE_ADD`, which the Windows box re-exports; `RECHECKOUT_OUTPUT` and `ATTRIBUTES_FILES` are there too, used by both boxes.
 

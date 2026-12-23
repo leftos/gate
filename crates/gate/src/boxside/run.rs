@@ -28,7 +28,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use gate_args::{BoxSeams, is_godot_console};
-use gate_inputs::lfs::{ATTRIBUTES_FILES, RECHECKOUT_OUTPUT, no_storage, pointers_of};
+use gate_inputs::OUTPUT_CAP;
+use gate_inputs::lfs::{ATTRIBUTES_FILES, RECHECKOUT_OUTPUT, UNSENT_LISTING, UNSENT_STATUS, no_storage, pointers_of, unsent_line, unsent_pointers};
 use gate_router::{GATE_FOLDER_MARK, escaped};
 use gate_watchdog::{Kill, Pump, is_wsl_command};
 use gate_win32::{
@@ -4144,23 +4145,48 @@ impl WorkGit {
 
     /// The checkout of `repo`'s snapshot over its tree, pinned by `lfs`'s pins ([`RunLfs::pins`]), its `lfs.storage`
     /// the run's scratch folder when it has one, else a folder below the run's lock that cannot be made, and then each
-    /// LFS file checked ([`WorkGit::lfs_post_check`]). A run with no LFS content has no pointer to check and its scratch
-    /// folder, when it has one, is empty: a file committed as its own bytes under a `filter=lfs` rule checks out as
-    /// those bytes, and a pointer finds no object there and no server to fetch it from, so its smudge fails the
-    /// checkout. A run with no scratch folder has no `filter=lfs` in its snapshot's attributes: a file the filter still
-    /// reaches, through attributes the snapshot does not hold, fails the checkout, which says so when the tree's
-    /// attributes name the filter ([`WorkGit::checkout_failed`]).
+    /// LFS file checked ([`WorkGit::lfs_post_check`]). A repo with no covered pointers in a run with a scratch folder is
+    /// checked out with git-lfs told to skip ([`RunLfs::skip_pins`]): a file committed as its own bytes under a
+    /// `filter=lfs` rule checks out as those bytes, and a pointer, whose content the run did not send, as its text, which
+    /// fails the run once the tree is cleaned ([`WorkGit::unsent_check`]). A run with no scratch folder has no `filter=lfs` in its
+    /// snapshot's attributes: a file the filter still reaches, through attributes the snapshot does not hold, fails the
+    /// checkout, which says so when the tree's attributes name the filter ([`WorkGit::checkout_failed`]).
     fn checked_out_tree(&self, request: &Request<'_>, repo: &Repo<'_>, lfs: &RunLfs, console: &mut Console) -> Result<(), NotCheckedOut> {
         let no_storage = no_storage(request.lock);
         let pins = lfs.pins(&no_storage);
         let mut args = repo.at().to_vec();
         args.extend_from_slice(&pins);
+        args.extend_from_slice(lfs.skip_pins(&repo.tree));
         args.extend(["checkout", "-q", "--force", "--detach", repo.snapshot]);
         let step = repo.step("checkout");
         match self.git_code(&step, &args, GitClass::Long, console)? {
             0 => self.lfs_post_check(repo, lfs, &pins, console),
             code => Err(self.checkout_failed(repo, lfs, (&step, code), console).into()),
         }
+    }
+
+    /// The files of `repo`'s tree under the LFS filter checked once its checkout is done and its untracked files are
+    /// cleaned, so an attributes file a command left gives no file the filter: they are listed in the tree itself
+    /// ([`UNSENT_LISTING`]), and those still a pointer, the covered ones left out ([`unsent_pointers`]), are deleted, so no
+    /// pointer text is left as content, and fail the checkout with their line ([`unsent_line`]) and git's status for a
+    /// failed one. A covered repo is checked too: a skipped checkout that was cut off leaves pointer text no later
+    /// checkout writes again. Else the listing's failure, or the checkout's when a pointer cannot be deleted.
+    fn unsent_check(&self, repo: &Repo<'_>, lfs: &RunLfs, console: &mut Console) -> Result<(), Failed> {
+        let (step, listing) = (repo.step("checkout"), "lfs pointer listing");
+        // git reads the attributes files from the folder it runs in.
+        let mut args = vec!["-C", repo.tree.as_str()];
+        args.extend(UNSENT_LISTING);
+        let listed = self.output((listing, GitClass::Short), repo, &args, (None, OUTPUT_CAP), console)?;
+        let unsent = unsent_pointers(&listed, lfs.pointers_in(&repo.tree), |path| lfs::small_file(&repo.tree, path))
+            .map_err(|why| Failed::without_status(format!("gate: remote {} failed: {why}", repo.step(listing))))?;
+        let Some(line) = unsent_line(&step, &unsent) else {
+            return Ok(());
+        };
+        let deleted = lfs::deleted_files(&repo.tree, &unsent.iter().collect::<Vec<_>>());
+        Err(Failed {
+            line: deleted.map_or_else(|why| format!("gate: remote {step} failed: {why}"), |()| line),
+            status: u32::from(UNSENT_STATUS),
+        })
     }
 
     /// The failure of `repo`'s checkout `step`, which exited with `code`: on a run with no scratch folder whose tree's
@@ -4249,11 +4275,15 @@ impl WorkGit {
 
     /// The fetched snapshot of `repo` checked out by its commit over whatever the last run left, pinned by the run's
     /// LFS state `lfs` ([`WorkGit::checked_out_tree`]), untracked files removed and ignored ones (build output) kept,
-    /// and no back commit of an earlier run left behind. The commit, never the ref's tip, is what is checked out, so a
+    /// no pointer whose content the run did not send left in the tree of a run with a scratch folder
+    /// ([`WorkGit::unsent_check`]), and no back commit of an earlier run left behind. The commit, never the ref's tip, is what is checked out, so a
     /// later push of the key changes nothing this run runs.
     fn checked_out_repo(&self, request: &Request<'_>, repo: &Repo<'_>, lfs: &RunLfs, console: &mut Console) -> Result<(), NotCheckedOut> {
         self.checked_out_tree(request, repo, lfs, console)?;
         self.step("clean", GitClass::Long, repo, &["clean", "-fdq"], console)?;
+        if lfs.has_scratch() {
+            self.unsent_check(repo, lfs, console)?;
+        }
         // A pair run cleared every repo's back ref as soon as it held the lock ([`WorkGit::clear_back_refs`]).
         if request.siblings.is_empty() {
             self.clear_back_ref(request, repo, console)?;

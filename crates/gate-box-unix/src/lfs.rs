@@ -28,13 +28,16 @@ use std::ffi::OsStr;
 use std::fs::{self as std_fs, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gate_args::BoxSeams;
 use gate_inputs::archive::{Entry, Limits, MEMBER_LIMIT, extract};
-use gate_inputs::lfs::{LFS_BUDGET, Listed, Object, POINTER_MOST, Pointer, Wanted, checked, is_wrong_file, manifest_digest, parsed_manifest};
+use gate_inputs::lfs::{
+    LFS_BUDGET, Listed, Object, POINTER_MOST, Pointer, SKIP_PINS, Wanted, checked, is_wrong_file, manifest_digest, parsed_manifest,
+};
 use gate_inputs::manifest::{HeldBy, MANIFEST_LIMIT};
 use gate_wire::{LFS_INSTALLED, LFS_NEED, LFS_OID, Payload, Refusal, escaped, ordinal_upper, refused_line};
 
@@ -508,6 +511,17 @@ impl RunLfs {
             .map_or(&[], |covered| covered.pointers.as_slice())
     }
 
+    /// The pins the checkout of the repo whose tree is `tree` takes after every other, and no other git call, as the
+    /// Windows box's `skip_pins` gives them: [`SKIP_PINS`] when the repo has a scratch folder and no covered pointer, so
+    /// git-lfs never looks for content the run did not send; else none.
+    pub(crate) fn skip_pins(&self, tree: &str) -> &'static [&'static str] {
+        if self.storage_of(tree).is_some() && self.pointers_in(tree).is_empty() {
+            &SKIP_PINS
+        } else {
+            &[]
+        }
+    }
+
     /// The LFS content of the repo whose tree is `tree`, which sent the LFS digest `sent`, checked against its
     /// snapshot's pointers `listed` as the Windows box's cover check checks it and added to the run's: the digest must
     /// be that of the manifest of the objects the pointers name ([`manifest_digest`]); then the store of the bare
@@ -686,8 +700,19 @@ fn head_of(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The bytes of the file at the `/`-separated `path`, in git's bytes, in the tree `tree` when it is a plain file, not a
+/// link, of at most [`POINTER_MOST`] bytes; `None` for any other. Else why it cannot be read.
+pub(crate) fn small_file(tree: &str, path: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let path = Path::new(tree).join(OsStr::from_bytes(path));
+    let metadata = std_fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || metadata.len() > POINTER_MOST {
+        return Ok(None);
+    }
+    head_of(&path).map(Some)
+}
+
 /// Deletes the file of each of `wrong` in the tree `tree`, one already gone taken; else why one could not be deleted.
-fn deleted_files(tree: &str, wrong: &[&Pointer]) -> Result<(), String> {
+pub(crate) fn deleted_files(tree: &str, wrong: &[&Pointer]) -> Result<(), String> {
     for pointer in wrong {
         match std_fs::remove_file(Path::new(tree).join(&pointer.path)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -713,7 +738,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use gate_args::BoxSeams;
     use gate_inputs::hash::sha256_of;
-    use gate_inputs::lfs::Wanted;
+    use gate_inputs::lfs::{Pointer, SKIP_PINS, Wanted};
     use gate_inputs::manifest::Wrote;
     use gate_inputs::pack::Packer;
     use gate_wire::{PathForm, Payload, Refusal, busy_line, ordinal_upper, refused_line};
@@ -721,7 +746,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
 
-    use super::{Store, answered, installed_one};
+    use super::{Covered, RunLfs, Store, answered, installed_one};
     use crate::beneath::Folder;
     use crate::console::Console;
     use crate::files;
@@ -927,6 +952,33 @@ mod tests {
 
     fn lfs_tag() -> String {
         refused_line(NONCE, Refusal::Lfs)
+    }
+
+    /// Only the checkout of a repo with a scratch folder and no covered pointers has git-lfs skip: a covered repo's and
+    /// that of a repo with no scratch folder take no pin more.
+    #[test]
+    fn only_a_repo_with_a_scratch_folder_and_no_covered_pointers_skips_the_smudge() {
+        let case = Case::new("skip-pins");
+        let mut lfs = RunLfs::without_content();
+        assert!(lfs.skip_pins("uncovered").is_empty(), "no scratch folder");
+        lfs.declared("uncovered");
+        lfs.with_scratch(&case.root_text(), (KEY, NONCE), &mut |_| {})
+            .expect("the scratch folder is made");
+        lfs.covered.push(Covered {
+            tree: "covered".to_owned(),
+            pointers: vec![Pointer {
+                path: "big.bin".to_owned(),
+                oid: oid(FIRST),
+                size: 13,
+            }],
+            _store: None,
+            scratch: None,
+        });
+        lfs.with_scratch(&case.root_text(), (KEY, NONCE), &mut |_| {})
+            .expect("the covered repo's scratch folder is made");
+
+        assert!(lfs.skip_pins("covered").is_empty(), "a covered repo smudges its content");
+        assert_eq!(lfs.skip_pins("uncovered"), SKIP_PINS, "a repo with nothing sent skips");
     }
 
     #[test]

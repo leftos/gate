@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gate_args::BoxSeams;
 use gate_inputs::archive::sent_limit;
 use gate_inputs::lfs::{
-    CHECKOUT_PINS, LFS_BUDGET, Listed, Object, POINTER_MOST, Pointer, Wanted, checked, is_wrong_file, manifest_digest, parsed_manifest,
+    CHECKOUT_PINS, LFS_BUDGET, Listed, Object, POINTER_MOST, Pointer, SKIP_PINS, Wanted, checked, is_wrong_file, manifest_digest, parsed_manifest,
 };
 use gate_router::escaped;
 use gate_win32::{Descriptor, Make, Share};
@@ -715,6 +715,17 @@ impl RunLfs {
         pins
     }
 
+    /// The pins the checkout of the repo whose tree is `tree` takes after [`RunLfs::pins`], and no other git call:
+    /// [`SKIP_PINS`] when the run has its scratch folder and the repo no covered pointer, so git-lfs never looks for
+    /// content the run did not send; else none.
+    pub(super) fn skip_pins(&self, tree: &str) -> &'static [&'static str] {
+        if self.has_scratch() && self.pointers_in(tree).is_empty() {
+            &SKIP_PINS
+        } else {
+            &[]
+        }
+    }
+
     /// Lets the objects go first, as the scratch folder's links to them cannot be deleted while they are held, then
     /// removes the scratch folder ([`Scratch::close`]) and lets the stores' locks go.
     pub(super) fn close(self, console: &mut Console) {
@@ -836,6 +847,22 @@ fn head_of(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The bytes of the file at the `/`-separated `path`, in git's bytes, in the tree `tree` when it is a plain file, not a
+/// link or a junction, of at most [`POINTER_MOST`] bytes; `None` for any other, and for a path that is not UTF-8, whose
+/// file git makes under a name of its own that the box cannot tell. Else why it cannot be read.
+pub(super) fn small_file(tree: &str, path: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let Ok(path) = std::str::from_utf8(path) else {
+        return Ok(None);
+    };
+    let path = tree_path(tree, path);
+    let metadata = fs::symlink_metadata(&path)?;
+    let plain = metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+    if !plain || metadata.len() > POINTER_MOST {
+        return Ok(None);
+    }
+    head_of(&path).map(Some)
+}
+
 /// Deletes the file of each of `wrong` in the tree `tree`, one already gone taken; else why one could not be deleted.
 pub(super) fn deleted_files(tree: &str, wrong: &[&Pointer]) -> Result<(), String> {
     for pointer in wrong {
@@ -862,7 +889,7 @@ mod tests {
 
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
-    use super::{CHECKOUT_PINS, Object, Pointer, Scratch, held_object, inherits_only, refuses_unelevated, wrong_files};
+    use super::{CHECKOUT_PINS, Object, Pointer, RunLfs, SKIP_PINS, Scratch, held_object, inherits_only, refuses_unelevated, wrong_files};
     use crate::boxside::inputs::is_stage_name;
     use crate::boxside::preflight::GIT_REDIRECTS;
     use crate::console::Console;
@@ -896,6 +923,32 @@ mod tests {
         assert!(!is_stage_name(&format!("k-{nonce}-{}", "0A".repeat(8))), "nor upper-case hex");
         next.close(&mut console);
         killed.close(&mut console);
+    }
+
+    /// Only the checkout of a repo with a scratch folder and no covered pointers has git-lfs skip: a covered repo's and
+    /// that of a run with no scratch folder take no pin more.
+    #[test]
+    fn only_a_repo_with_a_scratch_folder_and_no_covered_pointers_skips_the_smudge() {
+        let root = folder("skip-pins");
+        let work = root.join("work").join("k");
+        fs::create_dir_all(&work).expect("the work folder can be made");
+        let work = work.to_str().expect("the folder is Unicode");
+        let mut console = Console::new();
+        let mut lfs = RunLfs::without_content();
+        assert!(lfs.skip_pins("uncovered").is_empty(), "no scratch folder");
+        let pointer = Pointer {
+            path: "a.bin".to_owned(),
+            oid: "ab".repeat(32),
+            size: 7,
+        };
+        lfs.pointers.push(("covered".to_owned(), vec![pointer]));
+        lfs.with_scratch(work, ("k", &"5c".repeat(16)), &mut console)
+            .expect("the scratch folder is made");
+
+        assert!(lfs.skip_pins("covered").is_empty(), "a covered repo smudges its content");
+        assert_eq!(lfs.skip_pins("uncovered"), SKIP_PINS, "a repo with nothing sent skips");
+        assert!(!lfs.pins("none").contains(&SKIP_PINS[1]), "no other git call of the run skips");
+        lfs.close(&mut console);
     }
 
     /// A folder of its own for the test `name`, empty.

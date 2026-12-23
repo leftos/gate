@@ -442,6 +442,135 @@ mod unix {
         case.ended_clean();
     }
 
+    /// The second run of `case`, its snapshot holding a pointer at each of `paths` under a tracked `sub/.GitAttributes`
+    /// the first run left on disk, no content sent: its checkout failed saying `line`, with git's status for a failed
+    /// checkout, before its command and with git-lfs never asked to fetch, the pointers removed.
+    fn unsent_fails(case: &Case, paths: &[&str], line: &str) {
+        let first = case.snapshot_holding(&[("sub/.GitAttributes", LFS_ATTRIBUTES)]);
+        let ended = lfs_ran(case, &first, &json!({}));
+        assert_eq!(ended.status, Some(0), "sub/.GitAttributes is left on disk: {:?}", ended.err);
+        let (pointer, _) = pointer_of(LFS_CONTENT);
+        let files: Vec<(&str, &str)> = paths.iter().map(|path| (*path, pointer.as_str())).collect();
+        let second = case.snapshot_holding(&files);
+        let ended = lfs_ran(case, &second, &json!({}));
+        assert_eq!(ended.status, Some(128), "{:?}", ended.err);
+        assert!(ended.err_texts().contains(&line), "{line}: {:?}", ended.err);
+        assert!(
+            !ended.err_texts().iter().any(|said| said.contains("Downloading ")),
+            "git-lfs is never asked to fetch: {:?}",
+            ended.err
+        );
+        assert!(!ended.err_has(&started_line(NONCE)), "no command started: {:?}", ended.err);
+        for path in paths {
+            assert!(!Path::new(&format!("{}/{path}", case.work())).exists(), "{path} is removed");
+        }
+        assert_eq!(scratch_left(case), Vec::<String>::new(), "no scratch folder is left");
+        case.ended_clean();
+    }
+
+    /// A pointer whose content the run did not send never has git-lfs's transfer queue look for it, as on the Windows
+    /// box: that queue can end before git-lfs registers its own watcher, and the checkout then waits for ever.
+    #[test]
+    fn a_pointer_the_run_sent_no_content_for_never_reaches_git_lfs_s_transfer_queue() {
+        let case = Case::new("lfs-unsent");
+        let line = "gate: remote checkout failed: sub/a.bin is an LFS pointer whose content this run did not send";
+        unsent_fails(&case, &["sub/a.bin"], line);
+    }
+
+    /// Several pointers whose content the run did not send are counted, the first in git's order named, and all removed.
+    #[test]
+    fn two_pointers_the_run_sent_no_content_for_are_counted_and_both_removed() {
+        let case = Case::new("lfs-two-unsent");
+        let line = "gate: remote checkout failed: 2 files are LFS pointers whose content this run did not send, sub/a.bin among them";
+        unsent_fails(&case, &["sub/b.bin", "sub/a.bin"], line);
+    }
+
+    /// Pointer text of an object no store holds.
+    fn stray_pointer() -> String {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 7\n", "ab".repeat(32))
+    }
+
+    /// A pointer with an extension line, which the PC's listing takes for no pointer, is one to git-lfs: with no
+    /// content sent, it fails the checkout and is removed as any other.
+    #[test]
+    fn a_pointer_with_an_extension_line_and_no_content_sent_fails_the_checkout() {
+        let case = Case::new("lfs-unsent-ext");
+        let pointer = stray_pointer().replace("oid ", &format!("ext-0-case sha256:{}\noid ", "cd".repeat(32)));
+        let commit = case.snapshot_holding(&[(".gitattributes", LFS_ATTRIBUTES), ("big.bin", &pointer)]);
+        let ended = lfs_ran(&case, &commit, &json!({}));
+        assert_eq!(ended.status, Some(128), "{:?}", ended.err);
+        let line = "gate: remote checkout failed: big.bin is an LFS pointer whose content this run did not send";
+        assert!(ended.err_texts().contains(&line), "{line}: {:?}", ended.err);
+        assert!(!ended.err_has(&started_line(NONCE)), "no command started: {:?}", ended.err);
+        assert!(!Path::new(&format!("{}/big.bin", case.work())).exists(), "the pointer is removed");
+        case.ended_clean();
+    }
+
+    /// An untracked attributes file a failed command left, naming the filter over a tracked file of pointer text the
+    /// snapshot gives no filter, is removed before the pointers are listed: the next run passes, the file its bytes.
+    #[test]
+    fn a_leftover_nested_attributes_file_over_tracked_pointer_text_does_not_fail_the_next_run() {
+        let case = Case::new("lfs-leftover-nested");
+        let pointer = stray_pointer();
+        let commit = case.snapshot_holding(&[(".gitattributes", "*.psd filter=lfs -text\n"), ("sub/t.bin", &pointer)]);
+        let first = lfs_ran(&case, &commit, &json!({}));
+        assert_eq!(first.status, Some(0), "{:?}", first.err);
+        let leftover = format!("{}/sub/.gitattributes", case.work());
+        fs::write(&leftover, LFS_ATTRIBUTES).expect("a leftover attributes file is planted");
+        let ended = lfs_ran(&case, &commit, &json!({}));
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        assert!(!Path::new(&leftover).exists(), "the leftover is removed");
+        let kept = fs::read_to_string(format!("{}/sub/t.bin", case.work())).expect("the file is kept");
+        assert_eq!(kept, pointer, "its own bytes");
+        case.ended_clean();
+    }
+
+    /// Pointer text a cut-off skip checkout left, which the index holds as unchanged so no later checkout writes it
+    /// again, fails a run covered for another pointer and is removed. `git update-index` of the planted text stands in
+    /// for that checkout: it records the file's stat for the entry the index already holds.
+    #[test]
+    fn pointer_text_an_earlier_checkout_left_fails_a_run_covered_for_another_pointer() {
+        let case = Case::new("lfs-left-covered");
+        let ((big, _), left) = (pointer_of(LFS_CONTENT), stray_pointer());
+        // The PC reads no attributes file of another letter case, so it covers big.bin alone.
+        let commit = case.snapshot_holding(&[
+            (".gitattributes", "/big.bin filter=lfs -text\n"),
+            ("sub/.GitAttributes", LFS_ATTRIBUTES),
+            ("big.bin", &big),
+            ("sub/left.bin", &left),
+        ]);
+        stored(&case.bare(), LFS_CONTENT);
+        let first = lfs_ran(&case, &commit, &json!({}));
+        assert_eq!(first.status, Some(128), "nothing sent, so big.bin is removed: {:?}", first.err);
+        let path = format!("{}/sub/left.bin", case.work());
+        fs::write(&path, &left).expect("the pointer text is planted");
+        let no_lfs = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
+        git(&[&["-C", &case.work()][..], &no_lfs, &["update-index", "--", "sub/left.bin"]].concat());
+        let ended = lfs_ran(&case, &commit, &json!({ "LfsDigest": lfs_digest_of(&[LFS_CONTENT]) }));
+        assert_eq!(ended.status, Some(128), "{:?}", ended.err);
+        let line = "gate: remote checkout failed: sub/left.bin is an LFS pointer whose content this run did not send";
+        assert!(ended.err_texts().contains(&line), "{line}: {:?}", ended.err);
+        assert!(!ended.err_has(&started_line(NONCE)), "no command started: {:?}", ended.err);
+        assert!(!Path::new(&path).exists(), "the pointer text is removed");
+        case.ended_clean();
+    }
+
+    /// A covered object whose own content is pointer text naming another object is its content, not a pointer left in
+    /// place: its checkout passes.
+    #[test]
+    fn an_object_whose_content_is_another_object_s_pointer_text_is_checked_out() {
+        let case = Case::new("lfs-pointer-content");
+        let content = stray_pointer();
+        let (pointer, _) = pointer_of(content.as_bytes());
+        let commit = case.snapshot_holding(&[(".gitattributes", LFS_ATTRIBUTES), ("big.bin", &pointer)]);
+        stored(&case.bare(), content.as_bytes());
+        let ended = lfs_ran(&case, &commit, &json!({ "LfsDigest": lfs_digest_of(&[content.as_bytes()]) }));
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        let held = fs::read_to_string(format!("{}/big.bin", case.work())).expect("the file is checked out");
+        assert_eq!(held, content, "the object's bytes");
+        case.ended_clean();
+    }
+
     /// A no-digest sibling whose snapshot names the filter is judged by its own snapshot: it gets a scratch folder of
     /// its own, and a file the command adds under its filter comes back in its back commit as a pointer.
     #[test]
