@@ -1,11 +1,13 @@
-//! A run's `--lock <name>` (`RunLock`): a builder-wide exclusive lock held from just before the command starts to the
-//! end of the run's command, back commit, cross build and pack. The lock is an `flock` on `<root>/locks/<name>.lock`,
-//! a file never removed, beneath the box user's own folder `<root>/locks` at mode 0700. Its holder writes a record
-//! beside it, `<root>/locks/<name>.holder.json`, once it holds the lock, naming its job, work folder, repo, PC, box
-//! and start; a waiter names the holder from it. The kernel lets the `flock` go when the holder's box dies, while the
-//! command's process group may live on: a taker that finds the record's work folder's `.pgid` still naming the
-//! record's job and judged current keeps the `flock` and waits on, so no two runs' commands under one name are alive
-//! at once. The holder removes its record before it lets the lock go, unless its own group is still there.
+//! The builder-wide locks, each an exclusive lock one run holds at a time, with two users: a run's `--lock <name>`
+//! (`RunLock`), held from just before the command starts to the end of the run's command, back commit, cross build and
+//! pack; and the tool restore's `dotnet_tools` ([`crate::tools`]), held around one `dotnet tool restore`. The lock is
+//! an `flock` on `<root>/locks/<name>.lock`, a file never removed, beneath the box user's own folder `<root>/locks` at
+//! mode 0700. Its holder writes a record beside it, `<root>/locks/<name>.holder.json`, once it holds the lock, naming
+//! its job, work path, repo, PC, box and start; a waiter names the holder from it. The kernel lets the `flock` go when
+//! the holder's box dies, while the process group it ran under the lock, the command's or the restore's, may live on: a
+//! taker that finds the `.pgid` beside the record's work path still naming the record's job and judged current keeps the
+//! `flock` and waits on, so no two runs' groups under one name are alive at once. The holder removes its record before
+//! it lets the lock go, unless its own group is still there.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -46,7 +48,7 @@ pub struct Holder {
 /// What one look at the lock found.
 #[derive(Debug)]
 pub enum Look<T> {
-    /// The lock is taken and its record written: the command may start.
+    /// The lock is taken and its record written: the command or the restore may start.
     Taken(T),
     /// Another holds it, or an orphan's group still runs.
     Held(Holder),
@@ -208,9 +210,10 @@ pub fn failed_line(name: &str, why: &str) -> String {
 /// What a holder record names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HolderRecord {
-    /// The holder's job.
+    /// The job the holder's group is recorded under: the run's for a `--lock`, `<job>-tools` for the tool restore.
     pub job: String,
-    /// The holder's work folder, whose `.pgid` records its command's group.
+    /// The path whose `.pgid` records the holder's group: the run's work folder for a `--lock`, whose group is the
+    /// command's; `<work>.tools` for the tool restore, whose group is the restore's.
     pub work: String,
     /// The holder's repo, from its payload.
     pub repo: String,
@@ -256,7 +259,7 @@ impl HolderRecord {
         })
     }
 
-    /// The group record of the holder's work folder, `<work>.pgid`.
+    /// The holder's group record, [`HolderRecord::work`] with `.pgid` after it.
     fn group_record(&self) -> PathBuf {
         PathBuf::from(format!("{}.pgid", self.work))
     }
@@ -347,7 +350,7 @@ fn paths(root: &Path, name: &str) -> (PathBuf, PathBuf) {
 }
 
 /// The lock `name` a run holds: its `flock`, let go when this is dropped, after its holder record is removed unless
-/// the run's own command group is still there ([`GroupLive`]).
+/// the group the run ran under it is still there ([`GroupLive`]).
 #[derive(Debug)]
 pub struct RunLock {
     record: PathBuf,

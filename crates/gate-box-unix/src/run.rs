@@ -278,8 +278,18 @@ pub struct Request<'p> {
     pub cross: Option<CrossBuild>,
     /// The builder-wide lock the run holds from just before its command to the end of its pack; `None` for none.
     pub run_lock: Option<RunLockAsked<'p>>,
+    /// The run's repo, `Repo`, as the holder record of the tool restore's lock names it: `?` when the payload gives none
+    /// it can use ([`named`]).
+    pub repo: &'p str,
+    /// The run's PC, `Pc`, named as [`Request::repo`] is.
+    pub pc: &'p str,
     /// The first thing the payload asks for that this builder does not build, in the order the payload is read.
     unbuilt: Option<Unbuilt>,
+}
+
+/// The name a payload's `text` gives a holder record; `?` for one absent, empty or not a text, which refuses no run.
+fn named(text: Result<Option<&str>, String>) -> &str {
+    text.ok().flatten().filter(|text| !text.is_empty()).unwrap_or("?")
 }
 
 impl<'p> Request<'p> {
@@ -374,6 +384,8 @@ impl<'p> Request<'p> {
             outputs,
             cross,
             run_lock,
+            repo: named(payload.repo()),
+            pc: named(payload.pc()),
             unbuilt,
         })
     }
@@ -668,9 +680,9 @@ pub type LoginShell = fn() -> Result<Login, String>;
 /// deleted; the work folder's files checked ([`layout_checked`]) and it laid out ([`laid_out`]), refused `layout` when
 /// it cannot be; the snapshot fetched and checked out ([`checked_out`]); and the subfolder found in it, a folder inside
 /// the work folder once its links are followed, else [`USAGE_STATUS`]; then the run's temp folder made ([`temp_for`]),
-/// one that cannot be made refused `layout`; then the repo's dotnet tools restored when a
-/// manifest changed ([`tools::update`]), then the packages of a pnpm, bun or npm command restored when its lockfile's
-/// folder changed ([`packages::update`]), each with the folder as its `TMPDIR`, a restore that fails refused `tools`
+/// one that cannot be made refused `layout`; then the repo's dotnet tools restored when a manifest changed, no other
+/// tool restore of the builder running meanwhile ([`tools::update`]), then the packages of a pnpm, bun or npm command
+/// restored when its lockfile's folder changed ([`packages::update`]), each with the folder as its `TMPDIR`, a restore that fails refused `tools`
 /// once the folder is removed ([`temp_removed`]). Each git step's process group is recorded in
 /// `<work>.pgid` under the run's job while it runs. The heartbeat starts once the subfolder is placed, before the layout
 /// and the checkout, beating every `periods.heartbeat` ([`heartbeat::start`]). The login shell's `PATH` is read from
@@ -726,7 +738,7 @@ fn prepared<'p, S: LineSink + 'static>(
     // leaves the live run's slot alone, and dropped at every later end of the run, before its admission and so while
     // its session is held: the session's builder slot is let go.
     let slot = claimed.then(|| slots::Release::at_end(Path::new(&request.root), payload));
-    match locked(&request, &lock, output, periods.heartbeat, sources) {
+    match locked(&request, &lock, output, periods, sources) {
         Ok(Placed {
             place,
             pump,
@@ -834,7 +846,8 @@ pub struct Watches {
     /// `--test-box-park-pack`: the path a passing run parks on just before its pack, after its cross build
     /// ([`parked`]).
     pub park_pack: Option<PathBuf>,
-    /// `--test-box-lock-wait-ms`: how long a run waits for its `--lock`, in place of its `RunLockWait`.
+    /// `--test-box-lock-wait-ms`: how long a run waits for its `--lock`, in place of its `RunLockWait`, and for
+    /// the tool restore's lock, in place of [`tools::RESTORE_LOCK_WAIT`].
     pub lock_wait: Option<Duration>,
     /// The path a run's own pack parks on once its archive is written, before its trim ([`brought_back`], [`parked`]):
     /// a unit test's, set by no flag; `None` from [`Watches::of`]. Only in a build with the test seams.
@@ -963,6 +976,7 @@ fn run_reading<S: LineSink + 'static>(
         start: heartbeat::start,
         input,
         drain: watches.drain,
+        lock_wait: watches.lock_wait,
     };
     let mut ready = match prepared(payload, output, watches.periods, sources) {
         Ok(ready) => ready,
@@ -1035,8 +1049,9 @@ fn run_lock_held<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output<S
     }
 }
 
-/// The bound of a run's lock wait of `total`: beating itself every heartbeat period of `periods` when its heartbeat
-/// pump did not start (`pumped` false), and leaving the beats to the pump when it did.
+/// The bound of a run's wait of `total` for its `--lock` or the tool restore's lock: beating itself every heartbeat
+/// period of `periods` when its heartbeat pump did not start (`pumped` false), and leaving the beats to the pump when
+/// it did.
 fn lock_bound(pumped: bool, periods: Periods, total: Duration) -> run_lock::Bound {
     run_lock::Bound {
         total,
@@ -1696,12 +1711,14 @@ fn holds_entry(folder: &beneath::Folder, name: &str) -> io::Result<bool> {
 type StartBeat = fn(Arc<dyn Forwarding>, Duration) -> io::Result<Pump>;
 
 /// Where a run reads what its payload does not hold: the login shell's `PATH`, how its heartbeat starts, the input
-/// the PC's outputs manifest follows the request line on, and the drain's clock the run is admitted by.
+/// the PC's outputs manifest follows the request line on, the drain's clock the run is admitted by, and how long it waits
+/// for the tool restore's lock in place of [`tools::RESTORE_LOCK_WAIT`], `None` for that bound.
 struct Sources<'i> {
     login: LoginShell,
     start: StartBeat,
     input: &'i mut dyn BufRead,
     drain: DrainSeams,
+    lock_wait: Option<Duration>,
 }
 
 /// [`prepared`] with no input past the request line and the heartbeat started with [`heartbeat::start`]: a test's
@@ -1713,6 +1730,7 @@ fn prepare<'p, S: LineSink + 'static>(payload: &'p Payload, output: &Arc<Output<
         start: heartbeat::start,
         input: &mut io::empty(),
         drain: DrainSeams::default(),
+        lock_wait: None,
     };
     prepared(payload, output, periods, sources)
 }
@@ -1726,8 +1744,8 @@ pub(crate) enum Unready {
 }
 
 /// [`prepared`] once the work lock `lock` of `request` is held: the place the command runs in, the heartbeat's pump,
-/// beating every `heartbeat` once started with `sources`' `start`, the login shell's `PATH` and `GATE_GODOT_ROOT` read
-/// from its `login`, and the run's temp
+/// beating every `periods.heartbeat` once started with `sources`' `start`, the login shell's `PATH` and
+/// `GATE_GODOT_ROOT` read from its `login`, and the run's temp
 /// folder ([`temp_for`]), made after the checks and before the tool restore and removed when the restore ends the run;
 /// else how the run ends, refused or with a status, its lines said. A run with output globs reads the PC's manifest
 /// from `sources`' `input` once the heartbeat has started and before the layout and the checkout, without waiting past
@@ -1737,8 +1755,14 @@ fn locked<S: LineSink + 'static>(
     request: &Request<'_>,
     lock: &HeldLock,
     output: &Arc<Output<S>>,
-    heartbeat: Duration,
-    Sources { login, start, input, .. }: Sources<'_>,
+    periods: Periods,
+    Sources {
+        login,
+        start,
+        input,
+        lock_wait,
+        ..
+    }: Sources<'_>,
 ) -> Result<Placed, Unready> {
     let laying = request.laying();
     // Before the sweep, so a git an earlier run left running keeps its lock files.
@@ -1756,7 +1780,7 @@ fn locked<S: LineSink + 'static>(
     };
     // A heartbeat that cannot start ends the heartbeats, never the run. On an error below the pump is dropped, which
     // tells it to stop, and the box exits right after.
-    let pump = start(Arc::clone(output) as Arc<dyn Forwarding>, heartbeat)
+    let pump = start(Arc::clone(output) as Arc<dyn Forwarding>, periods.heartbeat)
         .inspect_err(|error| {
             // A note: the run goes on, and a client gone finds out at the next line.
             let _ = output.say(Stream::Err, GAT, &gate_watchdog::start_failed_line(&error));
@@ -1795,24 +1819,22 @@ fn locked<S: LineSink + 'static>(
         lfs_let_go(&mut lfs, output);
         return Err(Unready::Ended(said(output, &[&not_inside(request.subfolder)], USAGE_STATUS)));
     }
-    let temp = temp_for(request, output).inspect_err(|_| lfs_let_go(&mut lfs, output))?;
+    let mut temp = temp_for(request, output).inspect_err(|_| lfs_let_go(&mut lfs, output))?;
     let along = restore_along(request, login_path.as_deref(), temp.as_ref());
     venvs_cleared(request, &git, output);
+    let locks = tools::Locks {
+        work: lock,
+        restore: lock_bound(pump.is_some(), periods, lock_wait.unwrap_or(tools::RESTORE_LOCK_WAIT)),
+    };
     // A Blender that did not resolve skips the restores: the command then says why and ends 127 before it starts.
     let restored = if blender.is_err() {
         Ok(())
     } else {
-        tools::update(request, &place, lock, along, output)
+        tools::update(request, &place, &locks, along, output)
             .and_then(|()| tools::update_pre(request, &place, lock, along, output))
             .and_then(|()| packages::update(request, &place, lock, along, &git, output))
     };
-    if let Err(unready) = restored {
-        if let Some(temp) = temp {
-            temp_removed(temp, output);
-        }
-        lfs_let_go(&mut lfs, output);
-        return Err(unready);
-    }
+    restored.inspect_err(|_| restore_failed(&mut temp, &mut lfs, output))?;
     if let (Some(asked), Some(outputs)) = (&request.outputs, outputs.as_mut()) {
         outputs.list(asked, Path::new(request.tree()), output);
     }
@@ -1846,6 +1868,15 @@ fn restore_along<'a>(request: &'a Request<'_>, login_path: Option<&'a str>, temp
 /// [`checked_out`] closes it on its own failures: each scratch folder removed, a removal that fails noted.
 fn lfs_let_go<S: LineSink>(lfs: &mut RunLfs, output: &Output<S>) {
     lfs.close(&mut |line| noted(output, GAT, line));
+}
+
+/// What a restore that ends the run leaves of [`locked`]'s work cleaned up: the run's temp folder `temp` removed
+/// ([`temp_removed`]), then its LFS state `lfs` closed ([`lfs_let_go`]).
+fn restore_failed<S: LineSink>(temp: &mut Option<RunTemp>, lfs: &mut RunLfs, output: &Output<S>) {
+    if let Some(temp) = temp.take() {
+        temp_removed(temp, output);
+    }
+    lfs_let_go(lfs, output);
 }
 
 /// What [`locked`] readies for the command: its place, the heartbeat's pump, the login shell's `PATH` and
@@ -3095,6 +3126,7 @@ mod tests {
             start: no_beat,
             input: &mut Cursor::new(Vec::new()),
             drain: DrainSeams::default(),
+            lock_wait: None,
         };
         let mut ready = prepared(&payload, &output, quiet_periods(), sources);
         if let Ok(ready) = ready.as_mut() {
@@ -5451,6 +5483,7 @@ mod tests {
             start: heartbeat::start,
             input: &mut input,
             drain: DrainSeams::default(),
+            lock_wait: None,
         };
         let ready = prepared(&payload, &output, periods, sources);
         let lines = || output.sink().said();
@@ -5971,6 +6004,7 @@ mod tests {
             start: heartbeat::start,
             input: &mut input,
             drain: DrainSeams::default(),
+            lock_wait: None,
         };
         let mut ready = prepared(&payload, &output, quiet_periods(), sources).expect("the run is ready");
         tmp_cleared(&mut ready);
@@ -6022,6 +6056,7 @@ mod tests {
             start: heartbeat::start,
             input: &mut input,
             drain: DrainSeams::default(),
+            lock_wait: None,
         };
         let mut ready = prepared(&payload, &output, quiet_periods(), sources).expect("the run is ready");
         tmp_cleared(&mut ready);

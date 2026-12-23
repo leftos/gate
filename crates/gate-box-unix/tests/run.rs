@@ -4482,18 +4482,18 @@ mod unix {
             })
         }
 
-        /// The run lock's file, `<root>/locks/signing.lock`.
-        fn run_lock_file(&self) -> PathBuf {
-            PathBuf::from(format!("{}/locks/{LOCK_NAME}.lock", self.root()))
+        /// The file of the builder-wide lock `name`, `<root>/locks/<name>.lock`.
+        fn run_lock_file(&self, name: &str) -> PathBuf {
+            PathBuf::from(format!("{}/locks/{name}.lock", self.root()))
         }
 
-        /// The run lock's holder record, `<root>/locks/signing.holder.json`.
-        fn holder_record(&self) -> PathBuf {
-            PathBuf::from(format!("{}/locks/{LOCK_NAME}.holder.json", self.root()))
+        /// The holder record of the builder-wide lock `name`, `<root>/locks/<name>.holder.json`.
+        fn holder_record(&self, name: &str) -> PathBuf {
+            PathBuf::from(format!("{}/locks/{name}.holder.json", self.root()))
         }
 
-        /// The run lock, made and held by this case as another box holds it, with no holder record.
-        fn run_lock_held_here(&self) -> fs::File {
+        /// The builder-wide lock `name`, made and held by this case as another box holds it, with no holder record.
+        fn run_lock_held_here(&self, name: &str) -> fs::File {
             let locks = format!("{}/locks", self.root());
             if !Path::new(&locks).exists() {
                 std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
@@ -4506,17 +4506,17 @@ mod unix {
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
-                .open(self.run_lock_file())
+                .open(self.run_lock_file(name))
                 .expect("the run lock opens");
             assert!(flocked(&file, libc::LOCK_EX | libc::LOCK_NB), "the run lock is taken");
             file
         }
 
-        /// The run lock was let go: its holder record removed, its file still there and free.
-        fn run_lock_let_go(&self) {
-            assert!(!self.holder_record().exists(), "the holder record is removed");
-            assert!(self.run_lock_file().exists(), "the lock file is never removed");
-            drop(self.run_lock_held_here());
+        /// The builder-wide lock `name` was let go: its holder record removed, its file still there and free.
+        fn run_lock_let_go(&self, name: &str) {
+            assert!(!self.holder_record(name).exists(), "the holder record is removed");
+            assert!(self.run_lock_file(name).exists(), "the lock file is never removed");
+            drop(self.run_lock_held_here(name));
         }
     }
 
@@ -4535,12 +4535,16 @@ mod unix {
     /// Starts `gate-box box --test-heartbeat-ms 50 --test-box-sample-ms 50 <seams> run --stdin` with `request` on its
     /// stdin, in the background, reading every line. Each of `marks`, in order, is made once a line on stderr starts
     /// with its text after the mark before it was made; with `close`, the box's pipes are closed once the last is made,
-    /// a client gone.
-    fn lock_run(seams: &[&str], request: &str, marks: Vec<(&'static str, PathBuf)>, close: bool) -> Background {
+    /// a client gone. The box's `SHELL`, which its login `PATH` is read from, is set to `shell` when one is given.
+    fn lock_run(seams: &[&str], request: &str, marks: Vec<(&'static str, PathBuf)>, close: bool, shell: Option<&Path>) -> Background {
         let mut words = vec!["box", "--test-heartbeat-ms", "50", "--test-box-sample-ms", "50"];
         words.extend(seams);
         words.extend(["run", "--stdin"]);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gate-box"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gate-box"));
+        if let Some(shell) = shell {
+            command.env("SHELL", shell);
+        }
+        let mut child = command
             .args(&words)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -4603,10 +4607,10 @@ mod unix {
             cross_keys(&first, &cross),
             &json!({ "RunLock": LOCK_NAME, "RunLockWait": 600, "Repo": "repo", "Pc": "pc1" }),
         );
-        let holder = lock_run(&[], &case.outputs_request(&commit, &keys, &Manifest::default()), Vec::new(), false);
+        let holder = lock_run(&[], &case.outputs_request(&commit, &keys, &Manifest::default()), Vec::new(), false, None);
         until(|| wrote(&log, "first-command"), "the first command started");
         let second_keys = merged(case.lock_other_keys(&commit), &lock_keys(&format!("echo second-command >> '{shown}'")));
-        let waiter = lock_run(&[], &case.request(&commit, &second_keys), vec![(HELD_BY_REPO, waiting)], false);
+        let waiter = lock_run(&[], &case.request(&commit, &second_keys), vec![(HELD_BY_REPO, waiting)], false, None);
 
         let (first, second) = (holder.ended(), waiter.ended());
 
@@ -4626,7 +4630,7 @@ mod unix {
             "named the holder, took the lock, then started: {:?}",
             second.err
         );
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     /// A probe run of the work folder [`LOCK_OTHER_KEY`] on the lock, waiting 300 ms for it: refused `lock` with 75,
@@ -4666,13 +4670,13 @@ mod unix {
         let park = case.base.join("park");
         let park_arg = park.to_str().expect("the temp folder is UTF-8").to_owned();
         let request = case.outputs_request(&commit, &parked_keys("true", None), &Manifest::default());
-        let holder = lock_run(&["--test-box-park-outputs", &park_arg], &request, Vec::new(), false);
+        let holder = lock_run(&["--test-box-park-outputs", &park_arg], &request, Vec::new(), false, None);
         until(|| case.base.join("park.parked").exists(), "the holder parks after its command");
         assert_probe_refused(&case, &commit);
         fs::write(&park, "").expect("the holder is let go");
         let ended = holder.ended();
         assert_eq!(ended.status, Some(0), "{:?}", ended.err);
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     #[test]
@@ -4682,13 +4686,13 @@ mod unix {
         let (started, go) = (case.base.join("cross-started"), case.base.join("cross-go"));
         let cross = format!(": > '{}'; {}", started.display(), waits_for_file(&go));
         let request = case.outputs_request(&commit, &parked_keys("true", Some(&cross)), &Manifest::default());
-        let holder = lock_run(&[], &request, Vec::new(), false);
+        let holder = lock_run(&[], &request, Vec::new(), false, None);
         until(|| started.exists(), "the holder's cross build runs");
         assert_probe_refused(&case, &commit);
         fs::write(&go, "").expect("the cross build is let go");
         let ended = holder.ended();
         assert_eq!(ended.status, Some(0), "{:?}", ended.err);
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     #[test]
@@ -4698,14 +4702,14 @@ mod unix {
         let request = case.outputs_request(&commit, &parked_keys("mkdir -p bin && echo x > bin/x.txt", None), &Manifest::default());
         let park = case.base.join("park");
         let park_arg = park.to_str().expect("the temp folder is UTF-8").to_owned();
-        let holder = lock_run(&["--test-box-park-pack", &park_arg], &request, Vec::new(), false);
+        let holder = lock_run(&["--test-box-park-pack", &park_arg], &request, Vec::new(), false, None);
         until(|| case.base.join("park.parked").exists(), "the holder parks just before its pack");
         assert!(!case.archive().exists(), "parked before its pack");
         assert_probe_refused(&case, &commit);
         fs::write(&park, "").expect("the holder is let go");
         let ended = holder.ended();
         assert_eq!(ended.status, Some(0), "{:?}", ended.err);
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     #[test]
@@ -4715,7 +4719,7 @@ mod unix {
         let (log, go, orphaned) = (case.base.join("log"), case.base.join("go"), case.base.join("orphaned"));
         let shown = log.display();
         let first = format!("echo first >> '{shown}'; {}; echo first-end >> '{shown}'", waits_for_file(&go));
-        let holder = lock_run(&[], &case.request(&commit, &lock_keys(&first)), Vec::new(), false);
+        let holder = lock_run(&[], &case.request(&commit, &lock_keys(&first)), Vec::new(), false, None);
         until(|| wrote(&log, "first"), "the first command started");
         let record = format!("{}.pgid", case.work());
         let names_a_start = || {
@@ -4738,6 +4742,7 @@ mod unix {
             &case.request(&commit, &second_keys),
             vec![(WAITING_FOR_LOCK, orphaned.clone())],
             false,
+            None,
         );
         until(|| orphaned.exists(), "the second run waits");
         fs::write(&go, "").expect("the first command is let go");
@@ -4750,7 +4755,7 @@ mod unix {
             ["first", "first-end", "second"],
             "the second command starts once the first's ended"
         );
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     /// Runs a lock case's command `script` with `extra` keys and the box's `seams`, read as `reading` says; how it ended.
@@ -4765,7 +4770,7 @@ mod unix {
         let case = Case::new("lock-pass");
         let ended = lock_ran(&case, "true", (&json!({}), &[]), Reading::All);
         assert_eq!(ended.status, Some(0), "{:?}", ended.err);
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
         case.ended_clean();
     }
 
@@ -4774,7 +4779,7 @@ mod unix {
         let case = Case::new("lock-fail");
         let ended = lock_ran(&case, "exit 3", (&json!({}), &[]), Reading::All);
         assert_eq!(ended.status, Some(3), "{:?}", ended.err);
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
         case.ended_clean();
     }
 
@@ -4790,7 +4795,7 @@ mod unix {
         );
         assert_eq!(ended.status, Some(124), "{:?}", ended.err);
         assert!(ended.err_has(&killed_line(NONCE, BoxKill::TimedOut)), "{:?}", ended.err);
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     #[test]
@@ -4798,7 +4803,7 @@ mod unix {
         let case = Case::new("lock-gone");
         let ended = lock_ran(&case, "sleep 600", (&json!({}), &[]), Reading::CloseAfterStart);
         assert_eq!(ended.status, Some(255), "{:?}", ended.err);
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     #[test]
@@ -4807,7 +4812,7 @@ mod unix {
         let commit = case.snapshot();
         let marker = case.base.join("started");
         let request = case.request(&commit, &lock_keys(&format!(": > '{}'; sleep 600", marker.display())));
-        let run = lock_run(&[], &request, Vec::new(), false);
+        let run = lock_run(&[], &request, Vec::new(), false, None);
         let record = format!("{}.pgid", case.work());
         let names_a_start = || {
             fs::read(&record)
@@ -4835,13 +4840,13 @@ mod unix {
             "the stopped command fails the run: {:?}",
             ended.err
         );
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     #[test]
     fn a_lock_wait_that_runs_out_is_refused_lock_and_starts_nothing() {
         let case = Case::new("lock-ran-out");
-        let held = case.run_lock_held_here();
+        let held = case.run_lock_held_here(LOCK_NAME);
         let marker = case.base.join("ran");
         let script = format!(": > '{}'", marker.display());
         let ended = lock_ran(&case, &script, (&json!({}), &["--test-box-lock-wait-ms", "300"]), Reading::All);
@@ -4864,7 +4869,7 @@ mod unix {
         );
         assert!(!ended.err_has(&started_line(NONCE)), "no start marker: {:?}", ended.err);
         assert!(!marker.exists(), "the command never ran");
-        assert!(!case.holder_record().exists(), "no holder record is written");
+        assert!(!case.holder_record(LOCK_NAME).exists(), "no holder record is written");
         assert!(case.lock_free(), "the work lock is free");
     }
 
@@ -4872,10 +4877,10 @@ mod unix {
     fn a_run_waiting_for_a_lock_keeps_beating() {
         let case = Case::new("lock-beats");
         let commit = case.snapshot();
-        let held = case.run_lock_held_here();
+        let held = case.run_lock_held_here(LOCK_NAME);
         let (waiting, beaten) = (case.base.join("waiting"), case.base.join("beaten-waiting"));
         let marks = vec![(WAITING_FOR_LOCK, waiting), ("gate-remote-heartbeat:", beaten.clone())];
-        let run = lock_run(&[], &case.request(&commit, &lock_keys("true")), marks, false);
+        let run = lock_run(&[], &case.request(&commit, &lock_keys("true")), marks, false, None);
         until(|| beaten.exists(), "a heartbeat after the waiting line");
         drop(held);
         let ended = run.ended();
@@ -4895,23 +4900,23 @@ mod unix {
             "a beat while it waits: {:?}",
             ended.err
         );
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
     }
 
     #[test]
     fn a_client_gone_during_the_lock_wait_starts_nothing() {
         let case = Case::new("lock-wait-gone");
         let commit = case.snapshot();
-        let held = case.run_lock_held_here();
+        let held = case.run_lock_held_here(LOCK_NAME);
         let marker = case.base.join("ran");
         let request = case.request(&commit, &lock_keys(&format!(": > '{}'", marker.display())));
-        let run = lock_run(&[], &request, vec![(WAITING_FOR_LOCK, case.base.join("waiting"))], true);
+        let run = lock_run(&[], &request, vec![(WAITING_FOR_LOCK, case.base.join("waiting"))], true, None);
         let ended = run.ended();
         drop(held);
 
         assert_eq!(ended.status, Some(255), "{:?}", ended.err);
         assert!(!marker.exists(), "the command never ran");
-        assert!(!case.holder_record().exists(), "no holder record is written");
+        assert!(!case.holder_record(LOCK_NAME).exists(), "no holder record is written");
         assert!(case.lock_free(), "the work lock is free");
     }
 
@@ -4921,11 +4926,17 @@ mod unix {
         let case = Case::new("lock-drain");
         let root = case.root();
         let commit = case.snapshot();
-        let held = case.run_lock_held_here();
+        let held = case.run_lock_held_here(LOCK_NAME);
         let waiting = case.base.join("waiting");
         let now = DRAIN_NOW.to_string();
         let request = case.request(&commit, &merged(lock_keys("true"), &session_keys("s1")));
-        let run = lock_run(&["--test-box-now", &now], &request, vec![(WAITING_FOR_LOCK, waiting.clone())], false);
+        let run = lock_run(
+            &["--test-box-now", &now],
+            &request,
+            vec![(WAITING_FOR_LOCK, waiting.clone())],
+            false,
+            None,
+        );
         until(|| waiting.exists(), "the run waits for the lock");
         raised(&root);
         // Past the session's lease, so only the run's held session keeps it live.
@@ -4952,6 +4963,285 @@ mod unix {
         assert_eq!(keyed.status, Some(0), "{:?}", keyed.err);
         assert_eq!(aged.status, Some(0), "{:?}", aged.err);
         assert!(Path::new(&format!("{}/locks", case.root())).is_dir(), "the locks folder stays");
-        case.run_lock_let_go();
+        case.run_lock_let_go(LOCK_NAME);
+    }
+
+    /// The builder-wide lock around the box's dotnet tool restore.
+    const RESTORE_LOCK: &str = "dotnet_tools";
+    /// The start of every line a run waiting for [`RESTORE_LOCK`] says.
+    const WAITING_FOR_RESTORE: &str = "gate: remote waiting for lock dotnet_tools";
+    /// The start of the line a run says when it waits for [`RESTORE_LOCK`] its record names held by `repo` from `pc1`.
+    const RESTORE_HELD_BY_REPO: &str = "gate: remote waiting for lock dotnet_tools: held by repo from pc1";
+
+    /// The keys of a run of `script` in `sh` from the repo `repo` and the PC `pc1`, asking for no lock.
+    fn restore_keys(script: &str) -> Value {
+        json!({ "Command": ["/bin/sh", "-c", script], "Repo": "repo", "Pc": "pc1" })
+    }
+
+    impl Case {
+        /// [`Case::snapshot`], the commit also holding a dotnet tool manifest.
+        fn tools_snapshot(&self) -> String {
+            self.snapshot_holding(&[(".config/dotnet-tools.json", "{\n  \"version\": 1\n}\n")])
+        }
+
+        /// Whether the work folder of `key` has a tools record, `<work>.tools`.
+        fn tools_recorded(&self, key: &str) -> bool {
+            Path::new(&format!("{}/work/{key}.tools", self.root())).exists()
+        }
+    }
+
+    /// The shim `dotnet` whose first run notes `first` in `log`, makes `started`, waits for `go`, notes `first-end` and
+    /// exits `status`; every later run notes `later` and exits 0.
+    fn first_restore_held(log: &Path, started: &Path, go: &Path, status: i32) -> String {
+        let (log, started) = (log.display(), started.display());
+        format!(
+            "#!/bin/sh\nif [ -e '{started}' ]; then echo later >> '{log}'; exit 0; fi\n\
+             echo first >> '{log}'\n: > '{started}'\n{}\necho first-end >> '{log}'\nexit {status}\n",
+            waits_for_file(go)
+        )
+    }
+
+    #[test]
+    fn a_second_new_folder_waits_for_the_first_restore() {
+        let case = Case::new("restore-two");
+        let commit = case.tools_snapshot();
+        let (log, started, go) = (case.base.join("log"), case.base.join("started"), case.base.join("go"));
+        let (inside, waiting) = (case.base.join("inside"), case.base.join("waiting"));
+        // A copy that finds another inside fails, as a restore that collides in the package folder does.
+        let shim = format!(
+            "#!/bin/sh\nmkdir '{inside}' || exit 9\necho in >> '{log}'\n: > '{started}'\n{}\necho out >> '{log}'\nrmdir '{inside}'\n",
+            waits_for_file(&go),
+            inside = inside.display(),
+            log = log.display(),
+            started = started.display()
+        );
+        let shell = shell_with_shim(&case, "dotnet", &shim);
+        let first = lock_run(&[], &case.request(&commit, &restore_keys("true")), Vec::new(), false, Some(&shell));
+        until(|| started.exists(), "the first restore is inside");
+        let second_keys = merged(case.lock_other_keys(&commit), &restore_keys("true"));
+        let marks = vec![(WAITING_FOR_RESTORE, waiting.clone())];
+        let second = lock_run(&[], &case.request(&commit, &second_keys), marks, false, Some(&shell));
+        until(|| waiting.exists() || second.ended.is_finished(), "the second run waits or ends");
+        fs::write(&go, "").expect("the first restore is let go");
+        let (first, second) = (first.ended(), second.ended());
+
+        assert_eq!(first.status, Some(0), "{:?}", first.err);
+        assert_eq!(second.status, Some(0), "{:?}", second.err);
+        assert_eq!(logged(&log), ["in", "out", "in", "out"], "the restores run one after the other");
+        let texts = second.err_texts();
+        let named = texts.iter().position(|line| line.starts_with(RESTORE_HELD_BY_REPO));
+        let took = texts
+            .iter()
+            .position(|line| line.starts_with("gate: remote took lock dotnet_tools after "));
+        let restored = texts.iter().position(|line| line.starts_with("gate: dotnet tool restore took "));
+        assert!(
+            matches!((named, took, restored), (Some(named), Some(took), Some(restored)) if named < took && took < restored),
+            "named the holder, took the lock, then restored: {:?}",
+            second.err
+        );
+        assert!(
+            case.tools_recorded(KEY) && case.tools_recorded(LOCK_OTHER_KEY),
+            "both tools records are written"
+        );
+        case.run_lock_let_go(RESTORE_LOCK);
+    }
+
+    #[test]
+    fn a_failing_restore_lets_the_waiting_one_run() {
+        let case = Case::new("restore-first-fails");
+        let commit = case.tools_snapshot();
+        let (log, started, go) = (case.base.join("log"), case.base.join("started"), case.base.join("go"));
+        let waiting = case.base.join("waiting");
+        let shell = shell_with_shim(&case, "dotnet", &first_restore_held(&log, &started, &go, 3));
+        let first = lock_run(&[], &case.request(&commit, &restore_keys("true")), Vec::new(), false, Some(&shell));
+        until(|| started.exists(), "the first restore runs");
+        let second_keys = merged(case.lock_other_keys(&commit), &restore_keys("true"));
+        let marks = vec![(WAITING_FOR_RESTORE, waiting.clone())];
+        let second = lock_run(&[], &case.request(&commit, &second_keys), marks, false, Some(&shell));
+        until(|| waiting.exists(), "the second run waits");
+        fs::write(&go, "").expect("the first restore is let go");
+        let (first, second) = (first.ended(), second.ended());
+
+        assert_eq!(first.status, Some(75), "{:?}", first.err);
+        assert!(first.err_has(&refused_line(NONCE, Refusal::Tools)), "{:?}", first.err);
+        assert_eq!(second.status, Some(0), "{:?}", second.err);
+        assert_eq!(
+            logged(&log),
+            ["first", "first-end", "later"],
+            "the second restore starts once the first failed"
+        );
+        assert!(!case.tools_recorded(KEY), "no tools record for the failed restore");
+        assert!(case.tools_recorded(LOCK_OTHER_KEY), "the second's tools record is written");
+        case.run_lock_let_go(RESTORE_LOCK);
+    }
+
+    #[test]
+    fn a_restore_lock_that_stays_held_refuses_tools() {
+        let case = Case::new("restore-ran-out");
+        let commit = case.tools_snapshot();
+        let (log, marker) = (case.base.join("log"), case.base.join("ran"));
+        let shell = shell_with_shim(&case, "dotnet", &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()));
+        let held = case.run_lock_held_here(RESTORE_LOCK);
+        let request = case.request(&commit, &restore_keys(&format!(": > '{}'", marker.display())));
+        let seams = ["--test-box-lock-wait-ms", "300"];
+        let ended = ran_in(&seams, &request, Reading::All, &case.base.join("beaten"), Some(&shell));
+        drop(held);
+
+        assert_eq!(ended.status, Some(75), "{:?}", ended.err);
+        let (tag, tools) = (refused_line(NONCE, Refusal::Tools), gate_wire::tools_line(KEY));
+        let texts = ended.err_texts();
+        assert!(
+            texts.windows(2).any(|pair| pair[0] == tag && pair[1] == tools),
+            "the tools tag, then its line: {:?}",
+            ended.err
+        );
+        let last: Vec<&str> = texts.into_iter().filter(|line| !line.starts_with("gate-remote-heartbeat:")).collect();
+        assert!(
+            last.ends_with(&["gate: remote lock dotnet_tools stayed held past 0 s; nothing ran", &tag, &tools]),
+            "the run-out line, the tag and the tools line, last: {:?}",
+            ended.err
+        );
+        assert!(logged(&log).is_empty(), "no dotnet ran: {:?}", logged(&log));
+        assert!(!marker.exists(), "the command never ran");
+        assert!(!case.tools_recorded(KEY), "no tools record");
+        assert!(!case.holder_record(RESTORE_LOCK).exists(), "no holder record is written");
+        case.ended_clean();
+    }
+
+    #[test]
+    fn a_client_gone_while_waiting_for_the_restore_lock_starts_nothing() {
+        let case = Case::new("restore-wait-gone");
+        let commit = case.tools_snapshot();
+        let (log, marker) = (case.base.join("log"), case.base.join("ran"));
+        let shell = shell_with_shim(&case, "dotnet", &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()));
+        let held = case.run_lock_held_here(RESTORE_LOCK);
+        let request = case.request(&commit, &restore_keys(&format!(": > '{}'", marker.display())));
+        let marks = vec![(WAITING_FOR_RESTORE, case.base.join("waiting"))];
+        let ended = lock_run(&[], &request, marks, true, Some(&shell)).ended();
+        drop(held);
+
+        assert_eq!(ended.status, Some(255), "{:?}", ended.err);
+        assert!(logged(&log).is_empty(), "no dotnet ran: {:?}", logged(&log));
+        assert!(!marker.exists(), "the command never ran");
+        assert!(!case.tools_recorded(KEY), "no tools record");
+        assert!(!case.holder_record(RESTORE_LOCK).exists(), "no holder record is written");
+        case.ended_clean();
+    }
+
+    #[test]
+    fn a_killed_box_s_restore_is_waited_for_until_its_group_ends() {
+        let case = Case::new("restore-orphan");
+        let commit = case.tools_snapshot();
+        let (log, started, go) = (case.base.join("log"), case.base.join("started"), case.base.join("go"));
+        let orphaned = case.base.join("orphaned");
+        let shell = shell_with_shim(&case, "dotnet", &first_restore_held(&log, &started, &go, 0));
+        let holder = lock_run(&[], &case.request(&commit, &restore_keys("true")), Vec::new(), false, Some(&shell));
+        until(|| started.exists(), "the first restore runs");
+        let record = format!("{}.tools.pgid", case.work());
+        let names_a_start = || {
+            fs::read(&record)
+                .ok()
+                .and_then(|bytes| gate_box_unix::lines::recorded_group(&bytes))
+                .is_some_and(|recorded| recorded.started.is_some())
+        };
+        until(names_a_start, "the restore's group and its leader's start are recorded");
+        let pid = i32::try_from(holder.pid).expect("a pid fits");
+        // SAFETY: `kill` with the holder box's own pid touches no memory.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "the holder box is killed");
+        let killed = holder.ended();
+        assert_eq!(killed.status, None, "killed by a signal: {:?}", killed.err);
+
+        let second_keys = merged(case.lock_other_keys(&commit), &restore_keys("true"));
+        let marks = vec![(WAITING_FOR_RESTORE, orphaned.clone())];
+        let waiter = lock_run(&[], &case.request(&commit, &second_keys), marks, false, Some(&shell));
+        until(|| orphaned.exists(), "the second run waits");
+        fs::write(&go, "").expect("the first restore is let go");
+        let second = waiter.ended();
+
+        assert_eq!(second.status, Some(0), "{:?}", second.err);
+        let orphan = format!("{RESTORE_HELD_BY_REPO}, whose box ended; its command still runs");
+        assert!(second.err_texts().contains(&orphan.as_str()), "the orphan is named: {:?}", second.err);
+        assert_eq!(
+            logged(&log),
+            ["first", "first-end", "later"],
+            "the second restore starts once the first's group ended"
+        );
+        case.run_lock_let_go(RESTORE_LOCK);
+    }
+
+    #[test]
+    fn a_run_waiting_for_the_restore_lock_keeps_beating() {
+        let case = Case::new("restore-beats");
+        let commit = case.tools_snapshot();
+        let shell = shell_with_shim(&case, "dotnet", "#!/bin/sh\nexit 0\n");
+        let held = case.run_lock_held_here(RESTORE_LOCK);
+        let (waiting, beaten) = (case.base.join("waiting"), case.base.join("beaten-waiting"));
+        let marks = vec![(WAITING_FOR_RESTORE, waiting), ("gate-remote-heartbeat:", beaten.clone())];
+        let run = lock_run(&[], &case.request(&commit, &restore_keys("true")), marks, false, Some(&shell));
+        until(|| beaten.exists(), "a heartbeat after the waiting line");
+        drop(held);
+        let ended = run.ended();
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        let texts = ended.err_texts();
+        let waited = texts
+            .iter()
+            .position(|line| line.starts_with(WAITING_FOR_RESTORE))
+            .expect("the waiting line");
+        let took = texts
+            .iter()
+            .position(|line| line.starts_with("gate: remote took lock dotnet_tools after "))
+            .expect("the took line");
+        assert!(
+            texts[waited..took].iter().any(|line| line.starts_with("gate-remote-heartbeat:")),
+            "a beat while it waits: {:?}",
+            ended.err
+        );
+        case.run_lock_let_go(RESTORE_LOCK);
+    }
+
+    #[test]
+    fn a_restore_whose_record_matches_takes_no_lock() {
+        let case = Case::new("restore-matches");
+        let commit = case.tools_snapshot();
+        let log = case.base.join("log");
+        let shell = shell_with_shim(&case, "dotnet", &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()));
+        let request = case.request(&commit, &restore_keys("true"));
+        let first = ran_in(&[], &request, Reading::All, &case.base.join("beaten"), Some(&shell));
+        assert_eq!(first.status, Some(0), "{:?}", first.err);
+        assert!(case.tools_recorded(KEY), "the tools record is written");
+
+        let held = case.run_lock_held_here(RESTORE_LOCK);
+        let seams = ["--test-box-lock-wait-ms", "300"];
+        let second = ran_in(&seams, &request, Reading::All, &case.base.join("beaten-again"), Some(&shell));
+        drop(held);
+
+        assert_eq!(second.status, Some(0), "{:?}", second.err);
+        assert!(!second.err_texts().iter().any(|line| line.contains("dotnet_tools")), "{:?}", second.err);
+        assert_eq!(logged(&log), ["tool restore"], "only the first run restores");
+    }
+
+    #[test]
+    fn a_run_without_repo_or_pc_still_restores() {
+        let unusable = json!({ "Repo": 7, "Pc": ["pc1"] });
+        for (name, keys) in [("restore-unnamed", json!({})), ("restore-unusable", unusable)] {
+            let case = Case::new(name);
+            let commit = case.tools_snapshot();
+            let seen = case.base.join("seen.json");
+            let holder = case.holder_record(RESTORE_LOCK);
+            let shim = format!("#!/bin/sh\ncp '{}' '{}'\n", holder.display(), seen.display());
+            let shell = shell_with_shim(&case, "dotnet", &shim);
+            let request = case.request(&commit, &keys);
+            let ended = ran_in(&[], &request, Reading::All, &case.base.join("beaten"), Some(&shell));
+
+            assert_eq!(ended.status, Some(0), "{name}: {:?}", ended.err);
+            let record = fs::read_to_string(&seen).expect("the restore ran under the lock");
+            let record: Value = serde_json::from_str(&record).expect("the holder record is JSON");
+            assert_eq!((&record["repo"], &record["pc"]), (&json!("?"), &json!("?")), "{name}");
+            assert_eq!(record["work"], json!(format!("{}.tools", case.work())), "{name}");
+            assert_eq!(record["job"], json!(format!("gate-remote-{KEY}-0123456789ab-tools")), "{name}");
+            assert!(case.tools_recorded(KEY), "{name}: the tools record is written");
+            case.run_lock_let_go(RESTORE_LOCK);
+        }
     }
 }

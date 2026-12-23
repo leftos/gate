@@ -5,6 +5,11 @@
 //! `box stop` ends it, both its streams forwarded like the command's, with no deadline; a client gone ends it. A restore
 //! that fails or cannot start refuses the run with status 75 and the `tools` tag, so the PC runs the command itself.
 //!
+//! No two tool restores of one builder overlap: each runs under the builder-wide lock [`RESTORE_LOCK`]
+//! ([`run_lock::held`]), as two that fetch one new package at once collide in the box user's shared package folder. The
+//! lock is taken only for a restore that is due and let go once the restore's group has ended; a lock that stays held
+//! past its bound, or cannot be taken, refuses the run as a failed restore does.
+//!
 //! A run whose `PreRestore` restores a framework override then runs `dotnet` with those words in the place folder the
 //! same way, under the same group record and job, with the caller's `Env` pairs and the run's build-server settings as
 //! the command gets them; it refuses the same way when it fails or cannot start, with its own line after the tag.
@@ -31,11 +36,24 @@ use crate::git::CLOSED_STATUS;
 use crate::lines::{Along, FAILED_STATUS};
 use crate::process::{self, EndedBy, Ending, Forward, GroupRecord, NotRan, Watch, run_watched};
 use crate::run::{REFUSED_STATUS, Request, Unready};
+use crate::run_lock;
 
 /// The manifest names `dotnet` reads in one folder, the one under `.config` first, as `dotnet` looks for them.
 const MANIFEST_NAMES: [&str; 2] = [".config/dotnet-tools.json", "dotnet-tools.json"];
 /// How long the restore's group has, once asked to end with `SIGTERM`, before `SIGKILL`: the command's grace.
 const END_GRACE: Duration = Duration::from_secs(2);
+/// The builder-wide lock around every tool restore: its underscore keeps it from ever being a `--lock` name.
+const RESTORE_LOCK: &str = "dotnet_tools";
+/// How long a tool restore waits for [`RESTORE_LOCK`].
+pub(crate) const RESTORE_LOCK_WAIT: Duration = Duration::from_secs(300);
+
+/// The locks a tool restore runs under.
+pub(crate) struct Locks<'l> {
+    /// The run's work lock, held.
+    pub(crate) work: &'l HeldLock,
+    /// How long the restore waits for [`RESTORE_LOCK`], and how it beats meanwhile.
+    pub(crate) restore: run_lock::Bound,
+}
 
 /// The manifests `dotnet` would read for `place`: from `place` up to the work folder `work`, never above it, each
 /// folder's `.config/dotnet-tools.json` else its `dotnet-tools.json`, the folder itself first. `place` is at or below
@@ -67,6 +85,11 @@ fn walk(work: &Path, place: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
 /// next run looks at before its first git step.
 pub(crate) fn tools_group_record(work: &str) -> String {
     format!("{work}.tools.pgid")
+}
+
+/// The job a restore of the run's job `job` is recorded under, `<job>-tools`.
+fn tools_job(job: &str) -> String {
+    format!("{job}-tools")
 }
 
 /// The one hash of a walk's manifests: each manifest's path relative to `work`, `/`-separated, and its bytes, in walk
@@ -109,22 +132,23 @@ enum Restored {
     Ended(u8),
 }
 
-/// Restores the work folder's dotnet tools before the command runs, under the work lock `lock`: the manifests `dotnet`
-/// would read for `place` ([`manifests`]), hashed ([`hash`]) and compared with the record `<work>.tools`, so nothing
+/// Restores the work folder's dotnet tools before the command runs, under the work lock `locks.work`: the manifests
+/// `dotnet` would read for `place` ([`manifests`]), hashed ([`hash`]) and compared with the record `<work>.tools`, so nothing
 /// runs when there is no manifest or the record already holds the hash; else `dotnet tool restore` runs in `place`,
-/// along `along` ([`restored`]), and its hash is written to the record ([`files::replace_plain`]) once it
-/// exits 0. Its lines are said through `output`.
+/// along `along` and under the builder-wide lock ([`restored_alone`]), and its hash is written to the record
+/// ([`files::replace_plain`]) once it exits 0. Its lines are said through `output`.
 ///
 /// # Errors
 ///
 /// How the run ends, its lines said: refused when the restore exited nonzero or could not start, after the failed
-/// line, the `tools` tag and [`tools_line`], said together; status 1 when a manifest could not be read, the record
+/// line, the `tools` tag and [`tools_line`], said together, or when the builder-wide lock was not taken
+/// ([`restore_lock`]); status 1 when a manifest could not be read, the record
 /// could not be written, a signal ended the restore, or the box could not see it to its end; 255 when the client
-/// closed the connection during it.
+/// closed the connection during it or the wait for the lock.
 pub(crate) fn update<S: LineSink + 'static>(
     request: &Request<'_>,
     place: &Path,
-    lock: &HeldLock,
+    locks: &Locks<'_>,
     along: Along<'_>,
     output: &Arc<Output<S>>,
 ) -> Result<(), Unready> {
@@ -156,8 +180,8 @@ pub(crate) fn update<S: LineSink + 'static>(
             );
         }
     }
-    let status = match restored(request, place, lock, &tool_restore(along), output) {
-        Restored::Exited(0) => return record_written(&record, &digest, lock, output).map_err(Unready::Ended),
+    let status = match restored_alone(request, place, locks, &tool_restore(along), output)? {
+        Restored::Exited(0) => return record_written(&record, &digest, locks.work, output).map_err(Unready::Ended),
         Restored::Exited(status) => status,
         Restored::Signalled(signal) => {
             let line = format!("gate: remote tool restore failed (signal {signal})");
@@ -171,6 +195,57 @@ pub(crate) fn update<S: LineSink + 'static>(
         Restored::Ended(status) => return Err(Unready::Ended(status)),
     };
     let _ = output.say(Stream::Err, GAT, &format!("gate: remote tool restore failed (status {status})"));
+    Err(refused_tools(request, &tools_line(request.key), output))
+}
+
+/// [`restored`] under the builder-wide lock [`RESTORE_LOCK`], taken first ([`restore_lock`]) and let go as soon as it
+/// returns, its group ended; a group that outlives its kill keeps the lock's holder record, so the next taker waits on.
+///
+/// # Errors
+///
+/// How the run ends when the lock was not taken, its lines said and nothing started.
+fn restored_alone<S: LineSink + 'static>(
+    request: &Request<'_>,
+    place: &Path,
+    locks: &Locks<'_>,
+    restoring: &Restoring<'_>,
+    output: &Arc<Output<S>>,
+) -> Result<Restored, Unready> {
+    let held = restore_lock(request, locks.restore, output)?;
+    let ran = restored(request, place, locks.work, restoring, output);
+    drop(held);
+    Ok(ran)
+}
+
+/// The builder-wide lock [`RESTORE_LOCK`], waited for within `bound` ([`run_lock::held`]). Its holder record names the
+/// restore's job `<job>-tools` and `<work>.tools`, whose `.pgid` is the restore's group record
+/// ([`tools_group_record`]), so a taker after this box died waits until the restore's group has ended.
+///
+/// # Errors
+///
+/// How the run ends, its lines said: 255 when the client went during the wait; refused when the lock stayed held past
+/// `bound` or could not be taken, after the line saying so, the `tools` tag and [`tools_line`].
+fn restore_lock<S: LineSink>(request: &Request<'_>, bound: run_lock::Bound, output: &Output<S>) -> Result<run_lock::RunLock, Unready> {
+    let asked = run_lock::Asked {
+        name: RESTORE_LOCK,
+        root: Path::new(&request.root),
+        own: run_lock::HolderRecord {
+            job: tools_job(request.job),
+            work: format!("{}.tools", request.work),
+            repo: request.repo.to_owned(),
+            pc: request.pc.to_owned(),
+            pid: std::process::id(),
+            started_ms: 0,
+        },
+        live: run_lock::group_live,
+    };
+    let line = match run_lock::held(&asked, output, bound) {
+        run_lock::Waited::Took(held) => return Ok(held),
+        run_lock::Waited::Gone => return Err(Unready::Ended(CLOSED_STATUS)),
+        run_lock::Waited::RanOut => run_lock::ran_out_line(RESTORE_LOCK, bound.total),
+        run_lock::Waited::Failed(why) => run_lock::failed_line(RESTORE_LOCK, &why),
+    };
+    let _ = output.say(Stream::Err, GAT, &line);
     Err(refused_tools(request, &tools_line(request.key), output))
 }
 
@@ -314,7 +389,7 @@ fn restored<S: LineSink + 'static>(
     restoring: &Restoring<'_>,
     output: &Arc<Output<S>>,
 ) -> Restored {
-    let record = GroupRecord::new(PathBuf::from(tools_group_record(request.work)), &format!("{}-tools", request.job), lock);
+    let record = GroupRecord::new(PathBuf::from(tools_group_record(request.work)), &tools_job(request.job), lock);
     let called = restoring.called;
     let mut command = restore_command(place, restoring);
     // SAFETY: the closure runs in the child between fork and exec and only resets the umask, signal dispositions and the
