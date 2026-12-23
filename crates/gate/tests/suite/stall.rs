@@ -380,8 +380,9 @@ struct Traced {
     quiet_cpu_us: u128,
 }
 
-/// The samples the trace at `trace` holds so far, each whole line of `<at_ms> starved=<0|1> quiet_cpu_us=<n>`; a line
-/// still being written is left out.
+/// The samples the trace at `trace` holds so far, each whole line of
+/// `<at_ms> starved=<0|1> quiet_cpu_us=<n> paused_ms=<n>`, its `paused_ms` not read; a line still being written, and one of a
+/// pass by wall time alone, which has `-` for both figures, is left out.
 fn traced(trace: &Path) -> Vec<Traced> {
     let text = fs::read_to_string(trace).unwrap_or_default();
     text.split_inclusive('\n')

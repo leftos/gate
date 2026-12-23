@@ -2283,11 +2283,17 @@ All kept, with each knob's default unchanged:
   The free share is 1 for a High-priority command; otherwise `busy` is the share of the interval's system time that was not idle, the cores others held are `max(0, busy * cores - own cores)` with `own cores` the CPU gained over the interval by the job and by the escaped tree (below), and `free = clamp((cores - others) / demand, 0.05, 1)`. `demand` is every core, `min(cores, 2)` for a light gate, or 1 for a gate on no slot, so its ceiling stays near wall time on a loaded PC.
 - The ceiling reading: a command run under a load-adjusted ceiling clock reads how much of its ceiling is left from the file `GATE_CEILING_FILE` names ([Command launching](#command-launching), Environment). The file is one JSON object, no spaces and no line end: `{"v":1,"ceiling_s":<integer>,"adjusted_s":<x.y|null>}`.
 
-  `ceiling_s` is the ceiling the kill compares the command's load-adjusted seconds against (for a warm-up or a commit stage, the budget it was given), and `adjusted_s` is those seconds as of the last sample, with one decimal. It is `0.0` before the first sample and `null` once the sampler has failed (at once when the first read fails). `ceiling_s - adjusted_s` is what is left. The text is `gate_wire::ceiling_reading_text`; both boxes and the PC's gate write it.
+  `ceiling_s` is the ceiling the kill compares the command's load-adjusted seconds against (for a warm-up or a commit stage, the budget it was given), and `adjusted_s` is those seconds as of the last sample, or an older one while a write is held (below), with one decimal.
+
+  `adjusted_s` is `0.0` before the first sample and `null` once the sampler has failed (at once when the first read fails). `ceiling_s - adjusted_s` is what is left. The text is `gate_wire::ceiling_reading_text`; both boxes and the PC's gate write it.
 
   The gate writes the file before the command starts, rewrites it after each sample by writing a temporary file and renaming it over (`gate_state::write_text_replacing_once`), and removes it when the watch ends, however the run ended. A local run's file is `<absolute log path>.ceiling.json`.
 
-  A failed write never changes the run: the first of a run says `gate: cannot write the ceiling reading <path>: <error>` once, and the next sample tries again. A failed removal says `gate: cannot remove the ceiling reading <path>: <error>`.
+  The PC's gate and the Windows box make the rewrites on a writer thread of the reading's own, `ceiling-reading`, started at the first one; when it cannot start, they are made on the watch's own thread. With that thread, a write the volume holds does not stop the watch from sampling, noticing the exit or killing.
+
+  Only the latest value waiting is written. The end of the run waits for a write in hand, drops a waiting one, then removes the file.
+
+  A failed write never changes the run: the first of a run says `gate: cannot write the ceiling reading <path>: <error>` once (a failed rewrite of the writer thread's at the next sample or the end), and the next sample tries again. A failed removal says `gate: cannot remove the ceiling reading <path>: <error>`.
 
   No signal is the variable being absent (an older gate, or a command with no ceiling clock); a reader that finds the variable set but the file missing has no reading. The variable is set for a local run's command and for a routed run's command that has a `Timeout`; it is removed, an inherited value included, for a box run without one, a `--desktop` run and a local restore, so a nested command never reads its parent's file.
 - The backstop (W4): wall time less paused time reaching 5 times the ceiling, whatever the load: `gate: BACKSTOP: ...`. One sample's precedence is STALLED, TIMED OUT, BACKSTOP.
@@ -6763,7 +6769,9 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   Before it waits it writes the empty file `<file>.reached`, so a case can tell the gate is at the seam; when that cannot be written the gate says `gate: cannot write the seam's arrival <path>: <error>` and waits on. `--test-print-request` does not show the seam.
 
-  `--test-sample-trace <file>` (on `gate run` only) makes each sample of the local watch append one line `<at_ms> starved=<0|1> quiet_cpu_us=<n>` to `<file>`: the sample's `at` stamp in milliseconds of the watch, whether the sample was starved, and the command's CPU since the last progress in microseconds, so a case waits on samples, not on time. A file that cannot be written is said once per sample: `gate: cannot write <path>: <error>`. `--test-print-request` does not show it.
+  `--test-sample-trace <file>` (on `gate run` only) makes each sampling pass of the local watch append one line `<at_ms> starved=<0|1> quiet_cpu_us=<n> paused_ms=<n>` to `<file>`: the sample's `at` stamp in milliseconds of the watch, whether the sample was starved, the command's CPU since the last progress in microseconds, and the wall time booked as paused so far in milliseconds, so a case waits on samples, not on time.
+
+  A pass by wall time alone, once the sampler has failed, is stamped at its own end and has `starved=- quiet_cpu_us=-`. A file that cannot be written is said once per sample: `gate: cannot write <path>: <error>`. `--test-print-request` does not show it.
 
   `--test-prek-image <name>` (on `gate run` only) sets the image name the gate treats as prek, in place of `prek.exe`, for the job's own prek, another prek running on this PC and the prek whose log a stall capture copies; each of the suite's prek cases uses a name of its own, so a prek of another case or of this PC is invisible to it.
 

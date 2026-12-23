@@ -5796,14 +5796,7 @@ impl<'r> Run<'r> {
         match self.verdict(exited, Some(passing), unscanned, diagnostics, console) {
             Ok(status) => Ended {
                 status,
-                facts: Some(RunFacts {
-                    wall_seconds: timing.wall.saturating_sub(timing.paused).as_secs_f64(),
-                    adjusted_seconds: timing.adjusted,
-                    avg_cores: timing.cores.map(|cores| cores.avg),
-                    peak_cores: timing.cores.map(|cores| cores.peak),
-                    free_cores: timing.cores.map(|cores| cores.free),
-                    verdict: Verdict::of(outcome.kill, exited, status),
-                }),
+                facts: Some(run_facts(timing, Verdict::of(outcome.kill, exited, status))),
             },
             Err(problem) => self.gate_failed(&problem, Some(started), console),
         }
@@ -6576,6 +6569,19 @@ fn takes_own_slot(nesting: &Nesting, lent: bool) -> bool {
     nesting.covering().is_none() && !matches!(nesting, Nesting::InBox) && !lent
 }
 
+/// The facts the release of a run watched here carries, which ran as `timing` says and reached `verdict`: its wall
+/// seconds leave out the time it was paused.
+fn run_facts(timing: Timing, verdict: Verdict) -> RunFacts {
+    RunFacts {
+        wall_seconds: timing.wall.saturating_sub(timing.paused).as_secs_f64(),
+        adjusted_seconds: timing.adjusted,
+        avg_cores: timing.cores.map(|cores| cores.avg),
+        peak_cores: timing.cores.map(|cores| cores.peak),
+        free_cores: timing.cores.map(|cores| cores.free),
+        verdict,
+    }
+}
+
 /// The cores line of `judged`, when its slot did not fit: only a passed run that ran here on its own light or heavy
 /// slot, or on no slot, for at least [`HINT_MIN_WALL`] of unpaused wall time, with no gate under it that took a slot of
 /// its own, is judged, and only when its cores are known.
@@ -7280,7 +7286,7 @@ mod tests {
     use super::{
         Ends, Judged, Pass, Stopper, Timing, brought_everything_back, cores_hint_for, cores_line, drain_waiting_line, dropped_line, earlier,
         holder_claim, holder_ends_soon, interrupted, judging_globs, key_wait_left, key_wait_line, kill, log_in_state_root, passed_line,
-        past_bound_line, records_after, routed_env, stop, takes_own_slot,
+        past_bound_line, records_after, routed_env, run_facts, stop, takes_own_slot,
     };
     use crate::console::Console;
     use crate::environment::Variables;
@@ -7290,6 +7296,7 @@ mod tests {
     use crate::remote::{RemoteOutcome, Split};
     use crate::watch::Watched;
     use gate_router::DEFAULT_OUTPUTS;
+    use gate_state::Verdict;
     use gate_state::v1::{Claim, ClaimKind};
     use jiff::Timestamp;
     use serde_json::{Map, Value};
@@ -8854,6 +8861,23 @@ mod tests {
             cores: None,
             nested_took_slot: false,
         })
+    }
+
+    #[test]
+    fn a_release_s_wall_seconds_leave_the_paused_time_out() {
+        let wall_seconds = |wall_s: u64, paused_s: u64| {
+            let timing = Timing {
+                wall: Duration::from_secs(wall_s),
+                adjusted: None,
+                paused: Duration::from_secs(paused_s),
+                cores: None,
+                nested_took_slot: false,
+            };
+            run_facts(timing, Verdict::Passed).wall_seconds
+        };
+        assert!((wall_seconds(20, 0) - 20.0).abs() < 1e-9, "nothing paused");
+        assert!((wall_seconds(20, 12) - 8.0).abs() < 1e-9, "12 s of 20 s paused");
+        assert!(wall_seconds(12, 20).abs() < 1e-9, "more paused than ran is no time, not a wrap");
     }
 
     #[test]

@@ -9,11 +9,10 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{process, thread};
 
 use gate_state::v1::{self, Ticket, TicketKind};
-use regex::Regex;
 
 use crate::routing::{remote_claim, routed_case, routed_words, stub};
 use crate::support::{
-    Case, FAKE_TOOL, GATE, Outcome, Running, critical_words, events, heavy_words, log_texts, none_words, run_words, shown, wait_until, write_counts,
+    Case, FAKE_TOOL, GATE, Outcome, Running, critical_words, heavy_words, log_texts, none_words, run_words, shown, wait_until, write_counts,
 };
 
 /// The seam that keeps a wait's passes and its still-waiting lines close together.
@@ -49,9 +48,6 @@ const CANNOT_READ: &str = "gate: could not read the pause markers in ";
 /// The seams of a gate whose hung command its watchdog stalls within one case: a 1.5 s stall window, sampled every
 /// 100 ms.
 const HUNG_WATCH: [&str; 6] = ["--test-poll-ms", "20", "--test-stall-ms", "1500", "--test-sample-ms", "100"];
-/// The start of a passed line, up to its whole wall seconds and the `(` of its load note: the one spelling of the line
-/// every reader below builds its pattern on.
-const PASSED_WALL: &str = r"gate: passed in (\d+) s \(";
 /// The seams of a nested gate whose own watchdog stalls its hung command within one case: a 15 s stall window, three
 /// of the [`PARENT_WATCH`] windows of the gate above it, with the default 5 s sampling and a slow poll, so its own
 /// watching costs too little CPU to hold the parent's window open by itself.
@@ -137,84 +133,56 @@ fn wait_for_child_stderr(parent: &Running, case: &Case, log: &str, needle: &str)
 
 /// Waits on the parent gate's own `wait_until`, and on a failed wait says what the child under it said by then, so a red
 /// run shows how far the child got.
-#[expect(clippy::panic, reason = "a wait that failed fails the case again, with what the child said beside it")]
 fn wait_showing_child(parent: &Running, case: &Case, log: &str, what: &str, check: impl FnMut() -> bool) {
-    let Err(payload) = catch_unwind(AssertUnwindSafe(|| parent.wait_until(what, check))) else {
+    let said = || format!("what the child said by then:\n{}", child_stderr(case, log));
+    wait_showing(parent, what, said, check);
+}
+
+/// Waits on `gate`'s own `wait_until`, and on a failed wait says `evidence`, read then, beside its message.
+#[expect(clippy::panic, reason = "a wait that failed fails the case again, with the evidence beside it")]
+fn wait_showing(gate: &Running, what: &str, evidence: impl Fn() -> String, check: impl FnMut() -> bool) {
+    let Err(payload) = catch_unwind(AssertUnwindSafe(|| gate.wait_until(what, check))) else {
         return;
     };
     let message = payload.downcast_ref::<String>().map_or("the wait failed", String::as_str);
-    panic!("{message}\nwhat the child said by then:\n{}", child_stderr(case, log));
+    panic!("{message}\n{}", evidence());
 }
 
-/// The gate's own passed line in `text`, the last whole line that starts with [`PASSED_WALL`]: a gate says its passed
-/// line last, so a passed line printed in the tail of its log cannot stand in for it, and a line that stops matching the
-/// format fails the reader's own `expect` rather than reading a line under it.
-fn passed_line(text: &str) -> &str {
-    let pattern = Regex::new(&format!(r"(?m)^{PASSED_WALL}")).expect("the pattern is valid");
-    let start = pattern.find_iter(text).last().expect("a passed line of the gate's own").start();
-    let line = &text[start..];
-    &line[..line.find('\n').unwrap_or(line.len())]
+/// `seams` with the sample trace of the gate they are given to written to `trace`.
+fn traced<'a>(seams: &[&'a str], trace: &'a str) -> Vec<&'a str> {
+    let mut words = seams.to_vec();
+    words.extend(["--test-sample-trace", trace]);
+    words
 }
 
-/// The wall and load-adjusted whole seconds of the gate's own passed line in `text`, which comes after the tail of its
-/// log, a tail that can hold the passed line of a gate under it.
-fn passed_seconds(text: &str) -> (u64, u64) {
-    let pattern = Regex::new(&format!("{PASSED_WALL}load-adjusted (\\d+) s")).expect("the pattern is valid");
-    let last = pattern.captures(passed_line(text)).expect("a passed line with its load-adjusted seconds");
-    let seconds = |index: usize| -> u64 {
-        last.get(index)
-            .and_then(|found| found.as_str().parse().ok())
-            .expect("a passed line's seconds are whole")
+/// The paused time each whole line of the sample trace `samples` says the watch had booked by then, in milliseconds.
+fn booked_pauses(samples: &str) -> Vec<u64> {
+    samples
+        .split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n')?.rsplit_once(" paused_ms=")?.1.parse().ok())
+        .collect()
+}
+
+/// Returns once the gate logging to `log`, whose sample trace is at `trace`, has taken three passes from now on that each
+/// booked more paused time than the pass before, and its child has said `lines` still-waiting lines. `parent`, that gate
+/// or the one above it, ending first fails the case at once, with the trace's last lines and what the child said beside
+/// it.
+fn wait_for_booked_pause(parent: &Running, case: &Case, (log, trace): (&str, &Path), lines: usize) {
+    let samples = || fs::read_to_string(trace).unwrap_or_default();
+    let evidence = || {
+        let samples = samples();
+        let all: Vec<&str> = samples.lines().collect();
+        let last = all[all.len().saturating_sub(5)..].join("\n");
+        let said = child_stderr(case, log);
+        format!("the last of its {} samples:\n{last}\nwhat the child said by then:\n{said}", all.len())
     };
-    (seconds(1), seconds(2))
-}
-
-/// The whole wall seconds of the gate's own passed line in `text`, whatever its load note says: a gate whose sampler
-/// failed says its load-adjusted seconds are unknown.
-fn passed_wall(text: &str) -> u64 {
-    let pattern = Regex::new(PASSED_WALL).expect("the pattern is valid");
-    pattern
-        .captures(passed_line(text))
-        .and_then(|found| found[1].parse().ok())
-        .expect("a passed line's whole wall seconds")
-}
-
-/// Asserts that the gate whose own passed line ends `text` left most of its run out of its load-adjusted clock, as the
-/// time a gate under it waited behind a critical request is. Load only lowers the load-adjusted seconds, so this is red
-/// only on a mostly idle machine, where an unpaused run's clock keeps up with its wall time. Any live nested gate in the
-/// job is stall progress, so a parent whose child waits is not STALLED: this and [`assert_release_less_paused`] are the
-/// case's red signals.
-fn assert_wait_left_out(text: &str) {
-    let (wall, adjusted) = passed_seconds(text);
-    assert!(
-        adjusted * 2 <= wall,
-        "the wait behind the critical request is paused time, left out of the load-adjusted clock ({adjusted} s of {wall} s):\n{text}"
-    );
-}
-
-/// Asserts that the release line `case`'s journal holds for the gate `pid`, whose own passed line ends `text`, left out of
-/// its `wallSeconds` at least half of `waited`: the stretch the case itself saw the child wait behind the critical
-/// request, from the pause marker it saw to the still-waiting line it names, with the critical gate holding throughout.
-/// A parent starved across an edge of that stretch books the whole stretch as unpaused, since `Watch::wall_only` counts
-/// a stretch as paused only when its sample saw the pause (`gate-watchdog`'s `watch.rs`), which the half of `waited`
-/// this asks for leaves room for; the gates' start-up and the child's take and exit after the release, which load
-/// stretches without bound, are never compared. The passed line's whole seconds round the wall time half to even, so the
-/// wall is taken half a second short.
-fn assert_release_less_paused(case: &Case, pid: u32, text: &str, waited: Duration) {
-    let wall = passed_wall(text);
-    let wall = u32::try_from(wall).map(f64::from).expect("a passed line's wall seconds fit in 32 bits");
-    let released = events(case)
-        .into_iter()
-        .find(|event| event["event"] == "release" && event["pid"] == pid)
-        .expect("the gate journalled its release");
-    let released_wall = released["wallSeconds"].as_f64().expect("the release has its wall seconds");
-    let left_out = wall - 0.5 - released_wall;
-    let waited = waited.as_secs_f64();
-    assert!(
-        left_out * 2.0 >= waited,
-        "the release's wallSeconds leave out the wait behind the critical request: at least {left_out:.3} s of {wall} s left \
-         out, under half the {waited:.3} s the case saw the child wait: {released}"
-    );
+    let seen = booked_pauses(&samples()).len();
+    let what = format!("three passes of the gate logging to {log} booking paused time and {lines} still-waiting lines of its child");
+    wait_showing(parent, &what, evidence, || {
+        let booked = booked_pauses(&samples());
+        let grown = booked.windows(2).skip(seen.saturating_sub(1)).filter(|pair| pair[1] > pair[0]).count();
+        grown >= 3 && child_stderr(case, log).matches(STILL_WAITING).count() >= lines
+    });
 }
 
 /// Sets the ceiling in a gate's `words` to `seconds`: the value after the first `--timeout`, which is the outer gate's,
@@ -417,7 +385,9 @@ fn a_parent_whose_child_waits_behind_a_critical_request_is_not_stalled() {
     // parent's watchdog sees: any live nested gate in its job is progress too, though the child's still-waiting line
     // comes every 6 s, longer than the parent's 5 s window.
     let child = child_gate("child.log", &CHILD_WAIT);
-    let mut parent = case.start(&run_words("parent.log", &PARENT_WATCH, &child));
+    let trace = case.folder().join("trace.txt");
+    let trace_word = shown(&trace);
+    let parent = case.start(&run_words("parent.log", &traced(&PARENT_WATCH, &trace_word), &child));
     let parent_pid = parent.id();
     wait_for_child_stderr(
         &parent,
@@ -429,26 +399,19 @@ fn a_parent_whose_child_waits_behind_a_critical_request_is_not_stalled() {
     parent.wait_until("the pause marker of the waiting child, naming a child that runs", || {
         marker_of(&case, parent_pid, parent_start).is_some_and(|marker| started(marker.pid) == Some(marker.start_ms))
     });
-    let marker_seen = Instant::now();
 
-    // The child's second still-waiting line is 12 s into its wait, over two of the parent's stall windows; a parent
-    // that ended before the line was said is the failure this case is about, so the wait ends with it either way.
-    wait_until("the child's still-waiting line said again, or the parent ending", || {
-        child_stderr(&case, "parent.log").matches(STILL_WAITING).count() >= 2 || !parent.is_running()
-    });
-    let waited = marker_seen.elapsed();
-    let waited_out = parent.is_running();
+    // The child's first still-waiting line is 6 s into its wait, past the parent's stall window, and the second is one
+    // more than that window needs. Any live nested gate holds the stall off, so the paused time its trace says it
+    // booked is what shows that the parent's watch counts the pause itself.
+    wait_for_booked_pause(&parent, &case, ("parent.log", &trace), 2);
 
     let_go(&go);
     let outcome = parent.finish();
-    assert!(waited_out, "the parent gate was killed while its child waited: {outcome:?}");
     assert_passed(&outcome);
     assert!(
         !outcome.stderr.contains("STALLED"),
         "a parent whose child waits behind a critical request is not stalled: {outcome:?}"
     );
-    assert_wait_left_out(&outcome.stdout);
-    assert_release_less_paused(&case, parent_pid, &outcome.stdout, waited);
     assert_passed(&critical.finish());
 }
 
@@ -462,9 +425,12 @@ fn a_covered_gate_whose_grandchild_waits_behind_a_critical_request_is_not_stalle
     // The light parent's slot covers the light gate it runs, which hands its own command the parent's marker: the heavy
     // grandchild waits under the parent's light slot, and names its pause marker after the parent, not after the
     // covered gate whose watchdog this case is about.
+    let trace = case.folder().join("trace.txt");
+    let trace_word = shown(&trace);
+    let grandchild = child_gate("grandchild.log", &CHILD_WAIT);
     let mut covered = vec![GATE];
-    covered.extend(run_words("covered.log", &PARENT_WATCH, &child_gate("grandchild.log", &CHILD_WAIT)));
-    let mut parent = case.start(&parent_words("parent.log", &covered));
+    covered.extend(run_words("covered.log", &traced(&PARENT_WATCH, &trace_word), &grandchild));
+    let parent = case.start(&run_words("parent.log", &POLL, &covered));
     let parent_pid = parent.id();
     wait_for_child_stderr(
         &parent,
@@ -477,40 +443,36 @@ fn a_covered_gate_whose_grandchild_waits_behind_a_critical_request_is_not_stalle
         marker_of(&case, parent_pid, parent_start).is_some_and(|marker| started(marker.pid) == Some(marker.start_ms))
     });
 
-    // As in the case above, the grandchild's second still-waiting line gives the case a stretch of its wait to measure.
-    // The live covered gate under this one is stall progress, so this gate cannot be STALLED while the grandchild waits;
-    // the clock assertions are the case's red signal.
-    wait_until("the grandchild's still-waiting line said again, or the gates ending", || {
-        child_stderr(&case, "covered.log").matches(STILL_WAITING).count() >= 2 || !parent.is_running()
-    });
-    let waited_out = parent.is_running();
+    // As in the case above, the grandchild's second still-waiting line is one more than the covered gate's stall window
+    // needs, and the paused time in the covered gate's own trace shows that its watch counts the pause.
+    wait_for_booked_pause(&parent, &case, ("covered.log", &trace), 2);
 
     let_go(&go);
     let outcome = parent.finish();
     let covered_log = log_texts(&case.folder().join("covered.log"));
-    assert!(waited_out, "the covered gate was killed while its grandchild waited: {covered_log}");
     assert_passed(&outcome);
     assert!(
         !covered_log.contains("STALLED"),
         "a covered gate whose grandchild waits behind a critical request is not stalled: {covered_log}"
     );
-    assert_wait_left_out(&covered_log);
     assert_passed(&critical.finish());
 }
 
 #[test]
-fn a_parent_whose_sampler_failed_leaves_its_child_s_paused_wait_out_of_its_wall_time() {
-    let case = Case::new("a_parent_whose_sampler_failed_leaves_its_child_s_paused_wait_out_of_its_wall_time");
+fn a_parent_whose_sampler_failed_books_its_child_s_wait_as_paused() {
+    let case = Case::new("a_parent_whose_sampler_failed_books_its_child_s_wait_as_paused");
     write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":1}"#);
     let (go, critical) = holding_critical(&case);
     let critical_pid = critical.id();
 
-    // With its sampler failed the parent goes by wall time alone: its backstop kills at five ceilings of wall time less
-    // the time it counted paused, the paused time its release leaves out of `wallSeconds`. The ceiling stays far past the
-    // hang guard, so no kill races the child's start-up, which counts as wall time until its first pass writes the
-    // marker; the backstop's arithmetic on the paused time is the watchdog's own unit case.
+    // With its sampler failed the parent goes by wall time alone, and each pass that sees the child's marker books its
+    // stretch as paused. What that paused time is left out of, the backstop and the release's `wallSeconds`, unit tests
+    // pin. The ceiling stays far past the hang guard, so no kill races the child's start-up, which counts as wall time
+    // until its first pass writes the marker.
     let child = child_gate("child.log", &CHILD_WAIT);
-    let parent = case.start(&run_words("parent.log", &SAMPLER_FAILS, &child));
+    let trace = case.folder().join("trace.txt");
+    let trace_word = shown(&trace);
+    let parent = case.start(&run_words("parent.log", &traced(&SAMPLER_FAILS, &trace_word), &child));
     let parent_pid = parent.id();
     let barrier = format!("gate: waiting for a heavy slot behind the critical request of gate {critical_pid}");
     wait_showing_child(&parent, &case, "parent.log", &format!("{barrier:?} on the child's stderr"), || {
@@ -524,13 +486,9 @@ fn a_parent_whose_sampler_failed_leaves_its_child_s_paused_wait_out_of_its_wall_
         "the pause marker of the waiting child, naming a child that runs",
         || marker_of(&case, parent_pid, parent_start).is_some_and(|marker| started(marker.pid) == Some(marker.start_ms)),
     );
-    let marker_seen = Instant::now();
 
-    // The child's third still-waiting line is 18 s into its wait.
-    wait_showing_child(&parent, &case, "parent.log", "the child's third still-waiting line", || {
-        child_stderr(&case, "parent.log").matches(STILL_WAITING).count() >= 3
-    });
-    let waited = marker_seen.elapsed();
+    // The case is about the booking alone, not the stall, so it waits for no still-waiting line.
+    wait_for_booked_pause(&parent, &case, ("parent.log", &trace), 0);
 
     let_go(&go);
     let outcome = parent.finish();
@@ -539,7 +497,6 @@ fn a_parent_whose_sampler_failed_leaves_its_child_s_paused_wait_out_of_its_wall_
         outcome.stderr.contains("gate: sampler failed: "),
         "the parent's sampler failed: {outcome:?}"
     );
-    assert_release_less_paused(&case, parent_pid, &outcome.stdout, waited);
     assert_passed(&critical.finish());
 }
 

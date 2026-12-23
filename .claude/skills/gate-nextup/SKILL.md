@@ -118,6 +118,10 @@ To check a timing case holds under load, run it inside `~/.claude/tools/load-bur
 
 load-burn does not starve a BelowNormal process: its critical gate runs the command at High, and Windows hands a child only Idle or BelowNormal, so a test under the burn runs at Normal beside the burners. A fault that shows only in the BelowNormal full suite is reproduced by suspending just the gate under test for seconds at a time (`NtSuspendProcess` / `NtResumeProcess` on the gate.exe the suite started), which costs no burn budget; GATE-128 was found that way.
 
+To hold one gate's file replace for a chosen time with no load (a volume that stalls a rename), take an exclusive-handle oplock on the target file (`FSCTL_REQUEST_OPLOCK`, a read, handle and write-free caching level) and close it after the hold: the rename waits for the close. The suspend rig cannot do this, since it freezes the whole gate. GATE-1291 was found that way.
+
+When unrelated cases on the Windows builder all end within the same half second, its ReFS work volume may have held their file calls: event 170 of `Microsoft-Windows-ReFS/Operational` gives the longest latency per file operation, by the hour.
+
 Suspending gate.exe cannot starve a test stand-in such as `fake-ssh`: to reproduce a stand-in that gets no CPU in time, put a wrapper that delays before running the real one in place of `target\test-release\fake-ssh.exe` (an untracked build file) and restore it afterwards; GATE-488 was found that way.
 
 The same wrapper in place of `target\test-release\fake-tool.exe`, delaying only its `pid-to` step, holds a parked git stub before it writes its pid file. A parked-run case starts other gate.exe calls before the box under test, so a rig picks the box by its seam in the command line (`--test-box-git-armed-by`), not as the first gate.exe child.

@@ -3,11 +3,13 @@
 //! kill gathers before it terminates the job, and the end of the wait: the command's exit, a kill as stalled, timed out
 //! or past the backstop, or a Ctrl+C.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gate_args::{RunRequest, Slot};
@@ -97,8 +99,8 @@ pub(crate) struct Watcher<'a> {
     memory_said: Option<String>,
     /// The flags the run's `--test-*` seams set ([`WatchSeams`]).
     seams: WatchSeams,
-    /// The file each sample appends its `<at_ms> starved=<0|1> quiet_cpu_us=<n>` line to (`--test-sample-trace`);
-    /// `None` unless the suite sets one.
+    /// The file each sampling pass appends its line to ([`Watcher::trace_pass`], `--test-sample-trace`); `None` unless the
+    /// suite sets one.
     sample_trace: Option<PathBuf>,
     /// The image name the gate treats as prek (`--test-prek-image`), [`PREK_IMAGE`] unless the suite names another.
     prek_image: String,
@@ -216,9 +218,12 @@ pub(crate) fn ceiling_reading_path(log: &Path) -> PathBuf {
 }
 
 /// The ceiling reading file of one command's ceiling clock ([`gate_wire::ceiling_reading_text`]): written before the
-/// command starts, rewritten at each sample, and removed when the clock ends. No write's failure changes the run: the
-/// first of a run is said, once, and the next sample tries again. [`CeilingReading::end`] removes the file and says a
-/// removal that failed; a reading dropped without it, on a path that missed it, is removed without a word.
+/// command starts, rewritten at each sample, and removed when the clock ends. The rewrites are made by a writer thread
+/// of the reading's own, started at the first one, which writes the latest one waiting: a write the volume holds costs
+/// the command a reading that stays old until the volume lets go, and the reading's end a wait for that write, but
+/// never the watch a sample; the end drops a rewrite still waiting. No write's failure changes the run: the first of a run is said, once, at the next rewrite
+/// or the end, and the next sample tries again. [`CeilingReading::end`] removes the file and says a removal that failed;
+/// a reading dropped without it, on a path that missed it, is removed without a word.
 pub(crate) struct CeilingReading {
     /// The file; `None` once removed.
     path: Option<PathBuf>,
@@ -226,6 +231,85 @@ pub(crate) struct CeilingReading {
     ceiling: u64,
     /// Whether a failed write has been said.
     said: Cell<bool>,
+    /// What the watch hands the writer thread, and the writer's failure back.
+    desk: Arc<Desk>,
+    /// The writer thread, unset before the first rewrite; `None` when it could not be started, each rewrite then made on
+    /// the caller's thread.
+    writer: OnceCell<Option<JoinHandle<()>>>,
+}
+
+/// One write of a text to the file at a path.
+type WriteText = Box<dyn FnOnce(&Path, &str) -> io::Result<()> + Send>;
+
+/// One rewrite of the ceiling reading: its text, how it is written, and whether its move over the file is retried.
+struct Rewrite {
+    text: String,
+    write: WriteText,
+    retried: bool,
+}
+
+/// What the watch and a reading's writer thread share. Its lock is never held over a write, a join or a line said.
+#[derive(Default)]
+struct Desk {
+    state: Mutex<DeskState>,
+    /// Told of each rewrite put and of the end.
+    changed: Condvar,
+}
+
+/// What a [`Desk`] holds.
+#[derive(Default)]
+struct DeskState {
+    /// The one rewrite waiting for the writer, the latest put.
+    waiting: Option<Rewrite>,
+    /// Whether the reading is ending: nothing waits from then on, and the writer ends.
+    ending: bool,
+    /// The writer's first failure not yet handed back.
+    failed: Option<io::Error>,
+}
+
+impl Desk {
+    /// The state, also after a panic elsewhere left the lock poisoned: every change to it is whole.
+    fn state(&self) -> MutexGuard<'_, DeskState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leaves `rewrite` for the writer in place of one still waiting, and takes the failure the writer left, if any. A
+    /// waiting rewrite that is retried stays so under the text of one tried once.
+    fn put(&self, rewrite: Rewrite) -> Option<io::Error> {
+        let mut state = self.state();
+        match &mut state.waiting {
+            Some(waiting) if waiting.retried && !rewrite.retried => waiting.text = rewrite.text,
+            waiting => *waiting = Some(rewrite),
+        }
+        self.changed.notify_all();
+        state.failed.take()
+    }
+
+    /// Drops the waiting rewrite and tells the writer to end: no write starts from here on.
+    fn close(&self) {
+        let mut state = self.state();
+        state.waiting = None;
+        state.ending = true;
+        self.changed.notify_all();
+    }
+
+    /// The next rewrite, waited for; `None` once the reading is ending.
+    fn next(&self) -> Option<Rewrite> {
+        self.changed
+            .wait_while(self.state(), |state| state.waiting.is_none() && !state.ending)
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiting
+            .take()
+    }
+
+    /// The writer thread: writes each rewrite put to `path`, one at a time, until the reading ends.
+    fn write_all(&self, path: &Path) {
+        while let Some(Rewrite { text, write, .. }) = self.next() {
+            if let Err(error) = write(path, &text) {
+                self.state().failed.get_or_insert(error);
+            }
+        }
+    }
 }
 
 impl CeilingReading {
@@ -237,6 +321,8 @@ impl CeilingReading {
             path: Some(path),
             ceiling,
             said: Cell::new(false),
+            desk: Arc::default(),
+            writer: OnceCell::new(),
         };
         if let Err(error) = written {
             reading.failed(&error, say);
@@ -244,27 +330,59 @@ impl CeilingReading {
         reading
     }
 
-    /// Rewrites the reading with the load-adjusted seconds `adjusted` of the sample just taken, `None` once the sampler
-    /// has failed; tried once, so a reader holding the file costs this sample's write and no more.
+    /// Has the reading rewritten with the load-adjusted seconds `adjusted` of the sample just taken, `None` once the
+    /// sampler has failed, without waiting for the write; tried once, so a reader holding the file costs this sample's
+    /// write and no more.
     pub(crate) fn rewrite(&self, adjusted: Option<f64>, say: impl FnOnce(&str)) {
         self.rewritten_by(adjusted, gate_state::write_text_replacing_once, say);
     }
 
-    /// Rewrites the reading as [`CeilingReading::rewrite`] does, with the move over the file tried ten times: for a
+    /// Has the reading rewritten as [`CeilingReading::rewrite`] does, with the move over the file tried ten times: for a
     /// write the command may already be reading, which a reader holding the file must not cost.
     pub(crate) fn rewrite_retried(&self, adjusted: Option<f64>, say: impl FnOnce(&str)) {
-        self.rewritten_by(adjusted, gate_state::write_text_replacing, say);
+        self.put(adjusted, (Box::new(gate_state::write_text_replacing), true), say);
     }
 
-    /// Rewrites the reading with the seconds `adjusted` through `write`, saying the run's first failed write.
-    fn rewritten_by(&self, adjusted: Option<f64>, write: fn(&Path, &str) -> io::Result<()>, say: impl FnOnce(&str)) {
+    /// Has the reading rewritten with the seconds `adjusted` through `write`, tried once.
+    fn rewritten_by(&self, adjusted: Option<f64>, write: impl FnOnce(&Path, &str) -> io::Result<()> + Send + 'static, say: impl FnOnce(&str)) {
+        self.put(adjusted, (Box::new(write), false), say);
+    }
+
+    /// Hands the writer thread the rewrite with the seconds `adjusted` through `write`, `retried` or not, and says the
+    /// run's first failed write when the writer has left one. With no writer thread the rewrite is made here.
+    fn put(&self, adjusted: Option<f64>, (write, retried): (WriteText, bool), say: impl FnOnce(&str)) {
         let Some(path) = &self.path else {
             return;
         };
         let text = gate_wire::ceiling_reading_text(self.ceiling, adjusted);
-        if let Err(error) = write(path, &text) {
+        let failed = if self.writer.get_or_init(|| self.writer_of(path)).is_some() {
+            self.desk.put(Rewrite { text, write, retried })
+        } else {
+            write(path, &text).err()
+        };
+        if let Some(error) = failed {
             self.failed(&error, say);
         }
+    }
+
+    /// Starts the writer thread of the reading at `path`; `None` when it cannot be started.
+    fn writer_of(&self, path: &Path) -> Option<JoinHandle<()>> {
+        let desk = Arc::clone(&self.desk);
+        let path = path.to_path_buf();
+        thread::Builder::new()
+            .name("ceiling-reading".to_owned())
+            .spawn(move || desk.write_all(&path))
+            .ok()
+    }
+
+    /// Drops the waiting rewrite, whose text nobody is left to read, and waits for the writer thread, when one was
+    /// started, to finish its write in hand and end, so no write comes after; the failure it left, if any.
+    fn finish_writes(&mut self) -> Option<io::Error> {
+        let writer = self.writer.take().flatten()?;
+        self.desk.close();
+        // A writer that panicked has ended too, and its panic was reported as it happened.
+        let _ = writer.join();
+        self.desk.state().failed.take()
     }
 
     /// Says the run's first failed write through `say`; a later one says nothing.
@@ -276,8 +394,12 @@ impl CeilingReading {
         }
     }
 
-    /// Removes the reading as the command's ceiling clock ends, saying through `say` a removal that failed.
-    pub(crate) fn end(mut self, say: impl FnOnce(&str)) {
+    /// Removes the reading as the command's ceiling clock ends, once the write in hand is over, saying through
+    /// `say` a failed write not yet said and a removal that failed; a rewrite still waiting is not made.
+    pub(crate) fn end(mut self, mut say: impl FnMut(&str)) {
+        if let Some(error) = self.finish_writes() {
+            self.failed(&error, &mut say);
+        }
         if let Some(path) = self.path.take()
             && let Err(error) = crate::slots::delete(&path)
         {
@@ -288,8 +410,10 @@ impl CeilingReading {
 
 impl Drop for CeilingReading {
     fn drop(&mut self) {
+        // There is no console left to say a failure on.
+        let _ = self.finish_writes();
         if let Some(path) = self.path.take() {
-            // A reading not ended through `end` is removed on the way out; there is no console left to say a failure on.
+            // A reading not ended through `end` is removed on the way out.
             let _ = crate::slots::delete(&path);
         }
     }
@@ -599,8 +723,7 @@ impl<'a> Watcher<'a> {
         // A gate under this one waiting behind a critical request is progress, and the wall-only path counts it too.
         let paused = self.paused(console);
         if !self.sampler_works {
-            // A failed pass reads nothing: the stretch it answers for is stamped once, at its own end.
-            self.watch.wall_only(self.started.elapsed(), paused);
+            self.wall_only(console, paused);
             return;
         }
         match self.sample(console, began, paused) {
@@ -617,32 +740,42 @@ impl<'a> Watcher<'a> {
                     self.seams.interrupt_awaits_output = false;
                 }
                 self.watch.sample(&sample);
-                self.trace_sample(console, &sample);
+                self.trace_pass(console, sample.at);
                 self.record(&sample, out_bytes, err_bytes, vm_failed);
             }
             Err(error) => {
                 self.sampler_works = false;
                 console.err(&self.watch.sampler_failed(&error.to_string()));
                 // The pause read this pass answers for the stretch the failed sample would have measured.
-                self.watch.wall_only(self.started.elapsed(), paused);
+                self.wall_only(console, paused);
             }
         }
     }
 
-    /// Appends the line of `sample`, which the watch has just taken, to the sample-trace test seam's file, when it is
-    /// set: `<at_ms> starved=<0|1> quiet_cpu_us=<n>`, whether the sample counted as starved
-    /// ([`Watch::last_sample_starved`]) and the command's CPU since the last progress in microseconds. A file that
-    /// cannot be written is said.
-    fn trace_sample(&self, console: &mut Console, sample: &Sample) {
+    /// Moves the clock by wall time alone, `paused` or not: a failed pass reads nothing, so the stretch it answers for is
+    /// stamped once, at its own end.
+    fn wall_only(&mut self, console: &mut Console, paused: bool) {
+        let at = self.started.elapsed();
+        self.watch.wall_only(at, paused);
+        self.trace_pass(console, at);
+    }
+
+    /// Appends the line of the pass the watch has just taken at `at` to the sample-trace test seam's file, when it is set:
+    /// `<at_ms> starved=<0|1> quiet_cpu_us=<n> paused_ms=<n>`, whether the sample counted as starved
+    /// ([`Watch::last_sample_starved`]), the command's CPU since the last progress in microseconds, and the wall time the
+    /// watch has booked as paused so far ([`Watch::paused_time`]), this pass's stretch included, in milliseconds. A pass by
+    /// wall time alone measured neither of the first two and has `-` for both. A file that cannot be written is said.
+    fn trace_pass(&self, console: &mut Console, at: Duration) {
         let Some(path) = self.sample_trace.as_deref() else {
             return;
         };
-        let line = format!(
-            "{} starved={} quiet_cpu_us={}\n",
-            sample.at.as_millis(),
-            u8::from(self.watch.last_sample_starved()),
-            self.watch.quiet_cpu().as_micros()
-        );
+        let measured = if self.sampler_works {
+            let starved = u8::from(self.watch.last_sample_starved());
+            format!("starved={starved} quiet_cpu_us={}", self.watch.quiet_cpu().as_micros())
+        } else {
+            "starved=- quiet_cpu_us=-".to_owned()
+        };
+        let line = format!("{} {measured} paused_ms={}\n", at.as_millis(), self.watch.paused_time().as_millis());
         let appended = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1261,10 +1394,13 @@ pub(crate) fn system_times() -> io::Result<SystemTimes> {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a sample that cannot be read must fail the test loudly")]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::ffi::OsString;
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use gate_args::{Ceiling, RunRequest, Slot, Spelling, TestSeams};
@@ -1276,8 +1412,8 @@ mod tests {
     use gate_win32::Priority;
 
     use super::{
-        ACCESS_DENIED, Thread, ThreadKey, VmReader, config, holds_nested_gate, holds_waiting_prek, is_ssh, lowered, machine, members,
-        own_kind_after_take, sample_due, sample_facts, slice, waiting_of,
+        ACCESS_DENIED, CeilingReading, Desk, Rewrite, Thread, ThreadKey, VmReader, config, holds_nested_gate, holds_waiting_prek, is_ssh, lowered,
+        machine, members, own_kind_after_take, sample_due, sample_facts, slice, waiting_of,
     };
 
     /// The test moment `second` seconds past 10:00 on the test day.
@@ -1633,5 +1769,296 @@ mod tests {
             vec![7],
             "process 7 is skipped and named"
         );
+    }
+
+    #[test]
+    fn a_reading_s_rewrite_is_never_made_on_the_watch_s_own_thread() {
+        // A move over the reading that the volume held for 14 s held the watch with it: no sample was taken, the pause
+        // of the gate under it was never seen, and the whole stretch was counted as the command's own.
+        let reading = reading_of("thread");
+        let (wrote, written) = channel();
+        let noting = move |_: &Path, _: &str| wrote.send(std::thread::current().id()).map_err(io::Error::other);
+
+        reading.rewritten_by(Some(1.0), noting, nothing_said);
+        let wrote_on = written.recv_timeout(HANG_GUARD).expect("the rewrite is made");
+        reading.end(nothing_said);
+
+        assert_ne!(wrote_on, std::thread::current().id(), "a write the volume holds must not hold the watch");
+    }
+
+    /// The `say` of a reading none of whose writes fails.
+    fn nothing_said(line: &str) {
+        assert_eq!(line, "", "a write that succeeds says nothing");
+    }
+
+    /// How long a test waits for the writer thread before it fails as hung.
+    const HANG_GUARD: Duration = Duration::from_mins(5);
+
+    /// A reading of a 60 s ceiling in a folder of the test `test`'s own.
+    fn reading_of(test: &str) -> CeilingReading {
+        let folder = crate::test_support::temp_dir().join(format!("gate-reading-{}-{test}", std::process::id()));
+        CeilingReading::written(folder.join("out.log.ceiling.json"), 60, nothing_said)
+    }
+
+    /// The reading's text at `seconds`.
+    fn text_at(seconds: f64) -> String {
+        gate_wire::ceiling_reading_text(60, Some(seconds))
+    }
+
+    /// What the writes of one test did, in order.
+    #[derive(Clone, Default)]
+    struct Notes(Arc<Mutex<Vec<String>>>);
+
+    impl Notes {
+        fn note(&self, note: String) {
+            self.0.lock().expect("no write panicked").push(note);
+        }
+
+        fn all(&self) -> Vec<String> {
+            self.0.lock().expect("no write panicked").clone()
+        }
+
+        /// A write that touches no file, noting its beginning, with its text, and its end, `during` run between them.
+        fn write(
+            &self,
+            name: &'static str,
+            during: impl FnOnce() -> io::Result<()> + Send + 'static,
+        ) -> impl FnOnce(&Path, &str) -> io::Result<()> + Send + 'static {
+            let notes = self.clone();
+            move |_: &Path, text: &str| {
+                notes.note(format!("{name} begins {text}"));
+                let done = during();
+                notes.note(format!("{name} ends"));
+                done
+            }
+        }
+    }
+
+    /// A write's middle that the test holds: what the write runs, the word that it began, and the sender that lets it go.
+    fn held() -> (impl FnOnce() -> io::Result<()> + Send + 'static, Receiver<()>, Sender<()>) {
+        let (began, has_begun) = channel();
+        let (let_go, released) = channel();
+        let hold = move || {
+            began.send(()).map_err(io::Error::other)?;
+            released.recv_timeout(HANG_GUARD).map_err(io::Error::other)
+        };
+        (hold, has_begun, let_go)
+    }
+
+    /// A write's middle that ends at once with `done`, and the word that it began.
+    fn begun(done: io::Result<()>) -> (impl FnOnce() -> io::Result<()> + Send + 'static, Receiver<()>) {
+        let (began, has_begun) = channel();
+        let during = move || {
+            began.send(()).map_err(io::Error::other)?;
+            done
+        };
+        (during, has_begun)
+    }
+
+    #[test]
+    fn a_held_write_does_not_hold_the_next_rewrite() {
+        let reading = reading_of("held");
+        assert!(reading.writer.get().is_none(), "no thread before the first rewrite");
+        let (hold, has_begun, let_go) = held();
+        reading.rewritten_by(Some(1.0), Notes::default().write("held", hold), nothing_said);
+        has_begun.recv_timeout(HANG_GUARD).expect("the held write begins");
+        let writer = reading.writer.get().and_then(Option::as_ref).expect("the writer thread was started");
+        assert_eq!(writer.thread().name(), Some("ceiling-reading"));
+
+        // Each returns with the write still held: only the send below lets it go.
+        reading.rewrite(Some(2.0), nothing_said);
+        reading.rewrite_retried(Some(3.0), nothing_said);
+
+        let_go.send(()).expect("the write is still held");
+        reading.end(nothing_said);
+    }
+
+    #[test]
+    fn only_the_latest_waiting_rewrite_is_written() {
+        let reading = reading_of("latest");
+        let notes = Notes::default();
+        let (hold, has_begun, let_go) = held();
+        reading.rewritten_by(Some(1.0), notes.write("held", hold), nothing_said);
+        has_begun.recv_timeout(HANG_GUARD).expect("the held write begins");
+
+        reading.rewritten_by(Some(2.0), notes.write("second", || Ok(())), nothing_said);
+        let (third, third_began) = begun(Ok(()));
+        reading.rewritten_by(Some(3.0), notes.write("third", third), nothing_said);
+        let_go.send(()).expect("the write is still held");
+        third_began.recv_timeout(HANG_GUARD).expect("the latest write begins");
+        reading.end(nothing_said);
+
+        let expected = [
+            format!("held begins {}", text_at(1.0)),
+            "held ends".to_owned(),
+            format!("third begins {}", text_at(3.0)),
+            "third ends".to_owned(),
+        ];
+        assert_eq!(notes.all(), expected, "one write at a time, the latest text last");
+    }
+
+    #[test]
+    fn a_waiting_retried_rewrite_stays_retried_under_a_later_text() {
+        let reading = reading_of("retried");
+        let notes = Notes::default();
+        let (hold, has_begun, let_go) = held();
+        reading.rewritten_by(Some(1.0), notes.write("held", hold), nothing_said);
+        has_begun.recv_timeout(HANG_GUARD).expect("the held write begins");
+
+        let (retried, retried_began) = begun(Ok(()));
+        reading.put(Some(2.0), (Box::new(notes.write("retried", retried)), true), nothing_said);
+        reading.rewritten_by(Some(3.0), notes.write("once", || Ok(())), nothing_said);
+        let_go.send(()).expect("the write is still held");
+        retried_began.recv_timeout(HANG_GUARD).expect("the retried write begins");
+        reading.end(nothing_said);
+
+        assert_eq!(
+            notes.all()[2..],
+            [format!("retried begins {}", text_at(3.0)), "retried ends".to_owned()],
+            "the retried write, with the later text"
+        );
+    }
+
+    /// Ends the reading of the test `how`, dropped in place of ended when `dropped`, while its write in hand is held, a
+    /// second one waiting when `waits`, and asserts that the waiting one is never written and that no file is left.
+    fn ended_with_a_write_in_hand(how: &str, dropped: bool, waits: bool) {
+        let reading = reading_of(how);
+        let path = reading.path.clone().expect("the reading has its file");
+        let desk = Arc::clone(&reading.desk);
+        let notes = Notes::default();
+        let (hold, has_begun, let_go) = held();
+        let in_hand = move |path: &Path, text: &str| {
+            hold()?;
+            gate_state::write_text_replacing(path, text)
+        };
+        reading.rewritten_by(Some(1.0), in_hand, nothing_said);
+        has_begun.recv_timeout(HANG_GUARD).expect("the held write begins");
+        if waits {
+            reading.rewritten_by(Some(2.0), notes.write("waiting", || Ok(())), nothing_said);
+        }
+
+        // An `end` drops the reading as it returns, so the first of the two also shows that a drop after it does nothing.
+        let ending = std::thread::spawn(move || if dropped { drop(reading) } else { reading.end(nothing_said) });
+        let (state, waited) = desk
+            .changed
+            .wait_timeout_while(desk.state(), HANG_GUARD, |state| !state.ending)
+            .expect("no thread panicked");
+        drop(state);
+        assert!(!waited.timed_out(), "{how}: the end begins while the write is held");
+        let_go.send(()).expect("the write is still held");
+        ending.join().expect("the end neither panics nor deadlocks");
+
+        assert!(notes.all().is_empty(), "{how}: no write starts once the end began: {:?}", notes.all());
+        assert!(!path.exists(), "{how}: the write in hand does not leave its file");
+    }
+
+    #[test]
+    fn a_reading_ended_while_a_write_waits_leaves_no_file() {
+        ended_with_a_write_in_hand("ended-waiting", false, true);
+        ended_with_a_write_in_hand("dropped-waiting", true, true);
+    }
+
+    #[test]
+    fn a_reading_ended_with_only_a_write_in_hand_leaves_no_file() {
+        ended_with_a_write_in_hand("ended-in-hand", false, false);
+        ended_with_a_write_in_hand("dropped-in-hand", true, false);
+    }
+
+    #[test]
+    fn a_reading_ended_with_no_write_left_leaves_no_file() {
+        for (how, writes) in [("no-rewrite", false), ("idle-writer", true)] {
+            let reading = reading_of(how);
+            let path = reading.path.clone().expect("the reading has its file");
+            assert!(path.exists(), "{how}: written before the command starts");
+            if writes {
+                // The writer thread runs with nothing ever put for it.
+                reading.writer.set(reading.writer_of(&path)).expect("no rewrite has started a writer");
+            }
+            reading.end(nothing_said);
+            assert!(!path.exists(), "{how}: the file is removed");
+        }
+    }
+
+    #[test]
+    fn a_waiting_rewrite_the_writer_has_not_taken_by_the_end_is_not_made() {
+        let notes = Notes::default();
+        let desk = Desk::default();
+        let left = desk.put(Rewrite {
+            text: text_at(1.0),
+            write: Box::new(notes.write("waiting", || Ok(()))),
+            retried: true,
+        });
+        assert!(left.is_none(), "no write has failed");
+        desk.close();
+        desk.write_all(Path::new("never-written"));
+        assert!(notes.all().is_empty(), "the writer ends without it: {:?}", notes.all());
+    }
+
+    #[test]
+    fn a_failed_write_is_said_once_at_the_next_rewrite_or_the_end() {
+        let said = RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        let line = |path: &Path, why: &str| format!("gate: cannot write the ceiling reading {}: {why}", path.display());
+
+        let reading = reading_of("said-at-a-rewrite");
+        let path = reading.path.clone().expect("the reading has its file");
+        let (first, first_began, let_first_go) = held();
+        let failing = move || first().and(Err(io::Error::other("first")));
+        reading.rewritten_by(Some(1.0), Notes::default().write("first", failing), say);
+        first_began.recv_timeout(HANG_GUARD).expect("the first write begins");
+        let (second, second_began, let_second_go) = held();
+        reading.rewritten_by(Some(2.0), Notes::default().write("second", second), say);
+        let_first_go.send(()).expect("the first write is still held");
+        second_began
+            .recv_timeout(HANG_GUARD)
+            .expect("the second write begins once the first has failed");
+        assert!(said.borrow().is_empty(), "nothing is said before the next rewrite");
+        let (third, third_began) = begun(Err(io::Error::other("third")));
+        reading.rewritten_by(Some(3.0), Notes::default().write("third", third), say);
+        assert_eq!(*said.borrow(), [line(&path, "first")], "said at the next rewrite");
+        let_second_go.send(()).expect("the second write is still held");
+        third_began.recv_timeout(HANG_GUARD).expect("the third write begins");
+        reading.end(say);
+        assert_eq!(*said.borrow(), [line(&path, "first")], "a later failure says nothing");
+
+        said.borrow_mut().clear();
+        let reading = reading_of("said-at-the-end");
+        let path = reading.path.clone().expect("the reading has its file");
+        let (only, only_began) = begun(Err(io::Error::other("only")));
+        reading.rewritten_by(Some(1.0), Notes::default().write("only", only), say);
+        only_began.recv_timeout(HANG_GUARD).expect("the write begins");
+        reading.end(say);
+        assert_eq!(*said.borrow(), [line(&path, "only")], "said at the end");
+    }
+
+    #[test]
+    fn a_first_write_that_failed_is_the_one_said() {
+        let said = RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        let file = crate::test_support::temp_dir().join(format!("gate-reading-{}-no-folder", std::process::id()));
+        std::fs::write(&file, "").expect("the file can be made");
+
+        // A file stands where the reading's folder would be, so the first write fails.
+        let reading = CeilingReading::written(file.join("out.log.ceiling.json"), 60, say);
+        assert_eq!(said.borrow().len(), 1, "said at once: {said:?}");
+        let (later, later_began) = begun(Err(io::Error::other("later")));
+        reading.rewritten_by(Some(1.0), Notes::default().write("later", later), say);
+        later_began.recv_timeout(HANG_GUARD).expect("the later write begins");
+        reading.end(say);
+        std::fs::remove_file(&file).expect("the file can be removed");
+        assert_eq!(said.borrow().len(), 1, "and never again: {said:?}");
+    }
+
+    #[test]
+    fn a_reading_whose_writer_cannot_start_is_rewritten_on_the_caller_s_thread() {
+        let reading = reading_of("no-writer");
+        reading.writer.set(None).expect("no rewrite has started a writer");
+        let (wrote, written) = channel();
+        let noting = move |_: &Path, _: &str| wrote.send(std::thread::current().id()).map_err(io::Error::other);
+
+        reading.rewritten_by(Some(1.0), noting, nothing_said);
+
+        assert_eq!(written.try_recv(), Ok(std::thread::current().id()), "made before the rewrite returned");
+        reading.end(nothing_said);
     }
 }
