@@ -89,11 +89,17 @@ pub(crate) fn run_launcher(case: &Case, words: &[&str]) -> Outcome {
 
 /// As [`run_launcher`], with `extra` variables set on the launcher over the case's own.
 fn run_launcher_with(case: &Case, words: &[&str], extra: &[(&str, &str)]) -> Outcome {
+    run_launcher_after(case, &["-NoProfile"], words, extra)
+}
+
+/// As [`run_launcher_with`], with `switches` given to pwsh before `-File`.
+fn run_launcher_after(case: &Case, switches: &[&str], words: &[&str], extra: &[(&str, &str)]) -> Outcome {
     let mut command = Command::new("pwsh");
-    let all: Vec<String> = ["-NoProfile", "-File"]
-        .into_iter()
+    let all: Vec<String> = switches
+        .iter()
+        .copied()
         .map(str::to_owned)
-        .chain([shown(&launcher())])
+        .chain(["-File".to_owned(), shown(&launcher())])
         .chain(words.iter().map(|word| (*word).to_owned()))
         .collect();
     let refs: Vec<&str> = all.iter().map(String::as_str).collect();
@@ -682,6 +688,45 @@ fn with_no_gate_a_split_colon_word_is_rejoined() {
     assert_eq!(ran.code, Some(0), "{ran:?}");
     assert_eq!(lines(&ran.stdout), "-p:X=Y", "{ran:?}");
     assert_eq!(lines(&ran.stderr), NO_GATE, "{ran:?}");
+}
+
+/// A `-name:value` word of the call reaches the command whole after each pwsh switch that takes a value: the switch's
+/// value is skipped with it when the launcher finds its own script file in argv, so the launcher reads the process argv
+/// where the word is whole. The `-config` and `-settings` spellings are not tried: they need a file or a registered
+/// session, and `-i` would start an interactive session.
+#[test]
+fn a_colon_word_stays_whole_after_each_pwsh_switch_that_takes_a_value() {
+    let case_name = "a_colon_word_stays_whole_after_each_pwsh_switch_that_takes_a_value";
+    let case = Case::new(case_name);
+    let pipe = format!("{case_name}-{}", std::process::id());
+    let options = ["-Log", "x.log", "-TimeoutSeconds", "5", "-Slot", "heavy", "--"];
+    let command = [FAKE_TOOL, "argv", "dummy", "-x:y"];
+    let switch_lists: [&[&str]; 16] = [
+        &["-NoProfile", "-ExecutionPolicy", "Bypass"],
+        &["-NoProfile", "-ep", "Bypass"],
+        &["-NoProfile", "-ex", "Bypass"],
+        &["-NoProfile", "-exec", "Bypass"],
+        &["-NoProfile", "-wo", "."],
+        &["-NoProfile", "-wd", "."],
+        &["-NoProfile", "-inp", "Text"],
+        &["-NoProfile", "-ou", "Text"],
+        &["-NoProfile", "-of", "Text"],
+        &["-NoProfile", "-o", "Text"],
+        &["-NoProfile", "-if", "Text"],
+        &["-NoProfile", "-w", "Hidden"],
+        &["-NoProfile", "-wi", "Hidden"],
+        &["-NoProfile", "-cus", pipe.as_str()],
+        &["-NoProfile", "-NonInteractive", "-ep", "Bypass"],
+        &["-NoProfile", "-noni", "-ep", "Bypass"],
+    ];
+
+    for switches in switch_lists {
+        let call: Vec<&str> = options.iter().chain(&command).copied().collect();
+        let ran = run_launcher_after(&case, switches, &call, &[]);
+        assert_eq!(ran.code, Some(0), "{switches:?}: {ran:?}");
+        assert_eq!(lines(&ran.stdout), "dummy\n-x:y", "{switches:?}: {ran:?}");
+        assert_eq!(lines(&ran.stderr), NO_GATE, "{switches:?}: {ran:?}");
+    }
 }
 
 #[test]

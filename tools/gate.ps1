@@ -99,12 +99,13 @@ function Write-Usage {
 # The argv index of this process's own script file, or -1 when the call names none: the entry right after a -File form,
 # or the first entry that is not one of pwsh's own switches when there is no -File. A -Command/-EncodedCommand call
 # names no script file at all, and a switch pwsh gives a value of its own (an execution policy, a working directory, a
-# configuration name) has that value skipped with it.
+# configuration name) has that value skipped with it. pwsh takes any unambiguous prefix of a switch and its aliases ep,
+# wd, of and if; -i, -in and -int stay out because -Interactive takes no value.
 function Get-ScriptArgument {
     param([string[]]$Argv)
     $command = '^[-/](c(o(m(m(a(nd?)?)?)?)?)?|e(n(c(o(d(e(d(c(o(m(m(a(nd?)?)?)?)?)?)?)?)?)?)?)?)?|ec)$'
-    $withValue = '^[-/](ex|executionpolicy|wd|workingdirectory|config|configurationname|settingsfile' +
-        '|o|of|outputformat|if|inputformat|w|windowstyle|custompipename)$'
+    $withValue = '^[-/](ep|ex[a-z]*|wd|wo[a-z]*|config[a-z]*|settings[a-z]*|of|o|ou[a-z]*|if|inp[a-z]*' +
+        '|w|wi[a-z]*|cus[a-z]*)$'
     $index = 1
     while ($index -lt $Argv.Count) {
         $word = [string]$Argv[$index]
