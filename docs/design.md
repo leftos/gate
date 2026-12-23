@@ -862,11 +862,15 @@ A missing or unusable `remote.json` prints one `remote: ` line on stderr (the re
 
 A section's entries are the patterns of a command-matching list, the folder names of `siblings` or the folder globs of `carriedFolders`; the word `<pattern>` stands for any of them.
 
-With `--builder <host>` (a `builders` entry matched by host in ASCII case) the list is the entry's own, and only `repos`, `first`, `outputs` and `failureOutputs` exist there. The flat lists (`warmup`, `hooks`, `commits`, `sendBuild`) are not edited by it. A repo key matches in ASCII case and keeps its spelling; a missing repo or section is appended at the end.
+With `--builder <host>` (a `builders` entry matched by host in ASCII case) the list is the entry's own, and only `repos`, `first`, `outputs` and `failureOutputs` exist there. The flat lists (`warmup`, `hooks`, `commits`, `sendBuild`) are not edited by it. A repo key and a section name match in any letter case, not ASCII's alone, as the router matches them, and keep their spelling; a missing repo or section is appended at the end.
 
 Removing the last pattern of a `repos` list, at the top level or in a builder entry, deletes the repo's key too, since an empty `repos` list still narrows the repo's pins to that builder to nothing. A remove from a `repos` list that is already empty deletes the key the same way, whatever pattern it names. In every other section it leaves `[]` and keeps the key, since an empty list there means something an absent one does not (an empty `outputs` list brings nothing back).
 
-The file is rewritten as it stood: key order, indent (spaces or tabs), line ending, byte order mark and final newline are kept, and a file holding comments or trailing commas is refused, since a rewrite would drop them. Before it writes, the command checks that the result passes the router's parse, changes nothing outside the one list and adds no problem the file did not have, then re-reads the file and compares its bytes with what it edited. The write is `gate_state::write_text_replacing`, an atomic replace.
+The file is rewritten as it stood: key order, indent (spaces or tabs), line ending, byte order mark and final newline are kept, and a file holding comments or trailing commas is refused, since a rewrite would drop them.
+
+Before it writes, the command checks that the result passes the router's parse, changes nothing outside the one list and adds no problem the file did not have, then re-reads the file and compares its bytes with what it edited. The write is `gate_state::write_text_replacing_synced`, an atomic replace whose temporary file is flushed to disk first.
+
+A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
 
 A write that changes the file first makes a backup beside it, `remote.json.bak-[<tag>-]<yyyyMMddTHHmmssZ>` (UTC; `-2` to `-99` is appended when the name is taken), created new before the replace. `--tag` names the backup (1 to 40 of `A-Za-z0-9_-`) and is for `add` only. A no-op or a `--dry-run` makes no backup and writes nothing.
 
@@ -1405,6 +1409,8 @@ For any other root, every kernel object name carries `<h>`, the first 8 lower-ca
 | `remote\prune-sweep.stamp` | a routed run whose builder call ended, before it starts the background prune sweep, and removed again if the start fails (`gate-state` has the path, `PruneSweepStamp` and the writer) | routed runs alone | The prune sweep stamp: JSON `{"v":1,"at":"<ISO UTC>"}`, `at` when a run started the last background sweep. Written whole or not at all in a single try, like the worktree record. A routed run that finds it missing, unreadable, 6 hours old or more, or more than 5 minutes in the future starts a sweep; it is not written when the caller's job refuses breakaway. Nothing else reads it, and ops-tower does not ([`gate prune`](#gate-prune), The triggers). |
 | `remote\prune-sweep.log` | the background prune sweep's process, as its stdout and stderr | nobody | The output of the last background sweep, replaced at each start. |
 `<start>` everywhere in a name is the process start time in Unix epoch milliseconds. Claims, tickets, counts, the nothing-back record and the outputs cap record are written to a temporary sibling (`<file>.<pid>.<n>.tmp`, where `<n>` is a per-process counter so two threads of one process never share one) and moved over the target, so a reader never sees a torn file (kept, L1, Q1).
+
+The temporary file is flushed to disk before the move for `remote.json` as `gate remote` rewrites it, the slot-counts files as `write_slot_counts` and `apply_slot_count` write them, and the cutover flag, so each outlives a power loss. No other file of the state root is flushed before its move.
 
 A `remote-cutover.flag` or `remote-cutover.draining` left in a state root is ignored: nothing reads or writes either file.
 

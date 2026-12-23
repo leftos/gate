@@ -229,7 +229,7 @@ pub(crate) fn kept_counts(file: &CountsFile, path: &Path) -> SlotCounts {
 /// at `path` (`{"heavy":4}`) and `gate.exe`'s `v1\slot-counts.json` beside it with `v` first (`{"v":1,"heavy":4}`),
 /// making the `v1` folder when it is missing, whether or not the cutover flag exists. The active generation's file is
 /// written first: `gate.exe`'s once the cutover flag beside `path` (`<path's folder>\cutover.flag`) exists, else the
-/// PowerShell gate's. Each is written beside the file first, then moved over it. Empty counts delete both files, so a
+/// PowerShell gate's. Each is written beside the file first and flushed to disk, then moved over it. Empty counts delete both files, so a
 /// machine back at its defaults holds none. A gate reading a file blocks the move and the delete for that moment, so
 /// each is tried up to ten times, 100 ms apart.
 ///
@@ -280,19 +280,26 @@ fn write_counts_file(path: &Path, counts: SlotCounts, text: fn(SlotCounts) -> se
         return with_retry(WRITE_ATTEMPTS, || remove_if_present(path)).map_err(fail);
     }
     let text = text(counts).map_err(|error| fail(io::Error::other(error)))?;
-    write_replacing(path, &text).map_err(fail)
+    write_replacing_synced(path, &text).map_err(fail)
 }
 
 /// Writes `text` to `path` beside it first, as `<path>.<pid>.<n>.tmp`, then moves that over `path`, so a reader never
 /// sees a torn file; `<n>` is a per-process counter, so two threads writing one file never share a temp file. A missing
 /// parent folder is made. A reader holding the file blocks the move for that moment, so the move
-/// is tried up to ten times, 100 ms apart.
+/// is tried up to ten times, 100 ms apart. The temp file is not flushed before the move
+/// ([`write_replacing_synced`] does).
 pub(crate) fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
-    replace_with(path, WRITE_ATTEMPTS, |file| file.write_all(text.as_bytes()))
+    replace_with(path, WRITE_ATTEMPTS, |file| file.write_all(text.as_bytes()), no_flush)
+}
+
+/// [`write_replacing`], flushing the temp file to disk before the move: for a file that must outlive a power loss, such
+/// as the slot-counts files and the cutover flag.
+pub(crate) fn write_replacing_synced(path: &Path, text: &str) -> io::Result<()> {
+    replace_with(path, WRITE_ATTEMPTS, |file| file.write_all(text.as_bytes()), fs::File::sync_all)
 }
 
 /// Writes `text` over the file at `path` so a reader sees the old file or the new one, never part of one, as
-/// [`write_replacing`] does: for a file another process reads, such as `gate remote`'s rewrite of `remote.json`.
+/// [`write_replacing`] does. The temp file is not flushed before the move.
 ///
 /// # Errors
 ///
@@ -302,15 +309,25 @@ pub fn write_text_replacing(path: &Path, text: &str) -> io::Result<()> {
     write_replacing(path, text)
 }
 
+/// [`write_text_replacing`], flushing the temp file to disk before the move: for a file that must outlive a power loss,
+/// such as `gate remote`'s rewrite of `remote.json`.
+///
+/// # Errors
+///
+/// As [`write_text_replacing`].
+pub fn write_text_replacing_synced(path: &Path, text: &str) -> io::Result<()> {
+    write_replacing_synced(path, text)
+}
+
 /// [`write_replacing`] with the move over `path` tried once: for a writer on a run's path, which says a failure and
-/// goes on at once rather than wait out a reader.
+/// goes on at once rather than wait out a reader. The temp file is not flushed before the move.
 pub(crate) fn write_replacing_once(path: &Path, text: &str) -> io::Result<()> {
-    replace_with(path, 1, |file| file.write_all(text.as_bytes()))
+    replace_with(path, 1, |file| file.write_all(text.as_bytes()), no_flush)
 }
 
 /// [`write_text_replacing`] with the move over `path` tried once ([`write_replacing_once`]): for a writer that rewrites
 /// a file a reader may be holding again and again, such as a command's ceiling reading at each sample, which skips a
-/// write a reader blocks rather than wait it out.
+/// write a reader blocks rather than wait it out. The temp file is not flushed before the move.
 ///
 /// # Errors
 ///
@@ -319,18 +336,33 @@ pub fn write_text_replacing_once(path: &Path, text: &str) -> io::Result<()> {
     write_replacing_once(path, text)
 }
 
-/// [`write_replacing`] with the temp file written by `stage`, which is handed it open: the temp file is made new, a
-/// link or junction standing at its name opened as itself; a name something already stands at is passed over for the
-/// next, up to [`TEMP_NAMES`] names, and what stands there is left. A temp file `stage` fails to write is removed, and
-/// the move over `path` is tried up to `attempts` times, [`WRITE_RETRY_DELAY`] apart.
-fn replace_with(path: &Path, attempts: u32, stage: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+/// The flush of a temp file that need not outlive a power loss: does nothing.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the flush parameter returns io::Result so a failed flush takes the failed-write path"
+)]
+fn no_flush(_: &fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// [`write_replacing`] with the temp file written by `stage`, which is handed it open, and then flushed by `flush`,
+/// which is handed it before the move: the temp file is made new, a link or junction standing at its name opened as
+/// itself; a name something already stands at is passed over for the next, up to [`TEMP_NAMES`] names, and what stands
+/// there is left. A temp file `stage` fails to write or `flush` fails to flush is removed, and the old file stays; the
+/// move over `path` is tried up to `attempts` times, [`WRITE_RETRY_DELAY`] apart.
+fn replace_with(
+    path: &Path,
+    attempts: u32,
+    stage: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    flush: impl FnOnce(&fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(folder) = path.parent()
         && !folder.as_os_str().is_empty()
     {
         fs::create_dir_all(folder)?;
     }
     let (temp, mut file) = new_temp(path)?;
-    if let Err(error) = stage(&mut file) {
+    if let Err(error) = stage(&mut file).and_then(|()| flush(&file)) {
         drop(file);
         return Err(remove_partial(&temp, error));
     }
@@ -487,11 +519,11 @@ fn number_text(number: &serde_json::Number) -> String {
 #[expect(clippy::expect_used, reason = "a test that cannot make its files must fail loudly")]
 mod tests {
     use std::fs;
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
 
-    use super::{TEMP_COUNTER, TEMP_NAMES, WRITE_ATTEMPTS, replace_with};
+    use super::{TEMP_COUNTER, TEMP_NAMES, WRITE_ATTEMPTS, no_flush, replace_with};
 
     /// The temp name the `n`th write of this process beside `path` takes.
     fn temp_name(path: &Path, n: u64) -> PathBuf {
@@ -506,7 +538,7 @@ mod tests {
         let planted = temp_name(&path, TEMP_COUNTER.load(Ordering::Relaxed));
         fs::write(&planted, "planted").expect("an entry can be planted");
 
-        replace_with(&path, WRITE_ATTEMPTS, |file| file.write_all(b"written")).expect("the next name is free");
+        replace_with(&path, WRITE_ATTEMPTS, |file| file.write_all(b"written"), no_flush).expect("the next name is free");
 
         assert_eq!(fs::read_to_string(&path).expect("the file reads"), "written");
         assert_eq!(fs::read_to_string(&planted).expect("the planted entry stays"), "planted");
@@ -516,7 +548,7 @@ mod tests {
         for name in &names {
             fs::write(name, "planted").expect("an entry can be planted");
         }
-        let error = replace_with(&path, WRITE_ATTEMPTS, |file| file.write_all(b"other")).expect_err("no temp name is free");
+        let error = replace_with(&path, WRITE_ATTEMPTS, |file| file.write_all(b"other"), no_flush).expect_err("no temp name is free");
 
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
         assert_eq!(fs::read_to_string(&path).expect("the file reads"), "written", "the file stands");
@@ -528,6 +560,57 @@ mod tests {
                 name.display()
             );
         }
+        fs::remove_dir_all(&folder).expect("the folder can be removed");
+    }
+
+    #[test]
+    fn a_flush_that_fails_leaves_the_old_file_and_no_temporary_one() {
+        let folder = crate::test_support::temp_dir().join(format!("gate-state-flush-fail-{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("the folder can be made");
+        let path = folder.join("record");
+        fs::write(&path, "old").expect("the old file can be written");
+        let first = TEMP_COUNTER.load(Ordering::Relaxed);
+
+        let error = replace_with(
+            &path,
+            WRITE_ATTEMPTS,
+            |file| file.write_all(b"new"),
+            |_| Err(io::Error::other("flush failed")),
+        )
+        .expect_err("the flush fails");
+
+        assert!(error.to_string().contains("flush failed"), "{error}");
+        assert_eq!(fs::read_to_string(&path).expect("the old file stands"), "old");
+        let last = TEMP_COUNTER.load(Ordering::Relaxed);
+        for n in first..last {
+            let temp = temp_name(&path, n);
+            assert!(!temp.exists(), "the temp file {} is removed", temp.display());
+        }
+        fs::remove_dir_all(&folder).expect("the folder can be removed");
+    }
+
+    #[test]
+    fn the_flush_runs_before_the_new_text_replaces_the_old() {
+        let folder = crate::test_support::temp_dir().join(format!("gate-state-flush-order-{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("the folder can be made");
+        let path = folder.join("record");
+        fs::write(&path, "old").expect("the old file can be written");
+        let temp = temp_name(&path, TEMP_COUNTER.load(Ordering::Relaxed));
+
+        replace_with(
+            &path,
+            WRITE_ATTEMPTS,
+            |file| file.write_all(b"new"),
+            |_| {
+                assert_eq!(fs::read(&temp)?, b"new", "the staged text is written before the flush");
+                assert_eq!(fs::read(&path)?, b"old", "the target still holds the old text");
+                Ok(())
+            },
+        )
+        .expect("the write is made");
+
+        assert_eq!(fs::read_to_string(&path).expect("the file reads"), "new");
+        assert!(!temp.exists(), "the temp file is moved over the target");
         fs::remove_dir_all(&folder).expect("the folder can be removed");
     }
 }

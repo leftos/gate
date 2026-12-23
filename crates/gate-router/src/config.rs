@@ -972,12 +972,7 @@ fn named_already(alias: &str, host: &str, hosts: &[(usize, &str)], entries: &[Bu
 fn read_builder_entry(object: &Map<String, Value>, prefix: &str) -> Result<BuilderEntry, String> {
     let host = property(object, "host").ok_or_else(|| format!("{prefix}host is missing"))?;
     let alias = checked_host(host, &HOST_REFUSALS).map_err(|reason| format!("{prefix}{reason}"))?;
-    let os = match property(object, "os") {
-        None => return Err(format!("{prefix}os is missing")),
-        Some(Value::String(os)) if os.eq_ignore_ascii_case("windows") => BuilderOs::Windows,
-        Some(Value::String(os)) if os.eq_ignore_ascii_case("macos") => BuilderOs::Macos,
-        Some(_) => return Err(format!(r#"{prefix}os must be "windows" or "macos""#)),
-    };
+    let os = read_builder_os(object, prefix)?;
     let root = read_builder_root(object, os, prefix)?;
     let slots = read_slots(object, prefix)?;
     let routed = match property(object, "routed") {
@@ -1011,6 +1006,17 @@ fn read_builder_entry(object: &Map<String, Value>, prefix: &str) -> Result<Build
         routed,
         cross_build,
     })
+}
+
+/// A `builders` entry's `os`: `windows` or `macos` in any ASCII letter case. A reason starts with `prefix`
+/// (`builders[0].`).
+fn read_builder_os(object: &Map<String, Value>, prefix: &str) -> Result<BuilderOs, String> {
+    match property(object, "os") {
+        None => Err(format!("{prefix}os is missing")),
+        Some(Value::String(os)) if os.eq_ignore_ascii_case("windows") => Ok(BuilderOs::Windows),
+        Some(Value::String(os)) if os.eq_ignore_ascii_case("macos") => Ok(BuilderOs::Macos),
+        Some(_) => Err(format!(r#"{prefix}os must be "windows" or "macos""#)),
+    }
 }
 
 /// The `data` of `host` (the top level) or of a `builders` entry, the builder's tailnet address in dotted IPv4 form;
@@ -1050,20 +1056,26 @@ fn read_cross_build(object: &Map<String, Value>, os: BuilderOs, outputs: &RepoTa
     table
         .iter()
         .map(|(repo, rid)| {
-            let Value::String(rid) = rid else {
-                return Err(format!("{prefix}crossBuild.{repo:?} is not a string"));
-            };
-            if !is_runtime_identifier(rid) {
-                return Err(format!("{prefix}crossBuild.{repo:?} is not a runtime identifier"));
-            }
-            if find(outputs, repo).is_none_or(<[Pattern]>::is_empty) {
-                return Err(format!(
-                    "{prefix}crossBuild.{repo:?} needs an outputs list for the repo on the same entry"
-                ));
-            }
-            Ok((repo.clone(), rid.clone()))
+            let rid = judge_cross_build(repo, rid, outputs).map_err(|reason| format!("{prefix}crossBuild.{repo:?} {reason}"))?;
+            Ok((repo.clone(), rid))
         })
         .collect()
+}
+
+/// The runtime identifier `rid` gives `repo` on an entry whose `outputs` is `outputs`, or why it cannot be used: not a
+/// string, not a runtime identifier ([`is_runtime_identifier`]), or a repo the entry's `outputs` gives no non-empty
+/// list.
+fn judge_cross_build(repo: &str, rid: &Value, outputs: &RepoTable) -> Result<String, &'static str> {
+    let Value::String(rid) = rid else {
+        return Err("is not a string");
+    };
+    if !is_runtime_identifier(rid) {
+        return Err("is not a runtime identifier");
+    }
+    if find(outputs, repo).is_none_or(<[Pattern]>::is_empty) {
+        return Err("needs an outputs list for the repo on the same entry");
+    }
+    Ok(rid.clone())
 }
 
 /// Whether `rid` is a runtime identifier a cross build may be asked for, as the box's payload reader takes one: a
@@ -1144,17 +1156,21 @@ fn read_siblings(data: &Map<String, Value>) -> Result<Vec<(String, Vec<String>)>
             let names = items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| match item {
-                    Value::String(name) if is_layout_name(name) => Ok(name.clone()),
-                    Value::String(name) if !name.is_empty() => {
-                        Err(format!("siblings.{repo:?}[{index}] is not a folder name the builder can lay out"))
-                    }
-                    _ => Err(format!("siblings.{repo:?}[{index}] is not a non-empty string")),
-                })
+                .map(|(index, item)| judge_sibling(item).map_err(|reason| format!("siblings.{repo:?}[{index}] {reason}")))
                 .collect::<Result<Vec<String>, String>>()?;
             Ok((repo.clone(), names))
         })
         .collect()
+}
+
+/// The sibling name `item` gives, or why it cannot be used: not a layout name ([`is_layout_name`]) or not a non-empty
+/// string.
+fn judge_sibling(item: &Value) -> Result<String, &'static str> {
+    match item {
+        Value::String(name) if is_layout_name(name) => Ok(name.clone()),
+        Value::String(name) if !name.is_empty() => Err("is not a folder name the builder can lay out"),
+        _ => Err("is not a non-empty string"),
+    }
 }
 
 /// One `carriedFolders` entry: its text as written and each of its `/`-separated names read as a `-like` pattern
@@ -1212,19 +1228,22 @@ fn read_carried_folders(data: &Map<String, Value>) -> Result<Vec<(String, Vec<Fo
             let globs = items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| match item {
-                    Value::String(glob) if !glob.is_empty() => FolderGlob::parse(glob).ok_or_else(|| {
-                        format!(
-                            "carriedFolders.{repo:?}[{index}] is not a folder glob below the worktree root: names separated by /, * and ? \
-                             within a name, no . or .. name and no **"
-                        )
-                    }),
-                    _ => Err(format!("carriedFolders.{repo:?}[{index}] is not a non-empty string")),
-                })
+                .map(|(index, item)| judge_carried_folder(item).map_err(|reason| format!("carriedFolders.{repo:?}[{index}] {reason}")))
                 .collect::<Result<Vec<FolderGlob>, String>>()?;
             Ok((repo.clone(), globs))
         })
         .collect()
+}
+
+/// The folder glob `item` gives as a [`FolderGlob`], or why it cannot be used: not a folder glob ([`is_folder_glob`])
+/// or not a non-empty string.
+fn judge_carried_folder(item: &Value) -> Result<FolderGlob, &'static str> {
+    const NOT_A_GLOB: &str = "is not a folder glob below the worktree root: names separated by /, * and ? within a name, no . or .. name and \
+                              no **";
+    match item {
+        Value::String(glob) if !glob.is_empty() => FolderGlob::parse(glob).ok_or(NOT_A_GLOB),
+        _ => Err("is not a non-empty string"),
+    }
 }
 
 /// Whether `glob` is a `carriedFolders` entry: a folder below the worktree root written as `/`-separated names, none
@@ -1521,14 +1540,165 @@ fn read_desktop_consent(data: &Map<String, Value>, key: &str) -> Result<Vec<(Str
             let patterns = items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| match item {
-                    Value::String(pattern) if !pattern.is_empty() => Ok(pattern.clone()),
-                    _ => Err(format!("{key}.{repo:?}[{index}] is not a non-empty string")),
-                })
+                .map(|(index, item)| judge_consent_pattern(item).map_err(|reason| format!("{key}.{repo:?}[{index}] {reason}")))
                 .collect::<Result<Vec<String>, String>>()?;
             Ok((repo.clone(), patterns))
         })
         .collect()
+}
+
+/// The desktop or desktopSession pattern `item` gives, or why it cannot be used: not a non-empty string.
+fn judge_consent_pattern(item: &Value) -> Result<String, &'static str> {
+    match item {
+        Value::String(pattern) if !pattern.is_empty() => Ok(pattern.clone()),
+        _ => Err("is not a non-empty string"),
+    }
+}
+
+/// What makes a soft problem the same problem across an edit: its table (a `builders` entry's `crossBuild` carries the
+/// entry's `builders[n].` prefix), its repo when the problem names one, the offending JSON value and the reason, with no
+/// list index.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SoftProblemKey {
+    table: String,
+    repo: Option<String>,
+    value: String,
+    reason: String,
+}
+
+/// A problem of a soft table an edit can change: its [`SoftProblemKey`] and the text the table's reader reports, list
+/// index included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SoftProblem {
+    /// What the problem is, without the list index.
+    pub(crate) key: SoftProblemKey,
+    /// The text the reader reports.
+    pub(crate) message: String,
+}
+
+impl SoftProblem {
+    fn table(table: &str, value: &Value, reason: &str) -> Self {
+        Self {
+            key: SoftProblemKey {
+                table: table.to_owned(),
+                repo: None,
+                value: value.to_string(),
+                reason: reason.to_owned(),
+            },
+            message: format!("{table} {reason}"),
+        }
+    }
+
+    fn repo(table: &str, repo: &str, value: &Value, reason: &str) -> Self {
+        Self {
+            key: SoftProblemKey {
+                table: table.to_owned(),
+                repo: Some(repo.to_owned()),
+                value: value.to_string(),
+                reason: reason.to_owned(),
+            },
+            message: format!("{table}.{repo:?} {reason}"),
+        }
+    }
+
+    fn item(table: &str, repo: &str, value: &Value, reason: &str, index: usize) -> Self {
+        Self {
+            key: SoftProblemKey {
+                table: table.to_owned(),
+                repo: Some(repo.to_owned()),
+                value: value.to_string(),
+                reason: reason.to_owned(),
+            },
+            message: format!("{table}.{repo:?}[{index}] {reason}"),
+        }
+    }
+}
+
+/// Every problem of the soft tables an edit can change: `siblings`, `carriedFolders`, `desktop`, `desktopSession` and
+/// each `builders` entry's `crossBuild`, in file order.
+pub(crate) fn soft_table_problems(file: &Value) -> Vec<SoftProblem> {
+    let Some(data) = file.as_object() else {
+        return Vec::new();
+    };
+    let mut problems = Vec::new();
+    collect_item_table(data, "siblings", judge_sibling, &mut problems);
+    collect_item_table(data, "carriedFolders", judge_carried_folder, &mut problems);
+    collect_item_table(data, "desktop", judge_consent_pattern, &mut problems);
+    collect_item_table(data, "desktopSession", judge_consent_pattern, &mut problems);
+    collect_cross_build(data, &mut problems);
+    problems
+}
+
+/// Collects every problem of the `key` table in `data`, whose repo lists are judged item by item by `judge`: a value
+/// that is not a table, a repo whose value is not an array, and each item `judge` refuses.
+fn collect_item_table<T>(data: &Map<String, Value>, key: &str, judge: fn(&Value) -> Result<T, &'static str>, problems: &mut Vec<SoftProblem>) {
+    let Some(value) = property(data, key) else {
+        return;
+    };
+    let Value::Object(table) = value else {
+        problems.push(SoftProblem::table(key, value, "must be a JSON object"));
+        return;
+    };
+    for (repo, list) in table {
+        let Value::Array(items) = list else {
+            problems.push(SoftProblem::repo(key, repo, list, "is not an array of strings"));
+            continue;
+        };
+        for (index, item) in items.iter().enumerate() {
+            if let Err(reason) = judge(item) {
+                problems.push(SoftProblem::item(key, repo, item, reason, index));
+            }
+        }
+    }
+}
+
+/// Collects every problem of each `builders` entry's `crossBuild` table in `data`.
+fn collect_cross_build(data: &Map<String, Value>, problems: &mut Vec<SoftProblem>) {
+    let Some(entries) = property(data, "builders").and_then(Value::as_array) else {
+        return;
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(object) = entry.as_object() {
+            collect_entry_cross_build(object, &format!("builders[{index}]."), problems);
+        }
+    }
+}
+
+/// Collects the problems of one `builders` entry's `crossBuild` table, its reasons starting with `prefix`
+/// (`builders[0].`).
+fn collect_entry_cross_build(object: &Map<String, Value>, prefix: &str, problems: &mut Vec<SoftProblem>) {
+    let table = format!("{prefix}crossBuild");
+    let Some(cross_build) = usable_cross_build(object, &table, prefix, problems) else {
+        return;
+    };
+    let Ok(outputs) = read_table(object, "outputs", false, prefix) else {
+        return;
+    };
+    for (repo, rid) in cross_build {
+        if let Err(reason) = judge_cross_build(repo, rid, &outputs) {
+            problems.push(SoftProblem::repo(&table, repo, rid, reason));
+        }
+    }
+}
+
+/// The `crossBuild` object of a `builders` entry, or `None` when the key is missing or its table cannot be used; a
+/// table that cannot be used pushes its problem to `problems`.
+fn usable_cross_build<'a>(
+    object: &'a Map<String, Value>,
+    table: &str,
+    prefix: &str,
+    problems: &mut Vec<SoftProblem>,
+) -> Option<&'a Map<String, Value>> {
+    let value = property(object, "crossBuild")?;
+    let Value::Object(cross_build) = value else {
+        problems.push(SoftProblem::table(table, value, "must be a JSON object"));
+        return None;
+    };
+    if read_builder_os(object, prefix).ok()? != BuilderOs::Macos {
+        problems.push(SoftProblem::table(table, value, "is a macos builder's key"));
+        return None;
+    }
+    Some(cross_build)
 }
 
 /// The pattern list of the repo `name` in the table `key`, a reason starting with `prefix` ([`read_table`]).

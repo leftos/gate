@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 
-use crate::counts::{WriteError, kept_counts, read_counts_file, remove_partial, temp_path, write_replacing};
+use crate::counts::{WriteError, kept_counts, read_counts_file, remove_partial, temp_path, write_replacing_synced};
 use crate::model::{Generation, SlotCounts};
 use crate::v1;
 
@@ -33,14 +33,15 @@ pub enum CountsCopy {
 
 /// Writes the cutover flag, `<local app data>\gate\cutover.flag`, holding its write time as ISO 8601 UTC, such as
 /// `2026-10-11T14:15:02.123456789Z`. The launcher reads only whether the flag exists, never what it holds. A missing
-/// `gate` folder is made, and a flag already there is replaced: the text is written beside it first, then moved over it.
+/// `gate` folder is made, and a flag already there is replaced: the text is written beside it first and flushed to disk,
+/// then moved over it.
 ///
 /// # Errors
 ///
 /// [`WriteError`] naming the flag when its folder or the file beside it cannot be written, or the move fails every try.
 pub fn write_cutover_flag(local_app_data: &Path) -> Result<PathBuf, WriteError> {
     let path = Generation::cutover_flag(local_app_data);
-    match write_replacing(&path, &Timestamp::now().to_string()) {
+    match write_replacing_synced(&path, &Timestamp::now().to_string()) {
         Ok(()) => Ok(path),
         Err(source) => Err(WriteError { path, source }),
     }

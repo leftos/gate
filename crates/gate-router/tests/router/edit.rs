@@ -312,6 +312,26 @@ fn a_repo_named_in_another_letter_case_keeps_the_file_s_spelling() {
 }
 
 #[test]
+fn a_repo_named_in_another_non_ascii_letter_case_keeps_the_file_s_spelling() {
+    let file = r#"{"host": "builder@example", "repos": {"Ärger": ["cargo test *"]}}"#;
+    let edited = add(file, "repos", "ärger", &["cargo build*"]).expect("the edit is made");
+    assert_eq!(edited.lines, ["remote: repos.Ärger: + cargo build*"]);
+    let after = value(&edited.text);
+    assert_eq!(keys(&after["repos"]), ["Ärger"]);
+    assert_eq!(after["repos"]["Ärger"], serde_json::json!(["cargo test *", "cargo build*"]));
+
+    let removed = remove(&edited.text, "repos", "ÄRGER", &["cargo test *"]).expect("the edit is made");
+    assert_eq!(removed.lines, ["remote: repos.Ärger: - cargo test *"]);
+    let after = value(&removed.text);
+    assert_eq!(keys(&after["repos"]), ["Ärger"]);
+    assert_eq!(after["repos"]["Ärger"], serde_json::json!(["cargo build*"]));
+
+    let file = r#"{"host": "builder@example", "repos": {"İstanbul": ["cargo test *"]}}"#;
+    let edited = add(file, "repos", "istanbul", &["cargo build*"]).expect("the edit is made");
+    assert_eq!(keys(&value(&edited.text)["repos"]), ["İstanbul", "istanbul"]);
+}
+
+#[test]
 fn a_result_the_router_would_refuse_is_refused() {
     let refusal = add(BASE, "outputs", "gate", &["bin/[ab]"]).expect_err("an output glob holding [ is refused");
     assert!(
@@ -336,6 +356,177 @@ fn a_two_space_and_a_four_space_file_keep_their_indent_and_a_crlf_file_keeps_crl
         let edited = add(&laid_out(BASE, indent, eol), "repos", "gate", &["cargo build*"]).expect("the edit is made");
         assert_eq!(edited.text, laid_out(BASE_ADDED, indent, eol), "indent {indent:?}, eol {eol:?}");
     }
+}
+
+/// A list table an edit can change whose entries can be bad: a good entry, a bad string an edit can remove, a second
+/// bad entry as JSON text that stays when the bad string is removed, a bad entry planted in the file, and a bad string
+/// an edit can add beside it.
+struct SoftTable {
+    section: &'static str,
+    good: &'static str,
+    bad: &'static str,
+    other_bad_json: &'static str,
+    planted_bad_json: &'static str,
+    added_bad: &'static str,
+    reason: &'static str,
+}
+
+/// The list tables `gate remote` edits whose problems the soft-problem guard compares.
+const SOFT_TABLES: [SoftTable; 4] = [
+    SoftTable {
+        section: "siblings",
+        good: "src",
+        bad: "..",
+        other_bad_json: r#""a/b""#,
+        planted_bad_json: r#""..""#,
+        added_bad: "a/b",
+        reason: "is not a folder name the builder can lay out",
+    },
+    SoftTable {
+        section: "carriedFolders",
+        good: "src/*",
+        bad: r"a\b",
+        other_bad_json: r#""c\\d""#,
+        planted_bad_json: r#""a\\b""#,
+        added_bad: r"c\d",
+        reason: "is not a folder glob below the worktree root: names separated by /, * and ? within a name, no . or .. name and no **",
+    },
+    SoftTable {
+        section: "desktop",
+        good: "build/*.exe",
+        bad: "",
+        other_bad_json: "3",
+        planted_bad_json: "3",
+        added_bad: "",
+        reason: "is not a non-empty string",
+    },
+    SoftTable {
+        section: "desktopSession",
+        good: "session/*.exe",
+        bad: "",
+        other_bad_json: "3",
+        planted_bad_json: "3",
+        added_bad: "",
+        reason: "is not a non-empty string",
+    },
+];
+
+/// A routing file whose `section` holds `table`, a JSON object text, over a valid `repos`.
+fn with_table(section: &str, table: &str) -> String {
+    format!(r#"{{"host": "builder@example", "repos": {{"gate": ["x"]}}, "{section}": {table}}}"#)
+}
+
+/// A routing file whose `section.gate` is the JSON list `list`, planted by hand: an edit that adds a bad entry to an
+/// empty list is refused.
+fn with_list(section: &str, list: &str) -> String {
+    with_table(section, &format!(r#"{{"gate": {list}}}"#))
+}
+
+/// `text` as a JSON string literal.
+fn json_str(text: &str) -> String {
+    Value::String(text.to_owned()).to_string()
+}
+
+#[test]
+fn a_second_bad_entry_in_a_table_that_has_one_is_refused() {
+    for table in &SOFT_TABLES {
+        let file = with_list(table.section, &format!("[{}]", table.planted_bad_json));
+        let refusal = add(&file, table.section, "gate", &[table.added_bad])
+            .expect_err(table.section)
+            .to_string();
+        assert_eq!(
+            refusal,
+            format!(
+                "the result has a problem the file did not have: {}.\"gate\"[1] {}",
+                table.section, table.reason
+            ),
+            "{}",
+            table.section
+        );
+
+        let file = with_table(table.section, &format!(r#"{{"a": [{}], "b": []}}"#, table.planted_bad_json));
+        let refusal = add(&file, table.section, "b", &[table.added_bad]).expect_err(table.section).to_string();
+        assert_eq!(
+            refusal,
+            format!(
+                "the result has a problem the file did not have: {}.\"b\"[0] {}",
+                table.section, table.reason
+            ),
+            "{}",
+            table.section
+        );
+    }
+}
+
+#[test]
+fn removing_a_good_entry_ahead_of_a_bad_one_is_made() {
+    for table in &SOFT_TABLES {
+        let file = with_list(table.section, &format!("[{}, {}]", json_str(table.good), json_str(table.bad)));
+        let edited = remove(&file, table.section, "gate", &[table.good]).expect(table.section);
+        assert_eq!(
+            value(&edited.text)[table.section]["gate"],
+            serde_json::json!([table.bad]),
+            "{}",
+            table.section
+        );
+        assert_eq!(edited.lines, [format!("remote: {}.gate: - {}", table.section, table.good)]);
+    }
+}
+
+#[test]
+fn a_bad_entry_ahead_of_an_edit_in_its_table_is_compared_by_identity() {
+    for table in &SOFT_TABLES {
+        let file = with_list(table.section, &format!("[{}]", json_str(table.bad)));
+        let edited = remove(&file, table.section, "gate", &[table.bad]).expect(table.section);
+        assert_eq!(value(&edited.text)[table.section]["gate"], serde_json::json!([]), "{}", table.section);
+
+        let file = with_list(table.section, &format!("[{}, {}]", json_str(table.bad), table.other_bad_json));
+        let edited = remove(&file, table.section, "gate", &[table.bad]).expect(table.section);
+        assert_eq!(
+            value(&edited.text)[table.section]["gate"],
+            Value::Array(vec![value(table.other_bad_json)]),
+            "{}",
+            table.section
+        );
+
+        let file = with_list(table.section, &format!("[{b}, {b}]", b = json_str(table.bad)));
+        let edited = add(&file, "repos", "gate", &["y"]).expect(table.section);
+        assert_eq!(
+            value(&edited.text)[table.section]["gate"],
+            serde_json::json!([table.bad, table.bad]),
+            "{}",
+            table.section
+        );
+
+        let file = with_list(table.section, &format!("[{}]", json_str(table.bad)));
+        let edited = add(&file, "repos", "gate", &["y"]).expect(table.section);
+        assert_eq!(value(&edited.text)["repos"]["gate"], serde_json::json!(["x", "y"]), "{}", table.section);
+    }
+}
+
+#[test]
+fn emptying_the_outputs_of_a_second_cross_built_repo_is_refused() {
+    let file = r#"{
+        "host": "builder@example",
+        "repos": {"gate": ["x"]},
+        "builders": [
+            {
+                "host": "mac@example",
+                "os": "macos",
+                "root": "/Users/mac/gate",
+                "repos": {"gate": ["a"]},
+                "outputs": {"gate": ["bin/**"], "other": ["bin/**"]},
+                "crossBuild": {"gate": "not a rid", "other": "osx-x64"}
+            }
+        ]
+    }"#;
+    let refusal = edit(file, EditVerb::Remove, "outputs", Some("mac@example"), "other", &["bin/**"])
+        .expect_err("the second cross-built repo loses its outputs")
+        .to_string();
+    assert_eq!(
+        refusal,
+        r#"the result has a problem the file did not have: builders[0].crossBuild."other" needs an outputs list for the repo on the same entry"#
+    );
 }
 
 #[test]

@@ -106,7 +106,7 @@ fn edit_file(request: &RemoteRequest, path: &Path, reread: impl FnOnce(&Path) ->
     }
     let first = backup_path(path, request.tag.as_deref(), now);
     let backup = back_up(&first, &original, write_backup)?;
-    gate_state::write_text_replacing(path, &new_text).map_err(|error| {
+    gate_state::write_text_replacing_synced(path, &new_text).map_err(|error| {
         format!(
             "remote: cannot write {shown}: {error}; it is left as it was, and {} holds it",
             backup.display()

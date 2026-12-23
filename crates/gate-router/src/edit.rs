@@ -3,12 +3,14 @@
 //! the file is already unusable, holds comments or trailing commas a rewrite would drop, or when the result would be
 //! refused by [`Config::parse`], changes anything but the one list, or adds a problem the router reports.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::config::Config;
+use crate::config::{Config, SoftProblemKey, soft_table_problems};
 use crate::escape::escaped;
+use crate::like::eq_ignoring_case;
 
 /// The sections `gate remote` edits: each an object of repo names to lists of strings.
 pub const EDIT_SECTIONS: [&str; 9] = [
@@ -47,7 +49,7 @@ pub struct Edit<'a> {
     pub section: &'a str,
     /// The `host` of the `builders` entry to edit, matched in any ASCII letter case; `None` edits the top level.
     pub builder: Option<&'a str>,
-    /// The repo name, matched in any ASCII letter case; a key the file holds keeps its spelling.
+    /// The repo name, matched in any letter case; a key the file holds keeps its spelling.
     pub repo: &'a str,
     /// The patterns, each compared as an exact string.
     pub patterns: &'a [String],
@@ -232,9 +234,9 @@ fn entry_host(entry: &Value) -> Option<&str> {
         .and_then(|(_, value)| value.as_str())
 }
 
-/// The key of `object` equal to `name` in any ASCII letter case, as the object spells it.
+/// The key of `object` equal to `name` in any letter case, as the object spells it.
 fn key_of(object: &Map<String, Value>, name: &str) -> Option<String> {
-    object.keys().find(|key| key.eq_ignore_ascii_case(name)).cloned()
+    object.keys().find(|key| eq_ignoring_case(key, name)).cloned()
 }
 
 /// The repo's list in the section, its key as the file spells it: made, with the section, for an add; `None` for a
@@ -331,12 +333,12 @@ fn listed<'a>(section: &'a Map<String, Value>, repo: &str) -> Option<(String, &'
     Some((key, items.as_slice()))
 }
 
-/// The object `name` holds in `object`, its key matched in any ASCII letter case.
+/// The object `name` holds in `object`, its key matched in any letter case.
 fn table_of<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a Map<String, Value>> {
     object.get(&key_of(object, name)?)?.as_object()
 }
 
-/// The array `name` holds in `object`, its key matched in any ASCII letter case.
+/// The array `name` holds in `object`, its key matched in any letter case.
 fn array_of<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a [Value]> {
     object.get(&key_of(object, name)?)?.as_array().map(Vec::as_slice)
 }
@@ -365,11 +367,34 @@ fn guard(before: &Config, original: &Value, edited: &Value, new_text: &str, edit
     if without_list(original, edit) != without_list(&read_back, edit) {
         return Err(EditRefusal::Guard("the result changes more than the one list".to_owned()));
     }
+    refuse_new_problems(before, original, &after, &read_back)
+}
+
+/// Refuses the edit when the result has a soft problem the file did not have: the first problem of a table an edit
+/// cannot change that the file did not report, and the first problem of a table it can whose count in the result is
+/// above its count in the file ([`soft_table_problems`]), each compared by its identity, without its list index.
+fn refuse_new_problems(before: &Config, original: &Value, after: &Config, edited: &Value) -> Result<(), EditRefusal> {
     let old = soft_problems(before);
-    if let Some(problem) = soft_problems(&after).into_iter().find(|problem| !old.contains(problem)) {
-        return Err(EditRefusal::Guard(format!("the result has a problem the file did not have: {problem}")));
+    if let Some(problem) = soft_problems(after).into_iter().find(|problem| !old.contains(problem)) {
+        return Err(new_problem(&problem));
+    }
+    let old_problems = soft_table_problems(original);
+    let mut remaining: HashMap<&SoftProblemKey, usize> = HashMap::new();
+    for problem in &old_problems {
+        *remaining.entry(&problem.key).or_default() += 1;
+    }
+    for problem in soft_table_problems(edited) {
+        match remaining.get_mut(&problem.key) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => return Err(new_problem(&problem.message)),
+        }
     }
     Ok(())
+}
+
+/// The refusal for a result with the soft problem `problem`.
+fn new_problem(problem: &str) -> EditRefusal {
+    EditRefusal::Guard(format!("the result has a problem the file did not have: {problem}"))
 }
 
 /// The file's value with the edited list taken out, and its section too when that leaves it empty.
@@ -391,16 +416,12 @@ fn without_list(file: &Value, edit: &Edit<'_>) -> Value {
     copy
 }
 
-/// The problems the router reports while still using the file.
+/// The problems the router reports while still using the file, for the tables an edit cannot change.
 fn soft_problems(config: &Config) -> Vec<String> {
-    let mut problems: Vec<String> = [
+    [
         config.builders().err(),
-        config.allowed_siblings("").err(),
-        config.carried_folders("").err(),
         config.user_tools("").err(),
         config.warmup_consented("").err(),
-        config.allowed_desktop("").err(),
-        config.allowed_desktop_session("").err(),
         config.hooks_allowed("").err(),
         config.commits_allowed("").err(),
         config.siblings_required("").err(),
@@ -411,9 +432,7 @@ fn soft_problems(config: &Config) -> Vec<String> {
     .into_iter()
     .flatten()
     .map(str::to_owned)
-    .collect();
-    problems.extend(config.cross_build_problems().into_iter().map(str::to_owned));
-    problems
+    .collect()
 }
 
 /// The leading spaces or tabs of the first indented line of `text`, else [`DEFAULT_INDENT`].
