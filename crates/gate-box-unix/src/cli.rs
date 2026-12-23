@@ -47,7 +47,7 @@ pub fn unbuilt(verb: BoxVerb) -> Option<String> {
         | BoxVerb::Drain
         | BoxVerb::Hold
         | BoxVerb::Lfs => None,
-        BoxVerb::Inflight | BoxVerb::RegisterDesktop | BoxVerb::ChannelCheck | BoxVerb::DesktopHold => {
+        BoxVerb::Inflight | BoxVerb::RegisterDesktop | BoxVerb::ChannelCheck | BoxVerb::DesktopHold | BoxVerb::Volume => {
             Some(format!("gate: box {} is not built on this builder", verb.as_str()))
         }
     }
@@ -260,7 +260,13 @@ mod tests {
         ] {
             assert_eq!(unbuilt(verb), None, "{verb:?}");
         }
-        for verb in [BoxVerb::Inflight, BoxVerb::RegisterDesktop, BoxVerb::ChannelCheck, BoxVerb::DesktopHold] {
+        for verb in [
+            BoxVerb::Inflight,
+            BoxVerb::RegisterDesktop,
+            BoxVerb::ChannelCheck,
+            BoxVerb::DesktopHold,
+            BoxVerb::Volume,
+        ] {
             assert_eq!(
                 unbuilt(verb),
                 Some(format!("gate: box {} is not built on this builder", verb.as_str())),

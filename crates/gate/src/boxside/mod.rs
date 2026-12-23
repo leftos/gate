@@ -27,6 +27,7 @@ mod stage_prep;
 mod stamping;
 mod stop;
 mod tools;
+mod volume;
 
 use std::fs;
 use std::io::{self, BufRead, Read};
@@ -91,6 +92,7 @@ pub(crate) fn answer(request: &BoxRequest, console: &mut Console) -> u32 {
         BoxVerb::Lfs => with_request(console, |payload, console| lfs::lfs(payload, seams, console)),
         BoxVerb::Drain => with_request(console, |payload, console| drain::drain(payload, seams, console)),
         BoxVerb::ChannelCheck => with_request(console, |payload, console| channel::channel_check(payload, seams, console)),
+        BoxVerb::Volume => with_request(console, |payload, console| volume::volume(payload, seams, console)),
         // Its words are all it takes; it reads no request, and its command gets no stdin (`NUL`).
         BoxVerb::Hold => slots::hold(request, console),
         // Its words are all it takes; its stdin is only watched for its end, which lets the desktop go.

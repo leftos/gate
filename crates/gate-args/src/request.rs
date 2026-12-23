@@ -220,6 +220,12 @@ pub struct BoxSeams {
     /// What `gate box preflight`'s out-of-schedule start of the age prune does in place of the real start; `None`
     /// without the feature, and the start is real.
     pub prune_start: Option<PruneStartSeam>,
+    /// The file the write of `gate box volume` waits for, making `<path>.parked` as it starts to wait; `None` without
+    /// the feature, and the write does not wait.
+    pub volume_park: Option<PathBuf>,
+    /// How long `gate box volume` waits for its write before it says the volume is stuck, in milliseconds, in place of
+    /// the built-in 20 s; `None` without the feature.
+    pub volume_window_ms: Option<u64>,
 }
 
 /// The space `--test-box-space` gives a preflight's work root volume.
@@ -364,6 +370,8 @@ pub enum BoxVerb {
     /// A test of the builder's data channel: the box listens, takes the PC's connection and checks its proof, then
     /// drops it; it reads only the request's `Nonce` and `Channel`.
     ChannelCheck,
+    /// Whether the volume of the builder's work root answers a write; it reads only the request's `Root`.
+    Volume,
 }
 
 impl BoxVerb {
@@ -385,6 +393,7 @@ impl BoxVerb {
             BoxVerb::Hold => "hold",
             BoxVerb::DesktopHold => "desktop-hold",
             BoxVerb::ChannelCheck => "channel-check",
+            BoxVerb::Volume => "volume",
         }
     }
 

@@ -22,8 +22,9 @@
 //! build),
 //! `--test-box-park-back-paths <path>` (the run waits for the path just before it reads its back commit's paths),
 //! `--test-box-channel-ports <first>-<last>`, `--test-box-channel-accept-ms <n>`, `--test-box-channel-proof-ms <n>`,
-//! `--test-box-channel-idle-ms <n>`, `--test-box-channel-send-buffer-bytes <n>`, `--test-box-space <free>:<total>|unreadable|real`
-//! and `--test-box-prune-start record:<path>|fail:<message>` (each also as `--<seam>=<value>`)
+//! `--test-box-channel-idle-ms <n>`, `--test-box-channel-send-buffer-bytes <n>`, `--test-box-space <free>:<total>|unreadable|real`,
+//! `--test-box-prune-start record:<path>|fail:<message>`, `--test-volume-park <path>` (the volume check's write waits for
+//! the path) and `--test-volume-window-ms <n>` (each also as `--<seam>=<value>`)
 //! before the verb; without the feature each is no verb, and so the box usage.
 
 use std::ffi::{OsStr, OsString};
@@ -238,6 +239,7 @@ fn verb(text: &str) -> Option<BoxVerb> {
         "hold" => Some(BoxVerb::Hold),
         "desktop-hold" => Some(BoxVerb::DesktopHold),
         "channel-check" => Some(BoxVerb::ChannelCheck),
+        "volume" => Some(BoxVerb::Volume),
         _ => None,
     }
 }
@@ -351,6 +353,10 @@ enum Seam {
     /// `--test-box-prune-start record:<path>|fail:<message>`: what a preflight's start of the age prune does in place of
     /// the real start.
     PruneStart,
+    /// `--test-volume-park <path>`: the write of `volume` waits until the path exists.
+    VolumePark,
+    /// `--test-volume-window-ms <n>`: how long `volume` waits for its write before it says the volume is stuck.
+    VolumeWindowMs,
 }
 
 #[cfg(feature = "test-seams")]
@@ -406,6 +412,8 @@ impl Seam {
             "--test-box-channel-send-buffer-bytes" => Some(Seam::ChannelSendBufferBytes),
             "--test-box-space" => Some(Seam::Space),
             "--test-box-prune-start" => Some(Seam::PruneStart),
+            "--test-volume-park" => Some(Seam::VolumePark),
+            "--test-volume-window-ms" => Some(Seam::VolumeWindowMs),
             _ => None,
         }
     }
@@ -460,6 +468,8 @@ impl Seam {
             Seam::ChannelSendBufferBytes => "--test-box-channel-send-buffer-bytes",
             Seam::Space => "--test-box-space",
             Seam::PruneStart => "--test-box-prune-start",
+            Seam::VolumePark => "--test-volume-park",
+            Seam::VolumeWindowMs => "--test-volume-window-ms",
         }
     }
 }
@@ -569,6 +579,8 @@ fn set_seam(seams: &mut BoxSeams, seam: Seam, value: Result<Option<String>, Prob
         Seam::RootWalkStop => seams.root_walk_stop = Some(std::path::PathBuf::from(value)),
         Seam::Space => seams.space = Some(crate::values::space(name, &value)?),
         Seam::PruneStart => seams.prune_start = Some(crate::values::prune_start(name, &value)?),
+        Seam::VolumePark => seams.volume_park = Some(PathBuf::from(value)),
+        Seam::VolumeWindowMs => seams.volume_window_ms = Some(crate::values::above_zero(name, &value)?),
     }
     Ok(())
 }

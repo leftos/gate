@@ -39,6 +39,7 @@ mod prune;
 mod register;
 mod slots;
 mod tools;
+mod volume;
 mod warm;
 
 const BOX_USAGE: &str = concat!(

@@ -902,7 +902,7 @@ A refusal prints one `remote: ` line on stderr and leaves the file as it was:
 
 Hidden from the usage and from `--help`. It is the builder side of a routed run, run over ssh on the builder ([The box side](#the-box-side)).
 
-`gate box preflight|run|stop|boot|outputs|inflight|inputs|lfs|drain --stdin` takes exactly one verb and the word `--stdin`, and no `--state-dir`: the request is the first line of stdin, and every path comes from it.
+`gate box preflight|run|stop|boot|outputs|inflight|inputs|lfs|drain|channel-check|volume --stdin` takes exactly one verb and the word `--stdin`, and no `--state-dir`: the request is the first line of stdin, and every path comes from it.
 
 Four exceptions take no request and no `--stdin`: `gate box register-desktop`, `gate box prune --root <folder> [--keys <key>...]`, which takes the root and, optionally, the keys to remove, `gate box hold --root <root> --holder <text> --ceiling <seconds> [--wait <seconds>] -- <command> [args...]` ([The box side](#the-box-side), `hold`) and `gate box desktop-hold --root <folder> --holder <text> --ceiling <seconds> [--wait <seconds>]` (`desktop-hold`; no `--`, no command).
 
@@ -940,7 +940,7 @@ Further modes arrive as subcommands of the same binary, each designed with its i
 | 2 | Usage: a missing, unknown or invalid input; a `.cmd` or `.bat` word the gate refuses (C5); a `--log` inside the state root; a critical gate under a heavy or light slot marker (K7); `--alone` with a slot other than critical, or inside a gate's command; a `--local` or `--slot critical` run without `--reason`, or with a blank one; a gate whose script lost its caller (below); a `--builder`, `--os`, `--lock` or `--godot` run the route would keep here ([Routing](#routing)). Nothing is queued. `gate box` also uses 2 for a refused payload and for a refused subfolder or batch word ([The box side](#the-box-side)). |
 | 124 | The watchdog killed the command: STALLED, TIMED OUT or BACKSTOP (X2), for a routed run by the builder (TIMED OUT, BACKSTOP) or the client (STALLED, BACKSTOP); or a routed run's fetch outlived its transfer ceiling: TRANSFER TIMED OUT. |
 | 127 | The command could not be started (C7); the slot is released at once. `gate box run` uses it for the same failure. |
-| 75 | A builder refused a routed run (`gate box`): busy (`gate box run` finding its work folder's lock held), unreachable, parity, rebooted, tools, layout (the box could not clear or lay out its work folder), inputs, lfs, desktop (the box could not give the run the builder's desktop), install (the builder's gate or its desktop helper is not installed where only administrators can change it), version. The PC side reads the refusal and falls back to a local run, so a caller sees 75 only as a command's own status, or as a refusal that carried no reason (T5). |
+| 75 | A builder refused a routed run (`gate box`): busy (`gate box run` finding its work folder's lock held), unreachable, parity, rebooted, tools, layout (the box could not clear or lay out its work folder), inputs, lfs, desktop (the box could not give the run the builder's desktop), install (the builder's gate or its desktop helper is not installed where only administrators can change it), version. The PC side reads the refusal and falls back to a local run, so a caller sees 75 only as a command's own status, or as a refusal that carried no reason (T5). `gate box volume` uses it while another check's write is stuck ([The box side](#the-box-side), `volume`). |
 | 74 | A routed command exited 0, but a transfer after it (the sync-back's `ls-remote` or `fetch`, or the outputs pull) failed as a connection fails on every attempt, so its changes or outputs were not brought back: TRANSFER FAILED, journal verdict `transfer-failed`. A command that itself exits 74 reads the same by status alone; the last line and the verdict tell them apart. |
 
 A gate with no live parent gate (no marker, a malformed one, one whose parent ended, or one that does not bind) walks its ancestors at start, right after admission and before any slot, log or plan.
@@ -1431,6 +1431,7 @@ The temporary sibling is made new, a link or junction at its name opened as itse
 | command's job | `Local\gate-job-<gate pid>` | `Local\gate-<h>-job-<gate pid>` |
 | box command's job | `Local\gate-remote-<key>-<nonce>` | the same; the name is not root-dependent |
 | box command's stop event | `Local\gate-remote-<key>-<nonce>-stopped` | the same; the name is not root-dependent |
+| volume check's stuck event | `Local\gate-volume-stuck-<r>` | the same; `<r>` is the hash of the builder's work root, not of the state root |
 | log's mutex | `Local\gate-log-<l>` | `Local\gate-<h>-log-<l>` |
 | routed lock | `Local\gate-routed-<k>` | `Local\gate-<h>-routed-<k>` |
 | records lock | `Local\gate-records-<k>` | `Local\gate-<h>-records-<k>` |
@@ -5456,6 +5457,22 @@ Built verbs:
 
   A channel that does not complete says `gate: <why>` (for example `gate: no data channel port is free`) and exits 1; a request without `Channel` says `gate: box payload lacks Channel` and exits 2. The Unix box says `gate: box channel-check is not built on this builder`. The Windows box takes the channel seams of `outputs`. The box usage line does not list the verb yet (GATE-929).
 
+- **`volume`** (`boxside/volume.rs`, `--stdin`) says whether the volume of the builder's work root answers a write. It reads only `Root`. Nothing calls the verb, and the box usage line does not list it.
+
+  A worker thread writes a new file `<Root>\volume-check-<pid>` through to the disk and removes it, and touches nothing else there. A file left by a check that died stays until a check with the same pid replaces it. The verb's own thread never touches the volume and waits up to 20 s for that write.
+
+  A write that returns in time says `gate: remote volume answers` and exits 0. One that returns an error is an answer too: `gate: remote volume answers (<error>)`, exit 0, and a missing root is not made.
+
+  A write that has not returned raises the event `Local\gate-volume-stuck-<r>` ([Kernel object names](#kernel-object-names)), says `gate: remote volume stuck: a write has not returned for 20 s`, then stays until the write returns and exits 0. The event exists only while such a check holds it.
+
+  `<r>` is the first 8 lower-case hex digits of the SHA-256 of `Root`'s text, normalised as a state root is but never resolved on disk, so two spellings in case or slash name one event.
+
+  A check that finds the event says the stuck line at once, starts no write and exits 75. One that cannot look for the event says `gate: remote cannot look for the event <name>: <error>` on stderr and writes anyway; one that cannot create it says `gate: remote cannot create the event <name>: <error>` and still says the stuck line.
+
+  A check that cannot run (its thread does not start, or ends without an answer) says `gate: remote volume check failed: <why>` on stderr, no volume line, and exits 1. A request without `Root` exits 2. The Unix box says `gate: box volume is not built on this builder`.
+
+  A `test-seams` build takes `--test-volume-park <path>` (the write makes `<path>.parked` and waits until `<path>` exists, at most 600 s) and `--test-volume-window-ms <n>` (above 0, in place of the 20 s; the stuck line still says 20 s).
+
 - **`inflight`** counts the routed runs holding a lock in the payload's `Root`, for the cutover's drain. It reads only `Root`; a trailing separator is folded off.
 
   For each `{Root}\work\*.lock` (any case) it opens the file for reading with read, write and delete sharing. A sharing violation means a routed run holds it, since the run and the PowerShell wrapper open the lock share-none. The probe's handle closes at once, so a run that starts after the probe can take the lock, while a run whose open lands during the probe is refused busy (exit 75) and its PC falls back locally.
@@ -5996,7 +6013,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   `<target>` is the target as written, escaped, or `the command's folder` when the command names none; a named target is never replaced by the gate's folder. `<why>` is, for example, `<folder> holds no project or solution file`, `<folder> holds more than one project file`, `<folder> holds a project and a solution file` (which `dotnet build` there would take as the solution, or refuse as MSB1011), `<path> does not exist`, `<path> is no project file` or `cannot read <path>: <error>`.
   A target named by a solution or project extension needs no disk question; any other is read from disk (a project file is itself, a folder its one project file, else its one solution file), and only for a run that would otherwise cross (opted in, cross verb, no blocking word, builds in place).
 
-  A pair run brings back from its main tree only. `OutputsFull` with no globs is taken and does nothing. `--test-outputs-budget-bytes` reaches the run. Every other verb (`inflight`, `register-desktop`, `channel-check`, `desktop-hold`) says `gate: box <verb> is not built on this builder` and exits 2.
+  A pair run brings back from its main tree only. `OutputsFull` with no globs is taken and does nothing. `--test-outputs-budget-bytes` reaches the run. Every other verb (`inflight`, `register-desktop`, `channel-check`, `desktop-hold`, `volume`) says `gate: box <verb> is not built on this builder` and exits 2.
 
   The run checks a payload's `InputsDigest` as the Windows box does ([The box side](#the-box-side)), and refuses a `SentDigest` as not built (`gate-remote-refused: <nonce> sent`, then `gate: remote SentDigest is not built on this builder`, status 75), so the PC runs such a run itself. It takes `LfsDigest` and `SiblingLfsDigests` and checks the LFS content out (next paragraphs). A payload with `CommitStage` true is refused `layout` the same way, naming `CommitStage` in the line.
 

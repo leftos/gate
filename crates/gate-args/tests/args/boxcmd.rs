@@ -289,6 +289,64 @@ fn the_box_park_pack_seam_takes_a_path() {
     assert!(refused[0].contains("--test-box-park-pack"), "{refused:?}");
 }
 
+#[cfg(feature = "test-seams")]
+#[test]
+fn volume_takes_its_seams_before_the_verb() {
+    let words = |window| {
+        [
+            "box",
+            "--test-volume-park",
+            r"C:\go",
+            "--test-volume-window-ms",
+            window,
+            "volume",
+            "--stdin",
+        ]
+    };
+    assert_eq!(
+        invocation(&words("200")),
+        Invocation::Box(BoxRequest {
+            verb: BoxVerb::Volume,
+            seams: BoxSeams {
+                volume_park: Some(PathBuf::from(r"C:\go")),
+                volume_window_ms: Some(200),
+                ..BoxSeams::default()
+            },
+            root: None,
+            keys: Vec::new(),
+            hold: None,
+        })
+    );
+    let refused = problems(&words("0"));
+    assert_eq!(refused.len(), 1, "a window of 0 is refused: {refused:?}");
+    assert!(refused[0].contains("--test-volume-window-ms"), "{refused:?}");
+    let refused = problems(&["box", "--test-volume-park=", "volume", "--stdin"]);
+    assert_eq!(refused.len(), 1, "an empty path is refused: {refused:?}");
+    assert!(refused[0].contains("--test-volume-park"), "{refused:?}");
+}
+
+#[cfg(not(feature = "test-seams"))]
+#[test]
+fn volume_seams_are_unknown_words_without_the_feature() {
+    assert_eq!(problems(&["box", "--test-volume-park", "go", "volume", "--stdin"]), [BOX_USAGE]);
+    assert_eq!(problems(&["box", "--test-volume-window-ms", "200", "volume", "--stdin"]), [BOX_USAGE]);
+}
+
+#[test]
+fn volume_parses_with_stdin_and_reads_a_request() {
+    assert_eq!(
+        invocation(&["box", "volume", "--stdin"]),
+        Invocation::Box(BoxRequest {
+            verb: BoxVerb::Volume,
+            seams: BoxSeams::default(),
+            root: None,
+            keys: Vec::new(),
+            hold: None,
+        })
+    );
+    assert_eq!(problems(&["box", "volume"]), [BOX_USAGE], "no --stdin");
+}
+
 #[test]
 fn each_verb_parses_with_stdin() {
     for (word, verb) in [
@@ -301,6 +359,7 @@ fn each_verb_parses_with_stdin() {
         ("inputs", BoxVerb::Inputs),
         ("lfs", BoxVerb::Lfs),
         ("channel-check", BoxVerb::ChannelCheck),
+        ("volume", BoxVerb::Volume),
     ] {
         assert_eq!(
             invocation(&["box", word, "--stdin"]),

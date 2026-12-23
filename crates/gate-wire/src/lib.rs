@@ -2225,6 +2225,13 @@ pub fn sdk_list(listing: &str) -> String {
     if versions.is_empty() { "none".to_owned() } else { versions.join(",") }
 }
 
+/// The line `gate box volume` says when its write to the work volume returned in time; after a write that failed, the
+/// error follows it as ` (<error>)`.
+pub const VOLUME_ANSWERS: &str = "gate: remote volume answers";
+
+/// The line `gate box volume` says while a write to the work volume has not returned.
+pub const VOLUME_STUCK: &str = "gate: remote volume stuck: a write has not returned for 20 s";
+
 /// What the preflight's version line starts with; the client reads the build version the box says after it.
 pub const VERSION_PREFIX: &str = "gate: remote version ";
 
