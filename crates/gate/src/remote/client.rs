@@ -48,8 +48,8 @@ use regex::Regex;
 
 use gate_router::{BuilderOs, Config, DROPPED_NO_BUILD_LINE, SendPlan, UsedTool, build_settings, escaped, repo_name};
 use gate_wire::{
-    BACK_COMMIT_NONE, CREATED_PREFIX, NEW_WORK_TREE, PairRefused, Payload, SDKS_PREFIX, SHA256_DIGITS, USER_TOOL_PREFIX, VERSION_PREFIX, WARM_PREFIX,
-    channel_prefix, checkout_prefix, is_cross_not_brought_back, is_lower_hex, warm_line,
+    BACK_COMMIT_NONE, CREATED_PREFIX, NEW_WORK_TREE, PairRefused, Payload, SDKS_PREFIX, SHA256_DIGITS, USER_TOOL_PREFIX, VERSION_PREFIX,
+    VOLUME_ANSWERS, VOLUME_STUCK, WARM_PREFIX, channel_prefix, checkout_prefix, is_cross_not_brought_back, is_lower_hex, warm_line,
 };
 
 use super::channel;
@@ -192,6 +192,9 @@ const OUTPUTS_PROGRESS: Duration = Duration::from_secs(30);
 /// How long the outputs call after the PC's own cut of the run call asks the box to wait for the run's pack
 /// (`CutWaitMs`): 120 s, the most the box waits ([`gate_wire::CUT_WAIT_CAP_MS`]).
 const CUT_WAIT: Duration = Duration::from_millis(gate_wire::CUT_WAIT_CAP_MS);
+/// How long the PC's check of a builder's work volume may run after a stalled preflight or push: past the box's own
+/// 20 s window, whose stuck check then stays on its write, so the PC ends the call here, while a Ctrl+C still ends it.
+const VOLUME_BOUND: Duration = Duration::from_secs(45);
 
 /// The Rust client: over ssh, or over the local transport of `--test-remote-transport`.
 pub(crate) struct RustClient {
@@ -3295,7 +3298,8 @@ impl Attempt<'_, '_> {
     /// and no submodules, then saves the local ref and says the push: `gate: pushed snapshot …` for a run of one
     /// repository, `gate: remote pushed snapshot {name} …` for each of a pair's. The run's first push says it as it
     /// starts, `gate: pushing snapshot {8} to {host}`, or `gate: pushing snapshots to {host}` for a pair's. A push that
-    /// that fails as a connection fails, or that the client killed, is `unreachable`; one that fails otherwise is
+    /// fails as a connection fails, or that the client killed, is `unreachable`, or `wedged` when the client killed it
+    /// stalled and the check of the builder's work volume finds its write stuck; one that fails otherwise is
     /// [`End::PushFailed`], `push`; a sibling's save that fails keeps the run here naming it, the main one's ends the run.
     fn push(&mut self, push: &Push<'_>, watch: Watch) -> Result<(), End> {
         self.go_on()?;
@@ -3395,16 +3399,55 @@ impl Attempt<'_, '_> {
         self.say(line);
     }
 
-    /// Ends the call `what`, a preflight or a push, that the client killed as the fallback `unreachable`: the command
+    /// Ends the call `what`, a preflight or a push, that the client killed as the fallback `unreachable`, or `wedged`
+    /// when the kill came from a stall and a check of the builder's work volume finds its write stuck: the command
     /// never started, so nothing is stopped. Its line names the builder unreachable, not the kill: the run goes on here
-    /// with the same log, whose verdict would read a kill line as its own.
+    /// with the same log, whose verdict would read a kill line as its own. The check says so when the volume answers,
+    /// and no evidence keeps the line as it was.
     fn not_started_if_killed(&mut self, what: &str, called: &Called) -> Result<(), End> {
         let Some(cut) = called.cut else {
             return Ok(());
         };
-        self.say(format!("gate: remote {} unreachable: {}", self.call.host(), cut.reason(what)));
+        let volume = if matches!(cut, Cut::Watchdog(Kill::Stalled)) {
+            self.volume_judged()?
+        } else {
+            Volume::Unknown
+        };
+        let line = volume_line(self.call.host(), what, cut, volume);
+        self.say(line);
         self.noted(called);
-        Err(End::Refused(FallbackReason::Unreachable))
+        let reason = if volume == Volume::Stuck {
+            FallbackReason::Wedged
+        } else {
+            FallbackReason::Unreachable
+        };
+        Err(End::Refused(reason))
+    }
+
+    /// One check of the builder's work volume, `gate box volume`, made after a preflight or push stalled: a write the
+    /// box has said stuck stays on its write past the box's own window, so the call is cut at [`VOLUME_BOUND`], which a
+    /// Ctrl+C still ends. Its lines join the attempt's and its problem is noted; the call is never made again. `Err`
+    /// only for the interrupt; a failed call says why on the log alone and is no evidence either way.
+    fn volume_judged(&mut self) -> Result<Volume, End> {
+        self.go_on()?;
+        let root = self.profile().root().to_owned();
+        let input = payload::input(&payload::volume_word(&root), None);
+        let watch = Watch::Deadline(VOLUME_BOUND);
+        let raise = self.raises_at("volume");
+        match self.ssh(BoxVerb::Volume, Echo::LogOnly, watch, raise, CallOnly::plain(input)) {
+            Ok(mut called) => {
+                let volume = volume_said(&called);
+                self.lines.append(&mut called.lines);
+                self.noted(&called);
+                Ok(volume)
+            }
+            Err(End::Failed(why)) => {
+                self.logged(&format!("gate: the check of the builder's work volume was not made: {why}"));
+                Ok(Volume::Unknown)
+            }
+            Err(End::Interrupted) => Err(End::Interrupted),
+            Err(_) => Ok(Volume::Unknown),
+        }
     }
 
     /// Says what else went wrong around a call the client killed, which the kill's own end keeps: a reader's problem,
@@ -6546,11 +6589,48 @@ fn install_refused(host: &str, called: &Called) -> Option<String> {
     install_refusal(host, called.status, called.lines.iter().chain(&called.last_error).map(String::as_str))
 }
 
+/// What the PC's check of a builder's work volume found: a write to the work volume that has not returned, a volume
+/// that answered a write, or no evidence either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Volume {
+    Stuck,
+    Answers,
+    Unknown,
+}
+
+/// What the volume check's call `called` said, read from its lines whatever its cut or status: a line equal to
+/// [`gate_wire::VOLUME_STUCK`] is a stuck write, and a line starting with [`gate_wire::VOLUME_ANSWERS`] an answer;
+/// anything else is no evidence.
+fn volume_said(called: &Called) -> Volume {
+    if called.lines.iter().any(|line| line == VOLUME_STUCK) {
+        Volume::Stuck
+    } else if called.lines.iter().any(|line| line.starts_with(VOLUME_ANSWERS)) {
+        Volume::Answers
+    } else {
+        Volume::Unknown
+    }
+}
+
+/// The line saying the call `what`, a preflight or a push, to `host` was cut at `cut`, worded with what the volume
+/// check found, `volume`: a stuck volume names the builder wedged, an answering one is added to the unreachable line,
+/// and no evidence leaves the line as it was.
+fn volume_line(host: &str, what: &str, cut: Cut, volume: Volume) -> String {
+    match volume {
+        Volume::Stuck => format!(
+            "gate: remote {host} wedged: {} and a write to its work volume has not returned",
+            cut.reason(what)
+        ),
+        Volume::Answers => format!("gate: remote {host} unreachable: {}; its work volume answers", cut.reason(what)),
+        Volume::Unknown => format!("gate: remote {host} unreachable: {}", cut.reason(what)),
+    }
+}
+
 /// How the preflight call `called` to the builder `host` under `root` ends the attempt, a kill ruled out first by its
 /// caller: the drain's refusal, read before anything else the box said, its version line included; then a refusal
 /// tag with the refusal's status, `full` a builder whose own slots are all held; then a refusal of its install or work
-/// root, a failed connection, a builder with no `gate box`, any other status, and a builder of
-/// another version, each with the line to say. `Ok` for a preflight that passed.
+/// root; then the ends [`preflight_status_ended`] gives for its status (a failed connection, a builder with no
+/// `gate box`, or another failure line); and then the version compare, a builder that stated another version refused,
+/// which also reads a status 75 with an unreadable refusal tag of another build. `Ok` for a preflight that passed.
 fn preflight_ended(host: &str, root: &str, called: &Called) -> Result<(), (Option<String>, End)> {
     if let Some(drain) = called.draining() {
         return Err((None, End::Draining(drain)));
@@ -6564,22 +6644,8 @@ fn preflight_ended(host: &str, root: &str, called: &Called) -> Result<(), (Optio
     if let Some((line, reason)) = preflight_refusal(host, called) {
         return Err((Some(line), End::Refused(reason)));
     }
-    match called.status {
-        0 => {}
-        SSH_FAILED => {
-            let last = git::failure_text(&[called.last_error.as_deref().unwrap_or_default()]);
-            let line = format!("gate: remote {host} unreachable: {last}");
-            return Err((Some(line), End::Refused(FallbackReason::Unreachable)));
-        }
-        status if no_box(status, &called.lines, called.last_error.as_deref()) => {
-            let said = shell_said(status, called.last_error.as_deref());
-            let line = format!("gate: not routed: {host} has no gate box that takes this run (preflight status {status}){said}");
-            return Err((Some(line), End::Refused(FallbackReason::Version)));
-        }
-        status => {
-            let line = format!("gate: preparing {root} on {host} failed (status {status})");
-            return Err((Some(line), End::Status(i64::from(status))));
-        }
+    if let Some(ended) = preflight_status_ended(host, root, called) {
+        return Err(ended);
     }
     // The builder's whole text must be this build's, so another build of the same package version is refused too.
     let theirs = their_version(&called.lines);
@@ -6587,6 +6653,39 @@ fn preflight_ended(host: &str, root: &str, called: &Called) -> Result<(), (Optio
         Some(line) => Err((Some(line), End::OtherBuild(theirs.map(str::to_owned)))),
         None => Ok(()),
     }
+}
+
+/// The end the preflight call `called` to the builder `host` under `root` takes for its status alone: a failed
+/// connection, a builder with no `gate box`, or any other status with its failure line; `None` for a status 0, and for
+/// a status 75 with no refusal tag this build reads and a stated builder version other than this build's, which
+/// [`preflight_ended`] reads as another build's refusal.
+fn preflight_status_ended(host: &str, root: &str, called: &Called) -> Option<(Option<String>, End)> {
+    match called.status {
+        0 => None,
+        SSH_FAILED => {
+            let last = git::failure_text(&[called.last_error.as_deref().unwrap_or_default()]);
+            let line = format!("gate: remote {host} unreachable: {last}");
+            Some((Some(line), End::Refused(FallbackReason::Unreachable)))
+        }
+        status if no_box(status, &called.lines, called.last_error.as_deref()) => {
+            let said = shell_said(status, called.last_error.as_deref());
+            let line = format!("gate: not routed: {host} has no gate box that takes this run (preflight status {status}){said}");
+            Some((Some(line), End::Refused(FallbackReason::Version)))
+        }
+        // Status 75 with no refusal this build reads and a stated version other than this build's, newer or older:
+        // the version compare reads it as another build's refusal.
+        _ if unreadable_refusal_for_other_build(called) => None,
+        status => {
+            let line = format!("gate: preparing {root} on {host} failed (status {status})");
+            Some((Some(line), End::Status(i64::from(status))))
+        }
+    }
+}
+
+/// Whether the preflight call `called` ended with status 75 and no refusal tag this build reads, with a stated builder
+/// version other than this build's, newer or older: another build's refusal, which the version compare reads.
+fn unreadable_refusal_for_other_build(called: &Called) -> bool {
+    i64::from(called.status) == REFUSED && called.refusal().is_none() && their_version(&called.lines).is_some_and(|theirs| theirs != build_version())
 }
 
 /// The line refusing a builder `host` whose box refused the preflight call `called`, and the reason the run falls back
@@ -6877,15 +6976,15 @@ mod tests {
     use gate_args::TestSeams;
     use gate_state::{FallbackReason, StateRoot};
     use gate_win32::{Interrupt, PipedConsole};
-    use gate_wire::{ROOT_UNSAFE, root_busy_line, root_unsafe_line};
+    use gate_wire::{ROOT_UNSAFE, VOLUME_ANSWERS, VOLUME_STUCK, root_busy_line, root_unsafe_line};
 
     use super::retry::PRE_BANNER_RETRIES;
     use super::{
         Attempt, BoxKill, CallEnd, Called, Capped, Cut, Echo, End, GIT_SSH_FAILED, Heard, LINE_CAP, Limits, Loss, NonZeroU64, OUTPUTS_BUDGET,
-        OneCall, Opens, ProtocolLines, Push, Raised, Reader, Reading, RustClient, SSH_FAILED, Shared, Split, Ssh, Unfinished, Watch, Watching,
-        after_loss, boot_time, called_of, console_of, held, install_refusal, install_refused, install_tag_refusal, install_why, is_heartbeat,
-        last_update, local_sdk_listing, path_outside, paused, preflight_refusal, push_size, reboot_pending, relay, relay_raw, relayed_raw,
-        root_refused, run_install_refused, sdks_of, seconds, their_version, version_refusal,
+        OneCall, Opens, ProtocolLines, Push, Raised, Reader, Reading, RustClient, SSH_FAILED, Shared, Split, Ssh, Unfinished, VOLUME_BOUND, Volume,
+        Watch, Watching, after_loss, boot_time, called_of, console_of, held, install_refusal, install_refused, install_tag_refusal, install_why,
+        is_heartbeat, last_update, local_sdk_listing, path_outside, paused, preflight_refusal, push_size, reboot_pending, relay, relay_raw,
+        relayed_raw, root_refused, run_install_refused, sdks_of, seconds, their_version, version_refusal, volume_said,
     };
     use super::{CSPROJ_BYTES, CSPROJ_FILES, Entry, csproj_pins, entries_of, manifest_entry, small_blobs_of};
     use super::{Carried, box_slots_kept, created_of, preflight_ended, said_created};
@@ -9650,6 +9749,55 @@ mod tests {
         assert!(
             matches!(preflight_ended("builder", r"C:\builder", &failed), Err((Some(_), End::Status(1)))),
             "the tag counts only with the refusal's status"
+        );
+    }
+
+    /// A call cut at its deadline keeping `lines`, as a volume check that ran to [`VOLUME_BOUND`] keeps what it read
+    /// before the cut.
+    fn volume_call_cut_by_deadline(lines: &[&str]) -> Called {
+        let mut called = Called::exited_for_tests(124);
+        called.cut = Some(Cut::Late(VOLUME_BOUND));
+        called.lines = lines.iter().map(|line| (*line).to_owned()).collect();
+        called
+    }
+
+    #[test]
+    fn the_volume_verdict_is_read_from_a_cut_call_s_lines() {
+        assert_eq!(volume_said(&volume_call_cut_by_deadline(&[VOLUME_STUCK])), Volume::Stuck);
+        assert_eq!(volume_said(&volume_call_cut_by_deadline(&[VOLUME_ANSWERS])), Volume::Answers);
+        let error = io::Error::from_raw_os_error(3);
+        let answered = format!("{VOLUME_ANSWERS} ({error})");
+        assert_eq!(volume_said(&volume_call_cut_by_deadline(&[&answered])), Volume::Answers);
+        assert_eq!(volume_said(&volume_call_cut_by_deadline(&[])), Volume::Unknown);
+    }
+
+    #[test]
+    fn a_preflight_at_75_with_an_unreadable_refusal_tag_goes_by_its_version() {
+        let tag = format!("gate-remote-refused: {NONCE} newtag\n");
+        let other = format!("{VERSION_PREFIX}9.9.9\n");
+        let (newer, _) = run_call_ended(&other, &tag, 75, "preflight-newer-tag");
+        let ended = preflight_ended("builder", r"C:\builder", &newer);
+        assert!(
+            matches!(&ended, Err((Some(line), End::OtherBuild(Some(theirs))))
+                if theirs == "9.9.9" && line.starts_with("gate: not routed: builder runs gate 9.9.9, this PC ")),
+            "another build's unreadable refusal is a version refusal: {ended:?}"
+        );
+
+        let same = format!("{VERSION_PREFIX}{}\n", gate_wire::build_version());
+        let (mine, _) = run_call_ended(&same, &tag, 75, "preflight-same-tag");
+        let ended = preflight_ended("builder", r"C:\builder", &mine);
+        assert!(
+            matches!(&ended, Err((Some(line), End::Status(75)))
+                if line == r"gate: preparing C:\builder on builder failed (status 75)"),
+            "this build's unreadable refusal is its failed status: {ended:?}"
+        );
+
+        let (none, _) = run_call_ended("", &tag, 75, "preflight-no-version-tag");
+        let ended = preflight_ended("builder", r"C:\builder", &none);
+        assert!(
+            matches!(&ended, Err((Some(line), End::Status(75)))
+                if line == r"gate: preparing C:\builder on builder failed (status 75)"),
+            "a refusal with no version line stays a failed status: {ended:?}"
         );
     }
 

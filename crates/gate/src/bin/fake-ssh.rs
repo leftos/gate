@@ -10,7 +10,9 @@
 //! without an `on {alias}` line counted by that log as a whole. An `on {alias}` line starts a block of steps that answer
 //! only calls to that host, numbered by that host's own lines of `<steps file>.lines`; the steps before the first `on`
 //! line answer the hosts with no block, numbered the same way; an alias has one block at most. A block's last step may
-//! be `repeat <step>`, which answers its own call and every later call of that block as `<step>`. A line that holds none of
+//! be `repeat <step>`, which answers its own call and every later call of that block as `<step>`. The variable
+//! `GATE_FAKE_SSH_VOLUME_STEP` names a step that a `volume` call takes in place of a counted one: the call is still
+//! written to `<steps file>.log`, and neither uses nor shifts a counted step. A line that holds none of
 //! these, as git's `-G` probe of which ssh it runs, fails with no step taken. Started with `--version` alone, as a push
 //! case starts a copy of it standing in for a builder's old gate, it says `gate 0.0.0-old`, or `gate <v>` when the
 //! variable `GATE_FAKE_SSH_VERSION` holds `<v>`, and exits 0;
@@ -41,8 +43,9 @@
 //! of `tools`, `/usr/bin` and the first folder holding a `git.exe` along `PATH` alone.
 //!
 //! `ok` runs `<gate> box <verb> --stdin` with the gate the variable `GATE_FAKE_SSH_GATE` names, a `run`, `lfs`,
-//! `inputs`, `drain`, `outputs` or `channel-check` call given the words of the variable `GATE_FAKE_SSH_BOX_SEAMS`, when set, before its verb as box
-//! seams, and a `preflight` call those of `GATE_FAKE_SSH_PREFLIGHT_SEAMS` the same way, a `preflight` or `drain` call
+//! `inputs`, `drain`, `outputs`, `channel-check` or `volume` call given the words of the variable
+//! `GATE_FAKE_SSH_BOX_SEAMS`, when set, before its verb as box seams, and a `preflight` call those of
+//! `GATE_FAKE_SSH_PREFLIGHT_SEAMS` the same way, a `preflight` or `drain` call
 //! then `--test-box-root-walk-stop <folder>` when the variable `GATE_FAKE_SSH_ROOT_WALK_STOP` names the folder, one path
 //! never split; a keyed prune's line, `<exe> box prune --root <root> --keys <key>...`, which has no `--stdin`, runs
 //! `<gate> box` with that walk stop, `prune` and the words after it, split at each space; a desktop hold's line,
@@ -116,6 +119,9 @@ const PUSH: &str = "push";
 const OLD_VERSION: &str = "0.0.0-old";
 /// The variable whose value this program says to `--version` in place of [`OLD_VERSION`].
 const VERSION_VARIABLE: &str = "GATE_FAKE_SSH_VERSION";
+/// The variable naming the step a `volume` call takes instead of a counted one: the call is still logged, and uses
+/// and shifts no counted step.
+const VOLUME_STEP_VARIABLE: &str = "GATE_FAKE_SSH_VOLUME_STEP";
 /// The words a builder registers the desktop task with through the push's seam.
 const REGISTER_WORDS: [&str; 4] = ["box", "--test-box-register", "ok", "register-desktop"];
 /// What starts a macOS builder's push line: `/bin/sh` reading its script from stdin.
@@ -400,7 +406,7 @@ fn variable(name: &str) -> Result<String, String> {
 }
 
 /// The box seams a call's gate is given before its verb: the words of the variable `name`, `GATE_FAKE_SSH_BOX_SEAMS`
-/// for a `run`, `lfs`, `inputs`, `drain`, `outputs` or `channel-check` call and `GATE_FAKE_SSH_PREFLIGHT_SEAMS` for a
+/// for a `run`, `lfs`, `inputs`, `drain`, `outputs`, `channel-check` or `volume` call and `GATE_FAKE_SSH_PREFLIGHT_SEAMS` for a
 /// preflight, none when it is unset.
 fn seams_of(name: &str) -> Result<String, String> {
     match std::env::var(name) {
@@ -411,22 +417,33 @@ fn seams_of(name: &str) -> Result<String, String> {
 
 /// The step of this call: a step of `host`'s own `on {alias}` block, numbered by the calls made to that host, else of
 /// the steps before the first `on` line, numbered the same way; a file with no `on` line at all numbers all its steps by
-/// the log as a whole. The call's `verb` is appended to the log, and the verb and the call's ssh `options` as one line to
-/// `<steps file>.words`.
+/// the log as a whole. A `volume` call takes the step [`VOLUME_STEP_VARIABLE`] names when it is set, and neither uses
+/// nor shifts a counted step. The call's `verb` is appended to the log, and the verb and the call's ssh `options` as one
+/// line to `<steps file>.words`.
 fn next_step(steps: &Path, host: &str, verb: &str, options: &[String]) -> Result<String, String> {
     let text = fs::read_to_string(steps).map_err(|error| format!("cannot read {}: {error}", steps.display()))?;
     let log = beside(steps, ".log");
-    let made = fs::read_to_string(&log).map_or(0, |calls| calls.lines().count());
+    let forced = match std::env::var(VOLUME_STEP_VARIABLE) {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(step) => Some(step.trim().to_owned()),
+        Err(error) => return Err(format!("{VOLUME_STEP_VARIABLE}: {error}")),
+    };
+    let made = counted_calls(&log, forced.is_some());
     appended(&log, verb)?;
     let said = std::iter::once(verb)
         .chain(options.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
     appended(&beside(steps, ".words"), &said)?;
+    if verb == "volume"
+        && let Some(step) = forced.as_deref()
+    {
+        return Ok(step.to_owned());
+    }
     let blocks = Blocks::of(&text)?;
     let index = if blocks.any() {
         // The current call is one of the host's lines, `run` having appended it before the step is chosen.
-        calls_to(steps, host).saturating_sub(1)
+        calls_to(steps, host, forced.is_some()).saturating_sub(1)
     } else {
         made
     };
@@ -436,11 +453,24 @@ fn next_step(steps: &Path, host: &str, verb: &str, options: &[String]) -> Result
         .ok_or_else(|| format!("no step left for call {} ({verb})", index + 1))
 }
 
+/// How many counted calls the log at `path` holds: every line, or without the `volume` calls when `skip_volume`, whose
+/// steps came from [`VOLUME_STEP_VARIABLE`].
+fn counted_calls(path: &Path, skip_volume: bool) -> usize {
+    fs::read_to_string(path).map_or(0, |calls| calls.lines().filter(|verb| !(skip_volume && *verb == "volume")).count())
+}
+
 /// The calls made so far to `host`, counting this one, which `run` appends to `<steps file>.lines` before the step is
-/// chosen.
-fn calls_to(steps: &Path, host: &str) -> usize {
+/// chosen; a `volume` call's line is left out when `skip_volume`, as its step came from [`VOLUME_STEP_VARIABLE`].
+fn calls_to(steps: &Path, host: &str, skip_volume: bool) -> usize {
     let prefix = format!("{host} ");
-    fs::read_to_string(beside(steps, ".lines")).map_or(0, |lines| lines.lines().filter(|line| line.starts_with(&prefix)).count())
+    let counted = |line: &str| !(skip_volume && is_volume_call(line));
+    fs::read_to_string(beside(steps, ".lines")).map_or(0, |lines| lines.lines().filter(|line| line.starts_with(&prefix) && counted(line)).count())
+}
+
+/// Whether a `<steps file>.lines` entry `line` is a `volume` call's: its box line ends with the `volume` verb and its
+/// request word.
+fn is_volume_call(line: &str) -> bool {
+    line.ends_with(" box volume --stdin")
 }
 
 /// The steps file's `on {alias}` blocks: the steps before the first, and each alias's own.
@@ -845,7 +875,7 @@ impl<'a> BoxCall<'a> {
         let mut command = Command::new(variable("GATE_FAKE_SSH_GATE")?);
         command.arg("box");
         let seams = match self.verb {
-            "run" | "lfs" | "inputs" | "drain" | "outputs" | "channel-check" | DESKTOP_HOLD => Some("GATE_FAKE_SSH_BOX_SEAMS"),
+            "run" | "lfs" | "inputs" | "drain" | "outputs" | "channel-check" | "volume" | DESKTOP_HOLD => Some("GATE_FAKE_SSH_BOX_SEAMS"),
             "preflight" => Some("GATE_FAKE_SSH_PREFLIGHT_SEAMS"),
             _ => None,
         };

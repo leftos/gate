@@ -362,6 +362,14 @@ pub(crate) fn drain_word(root: &str, action: DrainAction) -> String {
     word(&object)
 }
 
+/// The payload word of the volume verb (design.md, "gate box volume"): the builder's `Root` alone, the folder whose
+/// volume the check writes to.
+pub(crate) fn volume_word(root: &str) -> String {
+    let mut object = Map::new();
+    object.insert("Root".to_owned(), json!(root));
+    word(&object)
+}
+
 /// How long a desktop run may wait for the builder's desktop, and a `--lock` run for its lock, in whole seconds: the
 /// run's `timeout`, the `Timeout` its payload sends, so it waits as long as it may run there; at least 1, and never past
 /// [`MAX_WHOLE_NUMBER`], the box's most, so a huge ceiling waits that long rather than refusing the payload.

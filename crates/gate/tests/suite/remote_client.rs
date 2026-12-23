@@ -6552,6 +6552,12 @@ fn made_but_maybe(made: &[String], expected: &[&str], watched: &str) -> bool {
     made == expected || made == without.as_slice()
 }
 
+/// The stand-in's calls for `steps` with the verb `held` of a call the client killed left out: the stand-in may be
+/// killed before it logs that call, so the log need not hold it however many later calls it holds.
+fn calls_without(steps: &Path, held: &str) -> Vec<String> {
+    calls(steps).into_iter().filter(|verb| verb != held).collect()
+}
+
 /// A path no case creates: a `hold` on it parks the stand-in until the client kills it.
 fn never(case: &Case) -> String {
     shown(&case.folder().join("ssh").join("never"))
@@ -6716,6 +6722,8 @@ const FREE_BOX_STARTED_LATER: &str = "--test-box-sample-ms 20 --test-box-free-pe
 
 /// The variable whose words the stand-in gives the box's `run` before its verb.
 const BOX_SEAMS_VARIABLE: &str = "GATE_FAKE_SSH_BOX_SEAMS";
+/// The variable naming the step the stand-in gives a `volume` call in place of a counted one.
+const VOLUME_STEP_VARIABLE: &str = "GATE_FAKE_SSH_VOLUME_STEP";
 
 /// A box kill whose job the box could not end of every process is still a kill: the box says its note, then its kill
 /// line and tag, so the client journals the kill's verdict and syncs nothing back of what the command wrote.
@@ -6947,8 +6955,10 @@ fn a_stalled_preflight_falls_back_unreachable_and_runs_here() {
         extra: &["--test-remote-watch-call", "preflight", "--test-stall-ms", WATCHED_MS],
         ..Tuned::default()
     };
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]);
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]));
+    let outcome = finish(gate);
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(
@@ -6957,12 +6967,152 @@ fn a_stalled_preflight_falls_back_unreachable_and_runs_here() {
     );
     assert!(outcome.stderr.contains(UNREACHABLE_LINE), "{outcome:?}");
     assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
-    let made = calls(&steps);
-    assert!(
-        made_but_maybe(&made, &["preflight"], "preflight"),
-        "no stop: the command never started: {made:?}"
+    let made = calls_without(&steps, "preflight");
+    assert_eq!(
+        made,
+        ["volume"],
+        "one volume call and nothing after it: no stop, the command never started"
     );
     assert_eq!(fallbacks(&events(&case)), ["unreachable"]);
+}
+
+/// A preflight cut for a stall on a builder whose work volume check is parked until `go` is written, with `extra` added
+/// before the command: the case, the steps, the running gate once the check's stuck event stands, and the go file,
+/// released when it drops so a failing case never leaves the write parked.
+fn stalled_preflight_parked(name: &str, extra: &[&str]) -> (Case, PathBuf, Running, Go) {
+    let case = client_case(name);
+    let event = stuck_event_name(&case.folder().join("builder"));
+    let go = Go(case.folder().join("ssh").join("go"));
+    let steps = ssh_steps(&case, "ssh", &[&format!("hold {}", never(&case))]);
+    let mut watch = vec!["--test-remote-watch-call", "preflight", "--test-stall-ms", WATCHED_MS];
+    watch.extend_from_slice(extra);
+    let tuned = Tuned {
+        extra: &watch,
+        ..Tuned::default()
+    };
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]);
+    gate.env(VOLUME_STEP_VARIABLE, "ok").env(
+        BOX_SEAMS_VARIABLE,
+        format!("--test-volume-park {} --test-volume-window-ms 200", shown(go.path())),
+    );
+    let running = start(gate);
+    running.wait_until("the volume check's stuck event", || {
+        NamedEvent::open_existing(&event).expect("the event can be looked for").is_some()
+    });
+    (case, steps, running, go)
+}
+
+#[test]
+fn a_stalled_preflight_on_a_wedged_volume_falls_back_wedged_and_runs_here() {
+    let (case, steps, running, go) = stalled_preflight_parked("client-stalled-preflight-wedged", &[]);
+    fs::write(go.path(), "").expect("the parked write can be let go");
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let line = format!("gate: remote {HOST} wedged: the preflight stalled and a write to its work volume has not returned");
+    assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
+    let fallback = format!("gate: remote {HOST} wedged; running here");
+    assert!(outcome.stderr.lines().any(|said| said == fallback), "{outcome:?}");
+    assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
+    assert_eq!(calls_without(&steps, "preflight"), ["volume"]);
+    assert_eq!(fallbacks(&events(&case)), ["wedged"]);
+}
+
+#[test]
+fn a_stalled_preflight_on_an_answering_work_volume_says_so_and_falls_back_unreachable() {
+    let case = client_case("client-stalled-preflight-answers");
+    fs::create_dir_all(case.folder().join("builder")).expect("the builder root can be made");
+    let steps = ssh_steps(&case, "ssh", &[&format!("hold {}", never(&case))]);
+    let tuned = Tuned {
+        extra: &["--test-remote-watch-call", "preflight", "--test-stall-ms", WATCHED_MS],
+        ..Tuned::default()
+    };
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]);
+    gate.env(VOLUME_STEP_VARIABLE, "ok")
+        .env(BOX_SEAMS_VARIABLE, "--test-volume-window-ms 40000");
+
+    let outcome = finish(gate);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let line = format!("gate: remote {HOST} unreachable: the preflight stalled; its work volume answers");
+    assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
+    assert!(outcome.stderr.contains(UNREACHABLE_LINE), "{outcome:?}");
+    assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
+    assert_eq!(calls_without(&steps, "preflight"), ["volume"]);
+    assert_eq!(fallbacks(&events(&case)), ["unreachable"]);
+}
+
+#[test]
+fn a_stalled_preflight_whose_volume_check_gives_no_evidence_keeps_today_s_line() {
+    for (name, step) in [("exit-2", "exit 2"), ("drop", "drop")] {
+        let case = client_case(&format!("client-stalled-preflight-no-evidence-{name}"));
+        let steps = ssh_steps(&case, "ssh", &[&format!("hold {}", never(&case))]);
+        let tuned = Tuned {
+            extra: &["--test-remote-watch-call", "preflight", "--test-stall-ms", WATCHED_MS],
+            ..Tuned::default()
+        };
+        let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]);
+        gate.env(VOLUME_STEP_VARIABLE, step);
+
+        let outcome = finish(gate);
+
+        assert_eq!(outcome.code, Some(0), "{name}: {outcome:?}");
+        let line = format!("gate: remote {HOST} unreachable: the preflight stalled");
+        let said = outcome.stderr.lines().filter(|said| *said == line).count();
+        assert_eq!(said, 1, "{name}: today's line once, byte for byte: {outcome:?}");
+        assert!(outcome.stdout.contains("ran here"), "{name}: {outcome:?}");
+        assert_eq!(
+            calls_without(&steps, "preflight"),
+            ["volume"],
+            "{name}: one volume call and nothing after it"
+        );
+        assert_eq!(fallbacks(&events(&case)), ["unreachable"], "{name}");
+    }
+}
+
+#[test]
+fn a_stalled_push_on_a_wedged_volume_falls_back_wedged_and_runs_here() {
+    let case = client_case("client-stalled-push-wedged");
+    let event = stuck_event_name(&case.folder().join("builder"));
+    let go = Go(case.folder().join("ssh").join("go"));
+    let steps = ssh_steps(&case, "ssh", &["ok", &format!("hold {}", never(&case))]);
+    let tuned = Tuned {
+        kind: "local-ssh",
+        extra: &["--test-remote-watch-call", "push", "--test-stall-ms", WATCHED_MS],
+        ..Tuned::default()
+    };
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]);
+    gate.env(VOLUME_STEP_VARIABLE, "ok").env(
+        BOX_SEAMS_VARIABLE,
+        format!("--test-volume-park {} --test-volume-window-ms 200", shown(go.path())),
+    );
+    let running = start(gate);
+    running.wait_until("the volume check's stuck event", || {
+        NamedEvent::open_existing(&event).expect("the event can be looked for").is_some()
+    });
+    fs::write(go.path(), "").expect("the parked write can be let go");
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let line = format!("gate: remote {HOST} wedged: the push stalled and a write to its work volume has not returned");
+    assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
+    assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
+    assert_eq!(calls_without(&steps, "git-receive-pack"), ["preflight", "volume"]);
+    assert_eq!(fallbacks(&events(&case)), ["wedged"]);
+}
+
+#[test]
+fn a_stalled_preflight_on_a_wedged_volume_pinned_to_the_builder_ends_without_running_here() {
+    let (case, steps, running, go) = stalled_preflight_parked("client-stalled-preflight-wedged-pinned", &["--builder", HOST]);
+    fs::write(go.path(), "").expect("the parked write can be let go");
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    let line = format!("gate: remote {HOST} wedged; --builder given, so not running here");
+    assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
+    assert!(!outcome.stdout.contains("ran here"), "the command did not run: {outcome:?}");
+    assert_eq!(calls_without(&steps, "preflight"), ["volume"]);
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "a pinned run journals no fallback");
 }
 
 /// Through `local-ssh`, the stand-in is git's ssh for the push, whose standard error git passes on as its own.
