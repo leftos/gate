@@ -7,34 +7,37 @@
 - [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
 - [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
 - [ ] GATE-1293 Find why the Windows builder's work volume wedges, and say a wedged builder is not unreachable — Urgent · Remote
-- [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
-- [ ] GATE-192 Turn routing back on, on the Rust remote client — High · Remote
+- [ ] GATE-1304 Make the three pc-cut remote_client cases hold on a loaded builder — Urgent · Remote
 - [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
+- [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
 - [!] GATE-439 Trial routing all of delve-the-dungeon's work, Godot imports and test-all.ps1 included — High · Remote
 - [!] GATE-449 Trial routed commit hooks in delve-the-dungeon and ship the slim pass-through launcher — High · Remote
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
+- [/] GATE-1297 Add gate box volume, a check that says whether a builder's work volume answers a write — High · Remote
+- [ ] GATE-1299 Check the volume after a silent preflight or push, and say wedged or unreachable truthfully — High · Remote
+- [ ] GATE-1300 Name the builder, not the command, when a run or an output fetch is cut on a wedged builder — High · Remote
+- [ ] GATE-1302 Refuse a preflight as wedged while the volume check's event exists — High · Remote
+- [/] GATE-1295 Fix the Mac's win-x64 cross build failing on a missing apphost.exe after yaat's tests pass — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
-
-## Design
-
-- [ ] GATE-486 Design routing across two builders: one on the home network, one over the internet
 
 ## Local gate
 
-- [ ] GATE-1096 Read the watchdog's process tree and thread states from one system snapshot
-- [ ] GATE-817 Give the job's drain thread a turn when a member outlives the command
-- [ ] GATE-941 Read process CPU from one system list per sample in the watch and the load report
-- [ ] GATE-1037 List a stalled run's open handles in its stall capture
-- [ ] GATE-1040 Stall capture edges: prek's PREK_HOME log, and module reads with no mid-call bound
-- [ ] GATE-1041 gate remote edges: whole-list soft-problem guard, Unicode repo folding, flush before replace
-- [ ] GATE-1051 Say a Ctrl+C the command died of as an interrupted run
-- [ ] GATE-1195 Select the remaining direct by-pid journal reads by run
-- [ ] GATE-1253 Make the never-lent critical tests wait for the route before letting the holder go
+- [/] GATE-1096 Read the watchdog's process tree and thread states from one system snapshot
+- [/] GATE-941 Read process CPU from one system list per sample in the watch and the load report
+- [!] GATE-1037 List a stalled run's open handles in its stall capture
+- [/] GATE-1041 gate remote edges: whole-list soft-problem guard, Unicode repo folding, flush before replace
+- [/] GATE-1051 Say a Ctrl+C the command died of as an interrupted run
+- [/] GATE-1195 Select the remaining direct by-pid journal reads by run
+- [/] GATE-1253 Make the never-lent critical tests wait for the route before letting the holder go
 - [ ] GATE-1267 Split the two run.rs files into modules by responsibility
 - [ ] GATE-1292 Read the pause markers off the watch thread, so a held file call cannot blind the watch
+- [ ] GATE-1296 Make the suite's holder helpers wait for their own gate's take, not a reused pid's
+- [ ] GATE-1303 Allow --desktop hidden for a run that stays on this PC
+- [ ] GATE-1305 Watch sample edges after a failed process list read
+- [ ] GATE-1306 Keep -name:value words whole under pwsh -ep in the launcher
 
 ## Remote
 
@@ -402,11 +405,13 @@
 - [ ] GATE-1260 Carry -s as --source in the pre-restore for verbs where it means the source
 - [ ] GATE-1262 Give lanes to routed runs that bring outputs back
 - [ ] GATE-1263 Remove a nothing-back record only when it is the one the clear decided on
+- [ ] GATE-1298 Cap the suite at 16 test threads and measure what other repos' routed runs gain (sub-issue of GATE-1293)
+- [ ] GATE-1301 Have the box's heartbeats touch the work volume, so a wedge in a checkout or pack goes silent (sub-issue of GATE-1293)
 
 ## Cutover sweep
 
 - [ ] GATE-11 Caller sweep to gate on PATH; delete the PowerShell gate
-  - [/] GATE-201 Sweep part 2: each caller repo moves to gate run and deletes its launcher
+  - [!] GATE-201 Sweep part 2: each caller repo moves to gate run and deletes its launcher
   - [ ] GATE-204 Sweep part 4: drop the compatibility layer and the launcher from the gate repo
 
 ## After cutover
@@ -569,5 +574,4 @@
 ## Design files
 
 - [desktop-session.md](desktop-session.md) — GATE-385, GATE-561
-- [remote-cutover.md](remote-cutover.md) — GATE-192, Remote
 - [remote-inputs.md](remote-inputs.md) — GATE-334, GATE-335, GATE-337
