@@ -213,6 +213,7 @@ fn run_option(name: &str) -> Option<RunOption> {
         "local" => RunOption::Switch(SwitchOption::Local),
         "alone" => RunOption::Switch(SwitchOption::Alone),
         "builder" => RunOption::Value(ValueOption::Builder),
+        "os" => RunOption::Value(ValueOption::Os),
         "desktop" => RunOption::Value(ValueOption::Desktop),
         "godot" => RunOption::Value(ValueOption::Godot),
         "lock" => RunOption::Value(ValueOption::Lock),

@@ -266,6 +266,9 @@ pub struct Inputs<'a> {
     pub given: Option<&'a [String]>,
     /// `--builder <host>`: the one builder the run may go to, as given; `None` for a run the pick routes.
     pub pin: Option<&'a str>,
+    /// `--os windows|macos`: the OS whose builders alone the run may go to, by the ordinary pick among them; never given
+    /// with `pin`. `None` for a run any builder may take.
+    pub os: Option<BuilderOs>,
     /// `--desktop hidden`: the run must match a declared desktop pattern of any mode that `remote.json` allows its
     /// repo, and then runs as a hidden run ([`DesktopMode::Hidden`]), else it is refused; `false` for a run whose
     /// matched pattern gives its mode.
@@ -625,7 +628,8 @@ pub enum Route {
     /// Here, a commit whose pre-commit hooks ([`STAGE_WORDS`]) run first on the Windows builder of this run, their
     /// fixes brought back to the index and the worktree before the commit itself runs here ([`commit_stage`]).
     Stage(Box<RemoteRun>),
-    /// Nowhere: a run pinned to one builder that cannot go to it, or a desktop run that cannot route, which the gate
+    /// Nowhere: a run pinned to one builder that cannot go to it, one given `--os` no builder of that OS can take, or a
+    /// desktop run that cannot route, which the gate
     /// refuses before anything runs.
     Refused(PinRefusal),
 }
@@ -642,6 +646,10 @@ pub enum PinRefusal {
     NotRouted { host: String, why: String },
     /// The run cannot route at all, for `why`.
     CannotRoute { host: String, why: String },
+    /// The routing file of a run given `--os` is not there or cannot be used, for `why`.
+    OsNoConfig { why: String },
+    /// A run given `--os` for `os` cannot route, for `why`.
+    OsCannotRoute { os: BuilderOs, why: String },
     /// The log is in the worktree `tree` of the run's repository, neither the run's root `root` nor a carried
     /// sibling's: the snapshot is of the gate's folder's worktree, so the caller would read another tree's log as
     /// this run's.
@@ -681,10 +689,10 @@ pub enum PinRefusal {
 /// steered off.
 const NO_DESKTOP_BUILDER: &str = "no builder remote.json lists can run a desktop run (a macOS builder has no desktop)";
 
-/// Why a pinned run on a covering parent's slot, or inside a box run, cannot route.
+/// Why a pinned run, or one given `--os`, on a covering parent's slot, or inside a box run, cannot route.
 const PIN_COVERED: &str = "a parent gate's slot covers this gate";
 
-/// Why a pinned run under a `--local` gate ([`Inputs::local_parent`]) cannot route.
+/// Why a pinned run, or one given `--os`, under a `--local` gate ([`Inputs::local_parent`]) cannot route.
 const PIN_LOCAL_PARENT: &str = "its parent gate runs --local";
 
 impl PinRefusal {
@@ -697,6 +705,15 @@ impl PinRefusal {
         }
     }
 
+    /// The refusal of a run given `--os` for `os` that runs on a covering parent's slot or inside a box run.
+    #[must_use]
+    pub fn os_covered(os: BuilderOs) -> PinRefusal {
+        PinRefusal::OsCannotRoute {
+            os,
+            why: PIN_COVERED.to_owned(),
+        }
+    }
+
     /// The line the gate says on standard error and in the log, the host and each path shown [`escaped`].
     #[must_use]
     pub fn line(&self) -> String {
@@ -705,6 +722,8 @@ impl PinRefusal {
             Self::Unlisted { host } => format!("gate: --builder {} is not a builder remote.json lists", escaped(host)),
             Self::NotRouted { host, why } => format!("gate: --builder {}: this command is not one the repo routes ({why})", escaped(host)),
             Self::CannotRoute { host, why } => format!("gate: --builder {} cannot route this run: {why}", escaped(host)),
+            Self::OsNoConfig { why } => format!("gate: --os needs a usable remote.json: {why}"),
+            Self::OsCannotRoute { os, why } => format!("gate: --os {} cannot route this run: {why}", os_word(*os)),
             Self::LogInOtherWorktree { log, tree, root } => format!(
                 "gate: the log {} is in the worktree {}, but the command runs in {}; run it with --cd {}",
                 escaped(&log.display().to_string()),
@@ -1284,7 +1303,8 @@ fn absent_line(names: &[String]) -> Option<String> {
 /// inputs.
 ///
 /// A run pinned to one builder ([`Inputs::pin`]) goes to that builder alone, with no later candidates, or is refused
-/// ([`pinned`]).
+/// ([`pinned`]). A run given `--os` ([`Inputs::os`]) goes to the best builder of that OS, the others of it its later
+/// candidates, or is refused ([`picked_by_os`]).
 ///
 /// A `--desktop hidden` run ([`Inputs::desktop_hidden`]) is refused under a covering parent's slot or inside a box run
 /// before anything is read; else it is a desktop run of [`DesktopMode::Hidden`] once its command matches a declared
@@ -1296,8 +1316,8 @@ pub fn decide(inputs: &Inputs<'_>, facts: &dyn Facts) -> Route {
     if inputs.desktop_hidden && inputs.parent != Nested::None {
         return Route::Refused(PinRefusal::HiddenCovered);
     }
-    if let Some(host) = inputs.pin {
-        return match pinned(inputs, host, facts) {
+    if let Some(named) = to_named_builders(inputs, facts) {
+        return match named {
             Ok(run) => Route::Routed(Box::new(run)),
             Err(refusal) => Route::Refused(refusal),
         };
@@ -1311,6 +1331,13 @@ pub fn decide(inputs: &Inputs<'_>, facts: &dyn Facts) -> Route {
         Err(Unrouted::Here(reason)) => Route::Local { reason },
         Err(Unrouted::Refused(refusal)) => Route::Refused(refusal),
     }
+}
+
+/// The decision of a run whose caller says which builders it may go to: pinned to one ([`pinned`]), or given `--os`
+/// ([`picked_by_os`]); `None` for any other run.
+fn to_named_builders(inputs: &Inputs<'_>, facts: &dyn Facts) -> Option<Result<RemoteRun, PinRefusal>> {
+    let by_pin = inputs.pin.map(|host| pinned(inputs, host, facts));
+    by_pin.or_else(|| inputs.os.map(|os| picked_by_os(inputs, os, facts)))
 }
 
 /// What a decision that does not run here decided: the run on its builder, or a commit's stage there.
@@ -1737,7 +1764,7 @@ fn covered_here(inputs: &Inputs<'_>, facts: &dyn Facts) -> Here {
     if let Some(reason) = desktop_under_parent(inputs.words, facts) {
         return Some(reason);
     }
-    // A pinned or `--desktop hidden` covered gate was refused before `configured`, so neither is set here.
+    // A pinned, `--os` or `--desktop hidden` covered gate was refused before `configured`, so none is set here.
     let uncovered = Inputs {
         parent: Nested::None,
         ..*inputs
@@ -3058,17 +3085,12 @@ fn opened_and_sent(
 ///
 /// `Err(None)` for a candidate a steer-off rule moves off, which says nothing; `Err(Some(why))`, on one line, for one
 /// the routing file no longer lists for the repo or whose patterns no longer match, and for one the decision would now
-/// keep here. The caller goes on to the next.
+/// keep here; a run given `--os` ([`Inputs::os`]) says why too for a candidate a steer-off rule moves off, and for one
+/// the routing file no longer gives that OS. The caller goes on to the next.
 pub fn later_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandidate) -> Result<RemoteRun, Option<String>> {
     let config = eligible(inputs, facts).map_err(|here| Some(kept_here(here)))?;
-    let (opened, drives, sent) = opened_and_sent(&config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
-        .map_err(|unopened| Some(kept_here(unopened.here(inputs.git_hook))))?;
-    let alias = &candidate.alias;
-    let (builder, patterns) = config
-        .routes(&opened.repo)
-        .into_iter()
-        .find(|(builder, _)| builder.alias == *alias)
-        .ok_or_else(|| Some(format!("remote.json no longer lists it for {}", opened.repo)))?;
+    let (opened, drives, sent) = opened_again(&config, inputs, facts)?;
+    let (builder, patterns) = still_listed(&config, inputs.os, &opened.repo, &candidate.alias)?;
     let builder = builder.clone();
     let pattern = first_match(patterns, &sent.words).ok_or_else(|| Some("none of its patterns matches the command now".to_owned()))?;
     let mut proven = None;
@@ -3082,8 +3104,37 @@ pub fn later_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandid
     }
     kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| match unkept {
         Unkept::Here(here) => Some(kept_here(here)),
-        Unkept::Desktop | Unkept::WindowsOnly | Unkept::WindowsChange(_) | Unkept::BuiltHere(_) | Unkept::Backslash => None,
+        steered_off => inputs.os.map(|_| unkept_why(steered_off)),
     })
+}
+
+/// The worktree opened again for a later candidate ([`later_run`]), its command rewritten ([`opened_and_sent`]); a run
+/// given `--os` forgets what the built-here record says of it, as its first pick did ([`picked_by_os`]).
+///
+/// # Errors
+///
+/// Why the decision would now run it here ([`kept_here`]).
+fn opened_again(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<OpenedAndSent, Option<String>> {
+    let (mut opened, drives, sent) = opened_and_sent(config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
+        .map_err(|unopened| Some(kept_here(unopened.here(inputs.git_hook))))?;
+    if inputs.os.is_some() {
+        opened.built_here = BuiltHere::default();
+    }
+    Ok((opened, drives, sent))
+}
+
+/// The builder `alias` of `repo`'s routes ([`Config::routes`]) with its patterns, as the routing file `config` reads now.
+///
+/// # Errors
+///
+/// That the file no longer lists it for the repo, or, for a run given `--os` for `os`, no longer as a builder of that OS.
+fn still_listed<'c>(config: &'c Config, os: Option<BuilderOs>, repo: &str, alias: &str) -> Result<(&'c Builder, &'c [Pattern]), Option<String>> {
+    let listed = config.routes(repo).into_iter().find(|(builder, _)| builder.alias == alias);
+    let (builder, patterns) = listed.ok_or_else(|| Some(format!("remote.json no longer lists it for {repo}")))?;
+    match os {
+        Some(os) if builder.os != os => Err(Some(format!("remote.json no longer lists it as a {} builder for {repo}", os_name(os)))),
+        _ => Ok((builder, patterns)),
+    }
 }
 
 /// Why [`kept_run`] did not keep the builder it was handed.
@@ -3109,7 +3160,7 @@ enum Unkept {
 /// kept unless a macOS one's steer-off rule would move a pick off it, then built and ended ([`built`], [`ended`]) for
 /// the command as `given`. `proven` is the desktop pattern a `--desktop hidden` run's caller already matched and found
 /// allowed ([`hidden_refusal`]), which makes it a hidden run and is not read again; `None` for any other run. What
-/// [`later_run`] and a pinned run ([`pinned`]) both build once they have their builder.
+/// [`later_run`], a pinned run ([`pinned`]) and one given `--os` ([`picked_by_os`]) build once they have their builder.
 ///
 /// # Errors
 ///
@@ -3156,13 +3207,13 @@ fn kept_run(
     ended(config, matched, given, facts).map_err(Unkept::Here)
 }
 
-/// Why a pinned run whose command is `git`, a `prek` naming no files or empty cannot route.
+/// Why a pinned run, or one given `--os`, whose command is `git`, a `prek` naming no files or empty cannot route.
 const PIN_STAYS_LOCAL: &str = "git, a prek command that names no files, and an empty command never route";
 
-/// Why a pinned `prek` inside a git hook cannot route.
+/// Why a pinned `prek`, or one given `--os`, inside a git hook cannot route.
 const PIN_HOOK_PREK: &str = "a prek inside a git hook never routes";
 
-/// Why a pinned run started inside a git hook cannot route when `hooks` does not name its repo.
+/// Why a pinned run, or one given `--os`, started inside a git hook cannot route when `hooks` does not name its repo.
 const PIN_HOOK: &str = "a gate started in a git hook routes only for a repo remote.json's hooks names";
 
 /// The routed run of a run pinned to the builder `host` ([`Inputs::pin`]): the decision's pipeline with that builder in
@@ -3181,7 +3232,6 @@ fn pinned(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<RemoteRu
         host: host.to_owned(),
         why: why.to_owned(),
     };
-    let here = |here: Here| cannot(&here_why(here));
     let (config, builder) = pinned_builder(inputs, host, facts)?;
     let listed = |repo: &str| config.own_patterns(&builder, repo).is_some() || config.is_routed(repo);
     let (mut opened, drives, sent) =
@@ -3196,54 +3246,132 @@ fn pinned(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<RemoteRu
         host: host.to_owned(),
         why: "none of its patterns matches the command".to_owned(),
     })?;
-    let mut proven = None;
-    if inputs.desktop_hidden {
-        // In the unpinned order ([`matched`]): `.gate/local.toml` before the desktop file, each refused as there.
-        let kept_here = |reason| PinRefusal::HiddenKeptHere { reason };
-        check_local(&opened.place, &[&sent.words], facts).map_err(kept_here)?;
-        proven = desktop_pattern(&opened.place, &sent.words, facts).map_err(kept_here)?;
-        if let Some(refusal) = hidden_refusal(&config, &opened.repo, proven.as_ref()) {
-            return Err(refusal);
-        }
+    let proven = proven_hidden(&config, inputs, (&opened, &sent), facts)?;
+    kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| cannot(&unkept_why(unkept)))
+}
+
+/// The desktop pattern a pinned `--desktop hidden` run, or one given `--os`, matches and is allowed; `None` for a run not
+/// given it, which reads nothing. In the unpinned order ([`matched`]): `.gate/local.toml` before the desktop file.
+///
+/// # Errors
+///
+/// The refusal of a hidden run that would run here or whose pattern is missing or not allowed, as an unpinned one's.
+fn proven_hidden(
+    config: &Config,
+    inputs: &Inputs<'_>,
+    (opened, sent): (&Opened, &Rewritten),
+    facts: &dyn Facts,
+) -> Result<Option<(String, DesktopMode)>, PinRefusal> {
+    if !inputs.desktop_hidden {
+        return Ok(None);
     }
-    kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| match unkept {
-        Unkept::Here(reason) => here(reason),
-        Unkept::Desktop => cannot("it asks for a desktop, which a macOS builder does not have"),
-        Unkept::WindowsOnly => cannot("it may test a Windows-only project, which a macOS builder cannot run"),
-        Unkept::WindowsChange(reason) => cannot(&reason),
-        Unkept::BuiltHere(_) => unreachable!("a pinned run never asks the built-here record"),
-        Unkept::Backslash => cannot(r"a word still holds a \, which a macOS builder reads another way"),
-    })
+    let kept_here = |reason| PinRefusal::HiddenKeptHere { reason };
+    check_local(&opened.place, &[&sent.words], facts).map_err(kept_here)?;
+    let proven = desktop_pattern(&opened.place, &sent.words, facts).map_err(kept_here)?;
+    hidden_refusal(config, &opened.repo, proven.as_ref()).map_or(Ok(proven), Err)
+}
+
+/// Why a pinned run, or one given `--os`, is not kept on its builder ([`kept_run`]), on one line.
+fn unkept_why(unkept: Unkept) -> String {
+    match unkept {
+        Unkept::Here(reason) => here_why(reason),
+        Unkept::Desktop => "it asks for a desktop, which a macOS builder does not have".to_owned(),
+        Unkept::WindowsOnly => "it may test a Windows-only project, which a macOS builder cannot run".to_owned(),
+        Unkept::WindowsChange(reason) => reason,
+        Unkept::BuiltHere(_) => unreachable!("a pinned run and one given --os never ask the built-here record"),
+        Unkept::Backslash => r"a word still holds a \, which a macOS builder reads another way".to_owned(),
+    }
+}
+
+/// The `--os` value that names `os`, as the run's arguments spell it.
+fn os_word(os: BuilderOs) -> &'static str {
+    match os {
+        BuilderOs::Windows => "windows",
+        BuilderOs::Macos => "macos",
+    }
+}
+
+/// `os` as a line names it.
+fn os_name(os: BuilderOs) -> &'static str {
+    match os {
+        BuilderOs::Windows => "Windows",
+        BuilderOs::Macos => "macOS",
+    }
+}
+
+/// The routing file for a run given `--os` for `os`, once the run may route at all ([`may_not_route`]) and its command can
+/// route ([`never_routed`]).
+fn os_config(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result<Config, PinRefusal> {
+    let cannot = |why: String| PinRefusal::OsCannotRoute { os, why };
+    may_not_route(inputs).map_or(Ok(()), |why| Err(cannot(why)))?;
+    let config = usable_config(facts).map_err(|why| PinRefusal::OsNoConfig { why })?;
+    never_routed(inputs).map_or(Ok(config), |why| Err(cannot(why.to_owned())))
+}
+
+/// The routed run of a run given `--os` for `os` ([`Inputs::os`]): the ordinary pick over the builders of that OS alone,
+/// one of whose own patterns matches the command ([`matching`]), in score order ([`scored`]), the first the run's builder
+/// and the others its later candidates. The worktree's `.gate/local.toml`, siblings and desktop files are read as for any
+/// routed run ([`kept_run`]); as for a pinned run, a light run's local p50, a commit's stage and the built-here record are
+/// never asked.
+///
+/// # Errors
+///
+/// Every way the decision would keep the run here, silently or saying why, every steer-off from a macOS builder, and no
+/// candidate, as a refusal: the run is not run here, nor on a builder of another OS.
+fn picked_by_os(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result<RemoteRun, PinRefusal> {
+    let cannot = |why: String| PinRefusal::OsCannotRoute { os, why };
+    let no_candidate = || cannot(format!("no {} builder's patterns match it", os_name(os)));
+    let config = os_config(inputs, os, facts)?;
+    let (mut opened, drives, sent) = opened_and_sent(&config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
+        .map_err(|unopened| unopened_why(unopened).map_or_else(|_| no_candidate(), cannot))?;
+    // The caller chose where the run goes: a build that ran here neither keeps the run here nor sends the PC's build.
+    opened.built_here = BuiltHere::default();
+    let mut of_os = matching(&config, &opened.repo, &sent.words);
+    of_os.retain(|(builder, _)| builder.os == os);
+    facts.matched_against(&sent.words.join(" "), !of_os.is_empty());
+    if of_os.is_empty() {
+        return Err(no_candidate());
+    }
+    let proven = proven_hidden(&config, inputs, (&opened, &sent), facts)?;
+    let candidates = candidates(&config, &opened.repo, &sent.words, of_os);
+    let Scored { order, balanced, .. } = scored(candidates, &opened.place, &sent.words, facts, None);
+    let (builder, pattern) = pick(&order, |_| true).ok_or_else(no_candidate)?;
+    let chosen = (builder.clone(), pattern);
+    let mut run = kept_run(&config, (opened, drives, sent), chosen, (inputs.words, proven), facts).map_err(|unkept| cannot(unkept_why(unkept)))?;
+    run.later = later_candidates(&order, &builder);
+    run.balanced = balanced.map(|balanced| picked_first(balanced, &builder));
+    Ok(run)
 }
 
 /// The routing file and the builder `host` names in it ([`Config::named_builder`]) for a run pinned to it, once the
-/// run may route at all ([`pin_eligible`]) and its command can route ([`stays_local`]).
+/// run may route at all ([`may_not_route`]) and its command can route ([`never_routed`]).
 fn pinned_builder(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<(Config, Builder), PinRefusal> {
-    pin_eligible(inputs, host)?;
-    let config = pinned_config(facts)?;
+    let cannot = |why: String| PinRefusal::CannotRoute { host: host.to_owned(), why };
+    may_not_route(inputs).map_or(Ok(()), |why| Err(cannot(why)))?;
+    let config = usable_config(facts).map_err(|why| PinRefusal::NoConfig { why })?;
     let builder = match config.named_builder(host) {
         Ok(Some(builder)) => builder,
         Ok(None) => return Err(PinRefusal::Unlisted { host: host.to_owned() }),
         Err(why) => return Err(PinRefusal::NoConfig { why: why.to_owned() }),
     };
-    if stays_local(inputs.words) {
-        return Err(PinRefusal::CannotRoute {
-            host: host.to_owned(),
-            why: PIN_STAYS_LOCAL.to_owned(),
-        });
-    }
-    if hook_prek(inputs) {
-        return Err(PinRefusal::CannotRoute {
-            host: host.to_owned(),
-            why: PIN_HOOK_PREK.to_owned(),
-        });
-    }
-    Ok((config, builder))
+    never_routed(inputs).map_or(Ok((config, builder)), |why| Err(cannot(why.to_owned())))
 }
 
-/// Whether a run pinned to `host` may route at all: a heavy or light gate on no covering parent's slot, under no
-/// `--local` gate ([`Inputs::local_parent`]), without `--local`.
-fn pin_eligible(inputs: &Inputs<'_>, host: &str) -> Result<(), PinRefusal> {
+/// Why the command of a pinned run, or of one given `--os`, never routes: it stays on this PC ([`stays_local`]), or is a
+/// git hook's `prek` ([`hook_prek`]); `None` for one that may.
+fn never_routed(inputs: &Inputs<'_>) -> Option<&'static str> {
+    if stays_local(inputs.words) {
+        Some(PIN_STAYS_LOCAL)
+    } else if hook_prek(inputs) {
+        Some(PIN_HOOK_PREK)
+    } else {
+        None
+    }
+}
+
+/// Why a pinned run, or one given `--os`, may not route at all; `None` for a heavy or light gate on no covering parent's
+/// slot, under no `--local` gate ([`Inputs::local_parent`]), without `--local`.
+fn may_not_route(inputs: &Inputs<'_>) -> Option<String> {
     let why = if !routes_on(inputs.slot) {
         format!("only a heavy or light run routes, and this one is --slot {}", slot_word(inputs.slot))
     } else if inputs.parent != Nested::None {
@@ -3253,9 +3381,9 @@ fn pin_eligible(inputs: &Inputs<'_>, host: &str) -> Result<(), PinRefusal> {
     } else if inputs.local {
         "--local keeps it here".to_owned()
     } else {
-        return Ok(());
+        return None;
     };
-    Err(PinRefusal::CannotRoute { host: host.to_owned(), why })
+    Some(why)
 }
 
 /// The `--slot` value that asks for `slot`, as the run's arguments spell it.
@@ -3268,35 +3396,40 @@ fn slot_word(slot: Slot) -> &'static str {
     }
 }
 
-/// The routing file a pinned run reads; a refusal when there is none or it cannot be used.
-fn pinned_config(facts: &dyn Facts) -> Result<Config, PinRefusal> {
+/// The routing file a pinned run, or one given `--os`, reads; else why there is none to use.
+fn usable_config(facts: &dyn Facts) -> Result<Config, String> {
     match facts.config() {
         Ok(Some(config)) => Ok(config),
-        Ok(None) => Err(PinRefusal::NoConfig {
-            why: "there is none".to_owned(),
-        }),
-        Err(ConfigProblem { path, reason }) => Err(PinRefusal::NoConfig {
-            why: format!("{}: {reason}", path.display()),
-        }),
+        Ok(None) => Err("there is none".to_owned()),
+        Err(ConfigProblem { path, reason }) => Err(format!("{}: {reason}", path.display())),
     }
 }
 
 /// The refusal of a run pinned to `host` whose worktree was not opened ([`opened_and_sent`]); a repo not listed is
 /// said for what was checked: the pinned builder's own listing and the routed builders'.
 fn pin_unopened(host: &str, unopened: Unopened) -> PinRefusal {
-    let why = match unopened {
-        Unopened::NoWorktree => "the gate's folder is in no git worktree".to_owned(),
-        Unopened::PlaceFailed(reason) | Unopened::Kept(reason) => reason.reason(),
-        Unopened::HookNotAllowed => PIN_HOOK.to_owned(),
-        Unopened::StaysLocal => PIN_STAYS_LOCAL.to_owned(),
-        Unopened::NotListed(repo) => {
-            return PinRefusal::NotRouted {
-                host: host.to_owned(),
-                why: format!("neither {} nor a routed builder lists repo {}", escaped(host), escaped(&repo)),
-            };
-        }
-    };
-    PinRefusal::CannotRoute { host: host.to_owned(), why }
+    match unopened_why(unopened) {
+        Ok(why) => PinRefusal::CannotRoute { host: host.to_owned(), why },
+        Err(repo) => PinRefusal::NotRouted {
+            host: host.to_owned(),
+            why: format!("neither {} nor a routed builder lists repo {}", escaped(host), escaped(&repo)),
+        },
+    }
+}
+
+/// Why the worktree of a pinned run, or of one given `--os`, was not opened ([`opened_and_sent`]).
+///
+/// # Errors
+///
+/// The repo, when it is not listed, which each caller says its own way.
+fn unopened_why(unopened: Unopened) -> Result<String, String> {
+    match unopened {
+        Unopened::NoWorktree => Ok("the gate's folder is in no git worktree".to_owned()),
+        Unopened::PlaceFailed(reason) | Unopened::Kept(reason) => Ok(reason.reason()),
+        Unopened::HookNotAllowed => Ok(PIN_HOOK.to_owned()),
+        Unopened::StaysLocal => Ok(PIN_STAYS_LOCAL.to_owned()),
+        Unopened::NotListed(repo) => Err(repo),
+    }
 }
 
 /// Why a later candidate is not tried when the decision would now keep the run here: its reason
@@ -3686,7 +3819,7 @@ fn here_why(here: Here) -> String {
 /// lets through without reading the change ([`tested_closure_clear`]), or a last build that ran here
 /// ([`macos_built_here`]), each asked only when no earlier one keeps it off; `None` when none does, or for any other
 /// builder. `read` is what the pick read of the desktop file ([`macos_desktop`]). The one list of these
-/// rules that the first pick ([`steer_off_macos`]) and a later or pinned builder ([`kept_run`]) both follow.
+/// rules that the first pick ([`steer_off_macos`]) and a later, pinned or `--os` builder ([`kept_run`]) both follow.
 fn macos_kept_off(
     config: &Config,
     builder: &Builder,

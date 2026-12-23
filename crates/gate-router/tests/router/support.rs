@@ -81,6 +81,7 @@ pub fn heavy(words: &[String]) -> Inputs<'_> {
         words,
         given: None,
         pin: None,
+        os: None,
         desktop_hidden: false,
         builder_only: false,
     }

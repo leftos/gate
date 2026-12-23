@@ -18,8 +18,8 @@ use gate_router::desktop::DesktopDeclaration;
 use gate_router::warm::FileRead;
 use gate_router::windows::{self, WindowsChange};
 use gate_router::{
-    Builder, Config, ConfigProblem, CrossTarget, ElsewhereRead, Facts, FolderId, FolderSends, GitignoredInput, Inputs, LaterCandidate, LocalReason,
-    Nested, OtherTree, Pattern, PinRefusal, Place, RemoteRun, Route, SiblingFolder, SiblingRoot, Target, TreePath, decide, dropped_env,
+    Builder, BuilderOs, Config, ConfigProblem, CrossTarget, ElsewhereRead, Facts, FolderId, FolderSends, GitignoredInput, Inputs, LaterCandidate,
+    LocalReason, Nested, OtherTree, Pattern, PinRefusal, Place, RemoteRun, Route, SiblingFolder, SiblingRoot, Target, TreePath, decide, dropped_env,
     dropped_env_line, escaped, is_input_file, is_project_or_solution, repo_name, work_folder_key,
 };
 use gate_win32::Share;
@@ -185,6 +185,8 @@ pub(crate) struct Decision {
     local_app_data: Option<OsString>,
     /// `--builder <host>`, the one builder the run is pinned to.
     pin: Option<String>,
+    /// `--os <os>`, the OS whose builders alone the run may go to.
+    os: Option<BuilderOs>,
     /// `--desktop hidden`: the run's desktop command runs on a hidden desktop ([`Inputs::desktop_hidden`]).
     desktop_hidden: bool,
     /// The run was given an option only a builder can do ([`Inputs::builder_only`]).
@@ -208,6 +210,7 @@ impl Decision {
             unicode: request.command.iter().all(|word| word.to_str().is_some()),
             local_app_data: environment.local_app_data.clone(),
             pin: request.builder.clone(),
+            os: builder_os(request),
             desktop_hidden: request.desktop_hidden,
             builder_only: request.builder_only().is_some(),
         }
@@ -224,6 +227,7 @@ impl Decision {
             words: &self.words,
             given: self.given.as_deref(),
             pin: self.pin.as_deref(),
+            os: self.os,
             desktop_hidden: self.desktop_hidden,
             builder_only: self.builder_only,
         }
@@ -234,7 +238,7 @@ impl Decision {
 /// here when there is a reason to say, or the lines of a routed run, then the problem of its repo's `.gate/env.toml`
 /// when it has one ([`declared_prefixes`]), and the line of the watched variables it does not send ([`dropped_line`]),
 /// the names the repo's declared prefixes start among them, after them. A command that would route but has a word that
-/// is not valid Unicode runs here, saying so, but for a desktop run, which is refused ([`PinRefusal::DesktopNotHere`]).
+/// is not valid Unicode runs here, saying so, but for a run that never does, which is refused ([`not_unicode`]).
 /// A gate a parent's slot covers ([`Nested::Covering`]) runs here, saying only that a desktop command runs here with
 /// its parent ([`LocalReason::DesktopUnderParent`]) or that a routable one does
 /// ([`LocalReason::RoutableUnderParent`]), and a gate inside a box run ([`Nested::BoxRun`]) says nothing. A
@@ -258,20 +262,7 @@ pub(crate) fn route(
         .reading_figures(FigureReader::of(request, root, gate));
     machine.run_log = run_log(request);
     let route = match decide(&decision.inputs(slot(request.slot)), &machine) {
-        Route::Routed(run) if !decision.unicode => match &decision.pin {
-            Some(host) => Route::Refused(PinRefusal::CannotRoute {
-                host: host.clone(),
-                why: NOT_UNICODE.to_owned(),
-            }),
-            None if run.desktop.is_some() => Route::Refused(PinRefusal::desktop_not_here(Some(LocalReason::Failed {
-                reason: NOT_UNICODE.to_owned(),
-            }))),
-            None => Route::Local {
-                reason: Some(LocalReason::Failed {
-                    reason: NOT_UNICODE.to_owned(),
-                }),
-            },
-        },
+        Route::Routed(run) if !decision.unicode => not_unicode(&decision, &run),
         route => route,
     };
     let route = builder_only_refused(request, route);
@@ -324,6 +315,33 @@ pub(crate) fn route(
         spare_folders,
         decision,
         sent: machine.sent.into_inner(),
+    }
+}
+
+/// The OS `request`'s `--os` names; `None` for a run not given it.
+pub(crate) fn builder_os(request: &RunRequest) -> Option<BuilderOs> {
+    request.os.map(|os| match os {
+        "windows" => BuilderOs::Windows,
+        "macos" => BuilderOs::Macos,
+        _ => unreachable!("--os takes windows or macos, and the request says {os}"),
+    })
+}
+
+/// Where the `run` its `decision` routed goes when a word of its command is not valid Unicode: here, saying so, but for a
+/// pinned run, one given `--os` and a desktop run ([`PinRefusal::DesktopNotHere`]), which are refused.
+fn not_unicode(decision: &Decision, run: &RemoteRun) -> Route {
+    let why = NOT_UNICODE.to_owned();
+    if let Some(host) = &decision.pin {
+        return Route::Refused(PinRefusal::CannotRoute { host: host.clone(), why });
+    }
+    if let Some(os) = decision.os {
+        return Route::Refused(PinRefusal::OsCannotRoute { os, why });
+    }
+    let reason = Some(LocalReason::Failed { reason: why });
+    if run.desktop.is_some() {
+        Route::Refused(PinRefusal::desktop_not_here(reason))
+    } else {
+        Route::Local { reason }
     }
 }
 
@@ -4560,6 +4578,7 @@ mod tests {
             words: &words,
             given: None,
             pin: None,
+            os: None,
             desktop_hidden: false,
             builder_only: false,
         };

@@ -5845,6 +5845,363 @@ fn a_pinned_prek_run_naming_its_files_in_a_git_hook_is_refused() {
     );
 }
 
+/// A heavy gate running `command`, given `--os` for `os`.
+fn on_os(command: &[String], os: BuilderOs) -> Inputs<'_> {
+    Inputs {
+        os: Some(os),
+        ..heavy(command)
+    }
+}
+
+/// The refusal line of a run given `--os macos` that cannot route, for `why`.
+fn macos_refused(why: &str) -> String {
+    format!("gate: --os macos cannot route this run: {why}")
+}
+
+/// Why a run given `--os macos` has no candidate.
+const NO_MACOS: &str = "no macOS builder's patterns match it";
+
+/// Where `dotnet build` goes under `config` when given `--os windows`, then `--os macos`: the builder and its later
+/// candidates by alias, as [`goes_to`] writes them, else the refusal's line.
+fn picks_by_os(config: &Config) -> [String; 2] {
+    let command = words(&["dotnet", "build"]);
+    [BuilderOs::Windows, BuilderOs::Macos].map(|os| match decide(&on_os(&command, os), &FakeFacts::with_config(config.clone())) {
+        Route::Routed(run) => goes_to(&[&[run.builder.alias.as_str()], later_aliases(&run).as_slice()].concat()),
+        route => refused(route).line(),
+    })
+}
+
+/// The builders `aliases`, the pick first, as [`picks_by_os`] gives them.
+fn goes_to(aliases: &[&str]) -> String {
+    aliases.join(", then ")
+}
+
+/// The refusal of `--os macos` with no candidate, as [`picks_by_os`] gives it.
+fn no_mac() -> String {
+    macos_refused(NO_MACOS)
+}
+
+/// The refusal of `--os windows` with no candidate, as [`picks_by_os`] gives it.
+fn no_windows() -> String {
+    "gate: --os windows cannot route this run: no Windows builder's patterns match it".to_owned()
+}
+
+#[test]
+fn os_row_a_with_only_the_main_host_windows_goes_there_and_macos_is_refused() {
+    let config = with_builders(r#"{"yaat": ["dotnet *"]}"#, "[]");
+    assert_eq!(picks_by_os(&config), [goes_to(&["builder-1"]), no_mac()]);
+}
+
+#[test]
+fn os_row_b_windows_goes_to_the_best_windows_builder_in_the_usual_order() {
+    let config = with_builders(r#"{"yaat": ["dotnet *"]}"#, TWO_WINDOWS);
+    assert_eq!(picks_by_os(&config), [goes_to(&["win-2", "win-3", "builder-1"]), no_mac()]);
+
+    let command = words(&["dotnet", "build"]);
+    let facts = FakeFacts::with_config(config)
+        .with_figures("win-2", figures(60.0, None))
+        .with_figures("win-3", figures(0.0, None))
+        .with_figures("builder-1", figures(90.0, None));
+    let run = routed(decide(&on_os(&command, BuilderOs::Windows), &facts));
+    assert_eq!(run.builder.alias, "win-3", "the free builder finishes first");
+    assert_eq!(later_aliases(&run), ["win-2", "builder-1"], "the others follow by score");
+    assert!(run.balanced.is_some(), "scored as the ordinary pick is");
+
+    let first = with_builders(r#"{"yaat": ["dotnet *"]}, "first": {"yaat": ["dotnet build*"]}"#, TWO_WINDOWS);
+    assert_eq!(picks_by_os(&first)[0], goes_to(&["builder-1", "win-2", "win-3"]), "a first pattern leads");
+}
+
+#[test]
+fn os_row_c_with_the_main_list_and_a_mac_each_os_goes_to_its_own() {
+    let config = with_builders(r#"{"yaat": ["dotnet *"]}"#, MAC_BUILD);
+    assert_eq!(picks_by_os(&config), [goes_to(&["builder-1"]), goes_to(&["mac-1"])]);
+}
+
+#[test]
+fn os_row_d_with_only_the_mac_listing_the_repo_windows_is_refused() {
+    let config = with_builders(r#"{"other": ["*"]}"#, MAC_BUILD);
+    assert_eq!(picks_by_os(&config), [no_windows(), goes_to(&["mac-1"])]);
+}
+
+#[test]
+fn os_row_e_a_mac_that_does_not_list_the_repo_never_takes_the_main_list() {
+    let mac = r#"[{"host": "mac-1", "os": "macos", "root": "/m", "repos": {"other": ["*"]}}]"#;
+    let config = with_builders(r#"{"yaat": ["dotnet *"]}"#, mac);
+    assert_eq!(picks_by_os(&config), [goes_to(&["builder-1"]), no_mac()]);
+}
+
+#[test]
+fn os_row_f_a_mac_whose_own_patterns_miss_is_refused_though_the_main_list_matches() {
+    let mac = r#"[{"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["cargo *"]}}]"#;
+    let config = with_builders(r#"{"yaat": ["dotnet *"]}"#, mac);
+    assert_eq!(picks_by_os(&config), [goes_to(&["builder-1"]), no_mac()]);
+}
+
+#[test]
+fn os_row_g_a_main_host_whose_patterns_miss_is_no_windows_candidate() {
+    let config = with_builders(r#"{"yaat": ["cargo *"]}"#, MAC_BUILD);
+    assert_eq!(picks_by_os(&config), [no_windows(), goes_to(&["mac-1"])]);
+}
+
+#[test]
+fn os_row_i_a_not_routed_mac_and_a_hosts_entry_are_never_candidates() {
+    let config = Config::parse(
+        r#"{"host": "builder-1", "hosts": ["win-7"], "repos": {"yaat": ["dotnet *"]},
+            "builders": [{"host": "mac-9", "os": "macos", "root": "/m", "routed": false, "repos": {"yaat": ["*"]}}]}"#,
+    )
+    .expect("usable");
+    assert_eq!(picks_by_os(&config), [goes_to(&["builder-1"]), no_mac()]);
+}
+
+#[test]
+fn os_row_j_the_second_mac_is_the_next_candidate_and_host_is_none() {
+    let config = with_builders(r#"{"yaat": ["*"]}"#, TWO_MACS);
+    assert_eq!(picks_by_os(&config), [goes_to(&["builder-1"]), goes_to(&["mac-1", "mac-2"])]);
+    let command = words(&["dotnet", "build"]);
+    let facts = FakeFacts::with_config(config);
+    let inputs = on_os(&command, BuilderOs::Macos);
+    let run = routed(decide(&inputs, &facts));
+    let second = later_run(&inputs, &facts, &run.later[0]).expect("mac-2 can be tried");
+    assert_eq!(second.builder.alias, "mac-2");
+}
+
+#[test]
+fn a_later_candidate_of_an_os_run_that_is_now_of_another_os_is_skipped() {
+    let command = words(&["dotnet", "build"]);
+    let inputs = on_os(&command, BuilderOs::Macos);
+    let run = routed(decide(&inputs, &FakeFacts::with_config(with_builders(r#"{"yaat": ["*"]}"#, TWO_MACS))));
+    let changed = r#"[{"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["*"]}},
+        {"host": "mac-2", "os": "windows", "repos": {"yaat": ["*"]}}]"#;
+    let now = FakeFacts::with_config(with_builders(r#"{"yaat": ["*"]}"#, changed));
+    assert_eq!(
+        later_run(&inputs, &now, &run.later[0]).map(|run| run.builder.alias),
+        Err(Some("remote.json no longer lists it as a macOS builder for yaat".to_owned()))
+    );
+}
+
+#[test]
+fn a_later_mac_of_an_os_run_that_can_no_longer_run_it_is_skipped_saying_why() {
+    let command = words(&["dotnet", "build", "tests/X"]);
+    let inputs = on_os(&command, BuilderOs::Macos);
+    let untouched = windows_change_facts(r#"{"other": ["*"]}"#, TWO_MACS, WindowsChange::Untouched);
+    let run = routed(decide(&inputs, &untouched));
+    let now = windows_change_facts(r#"{"other": ["*"]}"#, TWO_MACS, touched());
+    assert_eq!(
+        later_run(&inputs, &now, &run.later[0]).map(|run| run.builder.alias),
+        Err(Some("the change touches tools/Hook/a.cs (.gate/windows.toml)".to_owned()))
+    );
+}
+
+#[test]
+fn an_os_run_no_mac_can_take_is_refused_saying_why() {
+    let macos_line = |command: &[&str], facts: &FakeFacts| refused(decide(&on_os(&words(command), BuilderOs::Macos), facts)).line();
+    let backslash = FakeFacts {
+        config: Ok(Some(with_builders(r#"{"yaat": ["*"]}"#, TWO_MACS))),
+        ..FakeFacts::at("")
+    };
+    assert_eq!(
+        macos_line(&["dotnet", "test", "--filter", r"Name~Foo\.Bar"], &backslash),
+        macos_refused(r"a word still holds a \, which a macOS builder reads another way")
+    );
+    let desktop = builder_desktop_facts(r#"{"yaat": ["dotnet *"]}"#, MAC_BUILD, &["dotnet build*"], &[]);
+    let no_desktop = macos_refused("it asks for a desktop, which a macOS builder does not have");
+    assert_eq!(macos_line(&["dotnet", "build"], &desktop), no_desktop);
+    let build = words(&["dotnet", "build"]);
+    assert_eq!(
+        refused(decide(&hidden_run(on_os(&build, BuilderOs::Macos)), &desktop)).line(),
+        no_desktop,
+        "--desktop hidden is refused as with a pinned Mac"
+    );
+    let windows_only = windows_only_facts(r#"{"other": ["*"]}"#, MAC_THEN_WINDOWS_TEST, true);
+    assert_eq!(
+        macos_line(&["dotnet", "test", "tests/X"], &windows_only),
+        macos_refused("it may test a Windows-only project, which a macOS builder cannot run")
+    );
+    let change = windows_change_facts(r#"{"other": ["*"]}"#, MAC_THEN_WINDOWS_DOTNET, touched());
+    assert_eq!(
+        macos_line(&["dotnet", "build", "tests/X"], &change),
+        macos_refused("the change touches tools/Hook/a.cs (.gate/windows.toml)")
+    );
+}
+
+#[test]
+fn an_os_run_the_decision_would_keep_here_is_refused_saying_why() {
+    let test = words(&["dotnet", "test"]);
+    let refusal = |command: &[String], facts: &FakeFacts| refused(decide(&on_os(command, BuilderOs::Windows), facts)).line();
+    let line = |why: &str| format!("gate: --os windows cannot route this run: {why}");
+    let local = FakeFacts {
+        local: Ok(patterns(&["dotnet test*"])),
+        ..FakeFacts::at_root()
+    };
+    assert_eq!(refusal(&test, &local), line(".gate/local.toml keeps it here (dotnet test*)"));
+    let sibling = checked(vec![(
+        sibling_root("c"),
+        Ok(SiblingFolder::Refused("is a link or a junction".to_owned())),
+    )]);
+    assert_eq!(refusal(&test, &sibling), line("sibling c is a link or a junction"));
+    let desktop = desktop_facts(None, &["dotnet test*"]);
+    assert_eq!(
+        refusal(&test, &desktop),
+        line("desktop pattern 'dotnet test*' not allowed in remote.json")
+    );
+    let outside = words(&["dotnet", "test", r"..\other\x.csproj"]);
+    assert_eq!(
+        refusal(&outside, &FakeFacts::at_root()),
+        line(r"..\other\x.csproj is outside the worktree")
+    );
+    let input = words(&["dotnet", "test", r".tmp\probe", "-p:Extra=.tmp/x.props"]);
+    assert_eq!(refusal(&input, &probe_of(past_bytes())), line(&past_cap("65 MiB in 2 files")));
+    let nowhere = FakeFacts {
+        place: Ok(None),
+        ..FakeFacts::at_root()
+    };
+    assert_eq!(refusal(&test, &nowhere), line("the gate's folder is in no git worktree"));
+    for git in [words(&["git", "commit"]), words(&["prek", "run"]), Vec::new()] {
+        let facts = FakeFacts {
+            commit_stage: true,
+            ..FakeFacts::with_config(commits_config(r#"{"yaat": ["*"]}"#, ""))
+        };
+        assert_eq!(
+            refusal(&git, &facts),
+            line("git, a prek command that names no files, and an empty command never route"),
+            "{git:?}, never a commit's stage"
+        );
+    }
+}
+
+#[test]
+fn an_os_run_in_a_git_hook_is_refused_as_a_pin_is_or_routes_with_consent() {
+    let in_hook = |command: &[String], facts: &FakeFacts| {
+        decide(
+            &Inputs {
+                git_hook: true,
+                ..on_os(command, BuilderOs::Windows)
+            },
+            facts,
+        )
+    };
+    let test = words(&["dotnet", "test"]);
+    assert_eq!(
+        refused(in_hook(&test, &hooks_facts(Some(r#"["other"]"#)))).line(),
+        "gate: --os windows cannot route this run: a gate started in a git hook routes only for a repo remote.json's hooks names"
+    );
+    assert_eq!(routed(in_hook(&test, &hooks_facts(Some(r#"["yaat"]"#)))).builder.alias, "builder-1");
+    assert_eq!(
+        refused(in_hook(&words(&["prek", "run", "--all-files"]), &hooks_facts(Some(r#"["yaat"]"#)))).line(),
+        "gate: --os windows cannot route this run: a prek inside a git hook never routes"
+    );
+}
+
+#[test]
+fn an_os_run_that_may_not_route_at_all_is_refused_before_anything_is_read() {
+    let command = words(&["dotnet", "build"]);
+    let base = on_os(&command, BuilderOs::Macos);
+    let slot = "only a heavy or light run routes, and this one is --slot";
+    let covered = "a parent gate's slot covers this gate";
+    let cases = [
+        (
+            Inputs {
+                slot: Slot::Critical,
+                ..base
+            },
+            format!("{slot} critical"),
+        ),
+        (Inputs { slot: Slot::None, ..base }, format!("{slot} none")),
+        (Inputs { local: true, ..base }, "--local keeps it here".to_owned()),
+        (
+            Inputs {
+                local_parent: Some("freeze Godot"),
+                ..base
+            },
+            "its parent gate runs --local".to_owned(),
+        ),
+        (
+            Inputs {
+                parent: Nested::Covering,
+                ..base
+            },
+            covered.to_owned(),
+        ),
+        (
+            Inputs {
+                parent: Nested::BoxRun,
+                ..base
+            },
+            covered.to_owned(),
+        ),
+    ];
+    for (inputs, why) in cases {
+        let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["*"]}"#, TWO_MACS));
+        assert_eq!(refused(decide(&inputs, &facts)).line(), macos_refused(&why));
+        assert!(facts.asked().is_empty(), "asked {:?}", facts.asked());
+    }
+    assert_eq!(PinRefusal::os_covered(BuilderOs::Macos).line(), macos_refused(covered));
+}
+
+#[test]
+fn an_os_run_without_a_usable_routing_file_is_refused() {
+    let command = words(&["dotnet", "build"]);
+    let none = FakeFacts {
+        config: Ok(None),
+        ..FakeFacts::at_root()
+    };
+    assert_eq!(
+        refused(decide(&on_os(&command, BuilderOs::Macos), &none)).line(),
+        "gate: --os needs a usable remote.json: there is none"
+    );
+}
+
+#[test]
+fn a_light_os_run_is_never_kept_faster_here() {
+    let facts = faster_desktop_facts(&["dotnet test*"]);
+    let command = words(&["dotnet", "build"]);
+    let inputs = Inputs {
+        slot: Slot::Light,
+        ..on_os(&command, BuilderOs::Windows)
+    };
+    assert_eq!(routed(decide(&inputs, &facts)).builder.alias, "win-2");
+    assert_eq!(facts.local_p50_asked.get(), 0, "it asks no local p50");
+}
+
+#[test]
+fn an_os_run_of_a_no_build_test_whose_last_build_ran_here_routes_without_the_pc_s_build() {
+    let command = words(&["dotnet", "test", "One/One.csproj", "-c", "Release", "--no-build"]);
+    for (os, builder) in [(BuilderOs::Macos, "mac-1"), (BuilderOs::Windows, "win-2")] {
+        let facts = FakeFacts {
+            built_here: Some("one".to_owned()),
+            ..FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, MAC_THEN_WINDOWS_TEST))
+        };
+        let run = routed(decide(&on_os(&command, os), &facts));
+        assert_eq!(run.builder.alias, builder);
+        assert_eq!(run.send, None, "the PC's build is never sent");
+        assert!(!run.words.iter().any(|word| word == "--no-build"), "{:?}", run.words);
+        if os == BuilderOs::Windows {
+            let host = later_run(&on_os(&command, os), &facts, &run.later[0]).expect("host can be tried");
+            assert_eq!((host.builder.alias.as_str(), host.send), ("builder-1", None), "nor to the next builder");
+        }
+        assert_eq!(facts.built_here_asked.get(), 0, "the record is never asked");
+    }
+}
+
+#[test]
+fn a_hidden_os_run_routes_hidden_to_a_windows_builder_or_is_refused() {
+    let facts = builder_desktop_facts(r#"{"other": ["*"]}"#, TWO_WINDOWS, &["dotnet build*"], &[]);
+    let run = routed(decide(&hidden_run(on_os(&words(&["dotnet", "build"]), BuilderOs::Windows)), &facts));
+    assert_eq!((run.builder.alias.as_str(), run.desktop), ("win-2", Some(DesktopMode::Hidden)));
+    assert_eq!(
+        refused(decide(&hidden_run(on_os(&words(&["dotnet", "test"]), BuilderOs::Windows)), &facts)).line(),
+        HIDDEN_UNMATCHED
+    );
+}
+
+#[test]
+fn an_os_run_is_told_what_its_candidates_patterns_were_asked() {
+    let command = words(&["dotnet", "build"]);
+    let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, "[]"));
+    refused(decide(&on_os(&command, BuilderOs::Macos), &facts));
+    assert_eq!(*facts.matched_against.borrow(), Some(("dotnet build".to_owned(), false)));
+}
+
 #[test]
 fn without_a_pin_the_choice_is_unchanged() {
     let command = words(&["dotnet", "build"]);

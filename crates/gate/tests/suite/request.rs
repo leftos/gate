@@ -70,6 +70,7 @@ fn print_request_shows_the_new_cli_request() {
         "noMarkers": false,
         "local": false,
         "builder": null,
+        "os": null,
         "desktopHidden": false,
         "godot": null,
         "lock": null,
@@ -124,6 +125,15 @@ fn print_request_shows_the_lock() {
 
     assert_eq!(case.run(&words).request()["lock"], "mac-signing");
     assert_eq!(case.run(&print_run(&["cmd"])).request()["lock"], json!(null), "no lock is null");
+}
+
+#[test]
+fn print_request_shows_the_os_in_lower_case() {
+    let case = Case::new("print_request_shows_the_os_in_lower_case");
+    let mut words = print_run(&["cmd"]);
+    words.splice(7..7, ["--os", "MacOS"]);
+
+    assert_eq!(case.run(&words).request()["os"], "macos");
 }
 
 #[test]

@@ -5843,6 +5843,267 @@ fn a_pin_under_a_covering_parent_is_refused_leaving_an_earlier_log_untouched() {
     );
 }
 
+/// The second macOS `builders` entry of an [`os_case`].
+const SECOND_MAC: &str = "mac-2";
+
+/// What a run given `--os` says after its last builder's fallback head when no builder of that OS ran it.
+const OS_NOT_HERE: &str = "; --os given, so not running here";
+
+/// A [`routed_case`] whose routing file sends its `*tool*` commands to the macOS builders `mac-1`, then `mac-2`, then to
+/// `host`, a Windows one, and lets a commit's hooks run on a builder.
+fn os_case(name: &str) -> Case {
+    let case = routed_case(name);
+    let routing = json!({
+        "host": HOST,
+        "repos": { repo(&case): ["*tool*"] },
+        "commits": [repo(&case)],
+        "builders": [
+            { "host": MAC, "os": "macos", "root": "/m", "repos": { repo(&case): ["*tool*"] } },
+            { "host": SECOND_MAC, "os": "macos", "root": "/n", "repos": { repo(&case): ["*tool*"] } },
+        ],
+    });
+    write_remote_json(&case, &routing.to_string());
+    case
+}
+
+/// Asserts the gate `pid` of `case` was refused before it queued, its `outcome`: exit 2 with `line` once, nothing run here,
+/// no journal line, and the log of an earlier run at `out.log` left as it was.
+fn assert_os_refused(case: &Case, pid: u32, outcome: &Outcome, line: &str) {
+    assert_eq!(outcome.code, Some(2), "{outcome:?}");
+    assert!(has_line_once(&outcome.stderr, line), "{outcome:?}");
+    assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
+    let journal = fs::read_to_string(case.root().join("events.jsonl")).unwrap_or_default();
+    assert!(
+        !journal.contains(&format!(r#""pid":{pid},"#)),
+        "the refused gate journals nothing: {journal}"
+    );
+    assert_eq!(
+        fs::read_to_string(case.folder().join("out.log")).expect("the earlier log is still there"),
+        "an earlier run's log\n",
+        "the refusal leaves the earlier log as it was"
+    );
+}
+
+/// Writes an earlier run's log at the case's `out.log`.
+fn earlier_log(case: &Case) {
+    fs::write(case.folder().join("out.log"), "an earlier run's log\n").expect("the earlier log can be written");
+}
+
+#[test]
+fn an_os_run_goes_to_a_builder_of_that_os_and_is_journaled_unpinned() {
+    for (name, option, builder) in [("routing-os-windows", "--os=Windows", HOST), ("routing-os-macos", "--os=macos", MAC)] {
+        let case = os_case(name);
+        let call = case.folder().join("call.json");
+        let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
+        let running = case.start(&routed_words("out.log", &steps, &[option], &[r".\tool.exe", "out", "ran here"]));
+        let pid = running.id();
+        let outcome = running.finish();
+
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+        assert_eq!(recorded(&call)["host"], builder, "{outcome:?}");
+        let own = own(&case, pid);
+        assert_eq!(names(&own), ["queue", "take", "release"], "{own:#?}");
+        assert!(own[0].get("pinned").is_none(), "no pick was skipped: {own:#?}");
+    }
+}
+
+#[test]
+fn an_os_run_whose_first_builder_is_down_runs_on_the_next_of_that_os() {
+    let case = os_case("routing-os-next");
+    let steps = shown(&stub(
+        &case,
+        &[
+            "on mac-1",
+            "refuse unreachable",
+            "on mac-2",
+            "out ran on the second mac",
+            "status 0",
+            "on builder",
+            "out ran on host",
+            "status 0",
+        ],
+    ));
+    let running = case.start(&routed_words("out.log", &steps, &["--os", "macos"], &[r".\tool.exe", "out", "ran here"]));
+    let pid = running.id();
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(outcome.stdout.contains("ran on the second mac"), "{outcome:?}");
+    assert!(has_line(&outcome.stderr, "gate: remote mac-1 unreachable; trying mac-2"), "{outcome:?}");
+    let own = own(&case, pid);
+    assert_eq!(names(&own), ["queue", "take", "fallback", "take", "release"], "{own:#?}");
+    assert_eq!((&own[2]["host"], &own[2]["reason"]), (&json!(MAC), &json!("unreachable")), "{own:#?}");
+}
+
+#[test]
+fn an_os_run_no_builder_of_that_os_takes_exits_1_and_runs_nothing_here_nor_on_host() {
+    let case = os_case("routing-os-none-left");
+    let call = case.folder().join("call.json");
+    let record = format!("record {}", shown(&call));
+    let steps = shown(&stub(
+        &case,
+        &[
+            "on mac-1",
+            "refuse unreachable",
+            "on mac-2",
+            "refuse version",
+            "on builder",
+            &record,
+            "status 0",
+        ],
+    ));
+    let running = case.start(&routed_words("out.log", &steps, &["--os", "macos"], &[r".\tool.exe", "out", "ran here"]));
+    let pid = running.id();
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_in_order(
+        &outcome.stderr,
+        &[
+            "gate: remote mac-1 unreachable; trying mac-2",
+            &format!("gate: remote mac-2 version{OS_NOT_HERE}"),
+        ],
+    );
+    assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
+    assert!(!call.exists(), "host was never called");
+    let own = own(&case, pid);
+    assert_eq!(names(&own), ["queue", "take", "fallback", "take", "release"], "{own:#?}");
+    assert_eq!(own[2]["host"], MAC, "only the hop is a fallback: {own:#?}");
+}
+
+#[test]
+fn an_os_run_whose_client_cannot_start_exits_1_and_runs_nothing_here() {
+    let case = ssh_case("routing-os-no-ssh");
+    let mut gate = case.gate(&heavy_words_with_limit(
+        "out.log",
+        &["--os", "windows"],
+        &[r".\tool.exe", "out", "ran here"],
+    ));
+    gate.env("PATH", git_folder())
+        .env("GATE_FAKE_SSH_STEPS", case.folder().join("no-ssh.steps"));
+    let outcome = finish(gate);
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    let head = "gate: remote builder client could not start: cannot run ssh: ";
+    assert!(
+        outcome.stderr.lines().any(|line| line.starts_with(head) && line.ends_with(OS_NOT_HERE)),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
+}
+
+/// A full pool of every builder of the OS is one wait that lists them all and never host's, which is free; once the
+/// budget is spent the run ends.
+#[test]
+fn an_os_run_waits_on_every_pool_of_that_os_and_ends_full() {
+    let case = os_case("routing-os-full");
+    let (first_go, second_go) = (case.folder().join("first-go"), case.folder().join("second-go"));
+    let first = several_pool_holder(&case, "first.log", r".\tool.exe", &["--builder", MAC], &first_go);
+    let second = several_pool_holder(&case, "second.log", r".\tool.exe", &["--builder", SECOND_MAC], &second_go);
+    let steps = shown(&stub(&case, &["status 0"]));
+    let waiter = case.start(&routed_words(
+        "waiter.log",
+        &steps,
+        &["--test-remote-wait-ms", "1500", "--os", "macos"],
+        &[r".\tool.exe", "out", "ran here"],
+    ));
+    let outcome = waiter.finish();
+    let_go(&first_go);
+    let_go(&second_go);
+    assert_eq!((first.finish().code, second.finish().code), (Some(0), Some(0)));
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_eq!(
+        remote_waiting_line(&outcome),
+        "gate: waiting for a remote slot on mac-1 or mac-2 (2 busy)"
+    );
+    assert!(
+        has_line_once(&outcome.stderr, &format!("gate: remote mac-1 full{OS_NOT_HERE}")),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
+}
+
+#[test]
+fn an_os_run_no_pattern_of_that_os_matches_exits_2_with_nothing_queued() {
+    let case = os_case("routing-os-no-pattern");
+    earlier_log(&case);
+    let steps = shown(&stub(&case, &["status 0"]));
+    let running = case.start(&routed_words("out.log", &steps, &["--os", "macos"], &["cmd", "/c", "echo ran here"]));
+    let pid = running.id();
+    let outcome = running.finish();
+
+    let line = "gate: --os macos cannot route this run: no macOS builder's patterns match it";
+    assert_os_refused(&case, pid, &outcome, line);
+}
+
+#[test]
+fn a_git_commit_given_an_os_is_refused_and_is_no_commit_stage() {
+    let case = os_case("routing-os-commit");
+    earlier_log(&case);
+    let steps = shown(&stub(&case, &["status 0"]));
+    let running = case.start(&routed_words(
+        "out.log",
+        &steps,
+        &["--os", "windows"],
+        &["git", "commit", "--allow-empty", "-m", "never made"],
+    ));
+    let pid = running.id();
+    let outcome = running.finish();
+
+    let line = "gate: --os windows cannot route this run: git, a prek command that names no files, and an empty command never route";
+    assert_os_refused(&case, pid, &outcome, line);
+    assert_eq!(git(&case, &["rev-list", "--all"]).trim(), "", "no commit was made");
+}
+
+#[test]
+fn an_os_run_under_a_covering_parent_is_refused() {
+    let case = os_case("routing-os-covered");
+    earlier_log(&case);
+    let steps = shown(&stub(&case, &["status 0"]));
+    let words = routed_words("out.log", &steps, &["--os", "macos"], &[r".\tool.exe", "out", "ran here"]);
+    let running = start(marked(&case, &words, &test_marker(&case, "heavy")));
+    let pid = running.id();
+    let outcome = running.finish();
+
+    let line = "gate: --os macos cannot route this run: a parent gate's slot covers this gate";
+    assert_os_refused(&case, pid, &outcome, line);
+}
+
+#[test]
+fn an_os_run_with_a_word_that_is_not_valid_unicode_is_refused() {
+    let case = os_case("routing-os-not-unicode");
+    earlier_log(&case);
+    let mut command = case.gate(&heavy_words_with_limit("out.log", &["--os", "windows"], &[r".\tool.exe", "argv"]));
+    command.arg(OsString::from_wide(&[u16::from(b'x'), 0xD800]));
+    let running = start(command);
+    let pid = running.id();
+    let outcome = running.finish();
+
+    let line = "gate: --os windows cannot route this run: a word of the command is not valid Unicode";
+    assert_os_refused(&case, pid, &outcome, line);
+}
+
+/// `--lock` narrows an `--os` run no further when nothing can take it: the `--os` line is the one said.
+#[test]
+fn an_os_run_with_a_lock_and_no_candidate_says_the_os_refusal_alone() {
+    let case = os_case("routing-os-lock");
+    earlier_log(&case);
+    let steps = shown(&stub(&case, &["status 0"]));
+    let running = case.start(&routed_words(
+        "out.log",
+        &steps,
+        &["--lock", "mac-signing", "--os", "macos"],
+        &["cmd", "/c", "echo ran here"],
+    ));
+    let pid = running.id();
+    let outcome = running.finish();
+
+    let line = "gate: --os macos cannot route this run: no macOS builder's patterns match it";
+    assert_os_refused(&case, pid, &outcome, line);
+    assert!(!outcome.stderr.contains("gate: --lock"), "{outcome:?}");
+}
+
 #[test]
 fn a_run_both_builders_refuse_runs_here_after_trying_each_once() {
     let case = two_builder_case("routing-both-refuse");
@@ -7310,6 +7571,30 @@ fn a_light_no_build_run_that_drops_its_no_build_is_routed_as_heavy() {
     assert_eq!(took_on(&case, pid), [HOST], "the run took a slot of the builder: {events:#?}");
     let queue = events.iter().find(|event| event["event"] == "queue").expect("the run queued");
     assert!(queue.get("notRouted").is_none(), "a run the builder takes names no reason: {queue}");
+}
+
+/// Unlike the run above, one given `--os` routes as given: the router drops the word for the builder, and the run is
+/// never turned into a heavy run of the words it would leave here.
+#[test]
+fn a_light_no_build_os_run_routes_as_given() {
+    let case = routed_case("routing-os-light-no-build");
+    dotnet_cmd(&case);
+    tracked_project(&case, "app/App.csproj", false);
+    let command = [r".\dotnet.cmd", "test", "--no-build"];
+    seed_faster_here(&case, &command, &[HOST], 1.0, 100.0);
+    let call = case.folder().join("call.json");
+    let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
+    let mut before = vec!["--test-remote-client", steps.as_str(), "--os", "windows"];
+    before.extend(GIT_HANG_GUARDS);
+
+    let outcome = finish(case.gate(&run_words("out.log", &before, &command)));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let dropped: Vec<&str> = outcome.stderr.lines().filter(|line| line.starts_with(DROPPED)).collect();
+    assert_eq!(dropped, [DROPPED_NO_BUILD_LINE], "the router's drop alone: {outcome:?}");
+    let sent = recorded(&call);
+    let words = recorded_words(&sent);
+    assert!(words.contains(&"test") && !words.contains(&"--no-build"), "the builder builds: {words:?}");
 }
 
 #[test]

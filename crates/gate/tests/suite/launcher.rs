@@ -556,6 +556,12 @@ fn a_run_godot_option_value_given_as_its_own_word_reaches_gate_exe() {
 }
 
 #[test]
+fn a_run_os_value_given_as_its_own_word_reaches_gate_exe() {
+    let name = "a_run_os_value_given_as_its_own_word_reaches_gate_exe";
+    assert_value_reaches_gate_exe(name, ["--os", "macos"], "os");
+}
+
+#[test]
 fn the_stop_tree_subcommand_is_handed_over_as_it_came() {
     let case = Case::new("the_stop_tree_subcommand_is_handed_over_as_it_came");
     let exe = install_gate(&case);
@@ -948,6 +954,36 @@ fn a_godot_option_run_without_gate_exe_is_refused_and_runs_nothing() {
         (&["--godot=4.8.0"], "--godot"),
         (&["--Godot=4.8.0"], "--godot"),
         (&["--godot", "4.8.0", "--lock", "mac-signing"], "--lock"),
+    ];
+
+    for (options, named) in calls {
+        let mut call = vec!["run", "--log", "out.log", "--timeout", "5", "--slot", "heavy"];
+        call.extend(options);
+        call.extend(["--", FAKE_TOOL, "mark", &marked]);
+        let ran = run_launcher(&case, &call);
+        assert_eq!(ran.code, Some(2), "{call:?}: {ran:?}");
+        assert_eq!(ran.stdout, "", "{call:?}: {ran:?}");
+        assert_eq!(
+            lines(&ran.stderr),
+            format!("gate: {named} needs gate.exe: a {named} run runs only on a builder"),
+            "{call:?}: {ran:?}"
+        );
+        assert!(!marker.exists(), "the command never ran: {call:?}");
+    }
+}
+
+/// A run naming an OS is refused as one holding a lock is; one given `--lock` or `--godot` too names that.
+#[test]
+fn an_os_run_without_gate_exe_is_refused_and_runs_nothing() {
+    let case = Case::new("an_os_run_without_gate_exe_is_refused_and_runs_nothing");
+    let marker = case.folder().join("marker.txt");
+    let marked = shown(&marker);
+    let calls: [(&[&str], &str); 5] = [
+        (&["--os", "macos"], "--os"),
+        (&["--os=windows"], "--os"),
+        (&["--OS=macos"], "--os"),
+        (&["--os", "macos", "--godot", "4.8.0"], "--godot"),
+        (&["--os", "macos", "--godot", "4.8.0", "--lock", "mac-signing"], "--lock"),
     ];
 
     for (options, named) in calls {

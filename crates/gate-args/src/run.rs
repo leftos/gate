@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::iter::Peekable;
 use std::path::PathBuf;
 
-use crate::problem::{GodotProblem, LockProblem, Problem, Required, Spelling};
+use crate::problem::{GodotProblem, LockProblem, OsProblem, Problem, Required, Spelling};
 use crate::request::{
     BurnRequest, Ceiling, CheckRequest, CheckSeams, CutoverRequest, CutoverSeams, DEFAULT_STALL_SECONDS, DEFAULT_TAIL_LINES, DrainAction,
     DrainRequest, DrainSeams, ExpectRequest, PruneRequest, PruneSeams, PushRequest, PushSeams, RunRequest, Slot, StopRequest, TestSeams, WarmRequest,
@@ -46,6 +46,7 @@ pub(crate) enum ValueOption {
     Env,
     Reason,
     Builder,
+    Os,
     Desktop,
     Godot,
     Lock,
@@ -277,6 +278,8 @@ pub(crate) struct RunBuilder {
     push_seams: PushSeams,
     /// `--builder <host>`: `gate check`'s builder, or the one builder a run is pinned to.
     builder: Option<String>,
+    /// `--os windows|macos`, in lower case: the OS of the builders a run may go to.
+    os: Option<&'static str>,
     /// `--desktop hidden`: the run's desktop command runs on a hidden desktop.
     desktop_hidden: bool,
     /// `--godot <x.y.z>`: the builder's Godot install the run uses.
@@ -395,6 +398,7 @@ impl RunBuilder {
             ValueOption::Env => self.env_word(value)?,
             ValueOption::Reason => self.reason = Some(Self::reason_value(spelled, value)?),
             ValueOption::Builder => self.builder = Some(value.to_owned()),
+            ValueOption::Os => self.os = Some(Self::os_value(spelled, value)?),
             ValueOption::Desktop => self.desktop_hidden = Self::desktop_value(spelled, value)?,
             ValueOption::Godot => self.godot = Some(values::godot_version(spelled, value)?),
             ValueOption::Lock => self.lock = Some(values::lock_name(value)?),
@@ -544,6 +548,7 @@ impl RunBuilder {
             | ValueOption::Env
             | ValueOption::Reason
             | ValueOption::Builder
+            | ValueOption::Os
             | ValueOption::Desktop
             | ValueOption::Godot
             | ValueOption::Lock => {}
@@ -566,6 +571,16 @@ impl RunBuilder {
             return Err(Problem::EmptyReason(spelled.to_owned()));
         }
         Ok(value.to_owned())
+    }
+
+    /// The OS `--os`'s value names, in lower case: `windows` or `macos`, in any ASCII case, are its values.
+    fn os_value(spelled: &str, value: &str) -> Result<&'static str, Problem> {
+        ["windows", "macos"].into_iter().find(|os| os.eq_ignore_ascii_case(value)).ok_or_else(|| {
+            Problem::Os(OsProblem::BadValue {
+                option: spelled.to_owned(),
+                value: value.to_owned(),
+            })
+        })
     }
 
     /// Whether `--desktop`'s value asks for a hidden desktop: `hidden`, in any ASCII case, is its one value.
@@ -633,7 +648,8 @@ impl RunBuilder {
     }
 
     /// The run request, or every problem: those found while reading, then the test seams that cannot work together,
-    /// then `--alone` with a slot other than critical, then a local or critical run's missing reason, then each missing
+    /// then `--alone` with a slot other than critical, then the options a run that can never route cannot take, `--os`
+    /// ahead of the others and refused beside `--builder` too, then a local or critical run's missing reason, then each missing
     /// input in the order slot, timeout, log, command.
     pub(crate) fn finish_run(mut self, command: Vec<OsString>) -> Result<RunRequest, Vec<Problem>> {
         let spelling = self.spelling;
@@ -643,6 +659,7 @@ impl RunBuilder {
         if self.alone && self.slot.is_some_and(|slot| slot != Slot::Critical) {
             self.problems.push(Problem::AloneNeedsCritical(spelling));
         }
+        self.check_os();
         self.check_never_routes();
         if !self.given.contains(&RunOption::Value(ValueOption::Reason)) {
             let local = self.local;
@@ -674,6 +691,7 @@ impl RunBuilder {
                 local: self.local,
                 alone: self.alone,
                 builder: self.builder,
+                os: self.os,
                 desktop_hidden: self.desktop_hidden,
                 godot: self.godot,
                 lock: self.lock,
@@ -688,6 +706,22 @@ impl RunBuilder {
                 spelling,
             }),
             _ => Err(self.problems),
+        }
+    }
+
+    /// Refuses `--os` beside `--builder`, and on a run that can never route ([`Self::never_routes`]).
+    fn check_os(&mut self) {
+        let Some(os) = self.os else {
+            return;
+        };
+        if self.builder.is_some() {
+            self.problems.push(Problem::OptionsConflict {
+                option: "--os",
+                other: "--builder",
+            });
+        }
+        if let Some(why) = self.never_routes() {
+            self.problems.push(Problem::Os(OsProblem::CannotRoute { os, why }));
         }
     }
 

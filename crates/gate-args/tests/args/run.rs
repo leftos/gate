@@ -29,6 +29,7 @@ fn run_reads_every_option_and_the_defaults() {
             local: false,
             alone: false,
             builder: None,
+            os: None,
             desktop_hidden: false,
             godot: None,
             reason: None,
@@ -691,6 +692,95 @@ fn run_takes_a_builder() {
         USAGE.lines().any(|line| line.starts_with("  --builder <host> ")),
         "the usage lists --builder:\n{USAGE}"
     );
+}
+
+#[test]
+fn run_takes_an_os_in_any_ascii_case() {
+    assert_eq!(run_with(&["--os", "macos", "--", "cmd"]).os, Some("macos"));
+    assert_eq!(
+        run_with(&["--os=Windows", "--", "cmd"]).os,
+        Some("windows"),
+        "the inline form, in any ASCII case"
+    );
+    assert_eq!(run_with(&["--os", "MACOS", "--", "cmd"]).os, Some("macos"));
+    assert_eq!(run_with(&["--", "cmd"]).os, None, "none by default");
+    let line = "  --os windows|macos   route this run to a builder of that OS, never another OS and never here";
+    let lines: Vec<&str> = USAGE.lines().collect();
+    let at = lines.iter().position(|found| *found == line).expect("the usage lists --os");
+    assert_eq!(
+        lines[at - 1],
+        "  --builder <host>     route this run to the builder <host> alone, never another and never here; heavy and light runs",
+        "directly under --builder"
+    );
+}
+
+#[test]
+fn an_os_value_other_than_windows_or_macos_is_refused() {
+    assert_eq!(
+        problems_with(&["--os", "linux", "--", "cmd"]),
+        ["gate: --os takes windows or macos, got 'linux'"]
+    );
+    assert_eq!(problems_with(&["--os", "--", "cmd"]), ["gate: --os needs a value"]);
+    assert_eq!(problems_with(&["--os=", "--", "cmd"]), ["gate: --os needs a value"]);
+    assert_eq!(
+        problems_with(&["--os", "macos", "--os", "windows", "--", "cmd"]),
+        ["gate: --os is given twice"]
+    );
+}
+
+#[test]
+fn an_os_beside_a_builder_is_refused() {
+    assert_eq!(
+        problems_with(&["--os", "macos", "--builder", "mac-1", "--", "cmd"]),
+        ["gate: --os cannot be given with --builder"]
+    );
+    assert_eq!(
+        problems_with(&["--builder", "mac-1", "--os", "macos", "--", "cmd"]),
+        ["gate: --os cannot be given with --builder"],
+        "in either order"
+    );
+}
+
+#[test]
+fn an_os_with_local_or_on_a_critical_or_no_slot_is_refused_and_on_light_is_not() {
+    assert_eq!(
+        problems_with(&["--os", "macos", "--local", "--reason", "trial", "--", "cmd"]),
+        ["gate: --os macos cannot route this run: --local keeps it here"]
+    );
+    assert_eq!(
+        problems_with(&["--lock", "a", "--os", "macos", "--local", "--reason", "trial", "--", "cmd"]),
+        [
+            "gate: --os macos cannot route this run: --local keeps it here",
+            "gate: --lock cannot go with --local: a --lock run runs only on a builder",
+        ],
+        "the --os refusal comes first"
+    );
+    let on = |slot: &str| {
+        os(&[
+            "run",
+            "--slot",
+            slot,
+            "--timeout",
+            "5",
+            "--log",
+            "out.log",
+            "--os",
+            "Windows",
+            "--reason",
+            "r",
+            "--",
+            "cmd",
+        ])
+    };
+    for slot in ["none", "critical"] {
+        assert_eq!(
+            problems_of(on(slot)),
+            [format!(
+                "gate: --os windows cannot route this run: only a heavy or light run routes, and this one is --slot {slot}"
+            )]
+        );
+    }
+    assert_eq!(run_of(on("light")).os, Some("windows"), "a light run may name an OS");
 }
 
 #[test]

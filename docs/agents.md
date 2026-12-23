@@ -13,7 +13,7 @@ The installed gate prints this page: `pwsh -NoProfile -File tools/gate.ps1 help 
 Always through the repo's launcher, `tools/gate.ps1`, a copy of the file in gate's repo (https://github.com/leftos/gate):
 
 ```
-pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <seconds> --slot heavy|light|critical|none [--alone] [--stall <seconds>] [--tail <lines>] [--no-markers] [--env NAME[=value]] [--godot <x.y.z>] [--builder <host>] [--desktop hidden] [--lock <name>] [--bring-tracked <glob>] [--local] [--reason "<why>"] [--cd <folder>] [--state-dir <path>] -- <command...>
+pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <seconds> --slot heavy|light|critical|none [--alone] [--stall <seconds>] [--tail <lines>] [--no-markers] [--env NAME[=value]] [--godot <x.y.z>] [--builder <host>] [--os windows|macos] [--desktop hidden] [--lock <name>] [--bring-tracked <glob>] [--local] [--reason "<why>"] [--cd <folder>] [--state-dir <path>] -- <command...>
 pwsh -NoProfile -File tools/gate.ps1 stop-tree <pid>
 ```
 
@@ -86,6 +86,12 @@ Never name a worktree's paths from the main checkout without `--cd`: gate judges
 A `--godot` run never runs on this PC, so it cannot take `--local`, and it fails when no builder has the version. It picks the engine only: a C# project still builds with the `Godot.NET.Sdk` version it names.
 
 Runs of one worktree share its one work folder on the builder, `.godot` included, and take turns on it. To keep each engine's import state apart, or to run both at once, use a worktree per engine.
+
+## Windows or macOS behaviour
+
+A test can need Windows or macOS behaviour that its project's target framework does not show. Either run it with `--os windows|macos`, or have the repo list its paths in `.gate/windows.toml`, which keeps every change touching them off the macOS builder ([routing-a-repo.md, Windows-only projects](https://github.com/leftos/gate/blob/main/docs/routing-a-repo.md#a-repo-with-windows-only-projects-its-commands-do-not-name)). Never add `--local` for that reason.
+
+An `--os` run goes only to a builder of that OS, never to this PC. It is refused (exit 2) when it cannot route, and fails (exit 1) when no such builder runs it. It cannot take `--builder` or `--local` ([design.md, Routing](https://github.com/leftos/gate/blob/main/docs/design.md#routing), OS pick).
 
 ## Sequences of gate runs
 

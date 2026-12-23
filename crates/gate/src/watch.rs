@@ -1419,6 +1419,7 @@ mod tests {
             local: false,
             alone: false,
             builder: None,
+            os: None,
             desktop_hidden: false,
             godot: None,
             reason: None,

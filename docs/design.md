@@ -87,6 +87,7 @@ The watchdog samples the command and kills its job on a stall, at the ceiling an
 | `--no-markers` | `-NoMarkers` | The command's status is the verdict; the marker scan is off (V2). | ruling |
 | `--local` | `-Local` | Never route this run to a builder (F1). | kept (F1) |
 | `--builder <host>` (or `--builder=<host>`) | none | Route this run to the builder `<host>` alone, never another and never here; heavy and light runs only ([Routing](#routing), Pinned run). | ruling (GATE-677) |
+| `--os windows\|macos` (or `--os=<os>`) | none | Route this run to a builder of that OS, never another OS and never here; heavy and light runs only, not with `--builder` ([Routing](#routing), OS pick). | ruling (GATE-1087) |
 | `--desktop hidden` | none | Run a command that matches a declared, consented `.gate/desktop.toml` pattern of any mode as a hidden run on a desktop of its own no one sees, this run only; heavy and light runs only, allowed with `--builder` ([Routing](#routing), the desktop paragraphs). | ruling (GATE-1039) |
 | `--godot <x.y.z>` | none | Use the builder's Godot `<x.y.z>` install in place of the repo's Godot pins, this run only; a `--godot` run never runs here, so it is refused with `--local` and with `--slot critical` or `none` ([Routing](#routing), the Godot option paragraphs). | ruling |
 | `--lock <name>` | none | Hold the builder-wide lock `<name>` while the command runs on its builder; a `--lock` run never runs here, so it is refused with `--local` and with `--slot critical` or `none`. The macOS box holds it; the Windows box refuses it ([Routing](#routing), the lock paragraphs). | ruling |
@@ -930,8 +931,8 @@ Further modes arrive as subcommands of the same binary, each designed with its i
 |---|---|
 | 0 | The command exited 0 and its log holds no failure marker. `gate check` found nothing missing or too old (with `--builder`, nothing missing). |
 | `N` | The command's own non-zero status, passed through whole: the gate exits with the command's 32-bit exit code (300 stays 300; 0xFFFFFFFF reads as -1 where a caller reads it signed), and the FAILED line and the journal show it signed (a routed run whose connection was lost reports 255, RC7). |
-| 1 | The command exited 0 but its log holds a failure marker (never with `--no-markers`, V2); or the gate itself failed after the command started (X4); or it failed before queueing (the working directory, the command's environment, the log's folder or an earlier log that cannot be removed); or a pinned, desktop, `--lock` or `--godot` run no builder ran; or a routed run passed but its changes or outputs could not be brought back for a reason other than a lost connection (RC9, D1); or `gate check` found something missing or too old, or could not run (outside a git worktree; with `--builder`, also an unreachable builder, a different build, no box, or a `remote.json` missing or unusable). |
-| 2 | Usage: a missing, unknown or invalid input; a `.cmd` or `.bat` word the gate refuses (C5); a `--log` inside the state root; a critical gate under a heavy or light slot marker (K7); `--alone` with a slot other than critical, or inside a gate's command; a `--local` or `--slot critical` run without `--reason`, or with a blank one; a gate whose script lost its caller (below); a `--lock` or `--godot` run the route would keep here ([Routing](#routing)). Nothing is queued. `gate box` also uses 2 for a refused payload and for a refused subfolder or batch word ([The box side](#the-box-side)). |
+| 1 | The command exited 0 but its log holds a failure marker (never with `--no-markers`, V2); or the gate itself failed after the command started (X4); or it failed before queueing (the working directory, the command's environment, the log's folder or an earlier log that cannot be removed); or a pinned, `--os`, desktop, `--lock` or `--godot` run no builder ran; or a routed run passed but its changes or outputs could not be brought back for a reason other than a lost connection (RC9, D1); or `gate check` found something missing or too old, or could not run (outside a git worktree; with `--builder`, also an unreachable builder, a different build, no box, or a `remote.json` missing or unusable). |
+| 2 | Usage: a missing, unknown or invalid input; a `.cmd` or `.bat` word the gate refuses (C5); a `--log` inside the state root; a critical gate under a heavy or light slot marker (K7); `--alone` with a slot other than critical, or inside a gate's command; a `--local` or `--slot critical` run without `--reason`, or with a blank one; a gate whose script lost its caller (below); a `--builder`, `--os`, `--lock` or `--godot` run the route would keep here ([Routing](#routing)). Nothing is queued. `gate box` also uses 2 for a refused payload and for a refused subfolder or batch word ([The box side](#the-box-side)). |
 | 124 | The watchdog killed the command: STALLED, TIMED OUT or BACKSTOP (X2), for a routed run by the builder (TIMED OUT, BACKSTOP) or the client (STALLED, BACKSTOP); or a routed run's fetch outlived its transfer ceiling: TRANSFER TIMED OUT. |
 | 127 | The command could not be started (C7); the slot is released at once. `gate box run` uses it for the same failure. |
 | 75 | A builder refused a routed run (`gate box`): busy (`gate box run` finding its work folder's lock held), unreachable, parity, rebooted, tools, layout (the box could not clear or lay out its work folder), inputs, lfs, desktop (the box could not give the run the builder's desktop), install (the builder's gate or its desktop helper is not installed where only administrators can change it), version. The PC side reads the refusal and falls back to a local run, so a caller sees 75 only as a command's own status, or as a refusal that carried no reason (T5). |
@@ -1093,7 +1094,9 @@ The lines of a run that starts its command:
 
   When the reason is one the run retries and a later builder is left to try ([Routing](#routing), The next builder), the line ends `; trying <next alias>` in place of `; running here`: `gate: remote mac-1 version; trying host`. The last builder says `; running here`. The next builder is built before the line is said, so the log holds the refusing attempt's lines, then the next builder's own read notes, then this line, then the next builder's route lines.
 
-  A desktop run (a command matching a consented `.gate/desktop.toml` pattern) never runs here, so its last end says `gate: remote <alias> <reason>; a desktop run never runs here` in place of `; running here` and the gate ends with exit 1, as a pinned run does: no `fallback` line is journaled for that end (hops to earlier builders keep theirs), `fellBack` is not set for it and no duration is filed. A pinned desktop run keeps the pin's line. A later candidate whose run cannot be built is skipped like a refused one, so the walk goes on to the next.
+  A desktop run (a command matching a consented `.gate/desktop.toml` pattern) never runs here, so its last end says `gate: remote <alias> <reason>; a desktop run never runs here` in place of `; running here` and the gate ends with exit 1, as a pinned run does: no `fallback` line is journaled for that end (hops to earlier builders keep theirs), `fellBack` is not set for it and no duration is filed.
+
+  A pinned desktop run keeps the pin's line, and one given `--os` says the `--os given` line. A later candidate whose run cannot be built is skipped like a refused one, so the walk goes on to the next.
 
   A connection lost after the command's start marker says `gate: remote <alias> rebooted|unreachable after the command started; it may have run there; a desktop run never runs here` and tries no other builder; one lost before the marker (while the box waits for the desktop lock, say) says the plain line and hops on as any other. A desktop run the box refuses `desktop` because its desktop stayed busy says the box's `gate: not routed: the builder's desktop stayed busy for <n> s` first, then `gate: remote <alias> desktop; a desktop run never runs here`. A light run a critical request rerouted to a builder is no desktop run and runs here after a refusal.
 
@@ -1109,7 +1112,7 @@ The lines of a run that starts its command:
 
   One the route would keep here is refused, exit 2 before anything runs: `gate: --godot <v> cannot route this run: <reason>`, the reasons being a `--lock` run's. A run given both options names `--lock` in each of these lines. A run that is not refused says, on stderr and in the log, before the push, `gate: using Godot <v> on <host>, as --godot asks`.
 
-  A candidate skipped for a reason other than a steer-off says it in the log only: `gate: not trying <alias>: <reason>` (`gate: not trying builder: ignored <remote.json path>: repos is missing`). A steer-off says nothing.
+  A candidate skipped for a reason other than a steer-off says it in the log only: `gate: not trying <alias>: <reason>` (`gate: not trying builder: ignored <remote.json path>: repos is missing`). A steer-off says nothing, except for a run given `--os` (**OS pick**).
 
   A `layout` fallback removes the worktree's warm-up record, but only while it is the `warm` record of the builder the run went to, for the warm-up file on disk, under the remote key; another builder's record and the other fallbacks keep it.
 
@@ -2610,7 +2613,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A `sendBuild` repo's `--no-build` test picked by a `macos` entry drops `--no-build` and sends no build, unless its last build ran here (the built-here record, [Glossary](GLOSSARY.md)): a dotnet `test` or `run --no-build` of that kind is kept off the Mac as a Windows-only test is, and goes to the next Windows builder with a send, else runs here.
 
-  A run pinned with `--builder` never asks the record. The words sent to a `macos` builder use `/` inside the recognised path spans. A repo listed only in a `builders` entry is routed ([`gate check`](#gate-check) treats it so).
+  A run pinned with `--builder` or given `--os` never asks the record. The words sent to a `macos` builder use `/` inside the recognised path spans. A repo listed only in a `builders` entry is routed ([`gate check`](#gate-check) treats it so).
 
   **A light gate.** A matched light command not kept here by `.gate/local.toml`, and not a desktop, `--lock` or `--godot` run (which skips this comparison and always routes), is kept here when it is provably faster here: its learned local p50 is under 0.8 times the expected finish of the builder the run would go to. That builder is the best capable one left after the macOS and backslash steer-offs, and its finish is the score above, so a queue wait and a cold folder count.
 
@@ -2618,7 +2621,9 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A light run kept here says `gate: not routed: faster here: about <p50> here, <alias> about <finish>`, both spans in the expected-time line's units, and journals `notRouted: "faster here"`; the journal's `reason` stays the run's own `--reason`. A light `--local` says `gate: not routed: --local` and journals `notRouted: "--local"`, as a heavy one does.
 
-  A light run (not `--alone`, not pinned with `--builder`) whose words carry `--no-build` works out, before its route, whether the drop would happen (no nothing-back record, or no `obj/project.assets.json`; one git worktree call). When it would, the run turns heavy with the dropped words first, and its one route decision is a heavy run's (its nesting, covering parent, builder figures and declared-local rules), so the light proof of speed is never consulted for it and no `faster here` is said.
+  A light run (not `--alone`, not pinned with `--builder`, not given `--os`) whose words carry `--no-build` works out, before its route, whether the drop would happen (no nothing-back record, or no `obj/project.assets.json`; one git worktree call).
+
+  When it would, the run turns heavy with the dropped words first, and its one route decision is a heavy run's (its nesting, covering parent, builder figures and declared-local rules), so the light proof of speed is never consulted for it and no `faster here` is said.
 
   A repo's `.gate/local.toml` keeps such a run here when a pattern matches either the words as written (with `--no-build`) or the dropped words, saying `gate: not routed: .gate/local.toml keeps it here (<pattern>)` once. It says `gate: dropped --no-build: <reason>; building on a heavy slot` when it stays here, and `gate: dropped --no-build: <reason>` after the routed lines when it routes.
 
@@ -2638,21 +2643,51 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A routed run whose log lies in another worktree of its repository, neither its root nor a carried sibling's, is refused the same way, before any slot or snapshot, with exit 2: `gate: the log <log> is in the worktree <tree>, but the command runs in <root>; run it with --cd <tree>` ([Routing](#routing)).
 
-  A run that stays local is not checked. An unpinned run readies its log before it is routed, so its refusal replaces an earlier file there with the decision's notes and its line; a pinned run's log is readied only once routing accepted the pin, so an earlier file is left as it was.
+  A run that stays local is not checked. A run given neither `--builder` nor `--os` readies its log before it is routed, so its refusal replaces an earlier file there with the decision's notes and its line; a pinned run's log is readied only once routing accepted the pin, so an earlier file is left as it was.
 
-  Any other keep-here reason says `gate: --builder <host> cannot route this run: <why>`, with `<why>` one of `a parent gate's slot covers this gate`, `git, prek and an empty command never route`, `a gate started in a git hook routes only for a repo remote.json's hooks names`, `the gate's folder is in no git worktree`, `it asks for a desktop, which a macOS builder does not have`, `a word still holds a \, which a macOS builder reads another way`, `it may test a Windows-only project, which a macOS builder cannot run`, `the change touches <path> (<file>)`, `cannot tell whether the change touches <file>'s paths: <why>`, `a word of the command is not valid Unicode`, or the text of another kept-here reason.
+  Any other keep-here reason says `gate: --builder <host> cannot route this run: <why>`, with `<why>` one of `a parent gate's slot covers this gate`, `git, a prek command that names no files, and an empty command never route`, `a prek inside a git hook never routes`, `a gate started in a git hook routes only for a repo remote.json's hooks names`, `the gate's folder is in no git worktree`, `it asks for a desktop, which a macOS builder does not have`, `a word still holds a \, which a macOS builder reads another way`, `it may test a Windows-only project, which a macOS builder cannot run`, `the change touches <path> (<file>)`, `cannot tell whether the change touches <file>'s paths: <why>`, `a word of the command is not valid Unicode`, or the text of another kept-here reason.
 
   A pinned run its builder refuses (any reason), cannot reach, whose client cannot start, or whose work-folder key another run holds, ends with exit 1 and `gate: remote <host> <reason>; --builder given, so not running here` (or `gate: remote <host> client could not start: <detail>; --builder given, so not running here`). A connection lost after the command's start marker says `gate: remote <host> <reason> after the command started; it may have run there; --builder given, so not running here`.
 
   No other builder is tried, nothing runs here and no `fallback` event is journaled: the journal holds `queue`, `take` and a `release` with status 1, and no `take` when the run ended before a slot.
 
+  **OS pick.** `gate run --os windows|macos` (or `--os=<os>`, the value in any ASCII case) routes a heavy or light run to a builder of that OS, never to one of the other OS and never to this PC. It is for one run; a repo's `.gate/windows.toml` is what keeps every affected change off the Mac.
+  The candidates are the routed `builders` entries of that OS whose own `repos.<repo>` patterns match the command, and `host`, a Windows builder, when the top-level patterns match. A `hosts` entry and a not-routed builder are never candidates, and a pin's fall-back to the main patterns does not apply.
+  Among them the pick is the ordinary one (**Which builder**, **First builder**, **Sparing the last slots**), with `gate: balanced to`, the several-pool wait and the other candidates of that OS as its later builders.
+  It reads the worktree's `.gate/local.toml`, siblings and desktop files as any routed run does, and `--desktop hidden` with it needs the same pattern and consent. As a pinned run does, it never asks for a light run's proof of speed, a commit's stage or the built-here record, so a light run keeps its words, `--no-build` included.
+  It is never lent a light parent's slot, a critical request never reroutes it, and the flag is never passed to nested gates.
+
+  Parsing refuses these with exit 2: `gate: <option> takes windows or macos, got '<value>'`; `gate: --os cannot be given with --builder`; `gate: --os <os> cannot route this run: --local keeps it here`; and `gate: --os <os> cannot route this run: only a heavy or light run routes, and this one is --slot <none|critical>`.
+
+  The decision's refusals are usage errors (exit 2) before any slot or journal line. As for a pin, the log is readied only once routing accepted the run, so a refused run leaves an earlier file at `--log` as it was, and the notes go to stderr. A log in another worktree of the repository is refused as under **Routing**.
+
+  Without a usable routing file it says `gate: --os needs a usable remote.json: there is none` (or `<path>: <reason>`). Every other refusal says `gate: --os <os> cannot route this run: <why>`, `<why>` being one of:
+
+  - `its parent gate runs --local` or `a parent gate's slot covers this gate` (a box run included);
+  - `git, a prek command that names no files, and an empty command never route` or `a prek inside a git hook never routes`, so a `git commit` cannot take `--os`, while a `prek run` naming its files can;
+  - `a gate started in a git hook routes only for a repo remote.json's hooks names`;
+  - `no Windows builder's patterns match it` or `no macOS builder's patterns match it`, which an unlisted repo gets too;
+  - `it asks for a desktop, which a macOS builder does not have`, `it may test a Windows-only project, which a macOS builder cannot run` or `` a word still holds a \, which a macOS builder reads another way ``;
+  - `the change touches <path> (<file>)` or `cannot tell whether the change touches <file>'s paths: <why>`, from `.gate/windows.toml`;
+  - `the gate's folder is in no git worktree`, `a word of the command is not valid Unicode`, or the text of another kept-here reason.
+
+  Once routed, a refusal worth another builder (the failover's reasons, below) goes to the next candidate of that OS, saying `gate: remote <alias> <reason>; trying <next>`. A later candidate that cannot be tried, a steer-off included, says `gate: not trying <alias>: <why>` in the log.
+  `<why>` is `remote.json no longer lists it as a Windows builder for <repo>` (or `macOS`) when the file has since changed its OS.
+
+  With no candidate left, or at any other reason, the run ends with exit 1 and `gate: remote <alias> <reason>; --os given, so not running here` (or `gate: remote <alias> client could not start: <detail>; --os given, so not running here`).
+  A connection lost after the command's start marker says `gate: remote <alias> <reason> after the command started; it may have run there; --os given, so not running here`. No `fallback` line is journaled for that end; hops to earlier builders keep theirs.
+  It waits as a pinned run does: the 60 s remote wait for full pools, and for its work folder's key what a run of its slot waits, never running here past it.
+  `--lock` and `--godot` combine with it, keeping their own ceiling-long waits, and its `--os given` line is the one said.
+
+  The journal does not tell an `--os` run apart: its `queue` line carries no `pinned` and no key of its own, and its ticket is an unpinned run's.
+
   **A light gate held back.** A local light gate whose wait the critical barrier holds back with no place beside the request ([Critical drain and nesting](#critical-drain-and-nesting), "The barrier"), a plain request whose beside allowance is used up or an `--alone` one, asks the routing decision once more, with the heavy slot and no proof of speed consulted.
 
-  It does so only when it is not lent, not covered, not pinned with `--builder`, and asked the decision at its start and was kept here by it. A light run that routed at its start and fell back here is never rerouted by a critical request. When its command would route, it says `gate: held back by the critical request of gate <pid>; sending this light run to <alias>`, then the route lines, and runs on the builder; it never prints its local waiting line.
+  It does so only when it is not lent, not covered, not pinned with `--builder`, not given `--os`, and asked the decision at its start and was kept here by it. A light run that routed at its start and fell back here is never rerouted by a critical request. When its command would route, it says `gate: held back by the critical request of gate <pid>; sending this light run to <alias>`, then the route lines, and runs on the builder; it never prints its local waiting line.
 
   A command the heavy decision refuses ends the run with exit 2: the refusal line on stderr, the decision's notes in the log only, the command never run. A log in another worktree of the run's repo keeps the run waiting here.
 
-  A command that would not route waits on as before and says nothing new, as do `--local`, `--builder`, covered, lent, in-box and commit gates.
+  A command that would not route waits on as before and says nothing new, as do `--local`, `--builder`, `--os`, covered, lent, in-box and commit gates.
 
   Such a run takes a builder remote slot only when one is free at once and another slot of that pool stays free after it ([Slots](#taking-a-slot)).
 
@@ -2666,9 +2701,13 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   Each is tried at most once, and a `sent` rerun stays inside its builder's attempt; a `replaced` refusal is the one exception, trying the same builder once more, once per builder per run, unless the connection was lost after the command started, and a second one ends a desktop run as `desktop` does. A builder whose slot a several-pool wait took is tried, and every builder such a wait listed that ran out counts as tried ([Slots](#slots), Taking a slot).
 
-  Every other reason (`client`, `inputs`, `lfs`, `layout`, `desktop`, `rebooted`, `root`) runs here at once, as does a work-folder key still held by another run of the worktree past the run's wait for it (`busy` before any remote slot: the key is the worktree's on every builder). A desktop run never runs here: at each of these it ends failed instead, as it does when the last candidate refuses, with `a desktop run never runs here` (Output lines), and a connection it lost after its command's start marker looks for no other builder. A `--lock` or `--godot` run ends failed at each of these too, with its own line. The key lock is taken once and held across the attempts; each attempt takes a remote slot of its builder's pool, after the refusing builder's slot is let go.
+  Every other reason (`client`, `inputs`, `lfs`, `layout`, `desktop`, `rebooted`, `root`) runs here at once, as does a work-folder key still held by another run of the worktree past the run's wait for it (`busy` before any remote slot: the key is the worktree's on every builder).
 
-  A later candidate is built when it is tried, through the same pick pipeline as the first pick, a fresh `Machine` per candidate, and `remote.json` as it reads then. The macOS, backslash, Windows-only-test and Windows-paths steer-offs skip it silently.
+  A desktop run never runs here: at each of these it ends failed instead, as it does when the last candidate refuses, with `a desktop run never runs here` (Output lines), and a connection it lost after its command's start marker looks for no other builder.
+
+  An `--os`, `--lock` or `--godot` run ends failed at each of these too, with its own line. The key lock is taken once and held across the attempts; each attempt takes a remote slot of its builder's pool, after the refusing builder's slot is let go.
+
+  A later candidate is built when it is tried, through the same pick pipeline as the first pick, a fresh `Machine` per candidate, and `remote.json` as it reads then. The macOS, backslash, Windows-only-test and Windows-paths steer-offs skip it silently, except for a run given `--os`, whose log says why (**OS pick**).
 
   A skip for any other reason (the file no longer lists the builder for the repo or no longer matches the command, or the decision would now keep the run here) goes in the log only, as `gate: not trying <alias>: <reason>`, `<reason>` the text `LocalReason::reason` gives after the line's own prefix and without `; running locally`, such as `ignored <path>: repos is missing`, and the walk goes on to the next candidate.
 
@@ -2801,7 +2840,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   What the words build: a project they name is that project; a solution they name is each project it lists that lands inside the worktree, a `..` entry inside the worktree counting, which the send cannot take, so a run that matches stays here (below); naming nothing, the gate's folder's project when it holds exactly one project file, else, for `build` and `test` only, the projects of its one `.sln` or `.slnx` when it holds no project file.
 
-  The record is asked at most once per pick, and never of a run pinned with `--builder`.
+  The record is asked at most once per pick, and never of a run pinned with `--builder` or given `--os`.
 
   The send takes a `test` or a `run`, with one plain `-c` name or none (which builds `Debug` and sends `bin/Debug`), the same output option and output property bans, and the same check of the build files, which with no `-c` also count a `Configuration` property they set as moving the output. A `dotnet run` that names no project or `.cs` file, and a `dotnet test` that names no project, solution or folder, send the one project file of the gate's folder; more or fewer take the run here.
 
@@ -6551,6 +6590,7 @@ The launcher is this repo's `tools/gate.ps1` (`#requires -Version 7.3`), a slim 
   - `help agents`, exactly those two words, gives `gate: no gate.exe found; the agent guide is at https://github.com/leftos/gate/blob/main/docs/agents.md` and exit 1.
   - A `run` call naming `--lock` (or `--lock=<name>`) before its command gives `gate: --lock needs gate.exe: a --lock run runs only on a builder` and exit 2; `lock` is in the launcher's list of options that take a value.
   - One naming `--godot` (or `--godot=<x.y.z>`) gives `gate: --godot needs gate.exe: a --godot run runs only on a builder` and exit 2, or `--lock`'s line when it names both; `godot` is in that list too.
+  - One naming `--os` (or `--os=<os>`) gives `gate: --os needs gate.exe: a --os run runs only on a builder` and exit 2, or the line of `--lock` or `--godot` when it names one of them; `os` is in that list too.
   - `-StopTree <pid>`, `-StopTree:<pid>` and `stop-tree <pid>` give `gate: no gate.exe found; cannot stop the tree of <pid>` and exit 1.
   - With no command, `gate: missing the command: put it after --, e.g. -- dotnet test` and four usage lines on stderr, exit 2.
 

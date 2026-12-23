@@ -28,7 +28,7 @@ The gate repo fixes the routing or rules that the command stays local, and a com
 
 A script that gates its own commands runs bare, not wrapped in an outer gate: a gate under a parent gate runs on this PC with it, never routed. Wrapped, each step that matches a routing pattern stays here and says `gate: this command matches routing pattern '<pattern>' but runs on this PC because its parent gate runs here; run the outer command without a gate around it to route this one` ([design.md, Routing](design.md#routing)).
 
-A heavy or light gate under a `--local` parent gate, however many gates or scripts lie between, stays here too, saying `gate: not routed: --local parent: <the parent's --reason>`, and `--builder` under it is refused.
+A heavy or light gate under a `--local` parent gate, however many gates or scripts lie between, stays here too, saying `gate: not routed: --local parent: <the parent's --reason>`, and `--builder` or `--os` under it is refused.
 
 Every `--local` run must give `--reason "<why>"` (the gate refuses it otherwise). It is journalled as `notRouted: --local` with the reason on its `queue` event (a gate kept here by a `--local` parent gate is journalled the same, with the reason `parent: <the parent's reason>`, or its own `--reason` when it gives one), a light run's included, which is how stray uses are found (a command kept here by `.gate/local.toml` is journalled `notRouted: declared local`, never `--local`; a light run kept here for being faster is `notRouted: faster here`; a light run whose dotnet `--no-build` would be dropped is decided as a heavy run first, so it never says that and can route; a command none of the repo's patterns matches is `notRouted: no pattern`, said nowhere else). Its `queue` and `release` events carry `sentWords`, the text the patterns were asked about, whenever the gate asked them. The reason is also in its claim and ticket and on ops-tower's Gates page.
 
@@ -401,7 +401,7 @@ A closure that is not clear takes the rule above: a reference that cannot be rea
 
 So does any other item `Include` part (`Compile`, `Content`, `None` and so on; `PackageReference`, `PackageVersion`, `Using` and `InternalsVisibleTo` are names and skipped) in a closure project or such a build file that holds `$(` or `%(`, lies outside every tree root, or lies outside the project's folder in a folder a declared entry overlaps.
 
-A `--builder` pin to the Mac is refused with the same words.
+A `--builder` pin to the Mac, and an `--os macos` run, are refused with the same words. For a single run that needs Windows where no file says so, pass `--os windows` rather than `--local` or a pin to one builder ([design.md, Routing](design.md#routing), OS pick).
 
 The change is what differs from the merge-base of `HEAD` with `refs/remotes/origin/HEAD` (else `refs/remotes/origin/main`, which also stands in for an `origin/HEAD` that names no commit): committed, staged or unstaged changes and untracked files git does not ignore.
 

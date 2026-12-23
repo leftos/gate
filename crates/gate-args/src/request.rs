@@ -639,6 +639,9 @@ pub struct RunRequest {
     pub alone: bool,
     /// `--builder <host>` as given: the one builder this run may go to, never another and never this PC.
     pub builder: Option<String>,
+    /// `--os windows|macos`, in lower case: the OS whose builders alone this run may go to, never another OS and never this
+    /// PC; never given with `builder`.
+    pub os: Option<&'static str>,
     /// `--desktop hidden`: the command, which must match a declared desktop pattern its repo is allowed, runs on a
     /// hidden desktop of the builder's console session, whatever mode its pattern declares.
     pub desktop_hidden: bool,
@@ -670,6 +673,13 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
+    /// Whether the caller says which builders the run may go to, with `--builder` or `--os`: such a run never runs here,
+    /// and one no such builder can take is refused.
+    #[must_use]
+    pub fn names_builders(&self) -> bool {
+        self.builder.is_some() || self.os.is_some()
+    }
+
     /// The option that makes the run builder-only, as spelled, and its value: `--lock`, which names the run before
     /// `--godot` does. Only a builder can do what it asks, so such a run never runs here; `None` for a run that may.
     #[must_use]

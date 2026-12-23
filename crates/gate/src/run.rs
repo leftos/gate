@@ -163,9 +163,9 @@ impl Untaken {
 /// 0xC000013A for a Ctrl+C in the queue, before the command started, or with the command still running 5 s after it,
 /// or 2 for a log inside the state root, a critical gate under a heavy or light parent's slot, a critical or `--alone`
 /// gate inside a commit run's hooks, a gate started under a script whose caller is gone ([`orphan_refusal`]), a batch
-/// word refused before anything was queued, a `--builder` pin refused before anything was queued or an `--alone` gate
-/// whose `--no-build` would be dropped ([`alone_refused`]). A run
-/// pinned with `--builder` that its builder did not run ends with 1.
+/// word refused before anything was queued, a `--builder` pin or an `--os` run refused before anything was queued or
+/// an `--alone` gate whose `--no-build` would be dropped ([`alone_refused`]). A run pinned with `--builder` that its
+/// builder did not run, or given `--os` that no builder of that OS ran, ends with 1.
 pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot, started: &answer::Started<'_>, console: &mut Console) -> u32 {
     let answer::Started { environment, invoked } = *started;
     let (nesting, asked) = match admitted(request, log, root, environment, console) {
@@ -522,11 +522,11 @@ fn alone_refused(local: Option<&HereWords>, console: &mut Console) -> bool {
     true
 }
 
-/// Whether a run of `request` readies its log before it is routed: not one pinned with `--builder`, which readies it
-/// once routing accepted the pin ([`ended_at_route`]), nor an `--alone` run, which readies it once its `--no-build` is
+/// Whether a run of `request` readies its log before it is routed: not one given `--builder` or `--os`, which readies it
+/// once routing accepted it ([`ended_at_route`]), nor an `--alone` run, which readies it once its `--no-build` is
 /// known to stand ([`Run::take_local`]), so a refused run leaves an earlier log alone.
 fn readies_log_first(request: &RunRequest) -> bool {
-    request.builder.is_none() && !request.alone
+    !request.names_builders() && !request.alone
 }
 
 /// The nesting `request` runs under, or the status of a run refused before anything is taken or written, its lines
@@ -572,8 +572,8 @@ fn admitted<'r>(
 
 /// The status of a gate of `request` the `nesting` it runs under refuses, its lines said: a critical or `--alone` gate
 /// inside a commit run's hooks; an `--alone` gate under a parent whose slot covers it or refuses it or inside a box run;
-/// a critical gate under a heavy or light parent's slot; and a gate pinned with `--builder` that a parent's slot covers
-/// or that runs inside a box run, which can never route. `None` for a gate it lets run.
+/// a critical gate under a heavy or light parent's slot; and a gate given `--builder` or `--os` that a parent's slot
+/// covers or that runs inside a box run, which can never route. `None` for a gate it lets run.
 fn refusal(nesting: &Nesting, request: &RunRequest, console: &mut Console) -> Option<u32> {
     if (request.slot == Slot::Critical || request.alone) && nesting.in_commit() {
         console.err(commit::IN_COMMIT_LINE);
@@ -591,13 +591,19 @@ fn refusal(nesting: &Nesting, request: &RunRequest, console: &mut Console) -> Op
         say_nesting(nesting, request, console);
         return Some(u32::from(USAGE_STATUS));
     }
-    if let Some(host) = &request.builder
-        && nesting.routes_as_covered()
+    if nesting.routes_as_covered()
+        && let Some(refusal) = covered_refusal(request)
     {
-        console.err(&PinRefusal::covered(host).line());
+        console.err(&refusal.line());
         return Some(u32::from(USAGE_STATUS));
     }
     None
+}
+
+/// The refusal of a run of `request` given `--builder` or `--os` that a parent's slot covers; `None` for any other run.
+fn covered_refusal(request: &RunRequest) -> Option<PinRefusal> {
+    let pinned = request.builder.as_deref().map(PinRefusal::covered);
+    pinned.or_else(|| route::builder_os(request).map(PinRefusal::os_covered))
 }
 
 /// The orphaned script a gate under `nesting` refuses to start under ([`orphan::orphaned_caller`]), looked for only when
@@ -1888,8 +1894,8 @@ struct PastBound<'p> {
     key: &'p str,
     /// The builder's alias, which the past-bound line names.
     host: &'p str,
-    /// Whether the wait may go past its bound at all: not for a run that never runs here (a desktop, --lock, --godot
-    /// or pinned run, [`Run::not_here`]), which ends rather than run here.
+    /// Whether the wait may go past its bound at all: not for a run that never runs here (a desktop, --lock, --godot,
+    /// --os or pinned run, [`Run::not_here`]), which ends rather than run here.
     allowed: bool,
     /// The run's own ceiling.
     ceiling: Duration,
@@ -2526,8 +2532,8 @@ impl<'a> Run<'a> {
 
 /// The status a run of `request` ends with as soon as it is routed by `route`: a refusal's usage status, its lines said
 /// by the decision, written to the log a run readies before routing so that an earlier file there is replaced by them
-/// ([`readies_log_first`]), while a run pinned with `--builder`, whose log is readied only once routing accepted the
-/// pin, leaves an earlier file as it was; or, for such a pinned run, the failed status of a log that cannot be readied.
+/// ([`readies_log_first`]), while a run given `--builder` or `--os`, whose log is readied only once routing accepted it,
+/// leaves an earlier file as it was; or, for such a run, the failed status of a log that cannot be readied.
 /// `None` for a run that goes on.
 fn ended_at_route(route: &Route, request: &RunRequest, log: &Log, console: &mut Console) -> Option<u32> {
     if matches!(route, Route::Refused(_)) {
@@ -2536,7 +2542,7 @@ fn ended_at_route(route: &Route, request: &RunRequest, log: &Log, console: &mut 
         }
         return Some(u32::from(USAGE_STATUS));
     }
-    if request.builder.is_some() {
+    if request.names_builders() {
         return prepare_log(log, console).err();
     }
     None
@@ -2562,8 +2568,8 @@ impl<'r> Run<'r> {
     /// here, as does one whose light parent lends it its slot before it queues, while a critical request drains, which
     /// is not routed ([`Run::on_parent`]) but is decided as a lent gate ([`Nested::Lent`]), so a desktop command says it
     /// runs here ([`gate_router::LocalReason::DesktopUnderParent`]); a covered gate also says a routable one does
-    /// ([`gate_router::LocalReason::RoutableUnderParent`]); a run that is never lent ([`never_lent`]), pinned with
-    /// `--builder`, or given `--desktop hidden`, `--lock` or `--godot`, asks for no lend, so it is decided as itself whatever
+    /// ([`gate_router::LocalReason::RoutableUnderParent`]); a run that is never lent ([`never_lent`]), given `--builder`,
+    /// `--os`, `--desktop hidden`, `--lock` or `--godot`, asks for no lend, so it is decided as itself whatever
     /// a critical request is doing. The route, and what the decision learnt of the gate's place in its worktree. The
     /// hash of the warm-up file the route asks the builder's work folder to be warm with is kept for the call. `given`
     /// holds the words as the caller wrote them for a run that dropped its `--no-build` before its route
@@ -2619,9 +2625,9 @@ impl<'r> Run<'r> {
     /// run here that runs them and asks for a heavy slot ([`Run::as_heavy`], [`Run::run_as`]). The proof of speed that
     /// keeps a light run here is of the `--no-build` words, not of the build the run would make. `None`, the run left
     /// as it is, for a run of any other slot, an `--alone` run (refused when it would drop, [`alone_refused`]), a run
-    /// pinned with `--builder`, which routes as given, and a run that keeps its words.
+    /// given `--builder` or `--os`, which routes as given, and a run that keeps its words.
     fn drop_before_route(&mut self, console: &mut Console) -> Option<HereWords> {
-        if self.request.slot != Slot::Light || self.request.alone || self.request.builder.is_some() {
+        if self.request.slot != Slot::Light || self.request.alone || self.request.names_builders() {
             return None;
         }
         let here = self.here_words(None, console)?;
@@ -3209,12 +3215,12 @@ impl<'r> Run<'r> {
     /// client's work-folder key lock once, the worktree's on every builder, both held until the remote attempt ends
     /// ([`Run::take_locks`]), then tries each builder in turn ([`Run::attempt`]), its remote slot taken into `hold` and
     /// freed when it falls back. A key lock another run of the worktree holds is waited for up to its bound, and one
-    /// that stays held, like a client not ready, falls back here before any remote slot is taken; a pinned, desktop,
-    /// `--lock` or `--godot` run ends instead ([`Run::pin_ended`]). Each later candidate is built when it is tried
+    /// that stays held, like a client not ready, falls back here before any remote slot is taken; a pinned, `--os`,
+    /// desktop, `--lock` or `--godot` run ends instead ([`Run::pin_ended`]). Each later candidate is built when it is tried
     /// ([`Run::next_candidate`]) and says its route lines once the fallback line naming it is said; the run's remote tag
     /// names it from its take on. A run whose last attempt fell back runs here, its local take counting from the run's
     /// queue line only when that fallback was the full remote pool; one a Ctrl+C or the client ended ends as it did,
-    /// and a desktop, `--lock` or `--godot` run whose walk found no builder left ends failed.
+    /// and an `--os`, desktop, `--lock` or `--godot` run whose walk found no builder left ends failed.
     fn routed(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> Remotely {
         let (remotely, last) = self.try_builders(remote, hold, console);
         // Only a run whose last fallback is the full remote pool counts its local take from its own queue line; the
@@ -3321,7 +3327,7 @@ impl<'r> Run<'r> {
     /// noted before anything of the next builder is built, then looks for the next builder of the routed run `first`
     /// ([`Run::next_candidate`]). The next builder's run, once the fallback line naming it and its route lines are said
     /// and the run's remote tag names it; else how the run ends: here, saying so, or, when a Ctrl+C ended the walk, as
-    /// an interrupt before the command started, saying only why the builder did not run it. A desktop, `--lock` or
+    /// an interrupt before the command started, saying only why the builder did not run it. An `--os`, desktop, `--lock` or
     /// `--godot` run never runs here ([`Run::never_here`]): its next builder is looked for before the attempt is given up, and a walk
     /// with none left ends the run on `current` ([`Run::pin_ended`]), its slot kept in `hold` for the release to let go.
     fn after_refusal(
@@ -3994,8 +4000,8 @@ impl<'r> Run<'r> {
     /// falls back at once, as it did before the wait, but a run that waits its ceiling ([`waits_its_ceiling`]) waits
     /// the warm-up out as it waits out any holder ([`warm_up_sends_busy`]). Else
     /// how the run goes on: `busy`, when the lock is held past the bound or cannot be opened or taken, which says why,
-    /// here or, for a pinned or desktop run, ended ([`Run::fell_back`]); or interrupted during the wait, which says so
-    /// and journals the abandon.
+    /// here or, for a pinned, `--os`, desktop, `--lock` or `--godot` run, ended ([`Run::fell_back`]); or interrupted
+    /// during the wait, which says so and journals the abandon.
     ///
     /// A desktop run's bound is what is left of its ceiling after `queued`, its wait in the desktop queue ([`key_bound`]).
     ///
@@ -4069,7 +4075,7 @@ impl<'r> Run<'r> {
         console: &mut Console,
     ) -> Result<KeyTaken, Remotely> {
         // The key is the worktree's on every builder: a key held elsewhere is busy on all of them, so the run runs here,
-        // or a pinned or desktop run ends.
+        // or a pinned, `--os`, desktop, `--lock` or `--godot` run ends.
         let busy = |run: &mut Run<'_>, console: &mut Console| run.fell_back(remote, FallbackReason::Busy, &RemoteOutcome::default(), console);
         match end {
             KeyEnd::Held { held, lane } => {
@@ -4358,8 +4364,8 @@ impl<'r> Run<'r> {
     }
 
     /// Gives up the remote attempt of the routed run `run` for `reason`, before it took a remote slot
-    /// ([`Run::give_up`]), and says the run goes on here; a run pinned with `--builder`, a desktop run and a `--lock` or
-    /// `--godot` run end instead ([`Run::pin_ended`]).
+    /// ([`Run::give_up`]), and says the run goes on here; a run given `--builder` or `--os`, a desktop run and a `--lock`
+    /// or `--godot` run end instead ([`Run::pin_ended`]).
     fn fell_back(&mut self, run: &RemoteRun, reason: FallbackReason, outcome: &RemoteOutcome, console: &mut Console) -> Remotely {
         if let Some(not_here) = self.not_here(run) {
             return self.pin_ended(reason, outcome, None, not_here, console);
@@ -4379,18 +4385,21 @@ impl<'r> Run<'r> {
         }
     }
 
-    /// Why the routed run `run` ends rather than running here once no builder ran it: it was given an option
-    /// only a builder can do ([`RunRequest::builder_only`]), which names it before a desktop run does
+    /// Why the routed run `run` ends rather than running here once no builder ran it: it was given `--os`, which wins, or an
+    /// option only a builder can do ([`RunRequest::builder_only`]), which names it before a desktop run does
     /// ([`Run::is_desktop`]); `None` for a run that runs here.
     fn never_here(&self, run: &RemoteRun) -> Option<NotHere<'r>> {
         let request: &'r RunRequest = self.request;
+        if request.os.is_some() {
+            return Some(NotHere::Os);
+        }
         match request.builder_only() {
             Some((option, value)) => Some(NotHere::BuilderOnly { option, value }),
             None => self.is_desktop(run).then_some(NotHere::Desktop),
         }
     }
 
-    /// Ends a run pinned with `--builder`, a desktop run or a `--lock` or `--godot` run, whose builder did not run it,
+    /// Ends a run given `--builder` or `--os`, a desktop run or a `--lock` or `--godot` run, whose builder did not run it,
     /// for `reason`, as `not_here` says: no other builder is tried, nothing runs here and no fallback is journaled. Says why after the
     /// fallback head ([`not_here_line`]), then `said`, the line of a warm-up record the refusal dropped, and ends the
     /// log; the run ends failed, its release journaled with the run's remote tag.
@@ -4512,7 +4521,7 @@ impl<'r> Run<'r> {
     /// ([`Run::open_durations`]). A light run that dropped the word before its route (`dropped`,
     /// [`Run::drop_before_route`]) keeps those words, which a fallback here runs too, and says its drop line now: as a
     /// run here does when its route kept it here, else without where it builds ([`Run::dropped_line`]). An `--alone`
-    /// run not pinned with `--builder` readies its log here, once its `--no-build` is known to stand
+    /// run given neither `--builder` nor `--os` readies its log here, once its `--no-build` is known to stand
     /// ([`readies_log_first`]).
     ///
     /// # Errors
@@ -4535,7 +4544,7 @@ impl<'r> Run<'r> {
             if alone_refused(local.as_ref(), console) {
                 return Err(u32::from(USAGE_STATUS));
             }
-            if self.request.builder.is_none() {
+            if !self.request.names_builders() {
                 prepare_log(&self.log, console)?;
             }
         }
@@ -5178,7 +5187,7 @@ impl<'r> Run<'r> {
         }
         // Only a light run its start decision kept here may be sent to a builder by a critical request; one that routed
         // and fell back here is never rerouted ([`Run::may_reroute`]).
-        if matches!(pool, Pool::Local(gate_state::SlotKind::Light)) && self.would.is_some() && self.may_reroute && self.request.builder.is_none() {
+        if matches!(pool, Pool::Local(gate_state::SlotKind::Light)) && self.would.is_some() && self.may_reroute && !self.request.names_builders() {
             wait.may_route();
         }
         if pool.is_remote() && self.rerouted_for.is_some() {
@@ -6729,10 +6738,10 @@ fn waits_its_ceiling(request: &RunRequest, desktop: bool, staged: bool) -> bool 
 }
 
 /// Whether a run of `request` is never lent its light parent's slot, so it is decided as itself whatever a critical
-/// request is doing: one pinned with `--builder`, given `--desktop hidden`, or given an option only a builder can
+/// request is doing: one given `--builder`, `--os` or `--desktop hidden`, or given an option only a builder can
 /// do ([`RunRequest::builder_only`]), none of which a parent's slot here can run.
 fn never_lent(request: &RunRequest) -> bool {
-    request.builder.is_some() || request.desktop_hidden || request.builder_only().is_some()
+    request.names_builders() || request.desktop_hidden || request.builder_only().is_some()
 }
 
 /// How long a routed run of `request` waits for its worktree's work folder while another of its runs holds it
@@ -6794,6 +6803,8 @@ fn remote_left(request: &RunRequest, desktop: bool, rerouted: bool, waited: Dura
 
 /// What a run pinned with `--builder` says after its builder's fallback head, in place of where the run goes.
 const PIN_NOT_HERE: &str = "--builder given, so not running here";
+/// What a run given `--os` says after its last builder's fallback head, in place of where the run goes.
+const OS_NOT_HERE: &str = "--os given, so not running here";
 /// What a desktop run says after its builder's fallback head, in place of where the run goes.
 const DESKTOP_NOT_HERE: &str = "a desktop run never runs here";
 
@@ -6802,6 +6813,8 @@ const DESKTOP_NOT_HERE: &str = "a desktop run never runs here";
 enum NotHere<'a> {
     /// The run was pinned with `--builder`.
     Pinned,
+    /// The run was given `--os`, and no builder of that OS is left.
+    Os,
     /// The run is a desktop run.
     Desktop,
     /// The run was given `option` with `value`, which only a builder can do ([`RunRequest::builder_only`]).
@@ -6809,13 +6822,14 @@ enum NotHere<'a> {
 }
 
 /// The line a routed run says as it ends, not running here, for `reason` from the builder `host` ([`NotHere`]): the
-/// fallback head ([`fallback_head`]), then [`PIN_NOT_HERE`], [`DESKTOP_NOT_HERE`] or `a <option> <value> run never
+/// fallback head ([`fallback_head`]), then [`PIN_NOT_HERE`], [`OS_NOT_HERE`], [`DESKTOP_NOT_HERE`] or `a <option> <value> run never
 /// runs here`; a run whose `outcome` says the run call's connection was lost after the start says before it that the
 /// command may have run there.
 fn not_here_line(host: &str, reason: FallbackReason, outcome: &RemoteOutcome, not_here: NotHere<'_>) -> String {
     let head = fallback_head(host, reason, outcome.detail.as_deref());
     let why = match not_here {
         NotHere::Pinned => PIN_NOT_HERE.to_owned(),
+        NotHere::Os => OS_NOT_HERE.to_owned(),
         NotHere::Desktop => DESKTOP_NOT_HERE.to_owned(),
         NotHere::BuilderOnly { option, value } => format!("a {option} {value} run never runs here"),
     };
@@ -6827,8 +6841,8 @@ fn not_here_line(host: &str, reason: FallbackReason, outcome: &RemoteOutcome, no
 }
 
 /// The fallback reasons worth another builder: a builder that is full, busy, cannot be reached, or lacks the version,
-/// parity, install, tools or `--lock` the run needs may be one another builder has. Every other reason runs here, and a
-/// desktop, `--lock` or `--godot` run ends instead: the PC's own failures (`client`, a copy of a user tool this PC cannot read
+/// parity, install, tools or `--lock` the run needs may be one another builder has. Every other reason runs here, and an
+/// `--os`, desktop, `--lock` or `--godot` run ends instead: the PC's own failures (`client`, a copy of a user tool this PC cannot read
 /// among them, `inputs`, `lfs`, and `push`, a snapshot push that failed other than as a connection fails) and those of
 /// the worktree, the desktop or a lost run.
 const RETRIED: [FallbackReason; 8] = [
@@ -7313,6 +7327,25 @@ mod tests {
             super::not_here_line("builder", FallbackReason::Unreachable, &RemoteOutcome::default(), super::NotHere::Pinned),
             "gate: remote builder unreachable; --builder given, so not running here"
         );
+        assert_eq!(
+            super::not_here_line("mac-1", FallbackReason::Rebooted, &lost, super::NotHere::Os),
+            "gate: remote mac-1 rebooted after the command started; it may have run there; --os given, so not running here"
+        );
+    }
+
+    #[test]
+    fn an_os_run_waits_a_pinned_run_s_time_and_readies_its_log_once_accepted() {
+        let mut request = crate::wait::scratch::request(Slot::Light);
+        request.timeout = gate_args::Ceiling::Given(900);
+        request.os = Some("macos");
+        assert_eq!(
+            crate::wait::remote_budget(&request, false),
+            crate::wait::REMOTE_LIMIT,
+            "60 s for a full pool, not its ceiling"
+        );
+        assert!(!super::waits_its_ceiling(&request, false, true), "nor for its work folder's key");
+        assert!(super::never_lent(&request), "a parent's slot here cannot run it");
+        assert!(!super::readies_log_first(&request), "a refused run leaves an earlier log alone");
     }
 
     #[test]

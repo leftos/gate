@@ -62,6 +62,7 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot) -> Stri
         "noMarkers": request.no_markers,
         "local": request.local,
         "builder": request.builder,
+        "os": request.os,
         "desktopHidden": request.desktop_hidden,
         "godot": request.godot,
         "lock": request.lock,

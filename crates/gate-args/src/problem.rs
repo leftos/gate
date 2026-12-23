@@ -169,11 +169,14 @@ pub enum Problem {
     },
     /// `--alone` given with a slot other than critical, in the caller's spelling.
     AloneNeedsCritical(Spelling),
-    /// `--builder <host>` given on a run that can never route, for `why`: `--local`, or a slot other than heavy.
+    /// `--builder <host>` given on a run that can never route, for `why`: `--local`, or a slot other than heavy or
+    /// light.
     BuilderCannotRoute {
         host: String,
         why: String,
     },
+    /// An `--os` the run cannot take ([`OsProblem`]).
+    Os(OsProblem),
     /// `--desktop` given a value other than `hidden`, named as the caller spelled it.
     BadDesktop {
         option: String,
@@ -233,6 +236,24 @@ pub enum Problem {
     EnvForwardNotSet(usize),
     /// A `--env` word naming a variable to forward whose value is not Unicode, `n` its position among the run's words.
     EnvForwardNotUnicode(usize),
+}
+
+/// Why a run cannot take its `--os`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OsProblem {
+    /// A value other than `windows` and `macos`, named as the caller spelled it.
+    BadValue { option: String, value: String },
+    /// `--os <os>` given on a run that can never route, for `why`: `--local`, or a slot other than heavy or light.
+    CannotRoute { os: &'static str, why: String },
+}
+
+impl fmt::Display for OsProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OsProblem::BadValue { option, value } => write!(f, "gate: {option} takes windows or macos, got '{value}'"),
+            OsProblem::CannotRoute { os, why } => write!(f, "gate: --os {os} cannot route this run: {why}"),
+        }
+    }
 }
 
 /// Why a run cannot take its `--godot`.
@@ -359,17 +380,10 @@ impl fmt::Display for Problem {
             Problem::BuilderCannotRoute { host, why } => write!(f, "gate: --builder {} cannot route this run: {why}", escaped(host)),
             Problem::BadDesktop { option, value } => write!(f, "gate: {option} takes hidden, got '{value}'"),
             Problem::DesktopCannotRoute { why } => write!(f, "gate: --desktop hidden cannot route this run: {why}"),
+            Problem::Os(problem) => write!(f, "{problem}"),
             Problem::Godot(problem) => write!(f, "{problem}"),
             Problem::Lock(problem) => write!(f, "{problem}"),
-            Problem::ReasonNeeded { local, critical, spelling } => f.write_str(match (local, critical, spelling) {
-                (true, false, Spelling::Cli) => "gate: --local needs --reason \"<why>\"",
-                (false, true, Spelling::Cli) => "gate: --slot critical needs --reason \"<why>\"",
-                (true, true, Spelling::Cli) => "gate: --local and --slot critical need --reason \"<why>\"",
-                (true, false, Spelling::Compat) => "gate: -Local needs -Reason \"<why>\"",
-                (false, true, Spelling::Compat) => "gate: -Slot critical needs -Reason \"<why>\"",
-                (true, true, Spelling::Compat) => "gate: -Local and -Slot critical need -Reason \"<why>\"",
-                (false, false, _) => unreachable!("a run that needs no reason is given no ReasonNeeded problem"),
-            }),
+            Problem::ReasonNeeded { local, critical, spelling } => f.write_str(reason_needed(*local, *critical, *spelling)),
             Problem::EmptyReason(option) => write!(f, "gate: {option} must not be empty"),
             Problem::SeamsConflict { option, other } | Problem::OptionsConflict { option, other } => {
                 write!(f, "gate: {option} cannot be given with {other}")
@@ -383,6 +397,19 @@ impl fmt::Display for Problem {
             Problem::EnvForwardNotSet(n) => write!(f, "gate: --env word {n} names a variable to forward, and it is not set"),
             Problem::EnvForwardNotUnicode(n) => write!(f, "gate: --env word {n} names a variable whose value is not Unicode"),
         }
+    }
+}
+
+/// The line of a run that must state its reason, for `local`, a `critical` slot or both, in the caller's `spelling`.
+fn reason_needed(local: bool, critical: bool, spelling: Spelling) -> &'static str {
+    match (local, critical, spelling) {
+        (true, false, Spelling::Cli) => "gate: --local needs --reason \"<why>\"",
+        (false, true, Spelling::Cli) => "gate: --slot critical needs --reason \"<why>\"",
+        (true, true, Spelling::Cli) => "gate: --local and --slot critical need --reason \"<why>\"",
+        (true, false, Spelling::Compat) => "gate: -Local needs -Reason \"<why>\"",
+        (false, true, Spelling::Compat) => "gate: -Slot critical needs -Reason \"<why>\"",
+        (true, true, Spelling::Compat) => "gate: -Local and -Slot critical need -Reason \"<why>\"",
+        (false, false, _) => unreachable!("a run that needs no reason is given no ReasonNeeded problem"),
     }
 }
 
