@@ -467,7 +467,7 @@ The tool lines, for each tool of the manifest, probed as the box probes the tool
   With `GATE_UNREAL_ROOT` unset on this PC it is `unreal not checked here: GATE_UNREAL_ROOT is not set`, which counts as neither missing nor skipped; a root that overlaps the worktree gives `unreal skipped: GATE_UNREAL_ROOT <root> overlaps <worktree root>, which a run writes`;
 - `blender <found> ok (needs <pin> exactly)` and `blender missing (needs <pin> exactly: <found>)` for the manifest's `blender` pin, worded and judged as `unreal`'s are (`<found>` is the versions under `GATE_BLENDER_ROOT`, `none`, or `not probed (<why>)`).
 
-  With `GATE_BLENDER_ROOT` unset on this PC it is `blender not checked here: GATE_BLENDER_ROOT is not set`, neither missing nor skipped. On a builder a missing blender has the hint `install: <host>: blender: copy tools/builder/ from the gate repo to <host> and run install-toolchains.ps1 -User <user> -Only Blender there, elevated (docs/routing-a-repo.md, Builder setup)`, naming the installer's Blender step;
+  With `GATE_BLENDER_ROOT` unset on this PC it is `blender not checked here: GATE_BLENDER_ROOT is not set`, neither missing nor skipped. On a builder a missing blender has the hint `install: <host>: blender: copy tools/builder/ from the gate repo to <host> and run install-toolchains.ps1 -User <user> -Only Blender there, elevated (docs/routing-a-repo.md, Builder setup)`, naming the installer's Blender step, and on a macOS builder the `install-macos.sh` one of [the install hints](#with---builder);
 - `netfx-sdk <found> ok (needs 4.6.0 or later)`, `netfx-sdk <found> too old (needs 4.6.0 or later)` and `netfx-sdk missing (needs 4.6.0 or later)`, for the .NET Framework SDK that `UnrealBuildTool` looks for, which a manifest naming `unreal` (at any version) needs besides ([Toolchain manifest](#routing)); `<found>` is every SDK this PC's registry lists, and the highest is judged.
 
   With `GATE_UNREAL_ROOT` unset on this PC it is `netfx-sdk not checked here: GATE_UNREAL_ROOT is not set, so the Unreal builds that need it are not checked here`, which counts as neither missing nor skipped. Test-seams builds accept the hidden `--test-netfx-key <path>`, a key under `HKEY_CURRENT_USER` read in place of the registry's own list;
@@ -578,7 +578,9 @@ On stdout, each line prefixed `check: <host>: `, in this order:
 
    Text from the builder is escaped.
 
-8. The install hints `install: <host>: <tool>: <command>`: `cargo install cargo-nextest --locked`, `npm install -g pnpm@<min>` (`npm install -g pnpm` with no minimum), `rustup toolchain install <min> && rustup default <min>`, `dotnet-install.ps1 -Version <v>`, and for node, pwsh, ffmpeg, blender and a rust with no minimum a hint that names `tools/builder/install-toolchains.ps1` and points to [routing-a-repo.md, Builder setup](routing-a-repo.md#builder-setup).
+8. The install hints `install: <host>: <tool>: <command>`: `cargo install cargo-nextest --locked`, `npm install -g pnpm@<min>` (`npm install -g pnpm` with no minimum), `rustup toolchain install <min> && rustup default <min>`, `dotnet-install.ps1 -Version <v>`, and for node, pwsh, ffmpeg, blender, netfx-sdk and a rust with no minimum a hint that names `tools/builder/install-toolchains.ps1` and points to [routing-a-repo.md, Builder setup](routing-a-repo.md#builder-setup).
+
+   A macOS builder's hints name `install-macos.sh --only <step>` instead and point to [A macOS builder](routing-a-repo.md#a-macos-builder): `--admin --only Homebrew,FFmpeg`, run as an admin account, for ffmpeg, `dotnet-install.sh --version <v>` for the SDK, and none for netfx-sdk.
 
    `netfx-sdk` gets the same hint, with the script's step `'.NET Framework 4.8 Developer Pack'`.
 9. The summary.

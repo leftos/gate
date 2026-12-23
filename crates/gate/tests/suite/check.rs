@@ -2349,6 +2349,46 @@ fn check_builder_of_a_macos_entry_calls_its_gate_box_and_names_its_root() {
     assert_eq!(lines, "mac-1 /Users/b/gate-remote/bin/gate-box box preflight --stdin\n");
 }
 
+/// A macOS `builders` entry whose box reports ffmpeg missing says the macOS install hint, `install-macos.sh --admin
+/// --only Homebrew,FFmpeg`, and exits 1. The PC's stand-in box reads Windows paths only and refuses a macOS entry's
+/// Unix payload at the preflight, so the box's answer is staged by a small script in place of the gate.
+#[test]
+fn check_builder_of_a_macos_entry_says_the_macos_install_hint_and_exits_1() {
+    let case = builder_case("check_builder_macos_hint");
+    write_remote_json(
+        &case,
+        r#"{"host": "builder-1", "repos": {"app": ["*"]},
+            "builders": [{"host": "mac-1", "os": "macos", "root": "/Users/b/gate-remote", "repos": {"app": ["*"]}}]}"#,
+    );
+    write(&case, ".gate/toolchain.toml", "[tools]\nffmpeg = \"\"\n");
+    let stand_in = case.folder().join("gate-box.cmd");
+    let answer = format!(
+        "@echo off\r\necho gate: remote version {}\r\necho gate: remote tool ffmpeg missing\r\n",
+        build_version(&case)
+    );
+    fs::write(&stand_in, answer).expect("the stand-in box can be written");
+    let steps = ssh_steps(&case, "ssh", &["ok"]);
+    let mut command = builder_check(&case, "mac-1", &[], &steps);
+    command.env(GATE_VARIABLE, &stand_in);
+
+    let outcome = finish(command);
+
+    let header = format!("check: mac-1: app (work folder {})", key(&case));
+    assert_eq!(
+        lines(&outcome.stdout),
+        [
+            header.as_str(),
+            "check: mac-1: ffmpeg missing (needs it present)",
+            "check: mac-1: tailscale path: not checked: tailscale is not installed",
+            "install: mac-1: ffmpeg: copy tools/builder/ from the gate repo to mac-1 and run bash install-macos.sh --admin --only Homebrew,FFmpeg there, as an admin account (docs/routing-a-repo.md, A macOS builder)",
+            "check: mac-1: 1 missing, 0 too old",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+}
+
 /// A `builders` entry marked `"routed": false`, which lists no repo, is checked as any `builders` entry is: its own
 /// `gate-box` under its own root.
 #[test]

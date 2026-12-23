@@ -266,7 +266,7 @@ A word that still holds a `\` (a regex, a list, script text after `bash -c` or `
   To measure, start N copies of a routed repo's suite at once, each in its own folder and `TMPDIR`, and sample `memory_pressure -Q`, `sysctl vm.swapusage` and the load every 5 s; count as foreign any `cargo`, `rustc`, `nextest`, `dotnet` or ssh-started shell outside the round's own processes, since a `gate-box` check alone misses direct runs, and take the Mac off routing (`"routed": false`) while it runs.
 - **Test:** `bash tools/builder/test-install-macos.sh`, on this PC or the Mac; it installs nothing. `bash tools/builder/test-build-box-macos.sh` runs the script `gate push` sends (`MAC_SCRIPT`) against a scratch root with a real cargo build of the box; it runs on macOS only.
 
-`gate check --builder` hints at the installer for a missing node, pwsh, ffmpeg, netfx-sdk or a rust with no minimum: the hint names `tools/builder/install-toolchains.ps1` and points to this section.
+`gate check --builder` hints at the installer for a missing node, pwsh, ffmpeg, netfx-sdk or a rust with no minimum: the hint names `tools/builder/install-toolchains.ps1` and points to this section. On a macOS builder it names `install-macos.sh` and the step to run there, with `--admin` and an admin account for ffmpeg.
 
 ### Several builders
 

@@ -13,18 +13,18 @@
 use std::net::Ipv4Addr;
 
 use gate_router::warm::{shown_value, warming_text};
-use gate_router::{SiblingFolder, escaped, spelled};
+use gate_router::{BuilderOs, SiblingFolder, escaped, spelled};
 use gate_wire::slots::{BoxSlots, Claim, Holder};
 
 use crate::answer::FAILED_STATUS;
 use crate::remote::toolchain::{Pin, Pinned, Reported, Standing, ToolNeed, Version, pinned, standing};
 use crate::tailscale::{self, PeerPath};
 
-/// Where the check looked: this PC, or the builder `host`, whose work folder for the repo is `key`.
+/// Where the check looked: this PC, or the builder `host`, running `os`, whose work folder for the repo is `key`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum At<'a> {
     Here,
-    Builder { host: &'a str, key: &'a str },
+    Builder { host: &'a str, key: &'a str, os: BuilderOs },
 }
 
 impl At<'_> {
@@ -609,7 +609,7 @@ fn tool_item(at: At<'_>, exact: Option<&[Pin]>, tool: &Tool) -> Item {
     let hint = |kind| {
         let command = match at {
             At::Here => install_hint(&name, min, kind),
-            At::Builder { host, .. } => builder_hint(host, &name, min),
+            At::Builder { host, os, .. } => builder_hint(host, os, &name, min),
         };
         command.map(|command| (name.clone(), command))
     };
@@ -677,10 +677,20 @@ fn install_hint(name: &str, min: Option<Version>, kind: Kind) -> Option<String> 
     Some(command.to_owned())
 }
 
-/// The command that installs the tool `name` on the builder `host` over ssh, missing or too old alike, its minimum
-/// `min` where the command takes one; the builder's toolchain script for a tool no such command installs, and for a
-/// rust with no minimum to name, the script's step named for a netfx-sdk; `None` for a tool with no hint.
-fn builder_hint(host: &str, name: &str, min: Option<Version>) -> Option<String> {
+/// The command that installs the tool `name` on the builder `host` over ssh, on the builder's `os`, missing or too old
+/// alike, its minimum `min` where the command takes one; the builder's toolchain script for a tool no such command
+/// installs, and for a rust with no minimum to name, the script's step named for a netfx-sdk; `None` for a tool with no
+/// hint.
+fn builder_hint(host: &str, os: BuilderOs, name: &str, min: Option<Version>) -> Option<String> {
+    match os {
+        BuilderOs::Windows => windows_hint(host, name, min),
+        BuilderOs::Macos => macos_hint(host, name, min),
+    }
+}
+
+/// The install hint of a Windows builder `host`: the Windows toolchain script for a tool no command installs; `None`
+/// for a tool with no hint.
+fn windows_hint(host: &str, name: &str, min: Option<Version>) -> Option<String> {
     let script = |step: &str| {
         format!(
             "copy tools/builder/ from the gate repo to {host} and run install-toolchains.ps1 -User <user> -Only {step} there, \
@@ -702,6 +712,32 @@ fn builder_hint(host: &str, name: &str, min: Option<Version>) -> Option<String> 
     })
 }
 
+/// The install hint of a macOS builder `host`: `install-macos.sh` run on the builder for a tool no command installs,
+/// with `--admin` for Homebrew and `FFmpeg`; `None` for a netfx-sdk and for a tool with no hint.
+fn macos_hint(host: &str, name: &str, min: Option<Version>) -> Option<String> {
+    let script = |step: &str| {
+        format!(
+            "copy tools/builder/ from the gate repo to {host} and run bash install-macos.sh --only {step} there \
+             (docs/routing-a-repo.md, A macOS builder)"
+        )
+    };
+    Some(match (name, min) {
+        ("cargo-nextest", _) => "cargo install cargo-nextest --locked".to_owned(),
+        ("pnpm", Some(min)) => format!("npm install -g pnpm@{min}"),
+        ("pnpm", None) => "npm install -g pnpm".to_owned(),
+        ("rust", Some(min)) => format!("rustup toolchain install {min} && rustup default {min}"),
+        ("rust", None) => script("Rust"),
+        ("node", _) => script("Node.js"),
+        ("pwsh", _) => script("PowerShell"),
+        ("blender", _) => script("Blender"),
+        ("ffmpeg", _) => format!(
+            "copy tools/builder/ from the gate repo to {host} and run bash install-macos.sh --admin --only Homebrew,FFmpeg there, \
+             as an admin account (docs/routing-a-repo.md, A macOS builder)"
+        ),
+        _ => return None,
+    })
+}
+
 /// The line of the SDK pin's check `at` this PC or a builder.
 fn sdk_item(at: At<'_>, sdk: &Sdk) -> Item {
     match sdk {
@@ -713,12 +749,20 @@ fn sdk_item(at: At<'_>, sdk: &Sdk) -> Item {
                     let have = if have.is_empty() { "none".to_owned() } else { have.join(", ") };
                     ("this PC".to_owned(), format!("winget install Microsoft.DotNet.SDK.{major}"), have)
                 }
-                At::Builder { host, .. } => (host.to_owned(), format!("dotnet-install.ps1 -Version {version}"), builder_sdks(have)),
+                At::Builder { host, os, .. } => (host.to_owned(), builder_sdk_command(os, version), builder_sdks(have)),
             };
             let hint = (".NET SDK".to_owned(), command);
             Item::hinted(format!("{need} missing ({whose} has {have})"), Kind::Missing, Some(hint))
         }
         Sdk::Skipped(why) => Item::new(format!(".NET SDK skipped: {}", escaped(why)), Kind::Skipped),
+    }
+}
+
+/// The command that installs the .NET SDK `version` on a builder running `os`.
+fn builder_sdk_command(os: BuilderOs, version: &str) -> String {
+    match os {
+        BuilderOs::Windows => format!("dotnet-install.ps1 -Version {version}"),
+        BuilderOs::Macos => format!("dotnet-install.sh --version {version}"),
     }
 }
 
@@ -760,7 +804,7 @@ mod tests {
 
     use super::{At, Checked, Found, GLOBAL_JSON, HERE, Line, Problem, SIBLINGS, Said, Sdk, Sibling, TOOLCHAIN, Tool, WARMUP, Warmup, said};
     use gate_router::warm::{FailureClass, FileRead, Record, RecordRead, RecordState, WarmupFile, lock_problem_text};
-    use gate_router::{FolderId, SiblingFolder};
+    use gate_router::{BuilderOs, FolderId, SiblingFolder};
     use gate_wire::{Probed, build_version};
 
     use super::{DataChannel, Kind, box_slots_items, items};
@@ -838,6 +882,7 @@ mod tests {
         let at = At::Builder {
             host: "builder-1",
             key: "app-1a2b3c4d",
+            os: BuilderOs::Windows,
         };
         let slots = BoxSlots {
             now: "2026-10-28T12:00:04Z".to_owned(),
@@ -890,6 +935,7 @@ mod tests {
         let at = At::Builder {
             host: "builder-1",
             key: "app-1a2b3c4d",
+            os: BuilderOs::Windows,
         };
         for (channel, text, kind, status) in [
             (
@@ -960,6 +1006,7 @@ mod tests {
         let at = At::Builder {
             host: "builder-1",
             key: "app-1a2b3c4d",
+            os: BuilderOs::Windows,
         };
         for (found, text, kind) in [
             (TailscaleFound::Path(PeerPath::Direct), "tailscale path: direct", Kind::Ok),
@@ -1980,11 +2027,19 @@ mod tests {
     const BUILDER: At<'static> = At::Builder {
         host: "box-1",
         key: "app-1a2b3c4d",
+        os: BuilderOs::Windows,
     };
 
-    /// The stdout lines of a builder's check between its header and its summary, the hints among them.
-    fn builder_body(checked: &Checked) -> Vec<String> {
-        let said = said(BUILDER, checked);
+    /// The macOS builder of the macOS cases, and the key of its work folder.
+    const MAC: At<'static> = At::Builder {
+        host: "box-1",
+        key: "app-1a2b3c4d",
+        os: BuilderOs::Macos,
+    };
+
+    /// The stdout lines of a check of `at` between its header and its summary, the hints among them.
+    fn body_of(at: At<'_>, checked: &Checked) -> Vec<String> {
+        let said = said(at, checked);
         let outs: Vec<String> = said
             .lines
             .iter()
@@ -1994,6 +2049,11 @@ mod tests {
             })
             .collect();
         outs[1..outs.len() - 1].to_vec()
+    }
+
+    /// The stdout lines of a builder's check between its header and its summary, the hints among them.
+    fn builder_body(checked: &Checked) -> Vec<String> {
+        body_of(BUILDER, checked)
     }
 
     #[test]
@@ -2119,6 +2179,60 @@ mod tests {
             "godot has no hint"
         );
         assert_eq!(said(BUILDER, &checked).status, 1);
+    }
+
+    #[test]
+    fn a_missing_tool_on_a_macos_builder_says_the_macos_install_hint() {
+        let checked = checked(vec![
+            tool("cargo-nextest", Some("0.9.100"), Probed::Missing),
+            tool("pnpm", Some("10"), Probed::Missing),
+            tool("pnpm", None, Probed::Missing),
+            tool("rust", Some("1.89"), Probed::Missing),
+            tool("rust", None, Probed::Missing),
+            tool("node", None, Probed::Missing),
+            tool("pwsh", None, Probed::Missing),
+            tool("ffmpeg", None, Probed::Missing),
+            tool("blender", None, Probed::Missing),
+            tool("netfx-sdk", Some("4.6"), Probed::Missing),
+            tool("godot", None, Probed::Missing),
+        ]);
+        let hints: Vec<String> = body_of(MAC, &checked).into_iter().filter(|line| line.starts_with("install: ")).collect();
+        assert_eq!(
+            hints,
+            [
+                "install: box-1: cargo-nextest: cargo install cargo-nextest --locked",
+                "install: box-1: pnpm: npm install -g pnpm@10.0.0",
+                "install: box-1: pnpm: npm install -g pnpm",
+                "install: box-1: rust: rustup toolchain install 1.89.0 && rustup default 1.89.0",
+                "install: box-1: rust: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --only Rust there (docs/routing-a-repo.md, A macOS builder)",
+                "install: box-1: node: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --only Node.js there (docs/routing-a-repo.md, A macOS builder)",
+                "install: box-1: pwsh: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --only PowerShell there (docs/routing-a-repo.md, A macOS builder)",
+                "install: box-1: ffmpeg: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --admin --only Homebrew,FFmpeg there, as an admin account (docs/routing-a-repo.md, A macOS builder)",
+                "install: box-1: blender: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --only Blender there (docs/routing-a-repo.md, A macOS builder)",
+            ],
+            "netfx-sdk and godot have no hint"
+        );
+        assert_eq!(said(MAC, &checked).status, 1);
+    }
+
+    #[test]
+    fn a_macos_builder_s_sdk_hint_runs_dotnet_install_sh() {
+        let missing = Checked {
+            sdk: Some(Sdk::Checked {
+                version: "10.0.401".to_owned(),
+                need: ".NET SDK 10.0.401 (rollForward patch)".to_owned(),
+                have: vec!["8.0.404".to_owned(), "10.0.300".to_owned()],
+                served: false,
+            }),
+            ..checked(Vec::new())
+        };
+        assert_eq!(
+            body_of(MAC, &missing),
+            [
+                "check: box-1: .NET SDK 10.0.401 (rollForward patch) missing (box-1 has 8.0.404, 10.0.300)",
+                "install: box-1: .NET SDK: dotnet-install.sh --version 10.0.401",
+            ]
+        );
     }
 
     #[test]

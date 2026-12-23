@@ -107,7 +107,11 @@ pub(crate) fn check(request: &CheckRequest, host: &str, console: &mut Console) -
                 let channel_bound = request.seams.check_channel_ms.map_or(CHANNEL_BOUND, Duration::from_millis);
                 asked.checked.data_channel = channel_probed(&*transport, &builder, channel_bound);
             }
-            let at = At::Builder { host, key: &asked.key };
+            let at = At::Builder {
+                host,
+                key: &asked.key,
+                os: builder.os,
+            };
             super::say(&report::said(at, &asked.checked), console)
         }
         Err(line) => failed(console, &line),
@@ -733,6 +737,7 @@ mod tests {
     const AT: At<'static> = At::Builder {
         host: HOST,
         key: "app-1a2b3c4d",
+        os: gate_router::BuilderOs::Windows,
     };
 
     fn need(name: &str, min: &str) -> ToolNeed {
