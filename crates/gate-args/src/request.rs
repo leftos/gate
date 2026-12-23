@@ -547,6 +547,10 @@ pub struct TestSeams {
     /// How long the remote client's outputs call after its own cut of the run call asks the box to wait for the run's
     /// pack (`CutWaitMs`), in milliseconds, in place of 120 s.
     pub remote_cut_wait_ms: Option<u64>,
+    /// The text of the line from which the remote client's stall window and backstop count on the run call: until its
+    /// reader has written a line that is exactly this to the gate's log, neither cuts the call. Any other call keeps
+    /// its clocks, and `--test-stall-ms` is then the run call's window alone, whatever `--test-remote-watch-call` names.
+    pub remote_cut_from_line: Option<String>,
     /// How far before the moment it is taken the remote client puts each attempt's snapshot time, in milliseconds, in
     /// place of none.
     pub remote_snapshot_age_ms: Option<u64>,

@@ -740,6 +740,24 @@ fn the_tamper_seam_names_one_point_and_step_and_needs_the_transport() {
 
 #[cfg(feature = "test-seams")]
 #[test]
+fn the_cut_from_line_seam_takes_any_text_and_needs_the_transport() {
+    use crate::support::run_request;
+
+    const FLAG: &str = "--test-remote-cut-from-line";
+    for text in ["dumped", "the dump: 1 file(s)"] {
+        let words = with(&RUN, &["--test-remote-transport", "local:b", FLAG, text, "--", "cmd"]);
+        assert_eq!(run_request(&refs(&words)).test_seams.remote_cut_from_line.as_deref(), Some(text));
+    }
+    assert_eq!(
+        problems(&refs(&with(&RUN, &[FLAG, "dumped", "--", "cmd"]))),
+        [format!("gate: {FLAG} needs --test-remote-transport")]
+    );
+    let none = run_request(&refs(&with(&RUN, &["--", "cmd"]))).test_seams;
+    assert_eq!(none.remote_cut_from_line, None, "none unless given");
+}
+
+#[cfg(feature = "test-seams")]
+#[test]
 fn the_apply_cap_seam_takes_a_whole_number_of_bytes_above_0_once() {
     use crate::support::run_request;
 
@@ -818,6 +836,10 @@ fn the_remote_client_seams_that_conflict_are_refused() {
         (
             &["--test-remote-backstop-ms", "300"][..],
             "gate: --test-remote-backstop-ms needs --test-remote-transport",
+        ),
+        (
+            &["--test-remote-cut-from-line", "dumped"][..],
+            "gate: --test-remote-cut-from-line needs --test-remote-transport",
         ),
         (
             &["--test-remote-snapshot", "--test-remote-transport", "local:b"][..],
@@ -2674,6 +2696,7 @@ fn seam_flags_are_unknown_without_the_feature() {
         "--test-remote-watch-call",
         "--test-remote-timeout-ms",
         "--test-remote-backstop-ms",
+        "--test-remote-cut-from-line",
         "--test-remote-snapshot-age-ms",
         "--test-local-sdks",
         "--test-dotnet-limit-ms",

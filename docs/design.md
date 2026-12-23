@@ -6830,7 +6830,11 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   `--test-remote-interrupt-at <preflight|inputs|lfs|run|outputs|install|sdks|stop|manifest|apply>` makes the client raise the console interrupt itself after that call's first output byte (for `inputs` or `lfs`, the first of either call); `install` raises it before the second file's move, so an install of one file is never interrupted, and `sdks` just before the parity check reads this PC's SDK list with `dotnet --list-sdks`; `manifest` just before it reads the snapshot's `.gate/toolchain.toml`; `apply` once a pair's sync-back has checked every patch and before it applies the first (no output byte is waited for); `stop` raises it at the run call's first byte and again while the stop call runs.
 
-  `--test-remote-backstop-ms <n>` (whole milliseconds above 0) replaces the run call's backstop of 5 x `--timeout` + 60 s for the client, counted from the run call's start.
+  `--test-remote-backstop-ms <n>` (whole milliseconds above 0) replaces the run call's backstop of 5 x `--timeout` + 60 s for the client, counted from the run call's start, or from the line of `--test-remote-cut-from-line` when that is given.
+
+  `--test-remote-cut-from-line <text>` makes the run call's stall window and backstop count only from the moment the client has written a line of exactly `<text>`, its stamp aside, to the gate's log; until then neither cuts the call, so a case whose command must first say a line cannot be cut before it on a loaded machine. A line past the cap, a Ctrl+C and the call's own end work as without it.
+
+  With it, `--test-stall-ms` is the run call's window alone, whatever call `--test-remote-watch-call` names. It is refused without the transport with `gate: --test-remote-cut-from-line needs --test-remote-transport`, and `--test-print-request` shows it as `testSeams.remoteCutFromLine`, after `remoteBackstopMs`.
 
   `--test-remote-cut-wait-ms <n>` (whole milliseconds above 0, on `gate run` only) replaces the 120 s `CutWaitMs` of the outputs call after the PC's own cut of a run call. It is refused without the transport with `gate: --test-remote-cut-wait-ms needs --test-remote-transport`.
 

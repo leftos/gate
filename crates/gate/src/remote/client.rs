@@ -217,6 +217,9 @@ pub(crate) struct RustClient {
     /// How long the outputs call after the PC's own cut of the run call asks the box to wait for the run's pack:
     /// `--test-remote-cut-wait-ms`, else [`CUT_WAIT`].
     cut_wait: Duration,
+    /// `--test-remote-cut-from-line`: the text of the logged line from which the run call's stall window and backstop
+    /// count.
+    cut_from_line: Option<String>,
     /// How far before the moment it is taken each attempt's snapshot time is put: `--test-remote-snapshot-age-ms`, else
     /// none.
     snapshot_age: Duration,
@@ -324,6 +327,7 @@ impl RustClient {
             timeout_ms: seams.remote_timeout_ms,
             backstop_ms: seams.remote_backstop_ms,
             cut_wait: seams.remote_cut_wait_ms.map_or(CUT_WAIT, Duration::from_millis),
+            cut_from_line: seams.remote_cut_from_line.clone(),
             snapshot_age: seams.remote_snapshot_age_ms.map_or(Duration::ZERO, Duration::from_millis),
             watch_call: seams.remote_watch_call.clone(),
             interrupt_at: seams.remote_interrupt_at.clone(),
@@ -514,8 +518,7 @@ impl RustClient {
             }
         }
         let one = self.watch_call.as_deref();
-        // With `--test-remote-watch-call`, the stall seam is that one call's, and the run keeps its own.
-        let stall_ms = if one.is_some() { None } else { self.stall_ms };
+        let (stall_ms, one_stall) = stall_seam(self.stall_ms, one, self.cut_from_line.is_some());
         let (stall, raised) = watchdog::stall_window(call.stall, stall_ms);
         let mut attempt = Attempt {
             call,
@@ -528,9 +531,9 @@ impl RustClient {
             limits: Limits::starting(call.timeout, stall, self.backstop_ms, self.bound),
             one_call: one.map(|name| OneCall {
                 name,
-                stall: self.stall_ms.map(Duration::from_millis),
                 ceiling: self.timeout_ms.map(Duration::from_millis),
             }),
+            one_stall,
             interrupt_at: self.interrupt_at.as_deref(),
             channel_fault: self.channel_fault.as_deref(),
             channel_send_buffer: self.channel_send_buffer,
@@ -579,6 +582,7 @@ impl RustClient {
             raised: None,
             backstop_seam: self.backstop_ms.map(Duration::from_millis),
             cut_wait: self.cut_wait,
+            cut_from_line: self.cut_from_line.as_deref(),
             carried: match phases {
                 Phases::All => std::mem::take(&mut self.carried).taken_for(call.host()),
                 Phases::DrainPoll => Carried::default(),
@@ -1203,15 +1207,29 @@ impl Limits {
 }
 
 /// `--test-remote-watch-call`: the one call, `preflight`, `push`, `inputs-diff` (the inputs' diff call), `inputs` (the
-/// inputs' put call), `run`, `ls-remote`, `fetch` or `outputs`, that the
-/// stall window of `--test-stall-ms` applies to, and the ceiling of `--test-remote-timeout-ms` for any call but `run`,
-/// counted from its own start: its transfer ceiling. For `ls-remote`, which has a deadline rather than a stall window,
-/// the ceiling is that deadline.
+/// inputs' put call), `run`, `ls-remote`, `fetch` or `outputs`, that the ceiling of `--test-remote-timeout-ms` applies
+/// to, for any call but `run`, counted from its own start: its transfer ceiling. For `ls-remote`, which has a deadline
+/// rather than a stall window, the ceiling is that deadline. Whether `--test-stall-ms` is its stall window too,
+/// [`stall_seam`] says.
 #[derive(Clone, Copy)]
 struct OneCall<'c> {
     name: &'c str,
-    stall: Option<Duration>,
     ceiling: Option<Duration>,
+}
+
+/// The stall window of `--test-stall-ms` when it is one call's alone: the call's name, and the window.
+type OneStall<'c> = (&'c str, Duration);
+
+/// Where the window `stall_ms` of `--test-stall-ms` applies: the whole run's window, in milliseconds, or one call's,
+/// which leaves every other call the run's own `--stall`. With `--test-remote-cut-from-line` given (`from_line`) it is
+/// the run call's, whatever call is watched: only that call's clocks wait for the line, so a short window on any other
+/// would cut it on a loaded machine. Without it, it is the call's that `--test-remote-watch-call` names, `one`, and the
+/// whole run's when that names none.
+fn stall_seam(stall_ms: Option<u64>, one: Option<&str>, from_line: bool) -> (Option<u64>, Option<OneStall<'_>>) {
+    match if from_line { Some("run") } else { one } {
+        Some(name) => (None, stall_ms.map(|millis| (name, Duration::from_millis(millis)))),
+        None => (stall_ms, None),
+    }
 }
 
 /// How a call is watched while it runs.
@@ -1574,6 +1592,7 @@ pub(super) struct Attempt<'c, 'a> {
     transfer_failed: bool,
     pub(super) limits: Limits,
     one_call: Option<OneCall<'c>>,
+    one_stall: Option<OneStall<'c>>,
     /// The call, `preflight`, `run` or `outputs`, after whose first output byte the console interrupt is raised, as a
     /// Ctrl+C would; or `install`, once the install has moved its first file and before it moves a second, so its line
     /// reads `1 of {m}`: an install of a single file ends before the seam is reached; or `stop`, as `run` and then once
@@ -1697,6 +1716,9 @@ pub(super) struct Attempt<'c, 'a> {
     /// How long the outputs call after the PC's own cut of the run call asks the box to wait for the run's pack
     /// (`CutWaitMs`): [`CUT_WAIT`], or `--test-remote-cut-wait-ms`.
     pub(super) cut_wait: Duration,
+    /// `--test-remote-cut-from-line`: the text of the line the run call's stall window and backstop count from once its
+    /// reader has written it to the log; `None` without the seam, whose clocks count from the call's start.
+    cut_from_line: Option<&'c str>,
     /// What the drain polls and drained attempts before this attempt learned of the work folder, with what this
     /// attempt's own preflight found taken in ([`Carried`]).
     carried: Carried,
@@ -3394,16 +3416,15 @@ impl Attempt<'_, '_> {
     }
 
     /// The limits the call `name` is watched by: the attempt's, whose clock the setup's calls count on; the run call and
-    /// the fetches count from their own start ([`Watch`]). For the one call `--test-remote-watch-call` names, the seams'
-    /// stall window and, for any call but `run`, whose backstop has a seam of its own, its transfer ceiling, counted
-    /// from now.
+    /// the fetches count from their own start ([`Watch`]). For the one call the stall seam applies to ([`stall_seam`]),
+    /// its stall window; for the one call `--test-remote-watch-call` names, when it is not `run`, whose backstop has a
+    /// seam of its own, its transfer ceiling, counted from now.
     pub(super) fn limits_for(&self, name: &str) -> Limits {
         let mut limits = self.limits;
-        let Some(one) = self.one_call.filter(|one| one.name == name) else {
-            return limits;
-        };
-        limits.stall = one.stall.unwrap_or(limits.stall);
-        if let Some(ceiling) = one.ceiling {
+        if let Some((_, stall)) = self.one_stall.filter(|(one, _)| *one == name) {
+            limits.stall = stall;
+        }
+        if let Some(ceiling) = self.one_call.filter(|one| one.name == name).and_then(|one| one.ceiling) {
             limits.started = Instant::now();
             limits.transfer = ceiling;
         }
@@ -4132,9 +4153,9 @@ impl Attempt<'_, '_> {
         let feeder = stdin
             .zip(starts.input)
             .map(|(stdin, input)| fed(stdin, input, (Arc::clone(&feeding), finishes)));
-        let shared = Arc::new(Shared::new());
         // Only the run call carries the run's nonce.
         let run_call = starts.nonce.is_some();
+        let shared = Arc::new(Shared::cut_from(self.cut_from_line.filter(|_| run_call)));
         // `--test-remote-interrupt-at kill-tag`: the console interrupt raised as the run call hears the box's kill tag.
         held(&shared.heard).raise_at_kill = self.call.interrupt.filter(|_| run_call && self.raises_at("kill-tag"));
         let (done, readers) = mpsc::channel();
@@ -4474,6 +4495,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             transfer_failed: false,
             limits: Limits::for_tests(),
             one_call: None,
+            one_stall: None,
             interrupt_at: None,
             channel_fault: None,
             channel_send_buffer: None,
@@ -4521,6 +4543,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             raised: None,
             backstop_seam: None,
             cut_wait: crate::remote::client::CUT_WAIT,
+            cut_from_line: None,
             carried: Carried::default(),
             log_only: false,
         }
@@ -4798,7 +4821,8 @@ impl Watched<'_> {
         Watching { ended, hinted }
     }
 
-    /// The watch's loop ([`Watched::watch`]), which keeps the run call's hang hint in `hinted` once it is said.
+    /// The watch's loop ([`Watched::watch`]), which keeps the run call's hang hint in `hinted` once it is said. The
+    /// call's clocks count from where [`Progress::opens`] says.
     fn until_ended(
         &self,
         watch: Watch,
@@ -4828,9 +4852,11 @@ impl Watched<'_> {
                 return Ok((ended, looks));
             }
             let written = self.written(watch, &mut looks);
+            // Read before the idle time, so a line found logged comes with its own byte's mark, never an older one.
+            let opens = self.progress.opens();
             let now = Instant::now();
-            let idle = self.idle(watch, &mut sending, now);
-            if let Some(cut) = watch.cut(now, begun, idle, self.progress.raised(), written) {
+            let (from, idle) = opens.clocks(now, begun, self.idle(watch, &mut sending, now));
+            if let Some(cut) = watch.cut(now, from, idle, self.progress.raised(), written) {
                 looks.received = Some(Received {
                     bytes: self.progress.received(),
                     after: now.saturating_duration_since(self.progress.begun),
@@ -5361,10 +5387,39 @@ struct Progress {
     last_received: AtomicU64,
     /// Milliseconds from `begun` to the box's start marker of the run, [`NOT_STARTED`] until it came.
     started: AtomicU64,
+    /// `--test-remote-cut-from-line`: the text of the line the call's clocks wait for; `None` without the seam, and for
+    /// every call but the run call.
+    cut_from: Option<String>,
+    /// Milliseconds from `begun` to the moment that line was in the log, [`NOT_STARTED`] until it was.
+    cut_line: AtomicU64,
 }
 
-/// What [`Progress`] holds for a start marker that has not come.
+/// What [`Progress`] holds for a start marker, or any other moment it keeps, that has not come.
 const NOT_STARTED: u64 = u64::MAX;
+
+/// Where the clocks that cut a call, its stall window and its ceiling, count from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opens {
+    /// The call's own start: every call without `--test-remote-cut-from-line`.
+    AtStart,
+    /// The line the seam names is not in the log yet: no clock runs.
+    NotYet,
+    /// That line was in the log at this moment.
+    At(Instant),
+}
+
+impl Opens {
+    /// What [`Watch::cut`] is given at `now` for a call started at `begun` and silent for `idle`: the moment its
+    /// ceiling counts from, and its idle time. Before the seam's line both clocks read zero, so neither can cut, while
+    /// what the readers raised still does.
+    fn clocks(self, now: Instant, begun: Instant, idle: Duration) -> (Instant, Duration) {
+        match self {
+            Opens::AtStart => (begun, idle),
+            Opens::NotYet => (now, Duration::ZERO),
+            Opens::At(line) => (line, idle),
+        }
+    }
+}
 
 /// What a call's readers have raised that cuts it: a line past the line cap, and the cap a raw copy of its standard
 /// output passed, `None` until one did.
@@ -5395,6 +5450,31 @@ impl Progress {
             received: AtomicU64::new(0),
             last_received: AtomicU64::new(NOT_STARTED),
             started: AtomicU64::new(NOT_STARTED),
+            cut_from: None,
+            cut_line: AtomicU64::new(NOT_STARTED),
+        }
+    }
+
+    /// Marks that a line whose text is `text` is in the log now, when it is the first one the call's clocks wait for
+    /// ([`Progress::cut_from`]). The mark is stored with `Release`, so whoever sees it through [`Progress::opens`]'s
+    /// `Acquire` sees the mark of the line's own byte too.
+    fn mark_logged(&self, text: &str) {
+        if self.cut_from.as_deref() != Some(text) {
+            return;
+        }
+        let millis = u64::try_from(self.begun.elapsed().as_millis()).unwrap_or(NOT_STARTED - 1);
+        // An exchange that fails found an earlier such line, from which the clocks already count.
+        let _ = self.cut_line.compare_exchange(NOT_STARTED, millis, Ordering::Release, Ordering::Relaxed);
+    }
+
+    /// Where the call's clocks count from by now.
+    fn opens(&self) -> Opens {
+        if self.cut_from.is_none() {
+            return Opens::AtStart;
+        }
+        match self.cut_line.load(Ordering::Acquire) {
+            NOT_STARTED => Opens::NotYet,
+            millis => Opens::At(self.begun + Duration::from_millis(millis)),
         }
     }
 
@@ -5523,6 +5603,13 @@ impl Shared {
             log_cut: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    /// As [`Shared::new`], for a call whose clocks wait for a logged line that is `line`, when given.
+    fn cut_from(line: Option<&str>) -> Shared {
+        let mut shared = Shared::new();
+        shared.progress.cut_from = line.map(str::to_owned);
+        shared
     }
 
     /// Charges `bytes` more of the call's output to the log, whose cap is `cap`: [`Logged::Write`] while all the call's
@@ -5759,6 +5846,8 @@ impl Reader {
         }
         self.mark_line(shared);
         self.passed(&logged_line(&line, read.tag), Some(read.text), true, shared);
+        // Only once the log has the line: a cut that follows it at once must still find it there.
+        shared.progress.mark_logged(read.text);
         let mut heard = held(&shared.heard);
         heard.record(read.text, self.error, None);
         // Only the box's own stamp tells its line from a copy of it the command printed on the same stream.
@@ -6790,15 +6879,17 @@ mod tests {
     use super::retry::PRE_BANNER_RETRIES;
     use super::{
         Attempt, BoxKill, CallEnd, Called, Capped, Cut, Echo, End, GIT_SSH_FAILED, Heard, LINE_CAP, Limits, Loss, NonZeroU64, OUTPUTS_BUDGET,
-        OneCall, ProtocolLines, Push, Raised, Reader, Reading, RustClient, SSH_FAILED, Shared, Split, Ssh, Unfinished, Watch, Watching, after_loss,
-        boot_time, called_of, console_of, held, install_refusal, install_refused, install_tag_refusal, install_why, is_heartbeat, last_update,
-        local_sdk_listing, path_outside, paused, preflight_refusal, push_size, reboot_pending, relay, relay_raw, relayed_raw, root_refused,
-        run_install_refused, sdks_of, seconds, their_version, version_refusal,
+        OneCall, Opens, ProtocolLines, Push, Raised, Reader, Reading, RustClient, SSH_FAILED, Shared, Split, Ssh, Unfinished, Watch, Watching,
+        after_loss, boot_time, called_of, console_of, held, install_refusal, install_refused, install_tag_refusal, install_why, is_heartbeat,
+        last_update, local_sdk_listing, path_outside, paused, preflight_refusal, push_size, reboot_pending, relay, relay_raw, relayed_raw,
+        root_refused, run_install_refused, sdks_of, seconds, their_version, version_refusal,
     };
     use super::{CSPROJ_BYTES, CSPROJ_FILES, Entry, csproj_pins, entries_of, manifest_entry, small_blobs_of};
     use super::{Carried, box_slots_kept, created_of, preflight_ended, said_created};
     use super::{DRAIN, KILLED, Received};
-    use super::{KeyHold, RunEnd, Warm, cold_line, hold_key, hold_key_waiting, lost_fetches, new_work_tree, status_end, warm_end, warm_of};
+    use super::{
+        KeyHold, RunEnd, Warm, cold_line, hold_key, hold_key_waiting, lost_fetches, new_work_tree, stall_seam, status_end, warm_end, warm_of,
+    };
     use crate::boxside::WORK_ROOT_STEP;
     use crate::environment::Variables;
     use crate::remote::drain::Drain;
@@ -6973,6 +7064,7 @@ mod tests {
             transfer_failed: false,
             limits: Limits::for_tests(),
             one_call: None,
+            one_stall: None,
             interrupt_at: None,
             channel_fault: None,
             channel_send_buffer: None,
@@ -7020,6 +7112,7 @@ mod tests {
             raised: None,
             backstop_seam: None,
             cut_wait: crate::remote::client::CUT_WAIT,
+            cut_from_line: None,
             carried: Carried::default(),
             log_only: false,
         }
@@ -9144,6 +9237,69 @@ mod tests {
         assert_eq!(
             Watch::Deadline(5 * second).cut(begun + 4 * second, begun, Duration::ZERO, Raised::default(), None),
             None
+        );
+    }
+
+    #[test]
+    fn a_run_call_s_clocks_wait_for_the_seam_s_line_and_then_count_from_it() {
+        let second = Duration::from_secs(1);
+        let begun = Instant::now();
+        let limits = Limits {
+            started: begun,
+            stall: 10 * second,
+            command: 60 * second,
+            backstop: 360 * second,
+            transfer: 90 * second,
+            bound: 30 * second,
+            transfer_from: None,
+        };
+        let cut = |opens: Opens, now: Instant, silent: Duration, raised: Raised| {
+            let (from, idle) = opens.clocks(now, begun, silent);
+            Watch::Run(limits).cut(now, from, idle, raised, None)
+        };
+        let none = Raised::default();
+        let too_long = Raised {
+            too_long: true,
+            ..Raised::default()
+        };
+        for seconds in [0, 10, 360, 100_000] {
+            let silent = seconds * second;
+            assert_eq!(
+                cut(Opens::NotYet, begun + silent, silent, none),
+                None,
+                "no clock cuts before the line: {seconds} s"
+            );
+        }
+        assert_eq!(
+            cut(Opens::NotYet, begun + second, second, too_long),
+            Some(Cut::TooLong),
+            "a raised cut waits for no line"
+        );
+        let line = begun + 1000 * second;
+        assert_eq!(
+            cut(Opens::At(line), line + 9 * second, 9 * second, none),
+            None,
+            "not yet silent for the window"
+        );
+        assert_eq!(
+            cut(Opens::At(line), line + 10 * second, 10 * second, none),
+            Some(Cut::Watchdog(Kill::Stalled)),
+            "silent for the stall window after the line"
+        );
+        assert_eq!(
+            cut(Opens::At(line), line + 359 * second, second, none),
+            None,
+            "the backstop does not count the time before the line"
+        );
+        assert_eq!(
+            cut(Opens::At(line), line + 360 * second, second, none),
+            Some(Cut::Watchdog(Kill::Backstop)),
+            "the backstop counts from the line"
+        );
+        assert_eq!(
+            cut(Opens::AtStart, begun + 360 * second, second, none),
+            Some(Cut::Watchdog(Kill::Backstop)),
+            "without the seam the backstop counts from the call's start"
         );
     }
 
@@ -11557,7 +11713,6 @@ mod tests {
         let mut attempt = attempt(&call, &transport);
         attempt.one_call = Some(OneCall {
             name: "push",
-            stall: None,
             ceiling: Some(Duration::from_secs(3600)),
         });
         let repos = attempt.repos();
@@ -11578,6 +11733,40 @@ mod tests {
         assert!(pushed.is_ok(), "{pushed:?}");
         assert_eq!(starts.len(), 2, "both repositories are pushed");
         assert_eq!(starts.first(), starts.last(), "the second push counts from the first one's start");
+    }
+
+    /// The stall seam's window is the run call's alone while `--test-remote-cut-from-line` is given, whatever call is
+    /// watched; without that seam it is the watched call's, or every call's when none is.
+    #[test]
+    fn the_stall_seam_is_the_run_call_s_while_its_clocks_wait_for_a_line() {
+        const OWN: Duration = Duration::from_secs(600);
+        const SEAM: Duration = Duration::from_secs(2);
+        let pair = Pair::new("client-stall-seam", &["lib"]);
+        let run = pair.run(&pair.root, &["lib"]);
+        let log = pair.top.join("out.log");
+        let call = pair_call(&run, carried(&run.root, &run.siblings).expect("the run's siblings check"), &log);
+        let transport = nowhere();
+        // The stall of the run call, of the preflight and of the outputs call.
+        for (from_line, watched, stalls) in [
+            (false, None, [SEAM, SEAM, SEAM]),
+            (false, Some("run"), [SEAM, OWN, OWN]),
+            (false, Some("outputs"), [OWN, OWN, SEAM]),
+            (true, None, [SEAM, OWN, OWN]),
+            (true, Some("run"), [SEAM, OWN, OWN]),
+            (true, Some("outputs"), [SEAM, OWN, OWN]),
+        ] {
+            let mut attempt = attempt(&call, &transport);
+            let (stall_ms, one_stall) = stall_seam(Some(2000), watched, from_line);
+            attempt.limits.stall = watchdog::stall_window(600, stall_ms).0;
+            attempt.one_stall = one_stall;
+
+            let given = ["run", "preflight", "outputs"].map(|name| attempt.limits_for(name).stall);
+
+            assert_eq!(given, stalls, "the line seam given: {from_line}, watched: {watched:?}");
+        }
+        for (from_line, watched) in [(false, None), (false, Some("outputs")), (true, None), (true, Some("outputs"))] {
+            assert_eq!(stall_seam(None, watched, from_line), (None, None), "no window given, none applies");
+        }
     }
 
     /// A pair's push time is the sum of its pushes' times, each push said with its own.

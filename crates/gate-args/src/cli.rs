@@ -433,6 +433,7 @@ fn seam_option(name: &str) -> Option<RunOption> {
         "test-remote-timeout-ms" => Some(RunOption::Value(ValueOption::RemoteTimeoutMs)),
         "test-remote-backstop-ms" => Some(RunOption::Value(ValueOption::RemoteBackstopMs)),
         "test-remote-cut-wait-ms" => Some(RunOption::Value(ValueOption::RemoteCutWaitMs)),
+        "test-remote-cut-from-line" => Some(RunOption::Value(ValueOption::RemoteCutFromLine)),
         "test-remote-snapshot-age-ms" => Some(RunOption::Value(ValueOption::RemoteSnapshotAgeMs)),
         "test-outputs-progress-ms" => Some(RunOption::Value(ValueOption::OutputsProgressMs)),
         "test-local-sdks" => Some(RunOption::Value(ValueOption::LocalSdks)),

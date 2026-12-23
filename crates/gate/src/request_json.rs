@@ -40,6 +40,7 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot) -> Stri
         "remoteWatchCall": seams.remote_watch_call,
         "remoteTimeoutMs": seams.remote_timeout_ms,
         "remoteBackstopMs": seams.remote_backstop_ms,
+        "remoteCutFromLine": seams.remote_cut_from_line,
         "remoteOutputsBudgetBytes": seams.remote_outputs_budget_bytes,
         "remoteInputsBudgetBytes": seams.remote_inputs_budget_bytes,
         "remoteLfsBudgetBytes": seams.remote_lfs_budget_bytes,

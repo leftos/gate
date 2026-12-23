@@ -52,6 +52,7 @@ fn print_request_shows_the_new_cli_request() {
         "remoteWatchCall": null,
         "remoteTimeoutMs": null,
         "remoteBackstopMs": null,
+        "remoteCutFromLine": null,
         "remoteOutputsBudgetBytes": null,
         "remoteInputsBudgetBytes": null,
         "remoteLfsBudgetBytes": null,
@@ -245,6 +246,8 @@ fn the_seams_given_are_printed(case: &Case) {
             "push",
             "--test-remote-timeout-ms",
             "13",
+            "--test-remote-cut-from-line",
+            "dumped",
         ],
     );
     let request = case.run(&seams).request();
@@ -268,6 +271,7 @@ fn the_seams_given_are_printed(case: &Case) {
         (&request["testSeams"]["remoteWatchCall"], &request["testSeams"]["remoteTimeoutMs"]),
         (&json!("push"), &json!(13))
     );
+    assert_eq!(request["testSeams"]["remoteCutFromLine"], json!("dumped"));
 }
 
 #[test]

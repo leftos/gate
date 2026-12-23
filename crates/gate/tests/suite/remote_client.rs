@@ -30,7 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS
 use crate::durations::{seed, seed_warm};
 use crate::remote_inputs::inputs_case;
 use crate::support::{
-    ANSWERING, Case, FAKE_GATE, FAKE_SSH, FAKE_TOOL, GATE, GATE_VARIABLE, GIT_REDIRECTS, Go, Junction, LOCAL_REASON, NetfxKey, Outcome,
+    ANSWERING, Case, FAKE_GATE, FAKE_SSH, FAKE_TOOL, GATE, GATE_VARIABLE, GIT_REDIRECTS, Go, HANG_GUARD, Junction, LOCAL_REASON, NetfxKey, Outcome,
     PREFLIGHT_SEAMS_VARIABLE, Running, STEPS_VARIABLE, allow_breakaway, assert_in_order, beside, build_version, calls, copy_tool, events, finish,
     git, git_init, heavy_words, hold_folder_mutex, latest_run_of, log_texts, nothing_back, refuse_breakaway, release, run_words, shown, ssh_steps,
     start, wait_for_journal_line, wait_until, wait_until_closed, write_remote_json,
@@ -9224,22 +9224,29 @@ fn a_killed_run_whose_pull_fails_every_retry_says_transfer_failed_and_stays_time
     assert!(!case.folder().join("dumps").join("a.dmp").exists(), "nothing is installed: {outcome:?}");
 }
 
-/// The stall window, in milliseconds, of a run call the PC cuts once its command is quiet after its dump.
+/// The stall window, in milliseconds, of a run call the PC cuts once its command is quiet after its dump: it opens only
+/// once the PC has logged the dump line ([`DUMPED`]), so no run has to come under it.
 const CUT_STALL_MS: &str = "2000";
 
-/// The line the command of a run the PC cuts says on stderr right after its dump, which the PC's log holds only when
-/// the PC heard the box's start marker before its cut.
+/// How long the command of a [`Held::SleepingLate`] run is quiet before its dump, in milliseconds: three windows of
+/// [`CUT_STALL_MS`], so a window open before the dump line cuts it on any machine.
+const LATE_DUMP_MS: &str = "6000";
+
+/// The line the command of a run the PC cuts says on stderr right after its dump. The PC's stall window and backstop on
+/// the run call open once it has logged this line (`--test-remote-cut-from-line`), so its cut always comes after it.
 const DUMPED: &str = "dumped";
 
 /// The box seams of a run the PC cuts: a heartbeat period longer than any case, so the run call says nothing once its
 /// command is quiet, the box does not find its client gone, and the waiting outputs call says nothing either.
 const SILENT_BOX: &str = "--test-heartbeat-ms 600000";
 
-/// How the command of a run the PC cuts goes on after its dump.
+/// How the command of a run the PC cuts goes on after its dump, and whether it is quiet before it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
     /// It sleeps until the PC's stop, which reaches the real box, ends it; the outputs call follows.
     Sleeping,
+    /// As [`Held::Sleeping`], but the command is quiet for [`LATE_DUMP_MS`] before it writes anything.
+    SleepingLate,
     /// As [`Held::Sleeping`], but the first outputs call, whose box sends the whole archive and then removes it,
     /// ends as a connection dropped before the banner, so its retry finds nothing packed.
     SleepingRefetched,
@@ -9277,12 +9284,9 @@ impl Drop for LetGo<'_> {
     }
 }
 
-/// How long the box of a let-go run may take to end once its command is let go: a hang guard, as the command ends at
-/// its next 20 ms look for the path and the box with it.
-const LET_GO_GUARD: Duration = Duration::from_secs(60);
-
 /// Lets the held command of `case` go ([`LetGo`]) and waits until the builder's work folder lock is free, which the box
-/// holds, shared with no one, until its run ends: the case leaves no box and no command of its own running.
+/// holds, shared with no one, until its run ends: the case leaves no box and no command of its own running. Its bound,
+/// [`HANG_GUARD`], is reached only when the command never sees the path.
 fn let_go_and_see_the_box_end(case: &Case) {
     drop(LetGo(case));
     let work = work_folder(case);
@@ -9294,12 +9298,12 @@ fn let_go_and_see_the_box_end(case: &Case) {
         Ok(_) => true,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     };
-    let deadline = Instant::now() + LET_GO_GUARD;
+    let deadline = Instant::now() + HANG_GUARD;
     while !free() {
         assert!(
             Instant::now() < deadline,
             "{} s after the let-go, the box's run still holds {}: its command never saw the let-go",
-            LET_GO_GUARD.as_secs(),
+            HANG_GUARD.as_secs(),
             lock.display()
         );
         thread::sleep(Duration::from_millis(50));
@@ -9308,52 +9312,56 @@ fn let_go_and_see_the_box_end(case: &Case) {
 
 /// A [`failure_case`] routed run with the failure output globs `failure`, whose command builds `bin\built.txt`, writes
 /// the dump `dumps\a.dmp` on the real box and goes on as `held` says until the PC cuts its run call as `tuned` says. The
-/// box runs outside the stand-in's job (`away`) with [`SILENT_BOX`]. Its case, steps file and outcome, from the first
-/// run whose dump line ([`DUMPED`]) the PC logged before its cut; a command held until let go is let go before a run is
-/// made again.
+/// box runs outside the stand-in's job (`away`) with [`SILENT_BOX`]. The PC's stall window and backstop open only once
+/// it has logged the dump line ([`DUMPED`], `--test-remote-cut-from-line`), so no load cuts the run before it, and its
+/// stop is bound by [`HANG_GUARD_BOUND`] alone. Its case, steps file and outcome, the dump line asserted to be in the
+/// log; a command held until let go is let go when it is not.
 fn pc_cut_after_its_dump(name: &str, failure: &[&str], tuned: &Tuned<'_>, held: Held) -> (Case, PathBuf, Outcome) {
-    let guard = Instant::now() + MARKED_BEFORE_THE_KILL_GUARD;
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let case = failure_case(name, &BIN, failure);
-        let (after, hold) = match held {
-            Held::Sleeping => (&["ok", "ok"][..], ["sleep".to_owned(), "600000".to_owned()]),
-            Held::SleepingRefetched => (&["ok", "truncate 10", "ok"][..], ["sleep".to_owned(), "600000".to_owned()]),
-            Held::Waiting => (&["drop", "drop", "ok"][..], ["wait".to_owned(), shown(&let_go_path(&case))]),
-        };
-        let mut all = vec!["ok", "away"];
-        all.extend_from_slice(after);
-        let steps = ssh_steps(&case, "ssh", &all);
-        let mut command = vec![
-            r".\tool.exe",
-            "write",
-            r"bin\built.txt",
-            "box",
-            "write",
-            r"dumps\a.dmp",
-            "dump",
-            "err",
-            DUMPED,
-        ];
-        command.extend(hold.iter().map(String::as_str));
-        let mut gate = client_gate_tuned(&case, "out.log", &steps, tuned, &command);
-        gate.env(BOX_SEAMS_VARIABLE, SILENT_BOX);
-        let outcome = finish(gate);
-        let queued = work_folder_if_queued(&case);
-        let dumped = out_log(&case).lines().any(|line| line.trim_end() == DUMPED);
-        if outcome.code != Some(124) || queued.is_none() || dumped {
-            return (case, steps, outcome);
-        }
-        if held == Held::Waiting {
-            drop(LetGo(&case));
-        }
-        assert!(
-            Instant::now() < guard,
-            "every one of {attempts} runs was cut before the PC logged its dump line, until the hang guard; last \
-             outcome: {outcome:?}"
-        );
+    let case = failure_case(name, &BIN, failure);
+    let sleeping = ["sleep".to_owned(), "600000".to_owned()];
+    let (after, hold) = match held {
+        Held::Sleeping | Held::SleepingLate => (&["ok", "ok"][..], sleeping),
+        Held::SleepingRefetched => (&["ok", "truncate 10", "ok"][..], sleeping),
+        Held::Waiting => (&["drop", "drop", "ok"][..], ["wait".to_owned(), shown(&let_go_path(&case))]),
+    };
+    let mut all = vec!["ok", "away"];
+    all.extend_from_slice(after);
+    let steps = ssh_steps(&case, "ssh", &all);
+    let mut command = vec![r".\tool.exe"];
+    if held == Held::SleepingLate {
+        command.extend(["sleep", LATE_DUMP_MS]);
     }
+    command.extend(["write", r"bin\built.txt", "box", "write", r"dumps\a.dmp", "dump", "err", DUMPED]);
+    command.extend(hold.iter().map(String::as_str));
+    let mut extra = tuned.extra.to_vec();
+    extra.extend(["--test-remote-cut-from-line", DUMPED]);
+    extra.extend(HANG_GUARD_BOUND);
+    let tuned = Tuned { extra: &extra, ..*tuned };
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &command);
+    gate.env(BOX_SEAMS_VARIABLE, SILENT_BOX);
+    let outcome = finish(gate);
+    let dumped = out_log(&case).lines().any(|line| line.trim_end() == DUMPED);
+    {
+        // The callers let a held command go only once they have the case, which a failed assert here never gives them.
+        let _let_go = (!dumped && held == Held::Waiting).then(|| LetGo(&case));
+        assert!(dumped, "the PC logged the dump line before its cut: {outcome:?}");
+    }
+    (case, steps, outcome)
+}
+
+/// The stall window opens at the command's dump line, not before: a command quiet for three windows before its dump is
+/// not cut in them, and once it is, its dump line is in the log and its dump comes back.
+#[test]
+fn a_pc_cut_window_opens_only_at_the_command_s_dump_line() {
+    let tuned = Tuned {
+        extra: &["--test-remote-watch-call", "run", "--test-stall-ms", CUT_STALL_MS],
+        ..Tuned::default()
+    };
+    let (case, _steps, outcome) = pc_cut_after_its_dump("client-pc-stalled-late-dump", &["dumps/*.dmp"], &tuned, Held::SleepingLate);
+
+    assert_eq!(outcome.code, Some(124), "{outcome:?}");
+    assert_eq!(verdict(&case), "stalled", "{outcome:?}");
+    assert_eq!(worktree_text(&case, r"dumps\a.dmp"), "dump", "the dump is installed: {outcome:?}");
 }
 
 /// The PC's watchdog cuts the silent run call of a command that wrote its dump: the PC stops the command, then fetches
@@ -9440,17 +9448,25 @@ fn a_pc_cut_run_whose_box_packed_nothing_says_one_log_note() {
 #[test]
 fn a_pc_cut_fetch_the_watchdog_stops_keeps_the_stall_verdict() {
     let tuned = Tuned {
-        stall: "15",
-        extra: &["--test-remote-watch-call", "outputs", "--test-remote-timeout-ms", "1000"],
+        extra: &[
+            "--test-remote-watch-call",
+            "outputs",
+            "--test-remote-timeout-ms",
+            "1000",
+            "--test-stall-ms",
+            CUT_STALL_MS,
+        ],
         ..Tuned::default()
     };
     let (case, steps, outcome) = pc_cut_after_its_dump("client-pc-stalled-fetch-stopped", &["dumps/*.dmp"], &tuned, Held::Waiting);
     let _let_go = LetGo(&case);
 
     let made = calls(&steps);
+    // The stand-in drops the first fetch, whose retry shares its ceiling: a busy machine may reach that before either
+    // fetch is logged, or between the two.
     assert!(
-        made.ends_with(&["outputs".to_owned()]),
-        "the stop failed, and the fetch is made: {made:?}"
+        made == ["preflight", "run", "stop", "outputs", "outputs"] || made_but_maybe(&made, &["preflight", "run", "stop", "outputs"], "outputs"),
+        "one stop, then nothing but the fetch and its retry: {made:?}"
     );
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     assert_eq!(verdict(&case), "stalled", "{outcome:?}");
@@ -9468,8 +9484,10 @@ fn a_pc_cut_fetch_the_watchdog_stops_keeps_the_stall_verdict() {
         "the run call's stall first: {log}"
     );
     assert!(
-        kills.last().is_some_and(|line| line.starts_with("gate: TRANSFER TIMED OUT")),
-        "the fetch's own kill line last: {log}"
+        kills
+            .last()
+            .is_some_and(|line| line.starts_with("gate: TRANSFER TIMED OUT after 1 s fetching the killed run's outputs")),
+        "the fetch's own kill line last, which proves the fetch was made: {log}"
     );
     let_go_and_see_the_box_end(&case);
 }
