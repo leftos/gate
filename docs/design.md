@@ -1133,8 +1133,6 @@ The lines of a run that starts its command:
 
   A Ctrl+C during the walk over the later builders (before one is built, while it is built or once it is built, before it is tried) ends the gate the same way after a refusal, and no further builder is tried: it says only `gate: remote <host> <reason>`, the fallback line without its `; trying ...` or `; running here` ending, then `gate: interrupted before the command started`. The refusing builder's slot was already let go, so the release carries `"heldSeconds":0.0`.
 
-  A Ctrl+C while the client waits to start ends the gate the same way with no slot to release, and journals an `abandon` after the `queue` line, not a `release`.
-
   A routed run that finds its work folder's key held by another run on this PC says `gate: waiting for this worktree's work folder on <host>, which another of its runs holds`, with ` (about <figure> left)` after it when the key's latest claim (by `started`) has an expected time not yet reached, `<figure>` by the gate's figure rule (`<n> s` below 90 s, else whole `<n> min`, never below 1).
 
   Each heartbeat it says `gate: still waiting for this worktree's work folder on <host> (<s> s)`. A run that brings no outputs back waits so only after every one of its work folders was found held ([Routing](#routing), Work folder lanes).
@@ -1163,6 +1161,8 @@ The lines of a run that starts its command:
   The judging globs are the run's `outputs` (the repo's own list, kept as it is when it is `[]`; the default globs when its entry is absent, none on a macOS builder), plus the defaults `**/bin/**` and `**/.godot/mono/temp/bin/**` always. The folders are sorted, relative to the worktree root, `/`-separated, escaped and joined with `, `.
 
   A pair (a run with siblings) names each sibling's output folders after the main's, written `../<sibling>/<folder>` (`../lib/src/App/bin`), judged by the same globs with nothing brought back, since no sibling's output ever comes back; the siblings follow in declared order.
+
+  When the outputs came back only in part, no glob counts as brought back, so the line names every folder a judging glob matches, untouched folders and ones whose files did arrive included. The over-report is accepted for untouched folders: the line only warns.
 
   A glob names the folder where its last plain folder part ends, at the first place from the left where its plain parts match whole path components: `**/bin/**` and `**/bin/**/*.dll` name each `src/App/bin`, `out/**/App.dll` names `out`, `publish/App.exe` names `publish`; a glob with no plain folder part (`**`, `*.dll`, `**/*.dll`) names nothing. The line may name a folder this build did not touch.
 
@@ -1212,7 +1212,7 @@ The lines of a run that starts its command:
 
   The last clause names the phase and how long it has run, in the same spans: `running here` for a local run, `running on <builder>` for a routed run call, and `pulling outputs from <builder>` for a routed outputs pull.
 
-  A local run counts wall time less paused time, checked at each watch sample; a routed run counts the wall time since the builder's start marker reached the client, said live, and its hint can fire during the outputs pull (still at most once per run), the pull's phase time (`for <d>`) counted from the pull's start, a retry of the outputs call included. It is never said for a usual p90 under 1 s, nor for a cold routed run ([Cold run](GLOSSARY.md#cold-run)), and kills nothing.
+  A local run counts wall time less paused time, checked at each watch sample; a routed run counts the wall time since the builder's start marker reached the client, said live, and its hint can fire during the outputs pull (still at most once per run), the pull's phase time (`for <d>`) counted from the pull's start, a retry of the outputs call included. It is never said for a usual p90 under 1 s, nor for a cold routed run ([Cold run](GLOSSARY.md)), and kills nothing.
 - The durations store's notes, on stderr and in the log. Said once a run: `gate: cannot read <path> (<reason>); expected times are unavailable` for a store that is torn or cannot be read, said before the run queues, so it can come before a waiting line, and `gate: could not write <path> (<reason>)` for a failed store write, which leaves the run's exit code as it was.
 
   `gate: cannot rebuild <store path> (<reason>); expected times are unavailable` when the run's claim on a rebuild fails other than by another gate holding it.
@@ -1649,8 +1649,8 @@ The event's own fields:
 |---|---|
 | `queue` | `log` (the log's full path), `notRouted` (written right after `log`, only when a heavy or light gate was kept local with `--local`, with the value `--local`, or when a light gate's command is proven faster here, with the value `faster here` (a run that drops its `--no-build` is decided as heavy and never says it), or when a matched command's outside path lies in another worktree of a listed repo and the run says to `--cd` it, with the value `another worktree`, or when a matched command's repo `.gate/local.toml` keeps it here, by a pattern or by a problem, with the value `declared local`, or when a matched command's word names a gitignored project input, with the value `gitignored input`, or when a sibling `requireSiblings` requires is absent, with the value `sibling absent`, or when the gate asked the repo's patterns about the command's words and none matched, with the value `no pattern` (said nowhere else), or for any other reason a matched run stays local, with the value `outside path` (a word names a path outside the worktree, the plain outside line), `nothing sent` (the gate's folder holds nothing the snapshot sends), `gitignored folder` (the gate's folder is gitignored), `could not decide` (a fact could not be read, or a word is not valid Unicode), `siblings file` (the siblings file cannot be read or has a problem), `sibling refused` (a declared sibling cannot be carried), `sibling not allowed` (siblings `remote.json` does not allow), `leaf not laid out` (a worktree folder name the builder cannot lay out), `desktop file` (the desktop file cannot be read), `desktop not allowed` (a desktop pattern `remote.json` does not allow), or `built here` (a `--no-build` run whose build ran here and cannot be sent); an unusable routing file (said on every run's line), a repo the file does not list and a git hook without consent write none, and a gate under a parent gate writes its `covered` line instead, with `routable` for the routable line; no `notRouted` token names that reason), `reason` (the free text the run gave `--reason`, written after `notRouted`, when it gave one, or `parent: <the parent's reason>` for a run kept here by a `--local` parent gate, whose `notRouted` is `--local`; absent otherwise), `pinned` (`true`, written after `reason`, only when the run was given `--builder`; absent otherwise), `sentWords` (a string, written after `pinned`: the text the repo's patterns were asked about, the command's words as the router rewrote them for the match, joined by single spaces; absent when no rewrite happened, as for `--local`, a repo `remote.json` does not list, no routing file, a `git` command or a `prek` one that stays here, a box run and a pinned run) |
 | `take` | `slots` (the slot names taken; a critical gate lists every heavy and light slot it holds; a `none` run lists none, `[]`, with `waitedSeconds` 0.0), `waitedSeconds`, optionally `parentPid` (also on the late take of a covered gate), and for a critical gate `counts`, `otherHeld`, then `otherClaims` or `snapshotError` |
-| `release` | `slots` (the same list), `heldSeconds`, `status` (null when the gate failed before its command had one), `wallSeconds`, `adjustedSeconds`, optionally `avgCores`, `peakCores`, `freeCores`, `verdict`, the [run trace](GLOSSARY.md#run-trace) (`cpuSeconds`, `processes`, `peakProcesses`, `priority`, `loadFreeShare`, `children`, `phases`), `cold` for a cold routed run, `path` for a routed run whose Tailscale path was read, and the run's routing facts `notRouted`, `reason`, `fellBack`, `balanced`, `parentPid`, `sentWords` and `stage`, each when the run has it |
-| `abandon` | `waitedSeconds`: the gate ended while still queued (Ctrl+C while waiting for a slot, or, for a routed run, while its client waited to start or while it waited for its work folder's key, remote-tagged) |
+| `release` | `slots` (the same list), `heldSeconds`, `status` (null when the gate failed before its command had one), `wallSeconds`, `adjustedSeconds`, optionally `avgCores`, `peakCores`, `freeCores`, `verdict`, the [run trace](GLOSSARY.md) (`cpuSeconds`, `processes`, `peakProcesses`, `priority`, `loadFreeShare`, `children`, `phases`), `cold` for a cold routed run, `path` for a routed run whose Tailscale path was read, and the run's routing facts `notRouted`, `reason`, `fellBack`, `balanced`, `parentPid`, `sentWords` and `stage`, each when the run has it |
+| `abandon` | `waitedSeconds`: a Ctrl+C ended the gate while it was still queued: waiting for a slot, as a critical gate waiting for the machine, or, for a routed run, waiting in this PC's desktop queue or for its work folder's key (a routed run's line is remote-tagged) |
 | `parent`, `covered` | `parentPid`; a lent gate writes `parent` after its `queue` when it was lent the slot as it waited, and alone, with no `queue`, when it was lent it before it queued; `covered` adds `routable` (the routing pattern, a string) right after `parentPid`, only when the gate said the routable line ([Output lines](#routing)), and a `covered` line without it is as it always was |
 | `fallback` | `reason`, then `remote`, `host`, `key` (and `routedFor`, `criticalPid` for a light run a critical request sent to a builder): it ends the routed attempt, so a remote `take` that falls back gets no `release`; a `full` fallback, and a `client` fallback with no client built, follow no remote `take` |
 
@@ -1684,8 +1684,8 @@ Fields beyond J1's:
   The redaction of `cmd` is best-effort and hides what looks like a secret with `***`: credentials in a URL, the argument after a secret flag such as `--token` or `--password`, `Authorization` and `Bearer` values, the value of a `key=value` pair whose key names a secret, and words that begin like a known kind of token, also inside a quoted argument or a `cmd /c` line.
 
   A secret in a shape no rule knows is written as it is, and the process reports its command line itself and can rewrite it, so `cmd` says what the process claims to run, never proof of it.
-- `release`: `cold`, `true` after `verdict` and before the remote tag's `remote`, `host` and `key`, on the release of a cold routed run ([Cold run](GLOSSARY.md#cold-run)) only. No other release has the field, and a run that fell back never writes it.
-- `release`: `path`, after `cold`, Tailscale's path from this PC to the builder of a routed run's call: `direct`, `derp:<region>`, `peer-relay` or `none` ([Tailscale path](GLOSSARY.md#tailscale-path)). A reader treats it as optional: it is left out when the path is unknown (no Tailscale, no matching peer, a read that failed) and on a run that made no builder call.
+- `release`: `cold`, `true` after `verdict` and before the remote tag's `remote`, `host` and `key`, on the release of a cold routed run ([Cold run](GLOSSARY.md)) only. No other release has the field, and a run that fell back never writes it.
+- `release`: `path`, after `cold`, Tailscale's path from this PC to the builder of a routed run's call: `direct`, `derp:<region>`, `peer-relay` or `none` ([Tailscale path](GLOSSARY.md)). A reader treats it as optional: it is left out when the path is unknown (no Tailscale, no matching peer, a read that failed) and on a run that made no builder call.
 
   It is read on a thread of its own once the builder call returned, a refused call that falls back to a run here included (its local `release` line journals `path`); a call a Ctrl+C ended starts no read.
 
@@ -1735,7 +1735,7 @@ The history that ops-tower serves (`HistoryRun`, `GET /api/gate/history`) carrie
 
 It also carries `reason`, the free text the run's `queue` line holds from `--reason`, omitted when the run gave none; the first `queue` line that names one wins. A covered run, and one lent its parent's slot before queueing, writes no `queue` line, so it carries no reason.
 
-It carries `cold` (`true`) when the run's `release` line says `"cold": true` ([Cold run](GLOSSARY.md#cold-run)), and omits it otherwise: a run with no release, and a release without the field, have none.
+It carries `cold` (`true`) when the run's `release` line says `"cold": true` ([Cold run](GLOSSARY.md)), and omits it otherwise: a run with no release, and a release without the field, have none.
 
 It carries `criticalPid` when the run's latest remote line names one ([Routing](#routing), "What routes"): the gate of the critical request that sent the light run to a builder. A fallback clears it, and every other run omits it.
 
@@ -1743,7 +1743,7 @@ The history lists the 50 newest runs that are not covered, and at most the 50 ne
 
 A run fallen back onto or lent its parent's slot counts toward the 50; a covered run does not (one that took a slot late does), so a parent with many nested covered gates never crowds other runs out. The 7-day prune keeps every run the history lists, the parent run of each listed covered or fallen-back run, whose row takes its status, held time and verdict from it, and every open run.
 
-The history also carries `open`, every [open run](GLOSSARY.md#open-run) uncapped, newest take first, then by pid and process start, each in the same row shape as `runs`. A run can be in both lists, so a reader dedupes them by `pid` and `processStart`.
+The history also carries `open`, every [open run](GLOSSARY.md) uncapped, newest take first, then by pid and process start, each in the same row shape as `runs`. A run can be in both lists, so a reader dedupes them by `pid` and `processStart`.
 
 A reader that needs every run in a time window, past the caps, takes a cutoff read (`JournalCache::read_since`, or `live_history_since` for this machine's journal): every run whose start (its take, else its first line) or whose end (its `release` or `abandon` line; for a run on its parent's slot, the released parent's) is at or after the cutoff, and every run with no end whose gate is live. Its rows are `runs` rows in `runs` order, one per run, covered runs uncapped.
 
@@ -1973,7 +1973,7 @@ A routed run of a repo with consent and a `.gate/warmup.toml` that parsed routes
 
 A repo with no consent or no file, or a file that did not parse, routes with `warmth: null`. A routed run reads the record only to drop it after a `layout` fallback ([Output lines](#output-lines)), and probes the lock only while it waits for its work folder's key (a running `gate warm` for that key falls the run back `busy`).
 
-A new worktree's work folder is prewarmed only by a `gate warm` someone runs; a routed run in it is a cold run, and its cold note ends `; prewarm the next new worktree with gate warm` for a repo whose warm-up is set up ([Cold run](GLOSSARY.md#cold-run)).
+A new worktree's work folder is prewarmed only by a `gate warm` someone runs; a routed run in it is a cold run, and its cold note ends `; prewarm the next new worktree with gate warm` for a repo whose warm-up is set up ([Cold run](GLOSSARY.md)).
 
  It carries no `v`; its format moves with the remote port (GATE-10).
 
@@ -2584,6 +2584,10 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 - **What routes** is kept (T2): a heavy or light gate, not `--local`, under no covering or lending parent and no `--local` parent gate (`GATE_LOCAL_PARENT` set and a live parent gate bearing it out; a covered, lent or box-run gate stays silent as before, the others say `gate: not routed: --local parent: <reason>` and journal `notRouted` `--local` with `reason` `parent: <reason>`, or their own `--reason`) (a commit run's slot is not one for this rule, [Commit run](#critical-drain-and-nesting)), outside a git hook (`GIT_INDEX_FILE` set to a non-empty value) unless `remote.json`'s `hooks` names the repo, whose first word is not `git`, nor `prek` unless the words are a `prek run` naming its files (`--files`, `--files=<path>`, `--all-files` or `-a`) and the gate is in no git hook, in a git worktree of a repo `remote.json` lists, whose words with in-worktree paths rewritten (T3) match one of that repo's patterns.
 
   A light gate routes as a heavy one does, unless its learned local time proves it faster here (**A light gate**, below; a desktop, `--lock` or `--godot` run is never kept here for that); a light gate its start decision kept here is also sent to a builder when the critical barrier holds it back (**A light gate held back**, below). A critical or no-slot gate never routes.
+
+  **One mechanism for every builder.** Builders are routed to by one mechanism and one config format: the same wire verbs, snapshot and security model, whether a builder is on the LAN or across the internet. They differ in values (capabilities, slots, transport settings) and in which runs routing sends to each, never in a routing path of their own.
+
+  The rejected alternative is a second path tuned for a near builder. A macOS builder answers the same wire from its own box program ([The Unix box](#the-unix-box)).
 
   **Which builder.** The builders that can take the run are the routed `builders` entries, in file order, whose own `repos.<repo>` patterns match the Windows-form rewritten words, then `host` when the top-level patterns match. One match takes the run; with two or more, the run goes to the one with the earliest expected finish, and a tie goes to the builder the worktree record lists, then to file order. A warm-up always goes to `host`.
 
@@ -3461,7 +3465,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
     **Workload parity** (GATE-18), planned, not built: the parity check compares SDK versions only, so a repo that needs a .NET workload the builder lacks (`wasm-tools`) fails on the builder with `NETSDK1147` as the gate's own exit 1 instead of a refusal.
 
-    The builder's preflight reports its installed workloads beside the SDK line (`gate: remote workloads {ids}`), and the PC refuses with status 75 `parity` and falls back to a local run when the snapshot's projects need a workload the builder lacks.
+    As designed, the builder's preflight would report its installed workloads beside the SDK line (`gate: remote workloads {ids}`), and the PC would refuse with status 75 `parity` and fall back to a local run when the snapshot's projects need a workload the builder lacks. Neither the line nor the refusal exists.
 
     The source of what a repo needs is either this PC's own workload list or a scan of the snapshot's project files; the choice is made after measuring what `dotnet workload list` costs per preflight.
 
@@ -3569,9 +3573,11 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
     `toolchain::standing` judges a tool against a minimum from what its probe found (met, too old, missing, not readable, skipped) in one place, which `gate check`'s report shares and a routed run applies to every tool but a pinned `godot` or `unreal`, which both judge with `pinned`; `gate check` judges a manifest `godot` or `unreal` pin through `pinned` too, so its report and a routed run agree. `--test-remote-interrupt-at manifest` raises the interrupt just before the manifest is read.
 
-    Two pins a repo already declares are read beside it: each tool's version in `.config/dotnet-tools.json` (the release part, so `1.0.0-beta.1` is 1.0.0; read as strict JSON, as dotnet reads it, so a comment or a trailing comma makes the file unreadable, and a tool id given twice counts once, with its last version) and the `Godot.NET.Sdk/<version>` a project file names, on its root `<Project Sdk=...>` or an `<Sdk Name="Godot.NET.Sdk" Version=...>` element directly inside it (an `<Import Sdk=...>`, a deeper `<Sdk>` element and a `min=` version are not read).
+    A pin a repo already declares is read beside it: the `Godot.NET.Sdk/<version>` a project file names, on its root `<Project Sdk=...>` or an `<Sdk Name="Godot.NET.Sdk" Version=...>` element directly inside it (an `<Import Sdk=...>`, a deeper `<Sdk>` element and a `min=` version are not read).
 
-    The dotnet tools' versions are read and nothing judges them yet. The Godot pin is an exact version on the parts it gives, a four-part SDK version reading as its first three, and is judged on every routed run (above).
+    **Dotnet tool pins**, planned, not built: `toolchain::dotnet_tools` parses each tool's version in `.config/dotnet-tools.json` (the release part, so `1.0.0-beta.1` is 1.0.0; strict JSON, as dotnet reads it, so a comment or a trailing comma makes the file unreadable, and a tool id given twice counts once, with its last version), but no routed run calls it.
+
+    The Godot pin is an exact version on the parts it gives, a four-part SDK version reading as its first three, and is judged on every routed run (above).
 
     The project files are every `*.csproj` the snapshot holds, at any depth and in any ASCII letter case: at most 64 files of at most 256 KiB each, read with at most two git calls, the sizes first and then one bounded batch read. A file that cannot be read says `gate: cannot read the Godot pin of <file>: <why>; not checking it` and gives no pin; files past the 64th say `gate: <n> more project files not read for a Godot pin; not checking them`.
 
@@ -5836,6 +5842,12 @@ The rules behind the desktop run (GATE-231) that a later change to the helper, t
 
 A missing, disabled or different task is a refusal whose why names the fix.
 
+**The task's security.** The `\gate` folder and the task are registered with one descriptor, `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;<user SID>)`. Windows reads it back with the flags `PAI`, the `AI` being the auto-inherited flag it sets, so a hand check compares the ACEs and not the flags.
+
+The registration passes `TASK_DONT_ADD_PRINCIPAL_ACE`, so the task's principal gets no write access of its own: the user could otherwise change the action the elevated box then runs. A weaker folder or task already there is refused rather than repaired ([The box side](#the-box-side), `register-desktop`), since whoever could change it could have replaced it.
+
+**COM.** The Task Scheduler is reached through the `windows` crate, which carries the COM interfaces `windows-sys` lacks, confined to gate-win32's `task.rs`. Each call runs on a short-lived thread of its own in the multithreaded apartment, which releases every interface before it leaves, so no COM state outlives a call or touches the box's other threads.
+
 ### The Unix box
 
 A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It speaks the box side's wire above, so the PC's client reads both alike: `gate-box --version` prints the same `gate <version>` text, and `gate-box box <verb> --stdin` reads the request as `gate box` does and parses it with `gate-wire` under `PathForm::Unix`. This section lists only where it differs.
@@ -6110,6 +6122,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   The same one start also gives the builder's `GATE_GODOT_ROOT` (below). `run` reads it once, just before its first git step and after the usage, unbuilt, Rosetta, root, busy, sweep, earlier-group and layout-file checks, so a run those checks end starts no login shell and says no path line.
 
+  `/opt/homebrew/bin` stays on that `PATH` ahead of the system folders, so the Mac's admin account, which owns Homebrew, is trusted: a process running as it can replace a tool a routed run finds there. The rejected alternative is moving Homebrew behind the system folders or dropping folders another account can write.
+
   The git steps of `run` keep it in their environment, so a git-lfs filter is found along it, and the command is found along it; the preflight's git steps do not (they run the ssh `PATH`, with git itself found by its absolute path, below). Empty and relative entries of the login `PATH` are dropped.
 
   When it cannot be read the box keeps the ssh `PATH` and says `gate: remote path: could not read the login shell's PATH: <why>; using the ssh PATH` on stderr; a `PATH` with no absolute folder left is such a failure, with `<why>` `said a PATH with no absolute folder`. Each program runs in a process group of its own, which a deadline kills with `SIGKILL`; a git step's ending is under "The run's git steps" below.
@@ -6117,6 +6131,14 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   The marker is made per call from the box's process id and the time, so nothing a login profile prints can pass for it. The two programs are given by absolute path with single-quoted words and expand no variable, so the command parses alike under any login shell (fish, tcsh, a profile with `set -u`).
 
   The box takes the first record that starts with that marker (a NUL, the marker, a NUL, then the environment as NUL-ended `NAME=value` entries) and reads the first `PATH` and the first `GATE_GODOT_ROOT` in it; whatever the profile prints before or after is left out. Only an exported `GATE_GODOT_ROOT` is read, and one that is unset, empty or not UTF-8 is no root.
+- **Threat scope.** A routed command runs as the builder user and can rewrite what that user owns (`~/.zshenv`, `~/.ssh/rc`, `~/.gitconfig`, the box binary). That is out of scope, since a routed command is the PC's own code; the work root's checks are against other local accounts.
+
+  The accepted worst case is a poisoned dependency that persists on the builder across runs. Closing it needs a second account for routed commands, which is not designed.
+
+  **Root hardening**, planned, not built: the box judges the root itself and not what is above it, reads no ACL and takes any root its payload names. As designed:
+  - a walk from `/` down to the root that refuses a link, and a folder owned by anyone but root or the box user, or group- or other-writable without the sticky bit;
+  - no ACL allow entry on the root or `work` that grants adding, deleting or changing security or ownership, and none above the root that grants deleting or changing them;
+  - one pinned root, derived from the box's own path `<root>/bin/gate-box`, every other root refused.
 - **Work root.** Judged by owner and mode, not a DACL, by one owner-plus-mask check (`lines::owner_flaw`) at every site: `<root>` and `<root>/work` are refused when a link, not a folder, not owned by the box's user, or open to others (any group or other bit, `mode & 0o077`), saying `<root> is not owned by <user> or is open to others`.
 
   That is the root refusal of the Windows box (the version line, then `gate: the builder's work root is not locked down: <why>` and status 1), whose why ends with the hint to run `install-macos.sh --only "Gate work root"`. `gate push` to a Mac refuses a root open to others the same way.
@@ -6665,7 +6687,7 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   `--test-remote-cut-wait-ms <n>` (whole milliseconds above 0, on `gate run` only) replaces the 120 s `CutWaitMs` of the outputs call after the PC's own cut of a run call. It is refused without the transport with `gate: --test-remote-cut-wait-ms needs --test-remote-transport`.
 
-  `--test-remote-snapshot-age-ms <n>` (whole milliseconds above 0, on `gate run` and `gate warm`) puts each attempt's [snapshot time](GLOSSARY.md#snapshot-time) `n` ms before the moment the snapshot begins, so a case can have the install stamp its files well before the moves and keep their hashes.
+  `--test-remote-snapshot-age-ms <n>` (whole milliseconds above 0, on `gate run` and `gate warm`) puts each attempt's [snapshot time](GLOSSARY.md) `n` ms before the moment the snapshot begins, so a case can have the install stamp its files well before the moves and keep their hashes.
 
   Refused without the transport with `gate: --test-remote-snapshot-age-ms needs --test-remote-transport`, and a value that is not a whole number above 0 with `gate: --test-remote-snapshot-age-ms must be a whole number above 0, got '<v>'`. `--test-print-request` does not show it.
 

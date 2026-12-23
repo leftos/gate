@@ -1,6 +1,6 @@
 # Gate durations: learn each command's usual runtime and schedule with it
 
-Design for CC-178 (Gate: learn each command's usual runtime and schedule with it), built on `feat/gate-durations`. The rulings below are the owner's (CC-178 description, two decision rounds).
+Design for CC-178 (Gate: learn each command's usual runtime and schedule with it). The rulings below are the owner's (CC-178 description, two decision rounds).
 
 ## What v1 does
 
@@ -8,11 +8,11 @@ Design for CC-178 (Gate: learn each command's usual runtime and schedule with it
 2. Prints the expected time when a gate takes its slot, and answers `gate expect -- <command>` without running anything.
 3. Puts an ETA into the wait lines and an `expected` field into claims and tickets, which ops-tower's Gates tab shows.
 4. Accepts `--timeout auto:<n>` and prints hang and ceiling hints.
-5. Lets a waiting gate run as a **guest** while a critical gate drains, when it is known to finish before the slowest gate the drain waits on.
+5. Lets a waiting gate run as a **guest** while a critical gate drains, when it is known to finish before the slowest gate the drain waits on (part 5, not built).
 
 ## Parts and order
 
-Each part is a sub-issue of CC-178 and lands on `feat/gate-durations`. Part 1 comes first, part 2 next, and parts 3, 4 and 5 consume part 2 and may run side by side where their files allow.
+Each part is a sub-issue of CC-178. Part 1 comes first, part 2 next, and parts 3, 4 and 5 consume part 2 and may run side by side where their files allow.
 
 ### Part 1: journal facts and the archive
 
@@ -74,10 +74,12 @@ Each part is a sub-issue of CC-178 and lands on `feat/gate-durations`. Part 1 co
 - A hint after it when the resolved ceiling is below the command's adjusted p90: `gate: the ceiling <resolved> is below this command's load-adjusted p90 of <p90>`.
 
   Callers give a ceiling for a quiet machine and the kill runs on the load-adjusted clock, so the wall p90, which grows under load, never triggers it; a command with no adjusted p90 gets no hint. Figures are the expected-time line's: `<n> s` below 90 s, whole minutes from 90 s. A family key's lines read `similar commands'` in place of `this command's`.
-- A one-time hint while running, once the run passes 3x its p90: `gate: still running after <running>, <k>x its usual p90 of <p90>`, `k` rounded down. A local run counts its wall time less paused time, checked at each watch sample; a routed run counts the wall time since the builder's start marker reached the client, said live. It is never said for a p90 under 1 s, and it kills nothing.
+- A one-time hint while running, once the run passes 3x its p90: `gate: still running after <running>, <k>x its usual p90 of <p90>; <phase> for <time>`, `k` rounded down and the phase being what the run is doing. A local run counts its wall time less paused time, checked at each watch sample; a routed run counts the wall time since the builder's start marker reached the client, said live. It is never said for a p90 under 1 s nor for a cold routed run, and it kills nothing.
 - The claim's `timeoutSeconds`, the TIMED OUT kill and the 5x backstop, the remote call's timeout and the passed line's `ceiling <n> s` all use the resolved ceiling.
 
 ### Part 5: backfill during a critical drain
+
+**Not built.** A critical drain admits no guest. The part is spelled as for the PowerShell gate; building it in the Rust gate follows the last bullet of [In the Rust gate](#in-the-rust-gate).
 
 - **Publisher.** In `Enter-Critical`, once the drain is under way, the critical gate prices each blocker (heavy claims, and the light claims beyond the beside allowance of light gates) as `started + p25..p50 remaining`. It writes a window file `%LOCALAPPDATA%\gate\backfill\<pid>.json` with the shadow end (the slowest blocker's expected end) and the slot it lends, checked by pid and start ticks like a ticket. When any blocker is unpriced, it publishes no window.
 
@@ -112,9 +114,9 @@ Parts 2 to 5 are built in the Rust gate (GATE-7) after the local cutover, on the
 - `--timeout auto:<n>` resolves to `max(n, ceil(3 x adjusted p99))` as a floor and is never a learned kill time; a command with no adjusted p99 runs on `n`. `resolve_ceiling`, the raised-ceiling line, the ceiling hint and the hang hint are in `durations.rs`; the local hang hint is checked by `watch.rs` and the routed one by `remote/client.rs`.
 - A guest is killed and re-queued by its own gate when the drain completes before it ends, and its key is barred 24 h. Lending a slot releases a `Local\` mutex the critical gate holds, which relaxes the critical drain's rule that the critical gate lets go of nothing, so the design names the released slot and the named release event it signals when part 5 is built.
 
-### `--slot auto` (GATE-8)
+### `--slot auto` (GATE-8), not built
 
-`gate run --slot auto` chooses heavy or light from the command's recorded average and peak cores (the journal's `avgCores` and `peakCores`), using the history store and the key normalisation of part 2. A command with no history, or too few runs, runs on heavy, and the gate says it guessed: no history means heavy. `critical` is never chosen automatically. It is built after the durations store (GATE-13).
+`gate run --slot auto` chooses heavy or light from the command's recorded average and peak cores (the journal's `avgCores` and `peakCores`), using the history store and the key normalisation of part 2. A command with no history, or too few runs, runs on heavy, and the gate says it guessed: no history means heavy. `critical` is never chosen automatically. It comes after the durations store (GATE-13).
 
 ## Not in v1
 

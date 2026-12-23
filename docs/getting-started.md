@@ -98,6 +98,10 @@ The launcher hands every word to the installed `gate.exe`, never searching PATH.
 
 It takes the file `GATE_BOX_EXE` names when that variable is set (a command inside a routed run on a builder); otherwise the first that exists of `C:\Program Files\gate\bin\gate.exe` (a builder's install) and `%LOCALAPPDATA%\gate\bin\gate.exe` (a user's install). On a machine without one it says `gate: no gate.exe found; running the command without slots or watchdog` and runs the command itself, so a clone still works where gate is not installed.
 
+What only gate can do it refuses there instead: a `--lock` or `--godot` run, `stop-tree` and `csharp`.
+
+A repo opts in to the launcher by carrying this copy: nothing adds one to a repo that has none, so a repo is never made to use gate.
+
 The launcher needs pwsh 7.3 or later. It also takes the PowerShell spelling, `-Log <path> -TimeoutSeconds <n> -Slot <kind> -- <command>`. Keep `.tmp/` in the repo's `.gitignore`, since the logs go there.
 
 ### Git hooks
@@ -238,8 +242,8 @@ Host {builder}
 
 The installer runs from `C:\build-box\gate\`, which the prep's `C:\build-box ACL` step leaves writable by Administrators and SYSTEM only, so the files go there in two steps ([routing-a-repo.md, Builder setup](routing-a-repo.md#builder-setup), Copy):
 
-1. From this PC's clone, copy the two files into the builder user's home: `scp tools/builder/install-toolchains.ps1 tools/builder/wsl-setup.sh {builder}:C:/Users/{builder user}/`.
-2. In an elevated session on the builder (the builder user's ssh session is one, since the account is in Administrators), from pwsh, make the folder if it does not exist and copy those exact files into it, never by a wildcard: `New-Item -ItemType Directory -Force C:\build-box\gate`, then `Copy-Item ~\install-toolchains.ps1, ~\wsl-setup.sh C:\build-box\gate\`. `wsl-setup.sh` must sit beside the script.
+1. From this PC's clone, copy the installer and the scripts it needs beside it into the builder user's home: `scp tools/builder/install-toolchains.ps1 tools/builder/wsl-setup.sh tools/builder/windows-update.ps1 tools/builder/virtual-display.ps1 {builder}:C:/Users/{builder user}/`.
+2. In an elevated session on the builder (the builder user's ssh session is one, since the account is in Administrators), from pwsh, make the folder if it does not exist and copy those exact files into it, never by a wildcard: `New-Item -ItemType Directory -Force C:\build-box\gate`, then `Copy-Item ~\install-toolchains.ps1, ~\wsl-setup.sh, ~\windows-update.ps1, ~\virtual-display.ps1 C:\build-box\gate\`. The other three must sit beside the installer.
 
 Then run the installer in the builder user's own ssh session, under Windows PowerShell 5.1, while no gate runs on the builder:
 

@@ -125,6 +125,10 @@ This repo's `tools/builder/install-toolchains.ps1` does the rest: the toolchains
 
   The sccache server's log is `%LOCALAPPDATA%\build-box\sccache-server.log` in the builder user's profile, not under `C:\build-box`; the step refuses a `LOCALAPPDATA` that holds a quote or bracket.
 - **Cargo config:** the sccache step also writes `rustc-wrapper` and `incremental = false` into `[build]` of the builder user's `~/.cargo/config.toml` (or `build.rustc-wrapper` and `build.incremental` when the file uses dotted keys), keeping every other line, and logs `<config> [build] rustc-wrapper -> <exe>, incremental = false`. Routed cargo runs build without incremental compilation, because sccache refuses every incremental compilation and the incremental cache was most of a work folder's size; a run's own `CARGO_INCREMENTAL` still overrides it. The step refuses a config that sets a key twice, with `cargo config.toml sets build.incremental twice; line N: <line>`.
+- **Compiler cache:** sccache stays the compiler wrapper on the PC and on the Windows builder, and no `CARGO_TARGET_DIR` is shared between repos or worktrees. A shared target folder reuses artifacts only when features, profile, flags and toolchain match, and cargo's lock on it serialises concurrent builds, against the gate's parallel slots.
+
+  Across fresh worktrees sccache mostly hits the leaves of the dependency graph, since a crate whose build script writes into `OUT_DIR` carries the worktree's own path; that is accepted.
+- **The console session:** desktop runs need the builder user's session unlocked and showing. Keep the screen lock and screensaver off, the display from sleeping (the `Virtual display` step sets the AC timeout to never) and notifications off, and never RDP in as the builder user, which moves the session off the console. The prep and the installer set no screen lock or notification setting, so set those by hand.
 - **User tools:** a user-level tool a routed command runs from the PC user's home (claude-config's `tools/mock-three`, say) is kept on each Windows builder by `gate push`, not by the installer.
 
   List it in the PC's `remote.json`: `"userTools": {"<repo>": [{"path": "~/.claude/tools/mock-three", "commands": ["<pattern>"]}]}`, each `path` a folder below the home and each pattern one of the command patterns that use it ([design.md, remote.json](design.md#remotejson)). `gate push` writes the tool's tracked files (`git ls-files` in its folder on the PC) at the same home-relative path in the builder user's profile, so a caller's tracked wrapper that runs it routes.
@@ -358,6 +362,8 @@ A word naming a path outside the worktree keeps a run on this PC, and no pattern
 - `remote.json`: `repos` names the wrapper alone, `inputs` gains the mirror's glob, and `outputs` and `failureOutputs` gain the results' glob. A `.tmp` glob must name the folder `.tmp` exactly.
 
 Naming the wrapper rather than the tool keeps ad-hoc runs of the tool on this PC.
+
+For Blender, long headless jobs (`blender -b`) route this way, and an interactive Blender, one driven over its MCP server included, stays on this PC. A repo's private data folder may be copied to the Windows builder, which is the owner's own machine, so that its jobs can route. The rejected alternative is a gate feature that carries the outside folder and rewrites the words naming it, which needs its own lock, prune and safety checks.
 
 The first run sends the whole folder and later runs only what changed. A put past 4 GiB falls back to this PC. Each worktree holding the mirror sends and keeps its own copy, and every routed run from it hashes the mirror, so one worktree should hold it. Every routed command runs as the same builder user, so a copy on a builder is readable by any repo's routed run.
 

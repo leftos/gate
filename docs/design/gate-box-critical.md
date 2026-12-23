@@ -1,5 +1,7 @@
 # CC-168: ops-tower critical gate use
 
+**Not built.** A builder has no critical pool and a critical gate never routes ([design.md, Routing](../design.md#routing)).
+
 Checkout read: ops-tower (git root ops-tower). Journal: %LOCALAPPDATA%/gate/events.1.jsonl + events.jsonl.
 
 ## 1. Where ops-tower asks for critical
@@ -54,7 +56,7 @@ Window: first event 2026-10-08T01:03:03Z, last 2026-10-09T04:38:19Z (27.6 h; eve
 
 Single command class, so one verdict plus the browser/other heavies for completeness.
 
-Gate rule today (design.md, Routing): a light or critical gate stays local silently and reads nothing. The routing file `%LOCALAPPDATA%/gate/remote.json` allowlists only `delve-the-dungeon` (dotnet commands); ops-tower has no entry, so none of its commands route today, heavy ones included (no `cargo` pattern). So even the heavy `-- --skip timing::` run is local.
+Gate rule (design.md, Routing): a critical or no-slot gate never routes, and a light gate routes as a heavy one does. The routing file `%LOCALAPPDATA%/gate/remote.json` allowlists only `delve-the-dungeon` (dotnet commands); ops-tower has no entry, so none of its commands route today, heavy ones included (no `cargo` pattern). So even the heavy `-- --skip timing::` run is local.
 
 What the critical command needs:
 
