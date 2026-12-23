@@ -176,7 +176,7 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot, started
         console.note(&format!("gate: run handed over by gate {}", old.to_string_lossy()));
     }
     if let Some(orphan) = orphan_refusal(&nesting) {
-        console.err(&orphan.line());
+        say_orphan(&orphan, console);
         return u32::from(USAGE_STATUS);
     }
     let request = &*asked;
@@ -614,6 +614,12 @@ fn orphan_refusal(nesting: &Nesting) -> Option<Orphan> {
         Nesting::Own | Nesting::Malformed(_) | Nesting::Ended { .. } | Nesting::Unbound { .. } => orphan::orphaned_caller(),
         Nesting::Covered(_) | Nesting::Refused(_) | Nesting::Under(_) | Nesting::Beside(_) | Nesting::InBox => None,
     }
+}
+
+/// Says the orphan refusal: its own line, then the line naming the walk's chain, both on stderr.
+fn say_orphan(orphan: &Orphan, console: &mut Console) {
+    console.err(&orphan.line());
+    console.err(&orphan.chain_line());
 }
 
 /// Says the lines of the `nesting` a gate of `request` runs under, once it is final: the line of a marker whose binding

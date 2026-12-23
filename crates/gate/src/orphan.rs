@@ -7,9 +7,58 @@
 
 use std::io;
 
+use gate_router::escaped as shown;
 use gate_win32::MsysParent;
 use jiff::Timestamp;
 use proc_table::{ProcessInfo, ProcessTree, Win32ProcessTable, command_line_of};
+
+/// How a walk reached a process of its chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reached {
+    /// This gate itself, where the walk starts.
+    Own,
+    /// As the Windows parent of the process before it.
+    Parent,
+    /// Through the MSYS runtime's record of its parent.
+    Msys,
+}
+
+/// One process of the chain a refusal names, from this gate up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Step {
+    /// The executable's name, as the process table gives it.
+    pub image: String,
+    /// The process's pid.
+    pub pid: u32,
+    /// When the process started, when that could be read.
+    pub start: Option<Timestamp>,
+    /// How the walk reached it.
+    pub reached: Reached,
+}
+
+impl Step {
+    /// The step for `process`, reached as `reached` says.
+    fn of(process: &ProcessInfo, reached: Reached) -> Step {
+        Step {
+            image: process.name.clone(),
+            pid: process.pid,
+            start: process.created,
+            reached,
+        }
+    }
+
+    /// The step as the chain line writes it, with the arrow that reaches it when it is not the first.
+    fn render(&self, first: bool) -> String {
+        let mark = if first {
+            ""
+        } else if self.reached == Reached::Msys {
+            " <-msys- "
+        } else {
+            " <- "
+        };
+        format!("{mark}{} {} ({})", shown(&self.image), self.pid, start_phrase(self.start))
+    }
+}
 
 /// The shell running a script or a command that a gate's ancestor walk ended at, its parent gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,17 +69,64 @@ pub(crate) struct Orphan {
     pub pid: u32,
     /// The pid of the parent it records, which is gone.
     pub parent_pid: u32,
+    /// Every process the walk passed, this gate first and the orphan last.
+    pub chain: Vec<Step>,
 }
+
+/// How many processes of a chain the chain line names at most.
+const NAMED: usize = 32;
+/// How many processes of each end a chain longer than [`NAMED`] names.
+const NAMED_END: usize = 16;
 
 impl Orphan {
     /// The line a gate refused under this orphan says.
     pub(crate) fn line(&self) -> String {
-        let Orphan { image, pid, parent_pid } = self;
+        let Orphan { image, pid, parent_pid, .. } = self;
         format!(
             "gate: refused: the script that started this gate lost its caller ({image} {pid}, whose parent {parent_pid} is gone); \
              the gates it starts are refused, and its tree may hold whoever reads this line"
         )
     }
+
+    /// The line naming every process of the walk, from this gate up to the gone parent of the orphan: all of them up
+    /// to [`NAMED`], the first and last [`NAMED_END`] when there are more, each image escaped.
+    pub(crate) fn chain_line(&self) -> String {
+        let steps = self.chain_pieces();
+        format!("gate: refused: the chain, from this gate up: {steps}")
+    }
+
+    /// The processes of the chain rendered as the chain line names them, with the gone parent last.
+    fn chain_pieces(&self) -> String {
+        let mut pieces = Vec::new();
+        if self.chain.len() <= NAMED {
+            for (index, step) in self.chain.iter().enumerate() {
+                pieces.push(step.render(index == 0));
+            }
+        } else {
+            for (index, step) in self.chain[..NAMED_END].iter().enumerate() {
+                pieces.push(step.render(index == 0));
+            }
+            pieces.push(format!(" <- ... {} more ...", self.chain.len() - NAMED));
+            for step in &self.chain[self.chain.len() - NAMED_END..] {
+                pieces.push(step.render(false));
+            }
+        }
+        pieces.push(format!(" <- {} (gone)", self.parent_pid));
+        pieces.concat()
+    }
+}
+
+/// How a process's start is said: its UTC moment to the millisecond, or that the start was not read.
+fn start_phrase(start: Option<Timestamp>) -> String {
+    match start {
+        Some(time) => format!("started {}", utc_milliseconds(time)),
+        None => "start unknown".to_owned(),
+    }
+}
+
+/// `time` in UTC to the millisecond: `2026-12-23T07:46:32.735Z`.
+fn utc_milliseconds(time: Timestamp) -> String {
+    jiff::fmt::strtime::format("%Y-%m-%dT%H:%M:%S.%3fZ", time).unwrap_or_else(|_| time.to_string())
 }
 
 /// The most live MSYS parents a walk steps to; one that would take more refuses nothing.
@@ -86,7 +182,8 @@ pub(crate) fn orphan_of(
     msys: impl Fn(u32) -> MsysParent,
 ) -> Option<Orphan> {
     let tree = ProcessTree::new(processes);
-    let mut last = climb(&tree, own)?;
+    let mut chain = Vec::new();
+    let mut last = climb(&tree, own, &mut chain, Reached::Own)?;
     let mut steps = 0;
     while parent_gone(&tree, last) {
         let parent = match msys(last.pid) {
@@ -95,26 +192,29 @@ pub(crate) fn orphan_of(
             MsysParent::Alive(windows_pid) => tree.get(windows_pid).filter(|parent| !started_after(parent.created, last.created)),
         };
         let Some(parent) = parent else {
-            return judged(last, arguments);
+            return judged(last, arguments, chain);
         };
         if steps == MSYS_STEPS {
             return None;
         }
         steps += 1;
-        last = climb(&tree, parent.pid)?;
+        last = climb(&tree, parent.pid, &mut chain, Reached::Msys)?;
     }
     None
 }
 
 /// The last of `from`'s ancestors in `tree` ([`ProcessTree::ancestors`]), or `from` itself when it has none: `None` at
 /// the first live gate among them, which judged its own caller when it started, or when `from` is missing from `tree`.
-fn climb(tree: &ProcessTree, from: u32) -> Option<&ProcessInfo> {
+/// Each process passed is pushed to `chain`, `from` reached as `reached` says and each ancestor as its parent's.
+fn climb<'t>(tree: &'t ProcessTree, from: u32, chain: &mut Vec<Step>, reached: Reached) -> Option<&'t ProcessInfo> {
     let mut last = tree.get(from)?;
+    chain.push(Step::of(last, reached));
     for ancestor in tree.ancestors(from) {
         if crate::escaped::is_gate(&ancestor.name) {
             return None;
         }
         last = ancestor;
+        chain.push(Step::of(last, Reached::Parent));
     }
     Some(last)
 }
@@ -126,14 +226,15 @@ fn parent_gone(tree: &ProcessTree, process: &ProcessInfo) -> bool {
 }
 
 /// The orphan `last`, whose parent is gone, is: `None` unless it is a shell that `arguments` show running a script or a
-/// command.
-fn judged(last: &ProcessInfo, arguments: impl FnOnce(&ProcessInfo) -> Option<Vec<String>>) -> Option<Orphan> {
+/// command. The orphan carries the `chain` the walk gathered.
+fn judged(last: &ProcessInfo, arguments: impl FnOnce(&ProcessInfo) -> Option<Vec<String>>, chain: Vec<Step>) -> Option<Orphan> {
     let shell = Shell::of(&last.name)?;
     let words = arguments(last)?;
     shell.runs_a_script(&words).then(|| Orphan {
         image: last.name.clone(),
         pid: last.pid,
         parent_pid: last.parent_pid,
+        chain,
     })
 }
 
@@ -208,7 +309,7 @@ mod tests {
     use jiff::Timestamp;
     use proc_table::ProcessInfo;
 
-    use super::{Orphan, orphan_of, orphan_unless_elevated};
+    use super::{Orphan, Reached, Step, orphan_of, orphan_unless_elevated};
 
     /// The gate's pid in every chain.
     const GATE: u32 = 100;
@@ -239,6 +340,26 @@ mod tests {
             process(SHELL, CALLER, shell, "2026-10-01T10:00:00Z"),
             process(LAUNCHER, SHELL, "pwsh.exe", "2026-10-01T10:00:01Z"),
             process(GATE, LAUNCHER, "gate.exe", "2026-10-01T10:00:02Z"),
+        ]
+    }
+
+    /// A step of an expected chain: the process `image` with pid `pid`, started at `created` when given, reached as
+    /// `reached` says.
+    fn step(image: &str, pid: u32, created: Option<&str>, reached: Reached) -> Step {
+        Step {
+            image: image.to_owned(),
+            pid,
+            start: created.map(ts),
+            reached,
+        }
+    }
+
+    /// The chain a walk from a [`chain`] gate gathers, the gate first and `shell` last.
+    fn gate_to_shell(shell: &str) -> Vec<Step> {
+        vec![
+            step("gate.exe", GATE, Some("2026-10-01T10:00:02Z"), Reached::Own),
+            step("pwsh.exe", LAUNCHER, Some("2026-10-01T10:00:01Z"), Reached::Parent),
+            step(shell, SHELL, Some("2026-10-01T10:00:00Z"), Reached::Parent),
         ]
     }
 
@@ -342,12 +463,18 @@ mod tests {
             40 => MsysParent::Gone,
             _ => MsysParent::NotMsys,
         };
+        let mut chain = gate_to_shell("bash.exe");
+        chain.extend([
+            step("bash.exe", OUTER, Some("2026-10-01T09:00:00Z"), Reached::Msys),
+            step("bash.exe", 40, Some("2026-10-01T08:00:00Z"), Reached::Msys),
+        ]);
         assert_eq!(
             orphan_of(processes, GATE, |_| words(&["ci.sh"]), msys),
             Some(Orphan {
                 image: "bash.exe".to_owned(),
                 pid: 40,
                 parent_pid: 30,
+                chain,
             })
         );
     }
@@ -373,6 +500,16 @@ mod tests {
         (processes, msys)
     }
 
+    /// The chain a walk over [`msys_steps`] `steps` gathers, the gate first.
+    fn msys_steps_chain(steps: u32) -> Vec<Step> {
+        let mut chain = gate_to_shell("bash.exe");
+        for step_number in 1..=steps {
+            let created = format!("2026-10-01T09:{:02}:00Z", 59 - step_number);
+            chain.push(step("bash.exe", 200 + step_number, Some(created.as_str()), Reached::Msys));
+        }
+        chain
+    }
+
     #[test]
     fn more_than_sixteen_live_msys_parents_refuse_nothing() {
         let (processes, msys) = msys_steps(16);
@@ -382,6 +519,7 @@ mod tests {
                 image: "bash.exe".to_owned(),
                 pid: 216,
                 parent_pid: 1016,
+                chain: msys_steps_chain(16),
             }),
             "sixteen steps are followed"
         );
@@ -396,6 +534,7 @@ mod tests {
             image: shell.to_owned(),
             pid: SHELL,
             parent_pid: CALLER,
+            chain: gate_to_shell(shell),
         })
     }
 
@@ -486,12 +625,15 @@ mod tests {
             created: None,
             ..process(CALLER, 1, "bash.exe", "2026-10-01T11:00:00Z")
         });
+        let mut chain = gate_to_shell("bash.exe");
+        chain.push(step("bash.exe", CALLER, None, Reached::Parent));
         assert_eq!(
             walk(processes, GATE, |_| words(&["ci.sh"])),
             Some(Orphan {
                 image: "bash.exe".to_owned(),
                 pid: CALLER,
                 parent_pid: 1,
+                chain,
             })
         );
     }
@@ -542,6 +684,7 @@ mod tests {
                 image: "pwsh.exe".to_owned(),
                 pid: SHELL,
                 parent_pid: OUTER_GATE,
+                chain: gate_to_shell("pwsh.exe"),
             })
         );
     }
@@ -572,6 +715,7 @@ mod tests {
             image: "pwsh.exe".into(),
             pid: 2,
             parent_pid: 1,
+            chain: Vec::new(),
         }
     }
 
@@ -591,6 +735,109 @@ mod tests {
         assert_eq!(
             orphan_unless_elevated(Err(io::Error::other("no token")), || Some(found_orphan())),
             Some(found_orphan())
+        );
+    }
+
+    /// A chain of `len` processes from the gate up to a `bash.exe` shell whose parent 1 is gone: pid `GATE` and up,
+    /// each started a minute before the one below it.
+    fn long_chain(len: usize) -> Vec<ProcessInfo> {
+        (0..len)
+            .map(|at| {
+                let pid = GATE + u32::try_from(at).expect("a test chain's offset fits in a pid");
+                let parent = if at + 1 == len { 1 } else { pid + 1 };
+                let image = if at == 0 {
+                    "gate.exe"
+                } else if at + 1 == len {
+                    "bash.exe"
+                } else {
+                    "launcher.exe"
+                };
+                let created = format!("2026-10-01T09:{:02}:00Z", len - 1 - at);
+                process(pid, parent, image, &created)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_chain_names_every_process_from_the_gate_to_the_gone_parent() {
+        let found = walk(chain("bash.exe"), GATE, |_| words(&["ci.sh"])).expect("the walk refuses");
+        assert_eq!(
+            found.chain_line(),
+            "gate: refused: the chain, from this gate up: gate.exe 100 (started 2026-10-01T10:00:02.000Z) <- \
+             pwsh.exe 90 (started 2026-10-01T10:00:01.000Z) <- bash.exe 80 (started 2026-10-01T10:00:00.000Z) <- 70 (gone)"
+        );
+    }
+
+    #[test]
+    fn a_step_through_an_msys_parent_is_marked() {
+        let found = orphan_of(
+            msys_chain("2026-10-01T09:00:00Z", "bash.exe"),
+            GATE,
+            |_| words(&["ci.sh"]),
+            msys_of(SHELL, MsysParent::Alive(OUTER)),
+        )
+        .expect("the walk refuses at the top bash");
+        assert_eq!(
+            found.chain_line(),
+            "gate: refused: the chain, from this gate up: gate.exe 100 (started 2026-10-01T10:00:02.000Z) <- \
+             pwsh.exe 90 (started 2026-10-01T10:00:01.000Z) <- bash.exe 80 (started 2026-10-01T10:00:00.000Z) <-msys- \
+             bash.exe 60 (started 2026-10-01T09:00:00.000Z) <- bash.exe 50 (started 2026-10-01T08:00:00.000Z) <- 1 (gone)"
+        );
+    }
+
+    #[test]
+    fn a_process_whose_start_is_unknown_says_so() {
+        let mut processes = chain("bash.exe");
+        processes.push(ProcessInfo {
+            created: None,
+            ..process(CALLER, 1, "bash.exe", "2026-10-01T11:00:00Z")
+        });
+        let found = walk(processes, GATE, |_| words(&["ci.sh"])).expect("the walk refuses at the parent");
+        assert_eq!(
+            found.chain_line(),
+            "gate: refused: the chain, from this gate up: gate.exe 100 (started 2026-10-01T10:00:02.000Z) <- \
+             pwsh.exe 90 (started 2026-10-01T10:00:01.000Z) <- bash.exe 80 (started 2026-10-01T10:00:00.000Z) <- \
+             bash.exe 70 (start unknown) <- 1 (gone)"
+        );
+    }
+
+    #[test]
+    fn a_chain_longer_than_thirty_two_names_its_ends_and_counts_the_rest() {
+        let whole = walk(long_chain(32), GATE, |_| words(&["ci.sh"])).expect("thirty-two refuse").chain_line();
+        assert_eq!(whole.matches(" (started ").count(), 32, "exactly thirty-two are named whole: {whole}");
+        assert!(!whole.contains("more"), "nothing is left out: {whole}");
+        for pid in GATE..GATE + 32 {
+            assert!(whole.contains(&format!(" {pid} (started ")), "pid {pid} is named: {whole}");
+        }
+        let cut = walk(long_chain(33), GATE, |_| words(&["ci.sh"]))
+            .expect("thirty-three refuse")
+            .chain_line();
+        assert_eq!(cut.matches(" (started ").count(), 32, "thirty-two of thirty-three are named: {cut}");
+        assert!(cut.contains(" <- ... 1 more ... <- "), "the middle one is counted: {cut}");
+        for pid in (GATE..GATE + 16).chain(GATE + 17..GATE + 33) {
+            assert!(cut.contains(&format!(" {pid} (started ")), "pid {pid} is named: {cut}");
+        }
+        assert!(!cut.contains(&format!(" {} (started ", GATE + 16)), "the middle one is not named: {cut}");
+        let rest = walk(long_chain(40), GATE, |_| words(&["ci.sh"])).expect("forty refuse").chain_line();
+        assert_eq!(rest.matches(" (started ").count(), 32, "the ends of forty are named: {rest}");
+        assert!(rest.contains(" <- ... 8 more ... <- "), "the eight between are counted: {rest}");
+        for pid in (GATE..GATE + 16).chain(GATE + 24..GATE + 40) {
+            assert!(rest.contains(&format!(" {pid} (started ")), "pid {pid} is named: {rest}");
+        }
+        for pid in GATE + 16..GATE + 24 {
+            assert!(!rest.contains(&format!(" {pid} (started ")), "pid {pid} is counted, not named: {rest}");
+        }
+    }
+
+    #[test]
+    fn an_image_with_a_control_character_is_escaped_in_the_chain() {
+        let mut processes = chain("cmd.exe");
+        processes[1].name = "pwsh\u{202e}exe.\n".to_owned();
+        let found = walk(processes, GATE, |_| words(&["/c", "x"])).expect("the walk refuses");
+        let line = found.chain_line();
+        assert!(
+            line.contains(r"pwsh\u{202e}exe.\n 90 (started 2026-10-01T10:00:01.000Z)"),
+            "the launcher's image is escaped: {line}"
         );
     }
 }

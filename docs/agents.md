@@ -100,7 +100,7 @@ Several gate runs in a row (a CI recipe split into routed steps, a list of setup
 - Killing the background shell does not stop the script on Windows: its later steps keep starting gate runs. Stop it with `pwsh -NoProfile -File tools/gate.ps1 stop-tree <the script's pid>`.
 - A file the script copies into a tree for the run is removed by a `trap '...' EXIT`, so a stopped run leaves nothing behind.
 - After shells are killed, look for surviving scripts before starting the sequence again, and stop-tree each one.
-- **gate refuses to start for a script that lost its caller.** When the walk up its ancestors ends at a shell running a script or a command whose parent is gone, it exits 2 with `gate: refused: the script that started this gate lost its caller (<image> <pid>, whose parent <ppid> is gone); ...`. A gate started inside another gate's command is never refused by this check.
+- **gate refuses to start for a script that lost its caller.** When the walk up its ancestors ends at a shell running a script or a command whose parent is gone, it exits 2 with `gate: refused: the script that started this gate lost its caller (<image> <pid>, whose parent <ppid> is gone); ...`, then a line naming every process of that walk. A gate started inside another gate's command is never refused by this check.
 
   The shells that count are `bash`, `sh`, `zsh` and `dash` with `-c` or a script, `pwsh` and `powershell` with `-File`, `-Command`, `-EncodedCommand` or a script (never with `-NoExit`), and `cmd` with `/c` or `/r`. An interactive shell whose parent is gone still starts gates, and an ancestor gate cannot read refuses nothing. A script meant to outlive its caller (`nohup`) can therefore not start gates: run it from a live caller as one background command.
 

@@ -943,6 +943,8 @@ A gate with no live parent gate (no marker, a malformed one, one whose parent en
 
 When the walk ends at a shell that was running a script or a command whose parent is gone or reused, it refuses with exit 2 and `gate: refused: the script that started this gate lost its caller ({image} {pid}, whose parent {ppid} is gone); the gates it starts are refused, and its tree may hold whoever reads this line`.
 
+A second stderr line names every process the walk passed, so a log that holds the refusal also holds what those processes were: `gate: refused: the chain, from this gate up: {image} {pid} (started {time}) <- ... <- {ppid} (gone)`. Times are UTC to the millisecond (`start unknown` when one was not read), and a step taken through the MSYS record below is joined by `<-msys-`. A chain of more than 32 processes names its first and last 16 around `... {n} more ...`.
+
 The reason is a background script whose shell was killed: it keeps starting gate steps with nobody to stop it. The line gives no stop command: the pid it names is always an ancestor of the refused gate, so whoever reads the line may sit inside that tree, and stopping it would end the reader's own process tree.
 
 The walk ends at the first live `gate.exe` among the gate's ancestors, before or after an MSYS step, and the gate runs: a gate under a live gate was started by that gate's command, and that gate judged its own caller when it started. A gate whose nesting markers were stripped (a test suite's case under a gated suite run) walks, which is why this stop exists.

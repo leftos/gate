@@ -92,13 +92,18 @@ fn a_gate_whose_script_lost_its_caller_refuses_to_start() {
     wait_for_gone(cmd_pid, "the script's cmd.exe");
 
     assert_eq!(status, "2", "the gate refuses with 2: {stderr}");
-    assert_eq!(
-        stderr.trim_end(),
-        format!(
-            "gate: refused: the script that started this gate lost its caller (cmd.exe {cmd_pid}, whose parent {helper_pid} is gone); \
-             the gates it starts are refused, and its tree may hold whoever reads this line"
-        )
+    let refusal = format!(
+        "gate: refused: the script that started this gate lost its caller (cmd.exe {cmd_pid}, whose parent {helper_pid} is gone); \
+         the gates it starts are refused, and its tree may hold whoever reads this line"
     );
+    let mut lines = stderr.lines();
+    assert_eq!(lines.next(), Some(refusal.as_str()), "the refusal is said first: {stderr}");
+    let chain = lines.next().expect("the chain line follows the refusal");
+    assert!(
+        chain.starts_with("gate: refused: the chain, from this gate up: gate.exe ") && chain.ends_with(" (gone)"),
+        "the chain line names the chain from the gate up to the gone parent: {stderr}"
+    );
+    assert_eq!(lines.next(), None, "the refusal is two lines: {stderr}");
 }
 
 #[test]
