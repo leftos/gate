@@ -6279,7 +6279,9 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A record that cannot be read again before a signal fails the stop with `gate: remote could not stop job <name>: cannot read <record>: <error>` (status 1), and nothing more is signalled. The lines are the Windows box's `gate: remote stopped job <name>` and `gate: remote could not stop job <name>: <why>`.
 - **The command.** The routed command starts from the payload's word list, exec'd directly with no shell, the program found along the login `PATH`, with stdin null and both streams forwarded line by line. The order is the start marker `gate-remote-started: <nonce>` on stderr, bare, as the Windows box says it, a client-gone probe, `<Work>.command` written, a second probe, the spawn; a client gone at a probe starts nothing and gives 255.
-  - **Environment.** The box's own, then `PATH` set to the login shell's, then the payload's `Env`, then `GODOT_PATH` (Godot, below), then the build-server settings (every case variant of each name removed first; the list is `build_server_settings` in `gate-wire`, which the Windows gate maps over unchanged), then `GATE_BOX_JOB=<job>`, then `GATE_CEILING_FILE=<Work>.ceiling` for a run with a `Timeout` (removed, an inherited value included, for one without). In the child before the exec, `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` are back to default and the signal mask is cleared.
+  - **Environment.** The box's own, then `PATH` set to the login shell's, then `NUGET_SCRATCH` (below), then the payload's `Env`, then `GODOT_PATH` (Godot, below), then the build-server settings (every case variant of each name removed first; the list is `build_server_settings` in `gate-wire`, which the Windows gate maps over unchanged), then `GATE_BOX_JOB=<job>`, then `GATE_CEILING_FILE=<Work>.ceiling` for a run with a `Timeout` (removed, an inherited value included, for one without).
+
+    In the child before the exec, `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` are back to default and the signal mask is cleared.
 
     `TMPDIR` is the run's temp folder unless the payload's `Env` sets it (exact name, case-sensitive), in which case the caller's value is used as given and no folder is made.
 
@@ -6292,6 +6294,14 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
     The box removes only the folder it made: it records the folder's device and inode after the group change, and when something else sits at that name at the run's end (the command removed its folder and another account made one of that name), it leaves it and says `gate: remote did not remove <path>: it is no longer the run's temp folder`.
 
     A removal that fails says `gate: remote could not remove the run's temp folder <path>: <why>` on stderr. Neither changes the run's status. A run killed hard leaves its folder in `/tmp` until a reboot or the Unix box's prune (GATE-690).
+
+    `NUGET_SCRATCH` is `<root>/nuget-scratch`, one folder for every run of the builder. NuGet takes its per-package locks beneath it, so restores of concurrent runs lock each other although each run has its own `TMPDIR` (Windows runs already share the builder user's temp folder). This is separate from the tool restore's lock (The tool restore, below).
+
+    A caller's `--env NUGET_SCRATCH=...` wins for the command and the framework override's restore; the tool restore and the package restore always get the box's folder.
+
+    The folder is the box user's own at mode 0700, and the box never removes it. One of the box user's own at another mode (NuGet's cache clear deletes it and NuGet makes it again at 0755) is set back to 0700 by the next run, its content kept and nothing said.
+
+    A file, a link or another user's folder there, or a folder that cannot be made, refuses the run before any restore or command with the `layout` tag and `gate: remote could not make the NuGet scratch folder: <why>`, status 75. `<why>` ends with `, and its mode could not be set: <error>` when setting the mode failed.
   - **Godot.** A payload without `GodotVersion` runs every word as written and leaves `GODOT_PATH` as the environment has it. With one, the install is `<root>/<version>/Godot.app/Contents/MacOS/Godot` under the login shell's `GATE_GODOT_ROOT`, found by the probe's checks (no link below the version folder). A Godot console word then runs that program, and `GODOT_PATH` is set to it after the payload's `Env`; any other word runs as written.
 
     When the run resolves no Godot (no root, the root not an absolute path, or no such install), `GODOT_PATH` is removed, an inherited value included, and a Godot console word fails 127 with `gate: remote could not start <word>: <error>`, never falling back to the `PATH`. A version with no root fails 127 here where the Windows box falls back to the `PATH` (GATE-699 owns the difference). The payload's `Env` setting `GODOT_PATH` is refused as on the Windows box.
@@ -6375,7 +6385,9 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   The record is the SHA-256, as lower-case hex, over each manifest's path relative to the work folder and its bytes, in walk order; it is the box's own, so its text need not match the Windows box's. It is written, whole by atomic replace, once the restore exits 0.
 
-  The restore runs along the login `PATH` with no deadline, as the leader of a process group of its own recorded in `<Work>.tools.pgid` (job `<Job>-tools`), so `box stop` ends it; it starts with the inherited signal state reset, as the command does, and both its streams are forwarded like the command's. A live group in `<Work>.tools.pgid` left by an earlier run refuses the next run `busy` (75), as one in `<Work>.pgid` does; a stale one is removed.
+  The restore runs along the login `PATH`, with the box's `NUGET_SCRATCH` (The command, above) and no deadline, as the leader of a process group of its own recorded in `<Work>.tools.pgid` (job `<Job>-tools`), so `box stop` ends it; it starts with the inherited signal state reset, as the command does, and both its streams are forwarded like the command's.
+
+  A live group in `<Work>.tools.pgid` left by an earlier run refuses the next run `busy` (75), as one in `<Work>.pgid` does; a stale one is removed.
 
   It says `gate: dotnet tool restore took <s> s`. A nonzero exit says `gate: remote tool restore failed (status <n>)`, then the `tools` refusal tag and `gate: remote work folder <key> could not restore its dotnet tools`, and the run ends 75, so the PC runs the command itself. A restore that never started (no `dotnet`, its group record not readied, or the lock lost first) says `gate: remote could not start the dotnet tool restore: <error>`, then the same three lines, status 75.
 
@@ -6391,7 +6403,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A restore ended by a signal, a `box stop` among them, says `gate: remote tool restore failed (signal <n>)` and ends 1 with no tag.
 
-  The framework override's restore (`PreRestore`, [Routing](#routing)) runs after the tool restore and before the package restore: `dotnet <PreRestore>` in the place folder, as the leader of a process group of its own recorded in `<Work>.tools.pgid` (job `<Job>-tools`), with the login `PATH`, `TMPDIR`, the caller's `Env` pairs and the gate's build-server settings (run id `gate-box-<nonce>`), its streams forwarded like the tool restore's.
+  The framework override's restore (`PreRestore`, [Routing](#routing)) runs after the tool restore and before the package restore: `dotnet <PreRestore>` in the place folder, as the leader of a process group of its own recorded in `<Work>.tools.pgid` (job `<Job>-tools`), with the login `PATH`, `TMPDIR`, `NUGET_SCRATCH`, the caller's `Env` pairs (which may replace either) and the gate's build-server settings (run id `gate-box-<nonce>`), its streams forwarded like the tool restore's.
 
   It says `gate: restore for the framework override took <n.n> s`. A nonzero exit says `gate: remote restore for the framework override failed (status <n>)`, a start that failed `gate: remote could not start the restore for the framework override: <why>`, and either then the `tools` refusal tag and `gate: remote work folder <key> could not restore its framework override`, status 75.
 
@@ -6404,7 +6416,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   The rules live in `packages.rs`, pure and built on every target; the install runs on a Unix machine only. Where it differs from the Windows box's:
 
-  It handles the one command of the request (the Unix box builds no warm-up), runs `pnpm install --frozen-lockfile`, `bun install --frozen-lockfile` or `npm ci --ignore-scripts --no-audit --no-fund` along the login `PATH` with the inherited signal state reset, `CI=true` and `TMPDIR` the run's temp folder, with umask 022 and no time limit, and forwards its output like the tool restore's.
+  It handles the one command of the request (the Unix box builds no warm-up), runs `pnpm install --frozen-lockfile`, `bun install --frozen-lockfile` or `npm ci --ignore-scripts --no-audit --no-fund` along the login `PATH` with the inherited signal state reset, `CI=true`, `TMPDIR` the run's temp folder and the box's `NUGET_SCRATCH`, with umask 022 and no time limit, and forwards its output like the tool restore's.
 
   It has no restricted token and no job: it is the leader of a process group of its own recorded in `<Work>.packages.pgid` (job `<Job>-packages`), so `box stop` ends it (`gate: remote stopped job <Job>-packages`). A live group in `<Work>.packages.pgid` left by an earlier run refuses the next run `busy` (75), and a stale one is removed.
 

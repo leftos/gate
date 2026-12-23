@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, OsStr};
 use std::fs;
 use std::io::{self, BufRead};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -480,6 +480,8 @@ pub struct Ready<'p> {
     /// The run's own temp folder, the command's `TMPDIR`, removed at the run's end ([`temp_removed`]); `None` when the
     /// caller's `Env` sets `TMPDIR`.
     pub temp: Option<RunTemp>,
+    /// The builder-wide `NuGet` scratch folder ([`nuget_scratch_for`]), the command's `NUGET_SCRATCH`, never removed.
+    pub nuget_scratch: String,
     /// The PC's outputs manifest and the listing taken before the command, for a run with output globs; `None`
     /// without.
     pub outputs: Option<RunOutputs>,
@@ -636,6 +638,70 @@ fn temp_for<S: LineSink>(request: &Request<'_>, output: &Output<S>) -> Result<Op
     })
 }
 
+/// The folder beneath the work root every run's `NuGet` takes its per-package locks in, whatever the run's `TMPDIR`.
+const NUGET_SCRATCH: &str = "nuget-scratch";
+
+/// Sets the folder `folder` back to mode 0700, on a descriptor no link leads to, when it is the box user's own; one no
+/// longer there is left missing. `NuGet` makes its scratch folder again under the command's umask once a
+/// `dotnet nuget locals` clear deleted it, so the box's own folder at another mode is no other account's.
+///
+/// # Errors
+///
+/// `why`, why the folder was found unfit, when it is a link, a file or another user's folder; with the call's error
+/// when it could not be opened, looked at or set.
+fn made_private_again(folder: &Path, why: String) -> Result<(), String> {
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(folder);
+    let set = match opened {
+        Ok(held) => match held.metadata() {
+            Ok(looked) if looked.uid() != files::effective_uid() => return Err(why),
+            Ok(_) => held.set_permissions(fs::Permissions::from_mode(0o700)),
+            Err(error) => Err(error),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => return Err(why),
+        Err(error) => Err(error),
+    };
+    set.map_err(|error| format!("{why}, and its mode could not be set: {error}"))
+}
+
+/// The builder-wide `NuGet` scratch folder of the run `request`, `<root>/nuget-scratch`, readied as the box user's own
+/// folder at mode 0700 as the locks folder is ([`drain::private_folder`]) and never removed by the box, so two runs that
+/// restore one package into the builder's shared package folder lock each other. Unlike the locks folder, one of the
+/// box user's at another mode is set back to 0700 ([`made_private_again`]) and readied once more, which makes one
+/// another run's clear deleted meanwhile.
+///
+/// # Errors
+///
+/// [`REFUSED_STATUS`] when the folder cannot be made or is not the box user's own, refused `layout` with
+/// the line saying why, as a temp folder that cannot be made is ([`temp_for`]), so the PC runs the command itself.
+fn nuget_scratch_for<S: LineSink>(request: &Request<'_>, output: &Output<S>) -> Result<String, Unready> {
+    let folder = Path::new(&request.root).join(NUGET_SCRATCH);
+    let readied = drain::private_folder(&folder).or_else(|why| {
+        made_private_again(&folder, why)?;
+        drain::private_folder(&folder)
+    });
+    readied.map_err(|why| {
+        let line = format!("gate: remote could not make the NuGet scratch folder: {why}");
+        refused(output, request, Refusal::Layout, &line);
+        Unready::Refused
+    })?;
+    Ok(folder.to_string_lossy().into_owned())
+}
+
+/// The folders the restores and the command of the run `request` are given: the builder's `NuGet` scratch folder
+/// ([`nuget_scratch_for`]), then the run's temp folder ([`temp_for`]), made last so a run the first ends leaves none.
+///
+/// # Errors
+///
+/// How the run ends when either cannot be made, its lines said.
+fn folders_for<S: LineSink>(request: &Request<'_>, output: &Output<S>) -> Result<(String, Option<RunTemp>), Unready> {
+    let scratch = nuget_scratch_for(request, output)?;
+    Ok((scratch, temp_for(request, output)?))
+}
+
 /// Removes the run's temp folder `temp` and everything in it, following no link at any depth: a link is removed as
 /// itself ([`fs::remove_dir_all`]). A folder already gone counts as removed; one at its name that is not the folder
 /// `mkdtemp` made (another device or inode) is left and says `gate: remote did not remove <path>: it is no longer the
@@ -679,11 +745,12 @@ pub type LoginShell = fn() -> Result<Login, String>;
 /// the subfolder placed inside the work folder, else refused with [`USAGE_STATUS`] once the earlier run's back ref is
 /// deleted; the work folder's files checked ([`layout_checked`]) and it laid out ([`laid_out`]), refused `layout` when
 /// it cannot be; the snapshot fetched and checked out ([`checked_out`]); and the subfolder found in it, a folder inside
-/// the work folder once its links are followed, else [`USAGE_STATUS`]; then the run's temp folder made ([`temp_for`]),
-/// one that cannot be made refused `layout`; then the repo's dotnet tools restored when a manifest changed, no other
-/// tool restore of the builder running meanwhile ([`tools::update`]), then the packages of a pnpm, bun or npm command
-/// restored when its lockfile's folder changed ([`packages::update`]), each with the folder as its `TMPDIR`, a restore that fails refused `tools`
-/// once the folder is removed ([`temp_removed`]). Each git step's process group is recorded in
+/// the work folder once its links are followed, else [`USAGE_STATUS`]; then the builder's `NuGet` scratch folder readied
+/// ([`nuget_scratch_for`]) and the run's temp folder made ([`temp_for`]), either refused `layout` when it cannot be;
+/// then the repo's dotnet tools restored when a manifest changed, no other tool restore of the builder running meanwhile
+/// ([`tools::update`]), then the packages of a pnpm, bun or npm command restored when its lockfile's folder changed
+/// ([`packages::update`]), each with the run's temp folder as its `TMPDIR`, a restore that fails refused `tools` once
+/// that temp folder is removed ([`temp_removed`]); the `NuGet` scratch folder never is. Each git step's process group is recorded in
 /// `<work>.pgid` under the run's job while it runs. The heartbeat starts once the subfolder is placed, before the layout
 /// and the checkout, beating every `periods.heartbeat` ([`heartbeat::start`]). The login shell's `PATH` is read from
 /// `login` just before the first git step, after every refusal said before it ([`login_read`]). No start marker
@@ -746,6 +813,7 @@ fn prepared<'p, S: LineSink + 'static>(
             godot_root,
             blender,
             temp,
+            nuget_scratch,
             outputs,
             lfs,
         }) => Ok(Ready {
@@ -759,6 +827,7 @@ fn prepared<'p, S: LineSink + 'static>(
             godot_root,
             blender,
             temp,
+            nuget_scratch,
             outputs,
             packs: Packs::default(),
             admitted,
@@ -1111,6 +1180,7 @@ fn commanded<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output<S>>, 
         env: &request.env,
         login_path,
         tmp: ready.temp.as_ref().map(RunTemp::tmpdir),
+        nuget_scratch: Some(&ready.nuget_scratch),
         godot,
         blender: blender.as_ref().map(Option::as_deref).map_err(String::as_str),
         blender_names: &request.blender_names,
@@ -1745,8 +1815,9 @@ pub(crate) enum Unready {
 
 /// [`prepared`] once the work lock `lock` of `request` is held: the place the command runs in, the heartbeat's pump,
 /// beating every `periods.heartbeat` once started with `sources`' `start`, the login shell's `PATH` and
-/// `GATE_GODOT_ROOT` read from its `login`, and the run's temp
-/// folder ([`temp_for`]), made after the checks and before the tool restore and removed when the restore ends the run;
+/// `GATE_GODOT_ROOT` read from its `login`, the builder's `NuGet` scratch folder ([`nuget_scratch_for`]) and the run's
+/// temp folder ([`temp_for`]), both readied after the checks and before the tool restore, the temp folder alone removed
+/// when a restore ends the run and the scratch folder never;
 /// else how the run ends, refused or with a status, its lines said. A run with output globs reads the PC's manifest
 /// from `sources`' `input` once the heartbeat has started and before the layout and the checkout, without waiting past
 /// its newline, and prunes the old archives ([`RunOutputs::read`]); after the tool restore it lists the files under
@@ -1819,8 +1890,8 @@ fn locked<S: LineSink + 'static>(
         lfs_let_go(&mut lfs, output);
         return Err(Unready::Ended(said(output, &[&not_inside(request.subfolder)], USAGE_STATUS)));
     }
-    let mut temp = temp_for(request, output).inspect_err(|_| lfs_let_go(&mut lfs, output))?;
-    let along = restore_along(request, login_path.as_deref(), temp.as_ref());
+    let (nuget_scratch, mut temp) = folders_for(request, output).inspect_err(|_| lfs_let_go(&mut lfs, output))?;
+    let along = restore_along(request, login_path.as_deref(), &nuget_scratch, temp.as_ref());
     venvs_cleared(request, &git, output);
     let locks = tools::Locks {
         work: lock,
@@ -1845,18 +1916,20 @@ fn locked<S: LineSink + 'static>(
         godot_root,
         blender,
         temp,
+        nuget_scratch,
         outputs,
         lfs,
     })
 }
 
 /// What the restores of `request` ([`locked`]) are found along: the login shell's `PATH` `login_path` and the run's
-/// temp folder `temp` as their `TMPDIR`, when there are, with no Godot, no ceiling and no Blender, as each restore
-/// removes every blender name from what it inherits.
-fn restore_along<'a>(request: &'a Request<'_>, login_path: Option<&'a str>, temp: Option<&'a RunTemp>) -> Along<'a> {
+/// temp folder `temp` as their `TMPDIR`, when there are, and the builder's `NuGet` scratch folder `scratch`, with no
+/// Godot, no ceiling and no Blender, as each restore removes every blender name from what it inherits.
+fn restore_along<'a>(request: &'a Request<'_>, login_path: Option<&'a str>, scratch: &'a str, temp: Option<&'a RunTemp>) -> Along<'a> {
     Along {
         path: login_path,
         tmp: temp.map(RunTemp::tmpdir),
+        nuget_scratch: Some(scratch),
         godot: Godot::Unchosen,
         blender: None,
         blender_names: &request.blender_names,
@@ -1889,6 +1962,7 @@ struct Placed {
     godot_root: Option<String>,
     blender: Result<Option<String>, String>,
     temp: Option<RunTemp>,
+    nuget_scratch: String,
     outputs: Option<RunOutputs>,
     lfs: RunLfs,
 }
@@ -3184,6 +3258,7 @@ mod tests {
             env: &ready.request.env,
             login_path: None,
             tmp: None,
+            nuget_scratch: None,
             godot: Godot::Unchosen,
             blender: Ok(None),
             blender_names: &[],
@@ -3929,6 +4004,26 @@ mod tests {
                 .is_some_and(|line| line.starts_with("gate: remote could not make the run's temp folder in /tmp: ")),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn a_nuget_scratch_refusal_leaves_no_run_temp_folder() {
+        let case = Case::new("nuget-scratch-no-tmp");
+        let commit = case.snapshot(&[("a.txt", "a\n")]);
+        let temps = case.base.with_file_name("run-temps");
+        fs::create_dir_all(&temps).expect("the folder of the run's temp folder is made");
+        let template = std::ffi::CString::new(format!("{}/gate.XXXXXXXX", temps.display())).expect("the path holds no NUL");
+        test_template::set(&template);
+        fs::write(Path::new(&case.bare()).with_file_name("nuget-scratch"), "").expect("a file is put at the folder's name");
+        let (status, said) = ran(&case.json(&commit, &json!({})));
+        assert_eq!(status, REFUSED_STATUS, "{said:?}");
+        assert!(
+            said.last()
+                .is_some_and(|line| line.starts_with("gate: remote could not make the NuGet scratch folder: ")),
+            "{said:?}"
+        );
+        let left = fs::read_dir(&temps).expect("the folder is read").count();
+        assert_eq!(left, 0, "no temp folder of the run is left");
     }
 
     #[test]

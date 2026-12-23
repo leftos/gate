@@ -15,7 +15,7 @@ mod unix {
     use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStderr, Command, Stdio};
@@ -1133,6 +1133,103 @@ mod unix {
         case.ended_clean();
     }
 
+    #[test]
+    fn two_runs_of_one_root_share_a_nuget_scratch_folder_that_outlives_them() {
+        let case = Case::new("nuget-scratch");
+        let commit = case.snapshot();
+        let script = "printf '%s\\n' \"$NUGET_SCRATCH\" \"$TMPDIR\"";
+        let request = case.request(&commit, &json!({"Command": ["/bin/sh", "-c", script]}));
+        let shared = format!("{}/nuget-scratch", case.root());
+        let mut tmpdirs = Vec::new();
+        for _ in 0..2 {
+            let ended = ran(&[], &request, Reading::All, &case.base.join("beaten"));
+            assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+            let said = texts(&ended.out);
+            assert_eq!(said.len(), 2, "the NUGET_SCRATCH and the TMPDIR: {:?}", ended.out);
+            assert_eq!(said[0], shared, "the builder-wide folder: {:?}", ended.err);
+            assert!(!Path::new(said[0]).starts_with(said[1]), "outside the run's TMPDIR: {said:?}");
+            tmpdirs.push(said[1].to_owned());
+            case.ended_clean();
+        }
+        assert_ne!(tmpdirs[0], tmpdirs[1], "each run has a TMPDIR of its own");
+        let folder = fs::symlink_metadata(&shared).expect("the folder outlives both runs");
+        let root = fs::symlink_metadata(case.root()).expect("the root is there");
+        assert!(folder.is_dir(), "a folder, not a link");
+        assert_eq!(folder.uid(), root.uid(), "the box user's own");
+        assert_eq!(folder.mode() & 0o7777, 0o700, "private to its owner");
+    }
+
+    /// A run of `case`, of a pair when `pair`, whose `<root>/nuget-scratch` `plant` made is refused `layout` before its
+    /// command, saying it is not the box user's own folder.
+    fn refused_nuget_scratch(case: &Case, pair: bool, plant: fn(&str)) {
+        let commit = case.snapshot();
+        let shared = format!("{}/nuget-scratch", case.root());
+        plant(&shared);
+        let ran_mark = case.base.join("command-ran");
+        let mut keys = if pair { case.pair_with_lib() } else { json!({}) };
+        keys["Command"] = json!(["/usr/bin/touch", ran_mark]);
+        let ended = ran(&[], &case.request(&commit, &keys), Reading::All, &case.base.join("beaten"));
+        assert_eq!(ended.status, Some(75), "{:?}", ended.err);
+        let tag = ended.err.iter().position(|line| *line == refused_line(NONCE, Refusal::Layout));
+        let line = format!("gate: remote could not make the NuGet scratch folder: {shared} is not the box user's own folder at mode 0700");
+        assert!(
+            tag.is_some_and(|tag| ended.err_texts().get(tag + 1) == Some(&line.as_str())),
+            "the layout tag, then {line}: {:?}",
+            ended.err
+        );
+        assert!(
+            !ended.err_texts().contains(&gate_wire::BACK_COMMITS_FAILED),
+            "a refusal says nothing of back commits: {:?}",
+            ended.err
+        );
+        assert!(!ended.err_has(&started_line(NONCE)), "no start marker: {:?}", ended.err);
+        assert!(!ran_mark.exists(), "the command never ran: {:?}", ended.err);
+        case.ended_clean();
+    }
+
+    /// The mode of what is at `path`, looked at as itself.
+    fn mode_at(path: &str) -> u32 {
+        fs::symlink_metadata(path).expect("the path is looked at").mode() & 0o7777
+    }
+
+    /// Makes the folder `path` at mode 0755, as `NuGet` makes its scratch folder again after a clear, a lock file in it.
+    fn cleared_nuget_scratch(path: &str) {
+        fs::create_dir_all(format!("{path}/lock")).expect("the folder is made");
+        fs::write(format!("{path}/lock/held"), "kept").expect("the lock file is written");
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("it is opened to others");
+    }
+
+    #[test]
+    fn a_nuget_scratch_that_is_not_the_box_user_s_folder_refuses_the_run() {
+        let file: fn(&str) = |path| fs::write(path, "").expect("a file is put at the folder's name");
+        let link: fn(&str) = |path| {
+            let target = format!("{path}-target");
+            cleared_nuget_scratch(&target);
+            std::os::unix::fs::symlink(target, path).expect("the link is made");
+        };
+        for pair in [false, true] {
+            refused_nuget_scratch(&Case::new(&format!("nuget-scratch-file-{pair}")), pair, file);
+            let case = Case::new(&format!("nuget-scratch-link-{pair}"));
+            refused_nuget_scratch(&case, pair, link);
+            let target = format!("{}/nuget-scratch-target", case.root());
+            assert_eq!(mode_at(&target), 0o755, "the link's target keeps its mode");
+        }
+    }
+
+    #[test]
+    fn a_nuget_scratch_of_the_box_user_s_at_another_mode_is_set_back_to_0700_and_the_run_goes_on() {
+        let case = Case::new("nuget-scratch-loose");
+        let commit = case.snapshot();
+        let shared = format!("{}/nuget-scratch", case.root());
+        cleared_nuget_scratch(&shared);
+        let ended = ran(&[], &case.request(&commit, &json!({})), Reading::All, &case.base.join("beaten"));
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        assert_eq!(mode_at(&shared), 0o700, "private to its owner again");
+        let kept = fs::read_to_string(format!("{shared}/lock/held")).expect("the lock file is kept");
+        assert_eq!(kept, "kept", "the lock file is as it was");
+        case.ended_clean();
+    }
+
     /// A command that says its ceiling reading: the variable's value and then the file's text, or `unset` when the
     /// variable is empty.
     const SAYS_ITS_CEILING: &str = concat!(
@@ -1654,6 +1751,76 @@ mod unix {
                 format!("build ZZ_PRE_RESTORE=theirs {servers}")
             ],
             "the restore sees the caller's pair and the build-server settings, as the command does"
+        );
+        case.ended_clean();
+    }
+
+    /// The shim `program` that notes its first word and its `NUGET_SCRATCH` in `log`; one asked to install makes
+    /// `node_modules`.
+    fn says_its_nuget_scratch(program: &str, log: &Path) -> String {
+        format!(
+            "#!/bin/sh\necho \"{program} $1 ${{NUGET_SCRATCH-unset}}\" >> '{}'\nif [ \"$1\" = ci ]; then mkdir -p node_modules; fi\n",
+            log.display()
+        )
+    }
+
+    /// The `NUGET_SCRATCH` the box of these cases holds itself, which no command or restore may see.
+    const HELD_NUGET_SCRATCH: [(&str, &str); 1] = [("NUGET_SCRATCH", "/box/scratch")];
+
+    #[test]
+    fn the_tool_restore_sees_the_box_s_nuget_scratch() {
+        let case = Case::new("nuget-scratch-tools");
+        let log = case.base.join("dotnet.log");
+        let shell = shell_with_shim(&case, "dotnet", &says_its_nuget_scratch("dotnet", &log));
+        let commit = case.tools_snapshot();
+        // The caller's pair is the command's alone: the tool restore is given none.
+        let request = case.request(&commit, &json!({ "Env": { "NUGET_SCRATCH": "/theirs/scratch" } }));
+        let beaten = case.base.join("beaten");
+        let ended = ran_in_env(&[], &request, Reading::All, &beaten, Some(&shell), &HELD_NUGET_SCRATCH);
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        assert_eq!(logged(&log), [format!("dotnet tool {}/nuget-scratch", case.root())], "{:?}", ended.err);
+        case.ended_clean();
+    }
+
+    #[test]
+    fn a_pre_restore_sees_the_box_s_nuget_scratch_unless_the_caller_sends_its_own() {
+        let case = Case::new("nuget-scratch-pre");
+        let log = case.base.join("dotnet.log");
+        let shell = shell_with_shim(&case, "dotnet", &says_its_nuget_scratch("dotnet", &log));
+        let commit = case.snapshot_holding(&[("p.csproj", "<Project />\n")]);
+        for env in [json!({}), json!({ "NUGET_SCRATCH": "/theirs/scratch" })] {
+            let request = case.request(&commit, &json!({ "PreRestore": PRE_RESTORE, "Env": env }));
+            let beaten = case.base.join("beaten");
+            let ended = ran_in_env(&[], &request, Reading::All, &beaten, Some(&shell), &HELD_NUGET_SCRATCH);
+            assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+            case.ended_clean();
+        }
+        assert_eq!(
+            logged(&log),
+            [
+                format!("dotnet restore {}/nuget-scratch", case.root()),
+                "dotnet restore /theirs/scratch".to_owned()
+            ],
+            "the box's folder, then the caller's own"
+        );
+    }
+
+    #[test]
+    fn a_package_install_sees_the_box_s_nuget_scratch() {
+        let case = Case::new("nuget-scratch-npm");
+        let log = case.base.join("npm.log");
+        let shell = shell_with_shim(&case, "npm", &says_its_nuget_scratch("npm", &log));
+        let commit = case.snapshot_holding(&node_project("package-lock.json"));
+        let request = case.request(&commit, &json!({ "Command": ["npm", "test"] }));
+        let beaten = case.base.join("beaten");
+        let ended = ran_in_env(&[], &request, Reading::All, &beaten, Some(&shell), &HELD_NUGET_SCRATCH);
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        let shared = format!("{}/nuget-scratch", case.root());
+        assert_eq!(
+            logged(&log),
+            [format!("npm ci {shared}"), format!("npm test {shared}")],
+            "the install, then the command: {:?}",
+            ended.err
         );
         case.ended_clean();
     }

@@ -54,6 +54,8 @@ pub struct Launch<'a> {
     pub login_path: Option<&'a str>,
     /// The run's own temp folder with a trailing `/`, the command's `TMPDIR`; `None` to keep the box's own.
     pub tmp: Option<&'a str>,
+    /// The builder-wide `NuGet` scratch folder ([`crate::lines::Along::nuget_scratch`]); `None` to keep the box's own.
+    pub nuget_scratch: Option<&'a str>,
     /// The run's Godot: the program a Godot console word starts ([`started_program`]) and the command's `GODOT_PATH`.
     pub godot: Godot<'a>,
     /// The run's Blender: the program of the install of its chosen version, which each of [`Launch::blender_names`]
@@ -890,6 +892,7 @@ fn command_of(launch: &Launch<'_>, program: &str, rest: &[String], ceiling: Opti
     let along = Along {
         path: launch.login_path,
         tmp: launch.tmp,
+        nuget_scratch: launch.nuget_scratch,
         godot: launch.godot,
         blender: launch.blender.ok().flatten(),
         blender_names: launch.blender_names,
@@ -1073,6 +1076,7 @@ mod tests {
                 env: &[],
                 login_path: None,
                 tmp: None,
+                nuget_scratch: None,
                 godot: Godot::Unchosen,
                 blender: Ok(None),
                 blender_names: &[],

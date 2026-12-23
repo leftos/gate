@@ -511,7 +511,7 @@ mod restore {
     use crate::console::{Forwarding, GAT, LineSink, Output, Stamp, Stream};
     use crate::files::{self, HeldLock};
     use crate::git::{CLOSED_STATUS, GitClass, RunGit, exit_failed};
-    use crate::lines::{Along, FAILED_STATUS};
+    use crate::lines::{Along, FAILED_STATUS, NUGET_SCRATCH_VARIABLE};
     use crate::process::{self, EndedBy, Ending, Forward, GroupRecord, NotRan, Watch, run_watched};
     use crate::run::{REFUSED_STATUS, Request, Unready};
 
@@ -831,9 +831,9 @@ mod restore {
     }
 
     /// Runs `manager`'s install in `folder`, named `place` in the main tree, found along `along.path`, with
-    /// `CI=true` and its `TMPDIR` `along.tmp` when given, each of `along.blender_names` removed from the environment
-    /// it inherits, as the leader of a process group of its own recorded in
-    /// `<work>.packages.pgid` under the job `<job>-packages`, which `box stop` reads; both its streams forwarded
+    /// `CI=true`, its `TMPDIR` `along.tmp` and its [`NUGET_SCRATCH_VARIABLE`] `along.nuget_scratch` when given, each
+    /// of `along.blender_names` removed from the environment it inherits, as the leader of a process group of its own
+    /// recorded in `<work>.packages.pgid` under the job `<job>-packages`, which `box stop` reads; both its streams forwarded
     /// through `output`, no deadline, and a client gone ending its group. An install that exited or was ended by a
     /// signal is followed by a line saying how long it ran.
     fn ran_install<S: LineSink + 'static>(restore: &Restore<'_, '_, S>, manager: &Manager, folder: &Path, place: &str) -> Installed {
@@ -845,6 +845,9 @@ mod restore {
         process::with_path(&mut command, restore.along.path);
         if let Some(tmp) = restore.along.tmp {
             command.env("TMPDIR", tmp);
+        }
+        if let Some(scratch) = restore.along.nuget_scratch {
+            command.env(NUGET_SCRATCH_VARIABLE, scratch);
         }
         command.env("CI", "true");
         // No Blender for a restore: the box's own value of a blender name never reaches it.
@@ -1056,6 +1059,7 @@ mod restore {
                 let along = Along {
                     path: Some(path),
                     tmp: None,
+                    nuget_scratch: None,
                     godot: Godot::Unchosen,
                     blender: None,
                     blender_names: &[],

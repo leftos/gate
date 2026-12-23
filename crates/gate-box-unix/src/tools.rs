@@ -33,7 +33,7 @@ use crate::command::signals_reset;
 use crate::console::{Forwarding, GAT, LineSink, Output, Stamp, Stream};
 use crate::files::{self, HeldLock};
 use crate::git::CLOSED_STATUS;
-use crate::lines::{Along, FAILED_STATUS};
+use crate::lines::{Along, FAILED_STATUS, NUGET_SCRATCH_VARIABLE};
 use crate::process::{self, EndedBy, Ending, Forward, GroupRecord, NotRan, Watch, run_watched};
 use crate::run::{REFUSED_STATUS, Request, Unready};
 use crate::run_lock;
@@ -331,7 +331,8 @@ struct Restoring<'r> {
     /// The run whose build-server settings it is given after the caller's pairs, as the command is
     /// ([`build_server_settings`]); `None` for the tool restore, which is given none.
     run: Option<&'r str>,
-    /// What it is found along: the login shell's `PATH`, the run's `TMPDIR` and the blender names it never inherits.
+    /// What it is found along: the login shell's `PATH`, the run's `TMPDIR`, the builder's `NuGet` scratch folder and the
+    /// blender names it never inherits.
     along: Along<'r>,
 }
 
@@ -346,9 +347,10 @@ fn tool_restore(along: Along<'_>) -> Restoring<'_> {
     }
 }
 
-/// The `dotnet` of `restoring` run in `place`: its words, found along `along.path` and its `TMPDIR` `along.tmp` when
-/// given, each of `along.blender_names` removed from the environment it inherits, then `restoring.env` set, then the
-/// build-server settings of `restoring.run` when there is one, each first removing every inherited or given name that
+/// The `dotnet` of `restoring` run in `place`: its words, found along `along.path`, its `TMPDIR` `along.tmp` and its
+/// [`NUGET_SCRATCH_VARIABLE`] `along.nuget_scratch` when given, each of `along.blender_names` removed from the
+/// environment it inherits, then `restoring.env` set, then the build-server settings of `restoring.run` when there is one,
+/// each first removing every inherited or given name that
 /// differs from it only in ASCII case, as the command's environment does.
 fn restore_command(place: &Path, restoring: &Restoring<'_>) -> Command {
     let along = restoring.along;
@@ -357,6 +359,9 @@ fn restore_command(place: &Path, restoring: &Restoring<'_>) -> Command {
     process::with_path(&mut command, along.path);
     if let Some(tmp) = along.tmp {
         command.env("TMPDIR", tmp);
+    }
+    if let Some(scratch) = along.nuget_scratch {
+        command.env(NUGET_SCRATCH_VARIABLE, scratch);
     }
     // No Blender for a restore: the box's own value of a blender name never reaches it.
     for name in along.blender_names {

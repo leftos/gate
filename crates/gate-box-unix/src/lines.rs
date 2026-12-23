@@ -608,6 +608,9 @@ pub fn round_trip(seconds: i64, hundreds: i64) -> String {
 /// The variable the run's command reads its job's name from, as on the Windows box (`gate`'s `environment.rs`).
 pub const BOX_JOB_VARIABLE: &str = "GATE_BOX_JOB";
 
+/// The variable `NuGet` reads its scratch folder from, under whose `lock` folder it makes its per-package lock files.
+pub const NUGET_SCRATCH_VARIABLE: &str = "NUGET_SCRATCH";
+
 /// The variable the command of a run with a chosen Godot version reads the Godot install it resolved from.
 pub const GODOT_PATH: &str = "GODOT_PATH";
 
@@ -630,6 +633,9 @@ pub struct Along<'a> {
     pub path: Option<&'a str>,
     /// The run's own temp folder with a trailing `/`, the `TMPDIR`; `None` to keep the box's own.
     pub tmp: Option<&'a str>,
+    /// The builder-wide `NuGet` scratch folder, the [`NUGET_SCRATCH_VARIABLE`], so the runs' restores lock each other
+    /// although each has its own `TMPDIR`; `None` to keep the box's own.
+    pub nuget_scratch: Option<&'a str>,
     /// The run's Godot, which sets or removes [`GODOT_PATH`] over the payload's `Env`.
     pub godot: Godot<'a>,
     /// The program of the run's chosen Blender install, which each of [`Along::blender_names`] is set to over the
@@ -645,9 +651,10 @@ pub struct Along<'a> {
     pub ceiling: Option<&'a str>,
 }
 
-/// The command's environment: `start` (the box's own), its `PATH` the login shell's `along.path` and its `TMPDIR` the
-/// run's folder `along.tmp` when there are, each of `along.blender_names` removed when `along.blender` is `None`, the
-/// payload's `Env` pairs `caller` set over that, each replacing its name; [`GODOT_PATH`] then set to the program of
+/// The command's environment: `start` (the box's own), its `PATH` the login shell's `along.path`, its `TMPDIR` the
+/// run's folder `along.tmp` and its [`NUGET_SCRATCH_VARIABLE`] `along.nuget_scratch` when there are, each of
+/// `along.blender_names` removed when `along.blender` is `None`, the payload's `Env` pairs `caller` set over that,
+/// each replacing its name; [`GODOT_PATH`] then set to the program of
 /// `along.godot`'s install over any value it holds, or removed for a run whose chosen version has none; each of
 /// `along.blender_names` set to the program `along.blender` when there is one; then the build-server settings of the
 /// run `run` ([`gate_wire::build_server_settings`]) and [`BOX_JOB_VARIABLE`] the job `job`, each first removing every
@@ -669,6 +676,9 @@ pub fn command_environment(
     }
     if let Some(tmp) = along.tmp {
         set_variable(&mut environment, "TMPDIR", tmp, false);
+    }
+    if let Some(scratch) = along.nuget_scratch {
+        set_variable(&mut environment, NUGET_SCRATCH_VARIABLE, scratch, false);
     }
     if along.blender.is_none() {
         environment.retain(|(set, _)| !along.blender_names.iter().any(|name| set.as_os_str() == OsStr::new(name)));
@@ -725,8 +735,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Along, BOX_JOB_VARIABLE, CommandEnd, GODOT_PATH, Godot, ROSETTA_LINE, Translation, command_environment, command_status, rosetta_lines,
-        round_trip, translation,
+        Along, BOX_JOB_VARIABLE, CommandEnd, GODOT_PATH, Godot, NUGET_SCRATCH_VARIABLE, ROSETTA_LINE, Translation, command_environment,
+        command_status, rosetta_lines, round_trip, translation,
     };
     use super::{
         FolderFlaw, JobRecord, Login, Recorded, RootFacts, WORK_ROOT_STEP, boot_line, folder_failure, folder_flaw, is_git_variable, job_record,
@@ -839,6 +849,7 @@ mod tests {
         Along {
             path,
             tmp: None,
+            nuget_scratch: None,
             godot: Godot::Unchosen,
             blender: None,
             blender_names: &[],
@@ -934,6 +945,7 @@ mod tests {
         let along = Along {
             path: Some("/login/bin:/usr/bin"),
             tmp: Some("/tmp/gate.abcdefgh/"),
+            nuget_scratch: None,
             godot: Godot::Unchosen,
             blender: None,
             blender_names: &[],
@@ -974,6 +986,7 @@ mod tests {
         let along = Along {
             path: None,
             tmp: Some("/tmp/gate.abcdefgh/"),
+            nuget_scratch: None,
             godot: Godot::Unchosen,
             blender: None,
             blender_names: &[],
@@ -996,6 +1009,7 @@ mod tests {
         let along = Along {
             path: None,
             tmp: Some("/tmp/gate.abcdefgh/"),
+            nuget_scratch: None,
             godot: Godot::Unchosen,
             blender: None,
             blender_names: &[],
@@ -1003,6 +1017,24 @@ mod tests {
         };
         let environment = command_environment(start, along, &caller, "r", "j");
         assert_eq!(values_of(&environment, "TMPDIR"), [("TMPDIR", "/theirs/")]);
+    }
+
+    #[test]
+    fn a_caller_s_nuget_scratch_wins_over_the_box_s_folder_in_the_command_environment() {
+        let start = vec![(OsString::from("NUGET_SCRATCH"), OsString::from("/ssh/scratch"))];
+        let caller = [("NUGET_SCRATCH".to_owned(), "/theirs/scratch".to_owned())];
+        let along = Along {
+            nuget_scratch: Some("/root/nuget-scratch"),
+            ..along_path(None)
+        };
+        let environment = command_environment(start.clone(), along, &caller, "r", "j");
+        assert_eq!(values_of(&environment, NUGET_SCRATCH_VARIABLE), [("NUGET_SCRATCH", "/theirs/scratch")]);
+        let unsent = command_environment(start, along, &[], "r", "j");
+        assert_eq!(
+            values_of(&unsent, NUGET_SCRATCH_VARIABLE),
+            [("NUGET_SCRATCH", "/root/nuget-scratch")],
+            "the box's folder over its own environment's when the caller sends none"
+        );
     }
 
     #[test]
