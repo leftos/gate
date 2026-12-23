@@ -15,20 +15,14 @@
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
-- [/] GATE-1299 Check the volume after a silent preflight or push, and say wedged or unreachable truthfully — High · Remote
-- [ ] GATE-1300 Name the builder, not the command, when a run or an output fetch is cut on a wedged builder — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
 
-- [ ] GATE-941 Read process CPU from one system list per sample in the watch and the load report
 - [!] GATE-1037 List a stalled run's open handles in its stall capture
 - [ ] GATE-1267 Split the two run.rs files into modules by responsibility
-- [/] GATE-1292 Read the pause markers off the watch thread, so a held file call cannot blind the watch
 - [ ] GATE-1296 Make the suite's holder helpers wait for their own gate's take, not a reused pid's
 - [/] GATE-1303 Allow --desktop hidden for a run that stays on this PC
-  - [/] GATE-1309 Run gate run --local --desktop hidden on a hidden desktop here
-  - [ ] GATE-1310 Keep an unrouted --desktop hidden command here, hidden, instead of refusing it
   - [ ] GATE-1311 Journal and document the local hidden desktop run
 
 ## Remote
@@ -46,11 +40,8 @@
 - [ ] GATE-881 Cover the data channel's wildcard bind, test port race and archive share mode
 - [ ] GATE-879 Release a builder slot a passing preflight took when the PC falls back on its own judgement
 - [ ] GATE-792 Read a work folder's idleness from its stamped lock alone in the Windows box prune
-- [ ] GATE-681 Say when a Unix box kill leaves something holding the command's output
-- [ ] GATE-674 Make gate check's missing-ffmpeg hint name the admin Homebrew run on a macOS builder
 - [ ] GATE-673 Settle how the Unix box reports a command that never started or ended oddly
 - [ ] GATE-672 Harden what the Unix box's command inherits: PATH entries, descriptors, umask, signals, PWD
-- [ ] GATE-667 Keep the Unix box's stop under the client's stop limit when it follows several groups
 - [ ] GATE-666 Let the Unix box's stop reach a run between two steps with a stop marker
 - [ ] GATE-663 Keep the Unix box's preflight from racing a run's git lock sweep on the same key
 - [ ] GATE-971 Support pwsh as the builder's sshd default shell
@@ -396,7 +387,7 @@
 - [ ] GATE-1263 Remove a nothing-back record only when it is the one the clear decided on
 - [ ] GATE-1298 Cap the suite at 16 test threads and measure what other repos' routed runs gain (sub-issue of GATE-1293)
 - [ ] GATE-1301 Have the box's heartbeats touch the work volume, so a wedge in a checkout or pack goes silent (sub-issue of GATE-1293)
-- [/] GATE-1313 Install Blender 5.3.1 in place of 5.2.2 on the builders
+- [ ] GATE-1315 Cap the suite's threads on the builder so other repos' runs keep their speed (sub-issue of GATE-1293)
 
 ## Cutover sweep
 
@@ -537,7 +528,6 @@
 - [ ] GATE-1086 Add Task Index rows for desktop refusals and the PC's end of a desktop run
 - [ ] GATE-1120 Refuse a link on the way to a user tool's record when the box reads it
 - [ ] GATE-1121 Skip a macOS builder before its preflight for a run that needs a user tool
-- [ ] GATE-1139 Fix gate-box-unix's lib-test clippy errors and lint the crate on the Mac
 - [ ] GATE-1140 Share the kill-mark retry loop in the gate suite and keep the hang-hint phrases static
 - [ ] GATE-1146 Share one guarded read for the PC-read .gate declaration files
 - [ ] GATE-1147 Skip the spare-glob work for folders at no glob depth, and the spare read on a macOS route
@@ -561,6 +551,7 @@
 - [ ] GATE-1279 Refuse a chosen Godot version on a Windows builder with no Godot root
 - [ ] GATE-1307 Read pwsh's -- and undocumented switch spellings in the launcher's argv
 - [ ] GATE-1312 Let the suite's pc-cut cases wait past the box's 120 s cut wait
+- [ ] GATE-1314 Start gate.exe without loading user32 through ole32
 
 ## Design files
 
