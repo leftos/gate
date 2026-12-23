@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gate_router::escaped as shown;
 use gate_state::{KernelObject, StateRoot};
-use gate_win32::{Job, OpenedJob, ProcessTimes, StoppableProcess, WaitableProcess, file_time_now};
+use gate_win32::{Job, OpenedJob, ProcessTimes, StoppableProcess, Terminated, WaitableProcess, file_time_now};
 use jiff::Timestamp;
 use proc_table::{Children, ProcessInfo, ProcessTree, Win32ProcessTable, filetime_to_timestamp, system_list};
 
@@ -56,6 +56,14 @@ impl Escaped {
 struct Ended {
     process: Escaped,
     exited: Option<Timestamp>,
+}
+
+/// What one pass over processes outside the job that ended came to.
+struct EndedPass {
+    /// Every process that ended, with when it ended, for finding the children they started late.
+    ended: Vec<Ended>,
+    /// The processes the kill lists as having left the job: those it did not find ending already.
+    listed: Vec<Escaped>,
 }
 
 /// Whether a process the snapshot lists under the pid of an ended process is a child that process started.
@@ -206,7 +214,8 @@ impl Found {
 
 /// What a terminate reaching the escaped processes did.
 pub(crate) struct Reached {
-    /// The processes outside the job it ended, in the order it ended them, parents first.
+    /// The processes outside the job it ended, in the order it ended them, parents first: one found ending already is
+    /// left out, as the kill did not end it.
     pub(crate) ended: Vec<Escaped>,
     /// A line for each process outside the job it could not end and for each look that failed, then one for the
     /// processes it could not judge.
@@ -282,9 +291,9 @@ impl Reach<'_> {
             unjudged: found.unjudged,
         };
         let first = ending.end(found.escaped);
-        let late = ending.started_since(&first, &seen);
+        let late = ending.started_since(&first.ended, &seen);
         let second = ending.end(late);
-        let ended = first.into_iter().chain(second).map(|ended| ended.process).collect();
+        let ended = first.listed.into_iter().chain(second.listed).collect();
         Ok(ending.reached(ended))
     }
 }
@@ -302,8 +311,8 @@ struct Ending<'a> {
 
 impl Ending<'_> {
     /// Terminates each of `escaped` in order that is still the process the snapshot saw, then waits for them all until
-    /// the kill's deadline; the ones that ended.
-    fn end(&mut self, escaped: Vec<Escaped>) -> Vec<Ended> {
+    /// the kill's deadline; what the pass ended.
+    fn end(&mut self, escaped: Vec<Escaped>) -> EndedPass {
         let mut issued = Vec::new();
         for process in escaped {
             match open_checked(&process.node, Some(self.reach.job)) {
@@ -316,8 +325,8 @@ impl Ending<'_> {
                 // One that has ended already is no longer this kill's to end.
                 Opened::Same(handle) if matches!(handle.wait(Duration::ZERO), Ok(true)) => {}
                 Opened::Same(handle) => {
-                    let refused = self.issue(&process, &handle).err();
-                    issued.push((process, handle, refused));
+                    let asked = self.issue(&process, &handle);
+                    issued.push((process, handle, asked));
                 }
             }
         }
@@ -325,12 +334,11 @@ impl Ending<'_> {
     }
 
     /// Terminates `process`, open as `handle`; a gate's own command's job is terminated first.
-    fn issue(&mut self, process: &Escaped, handle: &StoppableProcess) -> io::Result<()> {
+    fn issue(&mut self, process: &Escaped, handle: &StoppableProcess) -> io::Result<Terminated> {
         if is_gate(&process.image) {
             self.stop_gate_job(process);
         }
-        // A process found ending already counts as terminated.
-        handle.terminate(self.status).map(|_| ())
+        handle.terminate(self.status)
     }
 
     /// Terminates the job of the gate `gate`, named as `gate stop-tree` names it; a gate with no such job has none.
@@ -349,31 +357,36 @@ impl Ending<'_> {
         }
     }
 
-    /// Waits for each process of `issued`, with the error its terminate was refused with if it was, until the kill's
-    /// deadline, which the first wait sets; the ones that ended with when each ended, and a line for each that still
-    /// ran or could not be waited for.
-    fn await_ended(&mut self, issued: Vec<(Escaped, StoppableProcess, Option<io::Error>)>) -> Vec<Ended> {
+    /// Waits for each process of `issued`, with what its terminate came to, until the kill's deadline, which the first
+    /// wait sets; what ended with when each ended, for finding its late children, those of them the kill lists as
+    /// having left the job, and a line for each that still ran or could not be waited for, none for one that was
+    /// ending already.
+    fn await_ended(&mut self, issued: Vec<(Escaped, StoppableProcess, io::Result<Terminated>)>) -> EndedPass {
         let mut ended = Vec::new();
-        for (process, handle, refused) in issued {
+        let mut listed = Vec::new();
+        for (process, handle, asked) in issued {
             let (deadline, left) = wait_left(self.deadline, self.wait, Instant::now());
             self.deadline = Some(deadline);
             match handle.wait(left) {
                 // An end that cannot be read leaves the children found under it not judged.
-                Ok(true) => ended.push(Ended {
-                    exited: handle.exited().ok(),
-                    process,
-                }),
+                Ok(true) => {
+                    if !matches!(asked, Ok(Terminated::AlreadyEnding)) {
+                        listed.push(process.clone());
+                    }
+                    ended.push(Ended {
+                        exited: handle.exited().ok(),
+                        process,
+                    });
+                }
                 Ok(false) => {
-                    let why = match refused {
-                        Some(error) => failure(&format!("TerminateProcess({})", process.node.pid), &error),
-                        None => format!("it was still running {} s after it was terminated", self.wait.as_secs()),
-                    };
-                    self.problems.push(could_not_end(&process, &why));
+                    if let Some(why) = unended_why(process.node.pid, &asked, self.wait) {
+                        self.problems.push(could_not_end(&process, &why));
+                    }
                 }
                 Err(error) => self.problems.push(could_not_end(&process, &failure("WaitForSingleObject", &error))),
             }
         }
-        ended
+        EndedPass { ended, listed }
     }
 
     /// The children of the `ended` processes a new snapshot lists that are none of `seen`, the processes the first
@@ -812,6 +825,17 @@ pub(crate) fn terminated_line(processes: u32, ended: &[Escaped]) -> String {
     )
 }
 
+/// Why an escaped process of pid `pid` that its wait did not find ended is said not to have ended, or `None` when it
+/// was ending already: the error its terminate was refused with, else that it was still running `wait` after it was
+/// terminated.
+fn unended_why(pid: u32, asked: &io::Result<Terminated>, wait: Duration) -> Option<String> {
+    match asked {
+        Ok(Terminated::AlreadyEnding) => None,
+        Ok(Terminated::Now) => Some(format!("it was still running {} s after it was terminated", wait.as_secs())),
+        Err(error) => Some(failure(&format!("TerminateProcess({pid})"), error)),
+    }
+}
+
 /// The line for a process outside the job that could not be ended, its image escaped.
 fn could_not_end(process: &Escaped, error: &str) -> String {
     format!(
@@ -836,16 +860,26 @@ fn could_not_judge(count: usize) -> String {
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::io;
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
+    use gate_state::StateRoot;
     use gate_watchdog::measure_cpu;
-    use gate_win32::ProcessTimes;
+    use gate_win32::{EnvironmentBlock, Job, Launch, LaunchOutput, ProcessTimes, StoppableProcess, Terminated, system_directory};
     use jiff::Timestamp;
     use proc_table::{ProcessInfo, ProcessTree};
+    use windows_sys::Win32::Foundation::{CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CREATE_PROCESS_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT, DebugActiveProcess, DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT,
+        EXIT_PROCESS_DEBUG_EVENT, LOAD_DLL_DEBUG_EVENT, WaitForDebugEvent,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
     use super::{
-        Departed, EMPTY_SNAPSHOT, Ended, Escaped, Found, Look, Members, Recorded, children_since, could_not_end, could_not_judge, could_not_look,
-        forgettable, is_gate, kill_look, members, memory_line, outside, still_unjudged, terminated_line, union, wait_left,
+        Departed, EMPTY_SNAPSHOT, Ended, Ending, Escaped, Found, Look, Members, Reach, Recorded, children_since, could_not_end, could_not_judge,
+        could_not_look, forgettable, is_gate, kill_look, members, memory_line, outside, still_unjudged, terminated_line, unended_why, union,
+        wait_left,
     };
     use crate::stopping::Node;
 
@@ -1573,6 +1607,22 @@ mod tests {
     }
 
     #[test]
+    fn an_escaped_process_already_ending_says_no_line() {
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            unended_why(4100, &Ok(Terminated::AlreadyEnding), wait),
+            None,
+            "a process already ending says no line"
+        );
+        let accepted = unended_why(4100, &Ok(Terminated::Now), wait).expect("a process still running after an accepted terminate is said");
+        assert_eq!(
+            could_not_end(&escaped("pwsh.exe", 4100), &accepted),
+            "gate: could not end pwsh.exe 4100, which left the job: it was still running 5 s after it was terminated",
+            "the accepted-terminate row keeps its text"
+        );
+    }
+
+    #[test]
     fn an_image_name_holding_a_control_character_or_a_bidi_mark_is_shown_escaped() {
         assert_eq!(
             terminated_line(1, &[escaped("pwsh\u{202e}exe.\n", 4100)]),
@@ -1594,5 +1644,167 @@ mod tests {
             could_not_judge(2),
             "gate: could not judge 2 process(es) under the job; they were left running"
         );
+    }
+
+    /// How long the exit hold waits for any one debug event or release before it fails as hung.
+    const EXIT_HOLD_GUARD: Duration = Duration::from_secs(600);
+    /// The exception code of a breakpoint (`STATUS_BREAKPOINT`).
+    const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+
+    /// A process's end held open as its debugger holds it: every debug event but its exit is continued, and the exit is
+    /// held until this is dropped, so meanwhile the process is ending, listed, and its handle unsignalled.
+    struct ExitHeld {
+        release: Option<mpsc::Sender<()>>,
+        debugger: Option<thread::JoinHandle<()>>,
+    }
+
+    impl ExitHeld {
+        /// Attaches to the running process `pid`, ends it with `status`, and returns once its exit is held.
+        fn end_and_hold(pid: u32, status: u32) -> ExitHeld {
+            let (attached_tx, attached) = mpsc::channel();
+            let (held_tx, held) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let debugger = thread::spawn(move || hold_exit(pid, &attached_tx, &held_tx, &released));
+            attached
+                .recv_timeout(EXIT_HOLD_GUARD)
+                .expect("the test attaches as the process's debugger");
+            // SAFETY: takes no pointers; a null handle fails the assert below.
+            let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            assert!(!process.is_null(), "the test opens {pid} to end it");
+            // SAFETY: `process` is open with PROCESS_TERMINATE and closed right after.
+            let ended = unsafe { TerminateProcess(process, status) };
+            // SAFETY: as above.
+            unsafe { CloseHandle(process) };
+            assert_ne!(ended, 0, "the test ends {pid}, as a job's termination does");
+            held.recv_timeout(EXIT_HOLD_GUARD).expect("the process's exit is held");
+            ExitHeld {
+                release: Some(release),
+                debugger: Some(debugger),
+            }
+        }
+    }
+
+    impl Drop for ExitHeld {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            if let Some(debugger) = self.debugger.take() {
+                let _ = debugger.join();
+            }
+        }
+    }
+
+    /// Debugs `pid` until its exit process event, says so on `held`, and keeps it held until `released` lets it go.
+    fn hold_exit(pid: u32, attached: &mpsc::Sender<()>, held: &mpsc::Sender<()>, released: &mpsc::Receiver<()>) {
+        // SAFETY: takes no pointers; this thread is the debugger and waits for the events below.
+        assert_ne!(unsafe { DebugActiveProcess(pid) }, 0, "attach to {pid}");
+        // SAFETY: takes no pointers; this thread's end detaches rather than kills.
+        unsafe { DebugSetProcessKillOnExit(0) };
+        attached.send(()).expect("the test waits for the attach");
+        let guard = u32::try_from(EXIT_HOLD_GUARD.as_millis()).expect("the guard fits a u32");
+        loop {
+            let mut event = DEBUG_EVENT::default();
+            // SAFETY: `event` is a writable DEBUG_EVENT that outlives the call.
+            assert_ne!(
+                unsafe { WaitForDebugEvent(&raw mut event, guard) },
+                0,
+                "no debug event from {pid} within the hang guard"
+            );
+            // SAFETY: the union member read is the one the event code names; the file handles are the debugger's to close.
+            unsafe {
+                match event.dwDebugEventCode {
+                    CREATE_PROCESS_DEBUG_EVENT => CloseHandle(event.u.CreateProcessInfo.hFile),
+                    LOAD_DLL_DEBUG_EVENT => CloseHandle(event.u.LoadDll.hFile),
+                    _ => 0,
+                };
+            }
+            if event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT {
+                held.send(()).expect("the test waits for the hold");
+                // A release, or a test that failed and dropped its sender, lets the exit go.
+                let _ = released.recv_timeout(EXIT_HOLD_GUARD);
+                // SAFETY: continues the event this thread received.
+                unsafe { ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE) };
+                return;
+            }
+            // SAFETY: the exception member is the one an exception event carries.
+            let foreign = event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT
+                && unsafe { event.u.Exception.ExceptionRecord.ExceptionCode }.cast_unsigned() != STATUS_BREAKPOINT;
+            let status = if foreign { DBG_EXCEPTION_NOT_HANDLED } else { DBG_CONTINUE };
+            // SAFETY: continues the event this thread received.
+            unsafe { ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status) };
+        }
+    }
+
+    #[test]
+    fn an_escaped_process_already_ending_that_then_ends_is_not_in_the_list_and_its_late_children_are_found() {
+        let system = system_directory().expect("the system folder is read");
+        let launch = Launch {
+            application: system.join("cmd.exe"),
+            command_line: "cmd /d /c set /p line=".encode_utf16().collect(),
+            directory: system,
+            environment: EnvironmentBlock::new(std::env::vars_os()).expect("the block is built"),
+            output: LaunchOutput::Piped,
+            priority: None,
+        };
+        let mut command = launch.start_suspended().expect("the command starts");
+        let pipes = command.take_pipes().expect("a piped launch has pipes");
+        let running = command.resume().expect("the command runs");
+        let pid = running.pid();
+        let handle = StoppableProcess::open(pid).expect("the command opens").expect("it runs");
+        let parent = handle.parent_pid().expect("its parent is read");
+        let created = handle.created().expect("its start is read");
+        let held = ExitHeld::end_and_hold(pid, 7);
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(1));
+            drop(held);
+        });
+        let job = Job::anonymous_kill_on_close().expect("the job is made");
+        let root = StateRoot::new(&crate::test_support::temp_dir().to_string_lossy(), None);
+        let mut ending = Ending {
+            reach: Reach { job: &job, root: &root },
+            status: 124,
+            wait: EXIT_HOLD_GUARD,
+            deadline: None,
+            problems: Vec::new(),
+            unjudged: HashSet::new(),
+        };
+        let escaped = Escaped {
+            node: Node {
+                pid,
+                parent,
+                created: Some(created),
+            },
+            image: "cmd.exe".to_owned(),
+        };
+
+        let passed = ending.end(vec![escaped]);
+
+        release.join().expect("the thread releasing the held exit ends");
+        assert!(
+            passed.listed.is_empty(),
+            "the process already ending is not in the list: {:?}",
+            passed.listed.iter().map(|process| process.node.pid).collect::<Vec<_>>()
+        );
+        assert_eq!(passed.ended.len(), 1, "the process still counts as ended for finding its late children");
+        assert!(
+            passed.ended[0].exited.is_some_and(|exited| exited >= created),
+            "the ended process's exit time is read: {:?}",
+            passed.ended[0].exited
+        );
+        // A child started while the ended process ran, as the snapshot of a later look lists it, is found under it.
+        let child_pid = pid.wrapping_add(2);
+        let child = ProcessInfo {
+            pid: child_pid,
+            parent_pid: pid,
+            name: "fake-tool.exe".to_owned(),
+            command_line: None,
+            created: Some(created),
+        };
+        let late = children_since(&passed.ended, &HashSet::new(), &ProcessTree::new(vec![child]), |_| false, || None);
+        assert!(
+            late.escaped.iter().any(|process| process.node.pid == child_pid),
+            "the child {child_pid} the ending process started is found: {:?}",
+            late.escaped.iter().map(|process| process.node.pid).collect::<Vec<_>>()
+        );
+        drop((handle, running, pipes));
     }
 }

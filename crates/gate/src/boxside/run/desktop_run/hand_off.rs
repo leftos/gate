@@ -25,7 +25,7 @@ use gate_desktop::{PIPE_PREFIX, TASK_PATH, arg0};
 use gate_router::escaped;
 use gate_win32::{
     ConnectWait, EndWait, Job, OutputPipes, PipeOwner, PipeServer, QueryOnlyProcess, RemoteProcess, Share, StartedTask, StoppableProcess, Suspended,
-    TaskArgument, TaskError, TaskStart,
+    TaskArgument, TaskError, TaskStart, Terminated,
 };
 use gate_wire::build_version;
 use jiff::Timestamp;
@@ -835,7 +835,8 @@ fn sweep(here: &Here<'_, '_>, helper: u32, created: Timestamp, console: &mut Con
 
 /// [`sweep`] over the processes of `machine`, of the helper `swept`, each line it says given to `say`: every target
 /// opened and re-checked is asked to end, then all of them are waited on against one deadline, `bound` on from `now`,
-/// and one still running at that deadline is said, with the error its end was refused with when it was.
+/// and one still running at that deadline is said, with the error its end was refused with when it was; a target
+/// found ending already is asked to end and says nothing.
 fn sweep_on(machine: &impl SweptMachine, swept: SweptHelper, bound: Duration, now: impl Fn() -> Instant, say: &mut impl FnMut(&str)) {
     let snapshot = match machine.snapshot() {
         Ok(snapshot) => snapshot,
@@ -858,21 +859,22 @@ fn sweep_on(machine: &impl SweptMachine, swept: SweptHelper, bound: Duration, no
         if !still_the_helpers {
             continue;
         }
-        let refused = process.terminate(ENDED_UNSTARTED).err();
-        targets.push(Target::Opened { pid, process, refused });
+        let asked = process.terminate(ENDED_UNSTARTED);
+        targets.push(Target::Opened { pid, process, asked });
     }
     let deadline = now() + bound;
     for target in &targets {
         match target {
             Target::Unopened { pid, error } => say(&could_not_end_line(*pid, error)),
-            Target::Opened { pid, process, refused } => {
+            Target::Opened { pid, process, asked } => {
                 let why = match process.wait(deadline.saturating_duration_since(now())) {
                     Ok(true) => None,
+                    Ok(false) if asked.as_ref().is_ok_and(|terminated| *terminated == Terminated::AlreadyEnding) => None,
                     Ok(false) => Some(io::Error::other("it had not ended in time")),
                     Err(error) => Some(error),
                 };
                 if let Some(why) = why {
-                    say(&could_not_end_line(*pid, refused.as_ref().unwrap_or(&why)));
+                    say(&could_not_end_line(*pid, asked.as_ref().err().unwrap_or(&why)));
                 }
             }
         }
@@ -881,8 +883,8 @@ fn sweep_on(machine: &impl SweptMachine, swept: SweptHelper, bound: Duration, no
 
 /// A target of the sweep: the process opened and re-checked, or why it could not be opened.
 enum Target<P> {
-    /// The process, still the helper's, and the error asking it to end was refused with, when it was.
-    Opened { pid: u32, process: P, refused: Option<io::Error> },
+    /// The process, still the helper's, and what asking it to end came to.
+    Opened { pid: u32, process: P, asked: io::Result<Terminated> },
     /// Why the process could not be opened.
     Unopened { pid: u32, error: io::Error },
 }
@@ -910,8 +912,9 @@ trait SweptProcess {
     /// When it was created.
     fn created(&self) -> io::Result<Timestamp>;
 
-    /// Asks it to end with the exit code `exit_code`, without waiting for the end.
-    fn terminate(&self, exit_code: u32) -> io::Result<()>;
+    /// Asks it to end with the exit code `exit_code`, without waiting for the end: whether this ended it or it was
+    /// ending already.
+    fn terminate(&self, exit_code: u32) -> io::Result<Terminated>;
 
     /// Waits at most `bound` for it to end: true when it has ended, false when it still runs.
     fn wait(&self, bound: Duration) -> io::Result<bool>;
@@ -945,9 +948,8 @@ impl SweptProcess for StoppableProcess {
         StoppableProcess::created(self)
     }
 
-    fn terminate(&self, exit_code: u32) -> io::Result<()> {
-        // A process found ending already is being ended, as one this terminated is.
-        StoppableProcess::terminate(self, exit_code).map(|_| ())
+    fn terminate(&self, exit_code: u32) -> io::Result<Terminated> {
+        StoppableProcess::terminate(self, exit_code)
     }
 
     fn wait(&self, bound: Duration) -> io::Result<bool> {
@@ -1236,7 +1238,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
-    use gate_win32::EndWait;
+    use gate_win32::{EndWait, Terminated};
     use jiff::Timestamp;
     use proc_table::ProcessInfo;
 
@@ -1627,6 +1629,17 @@ mod tests {
         time(200)
     }
 
+    /// What asking a scripted target to end gives.
+    #[derive(Clone, Copy)]
+    enum Asked {
+        /// It accepted the end.
+        Ends,
+        /// It refused the end with this error.
+        Refused(&'static str),
+        /// It was ending already.
+        Ending,
+    }
+
     /// What opening a target of a sweep case gives, and how its end goes.
     #[derive(Clone, Copy)]
     enum Opened {
@@ -1634,13 +1647,12 @@ mod tests {
         Gone,
         /// It cannot be opened, for this error.
         Refused(&'static str),
-        /// A process with this parent and creation time, whose end fails with this error when there is one, whose wait
-        /// finds it ended only when `ends`, and which spends `spends` of the clock to end, or its whole bound when it
-        /// does not end.
+        /// A process with this parent and creation time, whose end is asked with `asked`, whose wait finds it ended
+        /// only when `ends`, and which spends `spends` of the clock to end, or its whole bound when it does not end.
         Process {
             parent: u32,
             created: Timestamp,
-            end_error: Option<&'static str>,
+            asked: Asked,
             ends: bool,
             spends: Duration,
         },
@@ -1662,7 +1674,7 @@ mod tests {
         pid: u32,
         parent: u32,
         created: Timestamp,
-        end_error: Option<&'static str>,
+        asked: Asked,
         ends: bool,
         spends: Duration,
         clock: Rc<Cell<Instant>>,
@@ -1703,14 +1715,14 @@ mod tests {
                 Opened::Process {
                     parent,
                     created,
-                    end_error,
+                    asked,
                     ends,
                     spends,
                 } => Ok(Some(ScriptedProcess {
                     pid,
                     parent,
                     created,
-                    end_error,
+                    asked,
                     ends,
                     spends,
                     clock: Rc::clone(&self.clock),
@@ -1731,14 +1743,20 @@ mod tests {
             Ok(self.created)
         }
 
-        fn terminate(&self, _exit_code: u32) -> io::Result<()> {
+        fn terminate(&self, _exit_code: u32) -> io::Result<Terminated> {
             let pid = self.pid;
             self.ops.borrow_mut().push(format!("end {pid}"));
-            if let Some(error) = self.end_error {
-                return Err(io::Error::other(error));
+            match self.asked {
+                Asked::Refused(error) => Err(io::Error::other(error)),
+                Asked::Ending => {
+                    self.ended.borrow_mut().push(self.pid);
+                    Ok(Terminated::AlreadyEnding)
+                }
+                Asked::Ends => {
+                    self.ended.borrow_mut().push(self.pid);
+                    Ok(Terminated::Now)
+                }
             }
-            self.ended.borrow_mut().push(self.pid);
-            Ok(())
         }
 
         fn wait(&self, bound: Duration) -> io::Result<bool> {
@@ -1768,14 +1786,14 @@ mod tests {
         }
     }
 
-    /// The target opened still the helper's: its parent the helper and its creation time the snapshot's, whose end
-    /// fails with `end_error` when there is one, and which has ended by its wait unless that end was refused.
-    fn still_the_helpers(end_error: Option<&'static str>) -> Opened {
+    /// The target opened still the helper's: its parent the helper and its creation time the snapshot's, whose end is
+    /// asked with `asked`, and which has ended by its wait unless that end was refused.
+    fn still_the_helpers(asked: Asked) -> Opened {
         Opened::Process {
             parent: HELPER,
             created: target_created(),
-            end_error,
-            ends: end_error.is_none(),
+            asked,
+            ends: matches!(asked, Asked::Ends),
             spends: Duration::ZERO,
         }
     }
@@ -1799,7 +1817,7 @@ mod tests {
 
     #[test]
     fn a_sweep_ends_a_target_still_the_helpers() {
-        let machine = scripted(Ok(()), still_the_helpers(None));
+        let machine = scripted(Ok(()), still_the_helpers(Asked::Ends));
 
         assert_eq!(swept(&machine), (Vec::new(), vec![TARGET]));
     }
@@ -1811,7 +1829,7 @@ mod tests {
             Opened::Process {
                 parent: 4200,
                 created: target_created(),
-                end_error: None,
+                asked: Asked::Ends,
                 ends: true,
                 spends: Duration::ZERO,
             },
@@ -1827,7 +1845,7 @@ mod tests {
             Opened::Process {
                 parent: HELPER,
                 created: time(300),
-                end_error: None,
+                asked: Asked::Ends,
                 ends: true,
                 spends: Duration::ZERO,
             },
@@ -1858,7 +1876,7 @@ mod tests {
 
     #[test]
     fn a_sweep_says_a_target_it_cannot_end() {
-        let machine = scripted(Ok(()), still_the_helpers(Some("access denied")));
+        let machine = scripted(Ok(()), still_the_helpers(Asked::Refused("access denied")));
 
         assert_eq!(
             swept(&machine),
@@ -1876,7 +1894,7 @@ mod tests {
             Opened::Process {
                 parent: HELPER,
                 created: target_created(),
-                end_error: None,
+                asked: Asked::Ends,
                 ends: false,
                 spends: Duration::ZERO,
             },
@@ -1893,8 +1911,31 @@ mod tests {
     }
 
     #[test]
+    fn a_swept_process_already_ending_says_nothing() {
+        let machine = scripted(
+            Ok(()),
+            Opened::Process {
+                parent: HELPER,
+                created: target_created(),
+                asked: Asked::Ending,
+                ends: false,
+                spends: Duration::ZERO,
+            },
+        );
+
+        assert_eq!(
+            swept(&machine),
+            (Vec::new(), vec![TARGET]),
+            "a process already ending is asked to end and says nothing when its exit is not seen"
+        );
+    }
+
+    #[test]
     fn a_sweep_asks_every_target_to_end_before_it_waits_on_any() {
-        let machine = scripted_targets(Ok(()), vec![(TARGET, still_the_helpers(None)), (OTHER, still_the_helpers(None))]);
+        let machine = scripted_targets(
+            Ok(()),
+            vec![(TARGET, still_the_helpers(Asked::Ends)), (OTHER, still_the_helpers(Asked::Ends))],
+        );
 
         swept(&machine);
 
@@ -1910,14 +1951,14 @@ mod tests {
         let slow = Opened::Process {
             parent: HELPER,
             created: target_created(),
-            end_error: None,
+            asked: Asked::Ends,
             ends: true,
             spends: Duration::from_secs(400),
         };
         let stuck = Opened::Process {
             parent: HELPER,
             created: target_created(),
-            end_error: None,
+            asked: Asked::Ends,
             ends: false,
             spends: Duration::ZERO,
         };
@@ -1944,7 +1985,7 @@ mod tests {
             Opened::Process {
                 parent: HELPER,
                 created: target_created(),
-                end_error: Some("access denied"),
+                asked: Asked::Refused("access denied"),
                 ends: true,
                 spends: Duration::ZERO,
             },
@@ -1959,7 +2000,7 @@ mod tests {
 
     #[test]
     fn a_sweep_whose_snapshot_fails_says_so_and_ends_nothing() {
-        let machine = scripted(Err("no snapshot"), still_the_helpers(None));
+        let machine = scripted(Err("no snapshot"), still_the_helpers(Asked::Ends));
 
         assert_eq!(
             swept(&machine),

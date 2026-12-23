@@ -165,7 +165,7 @@ fn open_walked(folder: &File, name: &[u16], opening: Opening<'_>) -> io::Result<
 }
 
 /// The system's error for the failing NT `status`, as `GetLastError` would give it.
-fn status_error(status: NTSTATUS) -> io::Error {
+pub(crate) fn status_error(status: NTSTATUS) -> io::Error {
     // SAFETY: the call reads nothing but the status it is given.
     let code = unsafe { RtlNtStatusToDosError(status) };
     io::Error::from_raw_os_error(code.cast_signed())
@@ -291,9 +291,7 @@ fn renamed(file: &File, folder: &File, name: &str, flags: u32) -> io::Result<()>
         )
     };
     if status < 0 {
-        // SAFETY: the call reads nothing but the status it is given.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+        return Err(status_error(status));
     }
     Ok(())
 }

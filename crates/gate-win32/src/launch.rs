@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
 use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetExitCodeProcess, HIGH_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
-    THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
+    THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
 
@@ -536,8 +536,8 @@ pub struct Suspended {
 /// error: the caller's own console, such as the box's line writer, since a drop has no caller to return it to.
 pub type EndReport = Box<dyn FnOnce(u32, io::Error) + Send>;
 
-/// How long ending a never-run command waits to see it ended when the terminate is refused, as it is for a command
-/// that is ending already, before it says the command could not be ended.
+/// How long ending a never-run command waits to see it ended when the terminate is refused, before it says the
+/// command could not be ended.
 pub(crate) const UNSTARTED_END_WAIT: Duration = Duration::from_secs(1);
 
 impl Suspended {
@@ -700,7 +700,8 @@ impl Suspended {
     }
 
     /// Ends the command, which never ran, with exit code 1, and says whether it ended: what a drop does, for a caller
-    /// that reports the failure itself. A terminate that is refused waits up to `bound` to see the command ended.
+    /// that reports the failure itself. A terminate that is refused waits up to `bound` to see the command ended; one
+    /// found ending already counts as ended at once.
     ///
     /// # Errors
     ///
@@ -838,8 +839,9 @@ impl Drop for Suspended {
     }
 }
 
-/// Ends a command that never ran with exit code 1. A command that has ended already is no failure, and neither is one
-/// that ends within `bound` of a refused terminate, as one being ended by another does.
+/// Ends a command that never ran with exit code 1. A command that has ended already, or is ending already, is no
+/// failure at once; one whose terminate is refused waits up to `bound` to see it ended, as one being ended by another
+/// does.
 ///
 /// # Errors
 ///
@@ -847,12 +849,10 @@ impl Drop for Suspended {
 /// stays suspended, never having run. When the wait to see it ended fails too, an error of the refusal's kind that
 /// holds both errors' texts.
 pub(crate) fn end_unstarted(process: &OwnedHandle, bound: Duration) -> io::Result<()> {
-    // SAFETY: the process handle is open for the whole call; one without `PROCESS_TERMINATE` only makes the call fail.
-    if unsafe { TerminateProcess(process.raw(), 1) } != 0 {
+    // A process found ending already counts as ended at once.
+    let Err(refused) = crate::tree::terminate_process(process.raw(), 1) else {
         return Ok(());
-    }
-    let refused = io::Error::last_os_error();
-    // `TerminateProcess` refuses a process that has ended already, or is ending, which is ended all the same.
+    };
     match crate::event::signalled_within(process, bound) {
         Ok(true) => Ok(()),
         Ok(false) => Err(refused),
@@ -1092,6 +1092,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unstarted_process_already_ending_counts_as_ended() {
+        let _alone = crate::create::tests::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let (running, pipes) = running_waiting_cmd();
+        let held = crate::test_support::ExitHeld::end_and_hold(running.pid(), 7);
+
+        let ended = super::end_unstarted(&running.process, Duration::ZERO);
+
+        assert!(ended.is_ok(), "a process already ending is no failure to end it: {ended:?}");
+        drop(held);
+        assert_eq!(
+            running.wait(HANG_GUARD).expect("the wait succeeds"),
+            Some(7),
+            "the process ended by its held end"
+        );
+        drop(pipes);
+    }
+
+    #[test]
     fn end_unstarted_reports_a_refused_terminate_of_a_live_process_and_takes_an_ended_one() {
         let _alone = crate::create::tests::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let child = suspended_cmd();
@@ -1122,6 +1140,24 @@ mod tests {
         }
         .start_suspended()
         .expect("the command is created")
+    }
+
+    /// cmd waiting on stdin, running, with its pipes held open so it runs until it is ended.
+    fn running_waiting_cmd() -> (super::Running, super::StdioPipes) {
+        let system = system_directory().expect("the system folder is read");
+        let mut child = Launch {
+            application: system.join("cmd.exe"),
+            command_line: units("cmd /d /c set /p line="),
+            directory: system,
+            environment: EnvironmentBlock::new(std::env::vars_os()).expect("the block is built"),
+            output: LaunchOutput::Piped,
+            priority: None,
+        }
+        .start_suspended()
+        .expect("the command is created");
+        let pipes = child.take_pipes().expect("a piped launch has pipes");
+        let running = child.resume().expect("the command runs");
+        (running, pipes)
     }
 
     #[test]

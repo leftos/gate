@@ -15,7 +15,7 @@ use proc_table::win32::OwnedHandle;
 use windows_sys::Wdk::Foundation::{NtQueryObject, ObjectBasicInformation};
 use windows_sys::Win32::Foundation::{
     CompareObjectHandles, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, GetHandleInformation, HANDLE,
-    RtlNtStatusToDosError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, FileNameInfo, GetFileInformationByHandleEx, GetFileType};
@@ -24,11 +24,11 @@ use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessIdOfThread, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, SuspendThread,
-    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
-use crate::{own_handle, start_of, wait_millis};
+use crate::{Terminated, own_handle, start_of, wait_millis};
 
 /// The longest image path read, in UTF-16 units: the longest path Windows has.
 const LONGEST_PATH: usize = 32_768;
@@ -214,7 +214,8 @@ impl RemoteProcess {
     }
 
     /// Ends the process with `exit_code` and waits at most `bound` for its end, as [`end_process`] does: true once it
-    /// has ended, false when it still had not by then. A process that had ended already is no error.
+    /// has ended or when it was ending already, false when it still had not by then. A process that had ended already
+    /// is no error.
     ///
     /// # Errors
     ///
@@ -344,18 +345,22 @@ pub fn same_object(first: BorrowedHandle<'_>, second: BorrowedHandle<'_>) -> boo
     unsafe { CompareObjectHandles(first.as_raw_handle(), second.as_raw_handle()) != 0 }
 }
 
-/// Ends the process behind `process` with `exit_code` (`TerminateProcess`), then waits at most `bound` for its end:
-/// true once it has ended, false when it still had not by then. A process that had ended already is no error. It needs
-/// `PROCESS_TERMINATE` and `SYNCHRONIZE` access, as the handle `CreateProcessW` returns has.
+/// Ends the process behind `process` with `exit_code` (`NtTerminateProcess`), then waits at most `bound` for its end:
+/// true once it has ended, false when it still had not by then. A process that had ended already is no error, and one
+/// found ending already is answered true at once. It needs `PROCESS_TERMINATE` and `SYNCHRONIZE` access, as the handle
+/// `CreateProcessW` returns has.
 ///
 /// # Errors
 ///
 /// The system's error when the wait fails, or when the process could not be terminated and has not ended.
 pub fn end_process(process: BorrowedHandle<'_>, exit_code: u32, bound: Duration) -> io::Result<bool> {
-    // SAFETY: the handle is borrowed open for the whole call; one without the access only makes the call fail.
-    let terminated = unsafe { TerminateProcess(process.as_raw_handle(), exit_code) } != 0;
-    let refused = (!terminated).then(io::Error::last_os_error);
-    // SAFETY: as above; the wait is bounded below `INFINITE`.
+    // A process found ending already counts as ended at once.
+    let refused = match crate::tree::terminate_process(process.as_raw_handle(), exit_code) {
+        Ok(Terminated::AlreadyEnding) => return Ok(true),
+        Ok(Terminated::Now) => None,
+        Err(error) => Some(error),
+    };
+    // SAFETY: the handle is borrowed open for the whole call, and the wait is bounded below `INFINITE`.
     match unsafe { WaitForSingleObject(process.as_raw_handle(), wait_millis(bound)) } {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => refused.map_or(Ok(false), Err),
@@ -384,9 +389,7 @@ pub(crate) fn granted_access(handle: BorrowedHandle<'_>) -> io::Result<u32> {
         )
     };
     if status < 0 {
-        // SAFETY: the call reads nothing but the status it is given.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+        return Err(crate::file::status_error(status));
     }
     Ok(info.GrantedAccess)
 }
@@ -1010,6 +1013,26 @@ pub(crate) mod tests {
 
         assert!(!same_object(control.as_handle(), other.as_handle()), "the two clients are two objects");
         assert_output_refused(other.as_raw_handle().addr(), control.as_handle(), "names this process's control pipe");
+    }
+
+    #[test]
+    fn ending_a_process_already_ending_answers_true() {
+        let _alone = one_at_a_time();
+        let mut child = suspended("set /p line=");
+        let pipes = child.take_pipes().expect("a piped launch has pipes");
+        let running = child.resume().expect("the child runs");
+        let held = crate::test_support::ExitHeld::end_and_hold(running.pid(), 7);
+
+        let ended = end_process(borrow(&running.process), 1, Duration::ZERO).expect("a process already ending is no error");
+
+        assert!(ended, "a process ending already is answered ended");
+        drop(held);
+        assert_eq!(
+            running.wait(HANG_GUARD).expect("the wait succeeds"),
+            Some(7),
+            "the child ended by its held end"
+        );
+        drop(pipes);
     }
 
     #[test]
