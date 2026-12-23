@@ -51,6 +51,11 @@ const FINISH_KEY: usize = 2;
 /// long lets the members that have exited settle, and the job's drop is seen within it.
 const DRAIN_WAIT_MS: u32 = 100;
 
+/// The least time [`Job::finish_events`] gives the drain thread to take the messages queued before the finish, on top
+/// of the caller's `wait`: a member that lives through the whole `wait` still leaves the thread this long, so a finish
+/// takes at most this much longer.
+const FINISH_FLOOR: Duration = Duration::from_millis(100);
+
 /// How many of the members a memory could not read its trouble names; the rest it counts.
 const UNREAD_NAMED: usize = 3;
 
@@ -209,12 +214,14 @@ struct Hold {
     changed: Condvar,
 }
 
-/// Whether a test holds the drain thread, and whether the thread waits on the hold.
+/// Whether a test holds the drain thread, whether the thread waits on the hold, and whether the hold is released once
+/// the caller starts waiting for the sink.
 #[cfg(test)]
 #[derive(Default)]
 struct HoldState {
     held: bool,
     parked: bool,
+    release_on_wait: bool,
 }
 
 #[cfg(test)]
@@ -228,6 +235,15 @@ impl Hold {
             state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         state.parked = false;
+    }
+
+    /// Releases the hold when the caller starts waiting for the sink, if a test asked for that.
+    fn release_if_asked(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.release_on_wait {
+            state.held = false;
+            self.changed.notify_all();
+        }
     }
 }
 
@@ -750,8 +766,9 @@ impl Job {
     /// through the wait. A second call, or a call on a job given no sink, does nothing.
     ///
     /// The finish is run by the drain thread, after every message the job posted before it, so a member the drain
-    /// thread had not taken yet still gets its [`JobEvent::Spawned`]; what is left of `wait` bounds the wait for it.
-    /// A drain thread that has ended, or has not run the finish by then, leaves the finish to this call.
+    /// thread had not taken yet still gets its [`JobEvent::Spawned`]. The drain thread gets at least [`FINISH_FLOOR`]
+    /// after `wait` to take those messages, so a finish takes at most that much longer. A drain thread that has ended,
+    /// or has not run the finish by then, leaves the finish to this call.
     ///
     /// A member still running after `wait` that the job no longer lists has begun to end: a job termination took it off
     /// the list, though a member starved of a processor runs its end seconds later. Those are waited for up to
@@ -759,6 +776,12 @@ impl Job {
     /// called when there are none. A member the job still lists, or every member when the list cannot be read, gets
     /// its [`JobEvent::Left`] after `wait` alone.
     pub fn finish_events(&self, wait: Duration, waiting: impl FnOnce(&[u32])) {
+        self.finish_events_within(wait, FINISH_FLOOR, waiting);
+    }
+
+    /// [`Job::finish_events`], with `floor` as the least time the drain thread gets after `wait` to take the messages
+    /// queued before the finish.
+    fn finish_events_within(&self, wait: Duration, floor: Duration, waiting: impl FnOnce(&[u32])) {
         let Some(memory) = &self.memory else {
             return;
         };
@@ -774,11 +797,12 @@ impl Job {
         self.wait_for_ending(memory, waiting);
         let draining = !memory.drainer.as_ref().is_some_and(JoinHandle::is_finished);
         let mut remembered = if self.post_finish() && draining {
-            let left = wait.saturating_sub(begun.elapsed());
-            let waited = memory
-                .shared
-                .sink_dropped
-                .wait_timeout_while(memory.shared.lock(), left, |remembered| remembered.events.is_some());
+            let left = drain_turn(wait, begun.elapsed(), floor);
+            let waited = memory.shared.sink_dropped.wait_timeout_while(memory.shared.lock(), left, |remembered| {
+                #[cfg(test)]
+                memory.shared.hold.release_if_asked();
+                remembered.events.is_some()
+            });
             waited.unwrap_or_else(PoisonError::into_inner).0
         } else {
             memory.shared.lock()
@@ -1138,6 +1162,12 @@ fn image_name(process: &OwnedHandle) -> Option<String> {
     // SAFETY: the handle is open for the whole borrow, which ends with this call.
     let path = crate::image_path_of(unsafe { BorrowedHandle::borrow_raw(process.raw()) }).ok()?;
     Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
+/// How long the drain thread gets to take the messages queued before the finish, `spent` of the caller's `wait` having
+/// passed: what is left of it, and never less than `floor`.
+fn drain_turn(wait: Duration, spent: Duration, floor: Duration) -> Duration {
+    wait.saturating_sub(spent).max(floor)
 }
 
 /// Waits until every process behind `processes`, open with `SYNCHRONIZE` access, has ended, or `wait` has passed,

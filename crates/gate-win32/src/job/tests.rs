@@ -21,9 +21,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{
-    DRAIN_WAIT_MS, Departure, ERROR_MORE_DATA, FINISH_KEY, Hold, JOBOBJECT_BASIC_PROCESS_ID_LIST, Job, JobEvent, Joined, Member, Message, Missed,
-    Opened, Remembered, Settled, Unread, Until, assign_to, copy_of, drain_loop, duplicate, duplicate_query, holds, image_name, kept, listed_ids,
-    member, open_any, remembered_as, settled, start_of_process, take_message, trouble,
+    DRAIN_WAIT_MS, Departure, ERROR_MORE_DATA, FINISH_FLOOR, FINISH_KEY, Hold, JOBOBJECT_BASIC_PROCESS_ID_LIST, Job, JobEvent, Joined, Member,
+    Message, Missed, Opened, Remembered, Settled, Unread, Until, assign_to, copy_of, drain_loop, drain_turn, duplicate, duplicate_query, holds,
+    image_name, kept, listed_ids, member, open_any, remembered_as, settled, start_of_process, take_message, trouble,
 };
 use crate::{EnvironmentBlock, Launch, LaunchOutput, Running, Suspended, own_handle, start_and_exit_of, system_directory, timestamp_of, wait_millis};
 
@@ -653,6 +653,11 @@ impl<'a> Held<'a> {
     fn parked(&self) -> bool {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner).parked
     }
+
+    /// Releases the drain thread when the caller starts waiting for the sink.
+    fn release_when_awaited(&self) {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner).release_on_wait = true;
+    }
 }
 
 impl Drop for Held<'_> {
@@ -859,6 +864,79 @@ fn a_member_put_in_the_job_is_spawned_and_exits_though_the_drain_thread_never_ra
     assert!(
         matches!(mine.as_slice(), [JobEvent::Spawned { .. }, JobEvent::Exited { code: Some(0), .. }]),
         "the member put in the job is spawned and exits, though the drain thread never took it: {mine:?}"
+    );
+}
+
+#[test]
+fn the_drain_thread_s_turn_is_what_is_left_of_the_wait_and_never_less_than_the_floor() {
+    let ms = Duration::from_millis;
+    assert_eq!(drain_turn(ms(2000), ms(300), FINISH_FLOOR), ms(1700), "more is left than the floor");
+    assert_eq!(drain_turn(ms(2000), ms(1950), FINISH_FLOOR), ms(100), "less is left than the floor");
+    assert_eq!(drain_turn(ms(2000), ms(2000), FINISH_FLOOR), ms(100), "nothing is left");
+    assert_eq!(
+        drain_turn(ms(2000), ms(9000), FINISH_FLOOR),
+        ms(100),
+        "a wait for ending members went past it"
+    );
+}
+
+#[test]
+fn a_child_not_taken_yet_is_spawned_and_exits_though_another_member_outlives_the_wait() {
+    let (job, events) = telling_job();
+    let memory = job.memory.as_ref().expect("the job remembers");
+    let held = Held::on(&memory.shared.hold);
+    wait_until("the drain thread is parked on the hold", || held.parked());
+    // The child joins the job without `Job::assign`, so the drain thread alone reads it. It waits on stdin, a pipe
+    // whose write end the test holds, until the test has opened it.
+    let mut root = suspended("cmd /d /c set /p line=");
+    let release = root.take_pipes().expect("a piped launch has pipes");
+    let root = root.assign_and_resume(&job).expect("the root is assigned and resumed");
+    let is_cmd = |pid: u32| {
+        open_any(pid)
+            .ok()
+            .flatten()
+            .and_then(|process| image_name(&process))
+            .is_some_and(|image| image.eq_ignore_ascii_case("cmd.exe"))
+    };
+    let child_of_root = || job.process_ids().ok()?.into_iter().find(|&pid| pid != root.pid() && is_cmd(pid));
+    wait_until("the root has started the child", || child_of_root().is_some());
+    let child = child_of_root().expect("the child runs");
+    // Kept open, so the child's process object outlives its exit for the drain thread's late read.
+    let kept_open = open_any(child).expect("the child is opened").expect("the child runs");
+    drop(release);
+    assert!(root.wait(HANG_GUARD).expect("the wait answers").is_some(), "the tree ended");
+    // SAFETY: the handle is open for the whole call with `SYNCHRONIZE` access, which the wait asks for.
+    assert_eq!(
+        unsafe { WaitForSingleObject(kept_open.raw(), wait_millis(HANG_GUARD)) },
+        WAIT_OBJECT_0,
+        "the child ended"
+    );
+    // A second member waits on its own stdin, a pipe whose write end the test holds, so it outlives the wait.
+    let mut second = suspended("cmd /d /c set /p line=");
+    let second_release = second.take_pipes().expect("a piped launch has pipes");
+    let second = second.assign_and_resume(&job).expect("the second member is assigned and resumed");
+
+    held.release_when_awaited();
+    job.finish_events_within(Duration::from_millis(1), HANG_GUARD, |_| {});
+    let seen = all_events(&events);
+    drop(held);
+    drop(second_release);
+    assert!(second.wait(HANG_GUARD).expect("the wait answers").is_some(), "the second member ended");
+    drop(kept_open);
+    let of = |pid: u32| -> Vec<JobEvent> { seen.iter().filter(|event| pid_of(event) == Some(pid)).cloned().collect() };
+
+    let child_events = of(child);
+    assert!(
+        matches!(
+            child_events.as_slice(),
+            [JobEvent::Spawned { ppid: Some(ppid), .. }, JobEvent::Exited { code: Some(_), .. }] if *ppid == root.pid()
+        ),
+        "a spawn and an exit of the child the drain thread had not taken: {child_events:?}"
+    );
+    let second_events = of(second.pid());
+    assert!(
+        matches!(second_events.as_slice(), [JobEvent::Spawned { .. }, JobEvent::Left { .. }]),
+        "the second member is spawned then left: {second_events:?}"
     );
 }
 
