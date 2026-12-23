@@ -11,7 +11,7 @@ A repo's agent instructions carry the short block at the end of this page.
 Always through the repo's launcher, `tools/gate.ps1`, a copy of this repo's file:
 
 ```
-pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <seconds> --slot heavy|light|critical|none [--alone] [--stall <seconds>] [--tail <lines>] [--no-markers] [--env NAME[=value]] [--local] [--reason "<why>"] [--cd <folder>] [--state-dir <path>] -- <command...>
+pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <seconds> --slot heavy|light|critical|none [--alone] [--stall <seconds>] [--tail <lines>] [--no-markers] [--env NAME[=value]] [--godot <x.y.z>] [--local] [--reason "<why>"] [--cd <folder>] [--state-dir <path>] -- <command...>
 pwsh -NoProfile -File tools/gate.ps1 stop-tree <pid>
 ```
 
@@ -72,6 +72,14 @@ pwsh -NoProfile -File {worktree}/tools/gate.ps1 run --cd {worktree} --log .tmp/b
 `--cd` runs the command in that folder and routes from it. A relative `--log` resolves against the `--cd` folder, so the log above is `{worktree}/.tmp/build.log`; an absolute `--log` is used as given. A relative `--state-dir` stays the caller's.
 
 Never name a worktree's paths from the main checkout without `--cd`: gate judges such paths outside the worktree, runs the command here and says `gate: not routed: the command works in <tree>; run it with --cd <tree>`.
+
+## One suite under two Godot versions
+
+`--godot <x.y.z>` runs the command on a builder with that Godot install, in place of the repo's Godot pins, so one checkout can run its suite once per engine: gate once with each version, each with its own `--log`. The command sees `GODOT_PATH` naming the version.
+
+A `--godot` run never runs on this PC, so it cannot take `--local`, and it fails when no builder has the version. It picks the engine only: a C# project still builds with the `Godot.NET.Sdk` version it names.
+
+Runs of one worktree share its one work folder on the builder, `.godot` included, and take turns on it. To keep each engine's import state apart, or to run both at once, use a worktree per engine.
 
 ## Sequences of gate runs
 

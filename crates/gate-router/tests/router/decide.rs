@@ -4432,7 +4432,7 @@ fn a_hidden_pattern_neither_desktop_key_lists_stays_here_naming_both_keys() {
 fn hidden_run(inputs: Inputs<'_>) -> Inputs<'_> {
     Inputs {
         desktop_hidden: true,
-        lock_run: false,
+        builder_only: false,
         ..inputs
     }
 }
@@ -6172,7 +6172,7 @@ fn a_lock_run_is_never_kept_faster_here() {
     let facts = faster_desktop_facts(&["dotnet test*"]);
     let command = words(&["dotnet", "build"]);
     let inputs = Inputs {
-        lock_run: true,
+        builder_only: true,
         ..light(&command)
     };
     let run = routed(decide(&inputs, &facts));

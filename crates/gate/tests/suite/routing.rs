@@ -949,12 +949,17 @@ fn a_commit_stage_sends_its_repo_s_spare_folders() {
     assert!(!outcome.stderr.contains("spare.toml"), "a good file says nothing: {outcome:?}");
 }
 
-/// Runs `command` in `case` as a heavy gate holding the lock `mac-signing`, whose scripted client records its call:
-/// the outcome and whether the client ran.
-fn run_locked(case: &Case, command: &[&str]) -> (Outcome, bool) {
+/// The option of a run holding the lock `mac-signing`.
+const LOCKED: [&str; 2] = ["--lock", "mac-signing"];
+/// The option of a run naming the builder's Godot 4.8.0.
+const NAMED_GODOT: [&str; 2] = ["--godot", "4.8.0"];
+
+/// Runs `command` in `case` as a heavy gate given `options`, whose scripted client records its call: the outcome and
+/// whether the client ran.
+fn run_recording(case: &Case, options: &[&str], command: &[&str]) -> (Outcome, bool) {
     let call = case.folder().join("call.json");
     let steps = shown(&stub(case, &[&format!("record {}", shown(&call)), "status 0"]));
-    let outcome = finish(case.gate(&routed_words("out.log", &steps, &["--lock", "mac-signing"], command)));
+    let outcome = finish(case.gate(&routed_words("out.log", &steps, options, command)));
     (outcome, call.exists())
 }
 
@@ -964,7 +969,7 @@ fn run_locked(case: &Case, command: &[&str]) -> (Outcome, bool) {
 fn a_lock_run_that_does_not_route_is_refused() {
     let case = routed_case("routing-lock-not-routed");
 
-    let (outcome, called) = run_locked(&case, &["cmd", "/c", "echo", "ran-here"]);
+    let (outcome, called) = run_recording(&case, &LOCKED, &["cmd", "/c", "echo", "ran-here"]);
 
     assert_eq!(outcome.code, Some(2), "{outcome:?}");
     assert!(
@@ -976,7 +981,7 @@ fn a_lock_run_that_does_not_route_is_refused() {
     assert!(!called, "the client never ran: {outcome:?}");
     assert!(!outcome.stdout.contains("ran-here"), "the command never ran here: {outcome:?}");
 
-    let (outcome, called) = run_locked(&case, &[r".\tool.exe", "out", "ran-here", FAKE_TOOL]);
+    let (outcome, called) = run_recording(&case, &LOCKED, &[r".\tool.exe", "out", "ran-here", FAKE_TOOL]);
 
     assert_eq!(outcome.code, Some(2), "{outcome:?}");
     assert!(
@@ -989,11 +994,9 @@ fn a_lock_run_that_does_not_route_is_refused() {
     assert!(!outcome.stdout.contains("ran-here"), "the command never ran here: {outcome:?}");
 }
 
-/// A commit whose pre-commit stage would run on the builder still commits here, so a `--lock` commit is refused before
-/// its stage runs.
-#[test]
-fn a_lock_commit_stage_is_refused() {
-    let case = routed_case("routing-lock-stage");
+/// A case whose routing file sends the pre-commit stage of its repo's commits to the builder, with a change staged.
+fn stage_case(name: &str) -> Case {
+    let case = routed_case(name);
     let routing = json!({ "host": HOST, "repos": { repo(&case): ["*tool*"] }, "commits": [repo(&case)] });
     write_remote_json(&case, &routing.to_string());
     fs::write(case.folder().join(".gitignore"), "*.exe\n*.log\n").expect("the ignore file can be written");
@@ -1005,8 +1008,16 @@ fn a_lock_commit_stage_is_refused() {
     let hooks = case.folder().join(".git").join("hooks");
     fs::create_dir_all(&hooks).expect("the hooks folder can be made");
     fs::write(hooks.join("pre-commit"), PREK_SHIM).expect("the hook shim can be written");
+    case
+}
 
-    let (outcome, called) = run_locked(&case, &STAGE_COMMIT);
+/// A commit whose pre-commit stage would run on the builder still commits here, so a `--lock` commit is refused before
+/// its stage runs.
+#[test]
+fn a_lock_commit_stage_is_refused() {
+    let case = stage_case("routing-lock-stage");
+
+    let (outcome, called) = run_recording(&case, &LOCKED, &STAGE_COMMIT);
 
     assert_eq!(outcome.code, Some(2), "{outcome:?}");
     assert!(
@@ -1015,6 +1026,45 @@ fn a_lock_commit_stage_is_refused() {
             .contains("gate: --lock mac-signing cannot route this run: a commit's stage runs here\n"),
         "{outcome:?}"
     );
+    assert!(!called, "the stage never called the builder: {outcome:?}");
+}
+
+/// A `--godot` run runs only on a builder, as a `--lock` run does: one the decision would keep here, silently or
+/// saying why, is refused and nothing runs. A run given both is refused naming its lock.
+#[test]
+fn a_godot_option_run_that_does_not_route_is_refused() {
+    let case = routed_case("routing-godot-not-routed");
+    let outside = format!("{FAKE_TOOL} is outside the worktree");
+    let unlisted: &[&str] = &["cmd", "/c", "echo", "ran-here"];
+    let kept: &[&str] = &[r".\tool.exe", "out", "ran-here", FAKE_TOOL];
+    let both = [NAMED_GODOT, LOCKED].concat();
+    let runs = [
+        (&NAMED_GODOT[..], unlisted, "--godot 4.8.0", "nothing routes it"),
+        (&NAMED_GODOT[..], kept, "--godot 4.8.0", outside.as_str()),
+        (both.as_slice(), unlisted, "--lock mac-signing", "nothing routes it"),
+    ];
+    for (options, command, named, why) in runs {
+        let (outcome, called) = run_recording(&case, options, command);
+
+        assert_eq!(outcome.code, Some(2), "{outcome:?}");
+        let line = format!("gate: {named} cannot route this run: {why}");
+        assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
+        assert_eq!(outcome.stderr.matches("cannot route this run").count(), 1, "{outcome:?}");
+        assert!(!called, "the client never ran: {outcome:?}");
+        assert!(!outcome.stdout.contains("ran-here"), "the command never ran here: {outcome:?}");
+    }
+}
+
+/// A `--godot` commit is refused before its stage runs, as a `--lock` one is.
+#[test]
+fn a_godot_option_run_of_a_commit_stage_is_refused() {
+    let case = stage_case("routing-godot-stage");
+
+    let (outcome, called) = run_recording(&case, &NAMED_GODOT, &STAGE_COMMIT);
+
+    assert_eq!(outcome.code, Some(2), "{outcome:?}");
+    let line = "gate: --godot 4.8.0 cannot route this run: a commit's stage runs here";
+    assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
     assert!(!called, "the stage never called the builder: {outcome:?}");
 }
 
@@ -7206,6 +7256,25 @@ fn a_light_lock_run_proven_faster_here_still_routes() {
     assert!(!outcome.stderr.contains("faster here"), "{outcome:?}");
     assert!(call.exists(), "the builder ran it: {outcome:?}");
     assert_eq!(recorded(&call)["lock"], json!("mac-signing"), "{outcome:?}");
+}
+
+#[test]
+fn a_light_godot_option_run_proven_faster_here_still_routes() {
+    let case = routed_case("routing-light-godot-faster-here");
+    let command = [r".\tool.exe", "out", "ran here"];
+    seed_faster_here(&case, &command, &[HOST], 1.0, 100.0);
+    let call = case.folder().join("call.json");
+    let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
+    let mut before = vec!["--test-remote-client", steps.as_str()];
+    before.extend(NAMED_GODOT);
+    before.extend(GIT_HANG_GUARDS);
+
+    let outcome = finish(case.gate(&run_words("out.log", &before, &command)));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(!outcome.stderr.contains("faster here"), "{outcome:?}");
+    assert!(call.exists(), "the builder ran it: {outcome:?}");
+    assert_eq!(recorded(&call)["godot"], json!("4.8.0"), "{outcome:?}");
 }
 
 #[test]

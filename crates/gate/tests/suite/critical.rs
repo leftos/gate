@@ -646,9 +646,10 @@ fn a_heavy_desktop_hidden_run_under_a_light_parent_while_a_critical_request_drai
     assert_passed(&held.finish());
 }
 
-#[test]
-fn a_heavy_lock_run_under_a_light_parent_while_a_critical_request_drains_is_never_lent_and_routes() {
-    let case = routed_case("critical-unlent-lock");
+/// A heavy run given `option`, which only a builder can do, under a light parent while a critical request drains is
+/// never lent the parent's slot in the case `name`: it routes, its call holding `option`'s value as `key`.
+fn assert_never_lent(name: &str, option: [&str; 2], key: &str) {
+    let case = routed_case(name);
     write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":4}"#);
     let go = case.folder().join("go");
     let go_word = shown(&go);
@@ -665,26 +666,37 @@ fn a_heavy_lock_run_under_a_light_parent_while_a_critical_request_drains_is_neve
     let call = case.folder().join("call.json");
     let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
     let mut extra = POLL.to_vec();
-    extra.extend(["--test-remote-client", steps.as_str(), "--lock", "mac-signing"]);
+    extra.extend(["--test-remote-client", steps.as_str()]);
+    extra.extend(option);
     extra.extend(GIT_HANG_GUARDS);
     let marker = test_marker(&case, "light");
-    let locked = start(marked(&case, &heavy_words("locked.log", &extra, &[r".\tool.exe", "argv", "a"]), &marker));
+    let routed = start(marked(&case, &heavy_words("routed.log", &extra, &[r".\tool.exe", "argv", "a"]), &marker));
     let_go(&go);
-    let locked = locked.finish();
+    let routed = routed.finish();
 
-    assert_passed(&locked);
+    assert_passed(&routed);
     assert!(
-        !locked.stderr.contains(&lent(process::id())),
-        "a --lock run is never lent its parent's slot: {locked:?}"
+        !routed.stderr.contains(&lent(process::id())),
+        "a {option:?} run is never lent its parent's slot: {routed:?}"
     );
     let recorded: Value = serde_json::from_str(&fs::read_to_string(&call).expect("the client recorded its call")).expect("the record is JSON");
     assert_eq!(
-        recorded["lock"],
-        json!("mac-signing"),
-        "decided as itself, it routes holding its lock: {recorded}"
+        recorded[key],
+        json!(option[1]),
+        "decided as itself, it routes with its option: {recorded}"
     );
     assert_passed(&critical.finish());
     assert_passed(&held.finish());
+}
+
+#[test]
+fn a_heavy_lock_run_under_a_light_parent_while_a_critical_request_drains_is_never_lent_and_routes() {
+    assert_never_lent("critical-unlent-lock", ["--lock", "mac-signing"], "lock");
+}
+
+#[test]
+fn a_heavy_godot_option_run_under_a_light_parent_while_a_critical_request_drains_is_never_lent_and_routes() {
+    assert_never_lent("critical-unlent-godot", ["--godot", "4.8.0"], "godot");
 }
 
 #[test]

@@ -265,6 +265,9 @@ pub(crate) struct RemoteCall<'a> {
     /// The `--lock` name, the builder-wide lock the run holds on the builder while its command runs; a warm-up never
     /// holds one.
     pub lock: Option<&'a str>,
+    /// The `--godot` version, the builder's Godot install the run uses in place of the versions the repo pins; a warm-up
+    /// never names one.
+    pub godot: Option<&'a str>,
     /// The `--bring-tracked` globs: a fetched output git tracks is installed only when one matches it.
     pub bring_tracked: &'a [String],
     /// The variables sent in the run call's `Env` for the command on the builder: the caller's `--env` pairs, then the
@@ -676,6 +679,7 @@ mod snapshot_only {
                 no_markers: false,
                 bring_tracked: &[],
                 lock: None,
+                godot: None,
                 env: &[],
                 interrupt,
                 state: &STATE,
@@ -1171,6 +1175,7 @@ mod scripted {
             "desktop": call.desktop.is_some(),
             "desktopHidden": call.desktop == Some(gate_router::desktop::DesktopMode::Hidden),
             "lock": call.lock,
+            "godot": call.godot,
             "log": call.log.to_string_lossy(),
             "timeout": call.timeout,
             "stall": call.stall,

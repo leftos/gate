@@ -2582,6 +2582,7 @@ mod tests {
                 no_markers: false,
                 bring_tracked: &[],
                 lock: None,
+                godot: None,
                 env: &[],
                 interrupt: None,
                 state: &STATE,

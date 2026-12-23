@@ -640,6 +640,9 @@ pub struct RunRequest {
     /// `--desktop hidden`: the command, which must match a declared desktop pattern its repo is allowed, runs on a
     /// hidden desktop of the builder's console session, whatever mode its pattern declares.
     pub desktop_hidden: bool,
+    /// `--godot <x.y.z>`: the builder's Godot install the run uses, whatever its command, in place of the versions the
+    /// repo pins; a run that names one never runs here.
+    pub godot: Option<String>,
     /// `--lock <name>`: the builder-wide lock of that name the run holds on its builder while its command runs there;
     /// a run that names one never runs here.
     pub lock: Option<String>,
@@ -662,6 +665,16 @@ pub struct RunRequest {
     pub print_request: bool,
     /// The form the command line was given in, so a line names a flag as the caller spelled it.
     pub spelling: Spelling,
+}
+
+impl RunRequest {
+    /// The option that makes the run builder-only, as spelled, and its value: `--lock`, which names the run before
+    /// `--godot` does. Only a builder can do what it asks, so such a run never runs here; `None` for a run that may.
+    #[must_use]
+    pub fn builder_only(&self) -> Option<(&'static str, &str)> {
+        let lock = self.lock.as_deref().map(|name| ("--lock", name));
+        lock.or_else(|| self.godot.as_deref().map(|version| ("--godot", version)))
+    }
 }
 
 /// A valid `gate stop-tree`.

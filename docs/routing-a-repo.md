@@ -447,15 +447,23 @@ Routed runs go to the builder from a new worktree's first run, warm or not: the 
 
 ## A repo that fans out many routed runs at once
 
-A worktree has one work folder on each builder, and its routed runs take turns on it: a second run says `gate: waiting for this worktree's work folder on <host>, which another of its runs holds` until the first ends, and a run that would fall back `busy` at its bound waits on when the first is due to end by its usual time (within 30 s) inside the second's own `--timeout`, saying `gate: waiting past the work folder wait on <host>: ...` ([design.md](design.md#routing)). So a script that starts many short routed runs in parallel from one worktree runs them one at a time, each paying its own push and fetch.
+A worktree has one work folder on each builder, and its routed runs that keep to it take turns: a second such run says `gate: waiting for this worktree's work folder on <host>, which another of its runs holds` until the first ends, and a run that would fall back `busy` at its bound waits on when the first is due to end by its usual time (within 30 s) inside the second's own `--timeout`, saying `gate: waiting past the work folder wait on <host>: ...` ([design.md](design.md#routing)).
 
-To fan out, loop over the runs inside one gate call (a tracked wrapper script the repo routes), which keeps one warm folder and pays one push. A fan-out of long, independent runs can use one worktree per lane instead, each lane a cold folder on its first run. The gate gives one worktree no second work folder, since each would be a cold build and its own disk on the builder.
+So a script that starts many such runs in parallel from one worktree runs them one at a time, each paying its own push and fetch.
+
+To fan out, loop over the runs inside one gate call (a tracked wrapper script the repo routes), which keeps one warm folder and pays one push. A fan-out of long, independent runs can use one worktree per lane instead, each lane a cold folder on its first run.
+
+Concurrent runs that bring no outputs back are not held to one folder: up to three run at once (never a sibling pair, desktop, `--lock`, `--godot` or commit-stage run), the second and third in the worktree's later [lanes](GLOSSARY.md), each a work folder of its own ([design.md](design.md#routing), Work folder lanes).
 
 ## A repo that builds a Godot project
 
 Route the project's `--import` step beside its `--build-solutions` step, and list the import's state in `outputs`: `<project>/.godot/imported/**`, `<project>/.godot/editor/**`, `<project>/.godot/*.cfg` and `<project>/.godot/*.bin`. `.godot/` is gitignored, so the snapshot never sends it: an import run here leaves the builder's work folder with nothing imported, and the routed `--build-solutions` that follows imports every asset again.
 
 Godot's threaded import can corrupt its own heap now and then, on this PC and on a builder alike, and the run ends in a crash status (an access violation or a heap corruption) that a rerun does not repeat. A caller script reruns a Godot step once when it ends that way; clearing the work folder does not help, since the cold import that follows is the step that crashes.
+
+A repo that tests under two engines runs its suite once per version with `gate run --godot <x.y.z>`, which uses the builder's install of that version in place of the repo's Godot pins and never runs on the PC. It picks the engine only, not the `Godot.NET.Sdk` version a C# project builds with.
+
+The two engines share the worktree's one work folder, `.godot` included, as they do in one checkout on a PC, and such runs take turns on it. A caller that wants them apart, or running at once, uses a worktree per engine.
 
 Ignore `*.tmp` and `~RF*.TMP` in the repo's `.gitignore`. Godot saves a file by writing a temporary beside it and swapping it in, so a crash mid-save leaves those names behind, and the sync-back brings back every untracked file a run leaves, as a local run would leave it in the worktree.
 

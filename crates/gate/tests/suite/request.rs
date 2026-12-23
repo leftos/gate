@@ -71,6 +71,7 @@ fn print_request_shows_the_new_cli_request() {
         "local": false,
         "builder": null,
         "desktopHidden": false,
+        "godot": null,
         "lock": null,
         "reason": null,
         "bringTracked": [],
@@ -123,6 +124,16 @@ fn print_request_shows_the_lock() {
 
     assert_eq!(case.run(&words).request()["lock"], "mac-signing");
     assert_eq!(case.run(&print_run(&["cmd"])).request()["lock"], json!(null), "no lock is null");
+}
+
+#[test]
+fn print_request_shows_the_godot_option() {
+    let case = Case::new("print_request_shows_the_godot_option");
+    let mut words = print_run(&["cmd"]);
+    words.splice(7..7, ["--godot", "4.8.0"]);
+
+    assert_eq!(case.run(&words).request()["godot"], "4.8.0");
+    assert_eq!(case.run(&print_run(&["cmd"])).request()["godot"], json!(null), "no version is null");
 }
 
 #[test]

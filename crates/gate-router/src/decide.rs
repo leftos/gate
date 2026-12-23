@@ -270,8 +270,9 @@ pub struct Inputs<'a> {
     /// repo, and then runs as a hidden run ([`DesktopMode::Hidden`]), else it is refused; `false` for a run whose
     /// matched pattern gives its mode.
     pub desktop_hidden: bool,
-    /// The run holds a `--lock`, which runs only on a builder: no speed check keeps it here.
-    pub lock_run: bool,
+    /// The run was given an option only a builder can do, `--lock` or `--godot`, so it runs only on a builder: no speed
+    /// check keeps it here.
+    pub builder_only: bool,
 }
 
 /// The gate's place in its git worktree.
@@ -666,8 +667,14 @@ pub enum PinRefusal {
     HiddenKeptHere { reason: Option<LocalReason> },
     /// A `--desktop hidden` run on a covering parent's slot or inside a box run, which can never route.
     HiddenCovered,
-    /// A run holding the `--lock` `name` that would run here, for `why`: a `--lock` run runs only on a builder.
-    LockCannotRoute { name: String, why: String },
+    /// A run given `option`, `--lock` or `--godot`, with `value` that would run here, for `why`: such a run runs only on
+    /// a builder ([`Inputs::builder_only`]).
+    BuilderOnlyCannotRoute {
+        /// The option as spelled.
+        option: &'static str,
+        value: String,
+        why: String,
+    },
 }
 
 /// Why a desktop run the decision would keep here silently cannot route: no builder left once the macOS ones are
@@ -717,16 +724,17 @@ impl PinRefusal {
                 reason.as_ref().map_or_else(|| "nothing routes it".to_owned(), LocalReason::reason)
             ),
             Self::HiddenCovered => "gate: --desktop hidden cannot route under a parent gate".to_owned(),
-            Self::LockCannotRoute { name, why } => format!("gate: --lock {} cannot route this run: {why}", escaped(name)),
+            Self::BuilderOnlyCannotRoute { option, value, why } => format!("gate: {option} {} cannot route this run: {why}", escaped(value)),
         }
     }
 
-    /// The refusal of a run holding the `--lock` `name` that the decision would keep here, for `reason`, `None` for one
-    /// it would keep here silently.
+    /// The refusal of a run given the builder-only `option` with `value` that the decision would keep here, for
+    /// `reason`, `None` for one it would keep here silently.
     #[must_use]
-    pub fn lock_kept_here(name: &str, reason: Option<&LocalReason>) -> PinRefusal {
-        PinRefusal::LockCannotRoute {
-            name: name.to_owned(),
+    pub fn builder_only_kept_here(option: &'static str, value: &str, reason: Option<&LocalReason>) -> PinRefusal {
+        PinRefusal::BuilderOnlyCannotRoute {
+            option,
+            value: value.to_owned(),
             why: reason.map_or_else(|| "nothing routes it".to_owned(), LocalReason::reason),
         }
     }
@@ -2203,8 +2211,8 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
         .as_ref()
         .is_some_and(|(pattern, mode)| desktop_consent(config, &opened.repo, pattern, *mode).is_ok());
     let picked = || -> Result<Matched, Here> {
-        // A desktop run and a `--lock` run always route, so they ask no local p50 that only the speed check would use.
-        let local_p50 = (inputs.slot == Slot::Light && !desktop_run && !inputs.lock_run)
+        // A desktop run and a builder-only run always route, so they ask no local p50 that only the speed check would use.
+        let local_p50 = (inputs.slot == Slot::Light && !desktop_run && !inputs.builder_only)
             .then(|| facts.local_p50(&opened.place, &sent.words))
             .flatten();
         let candidates = candidates(config, &opened.repo, &sent.words, matching);
@@ -5309,17 +5317,25 @@ mod tests {
             reason: "a word of the command is not valid Unicode".to_owned(),
         };
         assert_eq!(
-            PinRefusal::lock_kept_here("mac-signing", Some(&reason)).line(),
+            PinRefusal::builder_only_kept_here("--lock", "mac-signing", Some(&reason)).line(),
             format!("gate: --lock mac-signing cannot route this run: {}", reason.reason())
         );
         assert_eq!(
-            PinRefusal::lock_kept_here("mac-signing", None).line(),
+            PinRefusal::builder_only_kept_here("--lock", "mac-signing", None).line(),
             "gate: --lock mac-signing cannot route this run: nothing routes it"
         );
         assert_eq!(
-            PinRefusal::lock_kept_here("a\nb", None).line(),
+            PinRefusal::builder_only_kept_here("--lock", "a\nb", None).line(),
             "gate: --lock a\\nb cannot route this run: nothing routes it",
             "the name shown escaped"
+        );
+    }
+
+    #[test]
+    fn a_godot_option_run_that_cannot_route_names_its_version_and_why() {
+        assert_eq!(
+            PinRefusal::builder_only_kept_here("--godot", "4.8.0", None).line(),
+            "gate: --godot 4.8.0 cannot route this run: nothing routes it"
         );
     }
 

@@ -11848,6 +11848,22 @@ fn an_interrupted_install_caches_nothing() {
 /// A routed run of `command` in a case whose builder's `GATE_GODOT_ROOT` is `root`, with no `GODOT_PATH` of its own: it
 /// goes remote with no parity line and runs once, on the builder, and passes.
 fn a_routed_godot_run(case: &Case, root: &Path, command: &[&str]) -> Outcome {
+    a_routed_optioned_godot_run(case, root, &[], command)
+}
+
+/// The `gate run` command of [`dotnet_gate`] given `options` too.
+fn optioned_gate(case: &Case, steps: &Path, folders: Option<&str>, options: &[&str], command: &[&str]) -> Command {
+    let extra = [&PC_SDKS_ANSWERING[..], options].concat();
+    let tuned = Tuned {
+        extra: &extra,
+        folders,
+        ..Tuned::default()
+    };
+    client_gate_tuned(case, "out.log", steps, &tuned, command)
+}
+
+/// [`a_routed_godot_run`] of a run given `options`.
+fn a_routed_optioned_godot_run(case: &Case, root: &Path, options: &[&str], command: &[&str]) -> Outcome {
     let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
     let routing = json!({ "host": HOST, "slots": 2, "repos": { &repo: ["*tool*", "Godot_console*"] }, "outputs": { &repo: [] } });
     write_remote_json(case, &routing.to_string());
@@ -11855,7 +11871,7 @@ fn a_routed_godot_run(case: &Case, root: &Path, command: &[&str]) -> Outcome {
     let steps = ssh_steps(case, "ssh", &["ok", "ok"]);
     let mut words = command.to_vec();
     words.extend(["mark", RAN]);
-    let mut gate = dotnet_gate(case, "out.log", &steps, &words);
+    let mut gate = optioned_gate(case, &steps, None, options, &words);
     gate.env("PATH", box_path).env_remove("GODOT_PATH");
     set_godot_root(&mut gate, Some(root));
 
@@ -12148,6 +12164,153 @@ fn a_routed_run_of_any_godot_or_no_pin_sends_no_version() {
             "{name}: {outcome:?}"
         );
     }
+}
+
+/// The option of a run naming the builder's Godot 4.8.0.
+const NAMED_4_8_0: [&str; 2] = ["--godot", "4.8.0"];
+
+/// A `GATE_GODOT_ROOT` for `case` holding an install of each of `versions` ([`godot_root`]).
+fn installs(case: &Case, versions: &[&str]) -> PathBuf {
+    let answers: Vec<String> = versions.iter().map(|version| format!("{version}.stable.mono.official.x\n")).collect();
+    let held: Vec<(&str, &str)> = versions.iter().copied().zip(answers.iter().map(String::as_str)).collect();
+    godot_root(case, &held)
+}
+
+/// The line a `--godot` run says before its push, naming the `version` it uses.
+fn named_godot_line(version: &str) -> String {
+    format!("gate: using Godot {version} on {HOST}, as --godot asks")
+}
+
+/// Asserts the run said it uses the `version` `--godot` names, once, and nothing of the versions its repo pins.
+fn assert_uses_the_named(outcome: &Outcome, version: &str) {
+    let line = named_godot_line(version);
+    assert_eq!(outcome.stderr.lines().filter(|said| *said == line).count(), 1, "{outcome:?}");
+    for unsaid in [
+        "gate: warning: the repo pins no Godot",
+        "several Godot versions",
+        "Godot pins could not be read",
+    ] {
+        assert!(!outcome.stderr.contains(unsaid), "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_named_godot_replaces_the_version_the_repo_pins() {
+    let case = client_case("client-named-godot-over-pin");
+    write(&case, "src/App/Game.csproj", &godot_csproj("4.7.2"));
+    let root = installs(&case, &["4.7.2", "4.8.0"]);
+
+    let outcome = a_routed_optioned_godot_run(&case, &root, &NAMED_4_8_0, &GODOT_COMMAND);
+
+    assert!(ran_the_install(&outcome, &root, "4.8.0"), "{outcome:?}");
+    assert_uses_the_named(&outcome, "4.8.0");
+}
+
+/// A command that is no Godot console, as a suite script is, sees `GODOT_PATH` naming the version, though it is not the
+/// newest and the repo pins none.
+#[test]
+fn a_named_godot_is_the_godot_path_of_any_command() {
+    let case = client_case("client-named-godot-any-command");
+    write(&case, "src/App/App.csproj", "<Project />\n");
+    let root = installs(&case, &["4.7.2", "4.8.0"]);
+
+    let outcome = a_routed_optioned_godot_run(&case, &root, &["--godot", "4.7.2"], &[r".\tool.exe", "env", "GODOT_PATH"]);
+
+    let install = shown(&root.join("4.7.2").join("Godot_console.exe"));
+    assert!(outcome.stdout.lines().any(|line| line == install), "{outcome:?}");
+    assert_uses_the_named(&outcome, "4.7.2");
+}
+
+#[test]
+fn a_named_godot_runs_a_repo_pinning_several_versions() {
+    let (case, _) = several_pins_case("client-named-godot-several-pins");
+    let root = installs(&case, &["4.8.0"]);
+
+    let outcome = a_routed_optioned_godot_run(&case, &root, &NAMED_4_8_0, &GODOT_COMMAND);
+
+    assert!(ran_the_install(&outcome, &root, "4.8.0"), "{outcome:?}");
+    assert_uses_the_named(&outcome, "4.8.0");
+}
+
+/// A builder without the named version is refused `parity` though it has the one the repo pins, and the run ends failed
+/// with its command run nowhere.
+#[test]
+fn a_named_godot_the_builder_lacks_ends_the_run() {
+    let case = client_case("client-named-godot-lacking");
+    write(&case, MANIFEST, "[tools]\ngodot = \"4.7.2\"\n");
+    let root = installs(&case, &["4.7.2"]);
+    let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let routing = json!({ "host": HOST, "slots": 2, "repos": { &repo: ["Godot_console*"] }, "outputs": { &repo: [] } });
+    write_remote_json(&case, &routing.to_string());
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let command = ["Godot_console.exe", "--version", "mark", RAN];
+    let mut gate = optioned_gate(&case, &steps, None, &NAMED_4_8_0, &command);
+    gate.env("PATH", box_path_with_tools(&case, &listing(&[BUILDER_SDK]), &[], &[]))
+        .env_remove("GODOT_PATH");
+    set_godot_root(&mut gate, Some(&root));
+
+    let outcome = finish(gate);
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    let mismatch = mismatch_of(&case, "godot 4.8.0 exactly", "4.7.2");
+    let ended = format!("gate: remote {HOST} parity; a --godot 4.8.0 run never runs here");
+    assert_in_order(&outcome.stderr, &[mismatch.as_str(), ended.as_str()]);
+    assert!(!outcome.stderr.contains(&named_godot_line("4.8.0")), "{outcome:?}");
+    assert!(!outcome.stderr.contains("; running here"), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight"], "the preflight alone reached the builder");
+    assert_eq!(runs(&case), (0, 0), "the command ran nowhere: {outcome:?}");
+}
+
+/// A manifest that does not parse still says its own problem, and keeps no run that names its Godot here.
+#[test]
+fn a_named_godot_runs_a_repo_whose_manifest_does_not_parse() {
+    let case = client_case("client-named-godot-unreadable");
+    write(&case, MANIFEST, "[tools\npnpm = \"10\"\n");
+    let root = installs(&case, &["4.8.0"]);
+
+    let outcome = a_routed_optioned_godot_run(&case, &root, &NAMED_4_8_0, &GODOT_COMMAND);
+
+    assert!(ran_the_install(&outcome, &root, "4.8.0"), "{outcome:?}");
+    assert_uses_the_named(&outcome, "4.8.0");
+    let problem = |line: &str| line.starts_with("gate: .gate/toolchain.toml: ") && line.ends_with("; skipping it");
+    assert_eq!(outcome.stderr.lines().filter(|line| problem(line)).count(), 1, "{outcome:?}");
+}
+
+/// A builder without the named version hands the run to the next one, which has it. Both stand-in builders read one
+/// `GATE_GODOT_ROOT`, so the install is added once the first was refused, while the second's preflight is held.
+#[test]
+fn a_named_godot_the_first_builder_lacks_runs_on_the_second() {
+    let case = next_builder_case("client-named-godot-next-builder");
+    let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let routing = json!({
+        "host": HOST,
+        "repos": { &repo: ["Godot_console*"] },
+        "outputs": { &repo: [] },
+        "builders": [{ "host": FIRST_BUILDER, "os": "windows", "repos": { &repo: ["Godot_console*"] } }],
+    });
+    write_remote_json(&case, &routing.to_string());
+    let root = installs(&case, &["4.7.2"]);
+    let go = case.folder().join("go");
+    let held = format!("hold {}", shown(&go));
+    let steps = ssh_steps(&case, "ssh", &["on builder-a", "ok", "on builder", &held, "ok"]);
+    let mut command = GODOT_COMMAND.to_vec();
+    command.extend(["out", "ran there"]);
+    let mut gate = optioned_gate(&case, &steps, Some(&map_folders(&case)), &NAMED_4_8_0, &command);
+    gate.env("PATH", box_path_with_tools(&case, &listing(&[BUILDER_SDK]), &[], &[]))
+        .env_remove("GODOT_PATH");
+    set_godot_root(&mut gate, Some(&root));
+
+    let running = start(gate);
+    let pid = running.id();
+    running.wait_for_stderr(&format!("gate: remote {FIRST_BUILDER} parity; trying {HOST}"));
+    installs(&case, &["4.8.0"]);
+    fs::write(&go, "").expect("the go file can be written");
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_handed_on(&case, pid, &outcome, &steps, "parity");
+    assert!(ran_the_install(&outcome, &root, "4.8.0"), "{outcome:?}");
+    assert_uses_the_named(&outcome, "4.8.0");
 }
 
 /// The routed `dotnet test --no-build` of the send cases: the stand-in dotnet prints its words after `argv`, so a case
@@ -14841,18 +15004,23 @@ fn lock_case(name: &str, second: bool) -> Case {
     case
 }
 
-/// Runs `.\tool.exe mark <marker> out ran here` in `case` as a routed heavy gate holding `--lock mac-signing`, its
-/// scripted client logging to `log` and taking `steps`: the gate's pid, its outcome and the marker file, which exists
-/// only once the command ran here.
-fn run_locked_marking(case: &Case, log: &str, steps: &[&str]) -> (u32, Outcome, PathBuf) {
+/// Runs `.\tool.exe mark <marker> out ran here` in `case` as a routed heavy gate given `options`, its scripted client
+/// logging to `log` and taking `steps`: the gate's pid, its outcome and the marker file, which exists only once the
+/// command ran here.
+fn run_optioned_marking(case: &Case, options: &[&str], log: &str, steps: &[&str]) -> (u32, Outcome, PathBuf) {
     let marker = case.folder().join("marker.txt");
     let stub = shown(&crate::routing::stub(case, steps));
     let marked = shown(&marker);
     let command = [r".\tool.exe", "mark", &marked, "out", "ran here"];
-    let words = crate::routing::routed_words(log, &stub, &["--lock", "mac-signing"], &command);
+    let words = crate::routing::routed_words(log, &stub, options, &command);
     let running = case.start(&words);
     let pid = running.id();
     (pid, running.finish(), marker)
+}
+
+/// [`run_optioned_marking`] of a run holding `--lock mac-signing`.
+fn run_locked_marking(case: &Case, log: &str, steps: &[&str]) -> (u32, Outcome, PathBuf) {
+    run_optioned_marking(case, &["--lock", "mac-signing"], log, steps)
 }
 
 /// The path of the case's one worktree record, `<root>\remote\<key>.worktree`, and what it holds.
@@ -14911,6 +15079,65 @@ fn a_lock_refusal_tries_the_next_builder_and_forgets_none() {
     let (_, written) = lock_case_builders(&case);
     let builders = written["builders"].as_array().expect("the record lists its builders");
     assert!(builders.contains(&json!(FIRST_BUILDER)), "a lock refusal forgets no builder: {written}");
+}
+
+/// A `--godot` run no builder ran ends failed and never runs here, as a `--lock` run does; one given both names its
+/// lock.
+#[test]
+fn a_godot_option_run_the_builder_refuses_never_runs_here() {
+    let runs: [(&str, &[&str], &str); 2] = [
+        ("client-godot-option-refused", &["--godot", "4.8.0"], "--godot 4.8.0"),
+        (
+            "client-godot-option-lock-refused",
+            &["--godot", "4.8.0", "--lock", "mac-signing"],
+            "--lock mac-signing",
+        ),
+    ];
+    for (name, options, named) in runs {
+        let case = lock_case(name, false);
+        let call = case.folder().join("call.json");
+        let record = format!("record {}", shown(&call));
+
+        let (pid, outcome, marker) = run_optioned_marking(&case, options, "out.log", &[&record, "refuse parity"]);
+
+        assert_eq!(outcome.code, Some(1), "{outcome:?}");
+        let line = format!("gate: remote {HOST} parity; a {named} run never runs here");
+        assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
+        assert!(!outcome.stderr.contains("; running here"), "{outcome:?}");
+        assert!(!marker.exists(), "the command never ran here: {outcome:?}");
+        assert_eq!(fallbacks(&own(&case, pid)), Vec::<&str>::new(), "the end journals no fallback");
+        let recorded: Value = serde_json::from_str(&fs::read_to_string(&call).expect("the client recorded its call")).expect("the record is JSON");
+        assert_eq!(recorded["godot"], json!("4.8.0"), "the call carries the version: {recorded}");
+    }
+}
+
+/// A `--godot` run a builder refuses tries the next one, whose call carries the same version.
+#[test]
+fn a_godot_option_run_carries_its_version_to_the_next_builder() {
+    let case = lock_case("client-godot-option-next-builder", true);
+    let (first_on, host_on) = (format!("on {FIRST_BUILDER}"), format!("on {HOST}"));
+    let (first_call, host_call) = (case.folder().join("a.json"), case.folder().join("host.json"));
+    let (first_record, host_record) = (format!("record {}", shown(&first_call)), format!("record {}", shown(&host_call)));
+    let steps = [
+        first_on.as_str(),
+        first_record.as_str(),
+        "refuse parity",
+        host_on.as_str(),
+        host_record.as_str(),
+        "status 0",
+    ];
+
+    let (pid, outcome, marker) = run_optioned_marking(&case, &["--godot", "4.8.0"], "out.log", &steps);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let line = format!("gate: remote {FIRST_BUILDER} parity; trying {HOST}");
+    assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
+    assert!(!marker.exists(), "the command never ran here: {outcome:?}");
+    assert_eq!(fallbacks(&own(&case, pid)), ["parity"], "the hop is journaled parity");
+    for call in [first_call, host_call] {
+        let recorded: Value = serde_json::from_str(&fs::read_to_string(&call).expect("the client recorded its call")).expect("the record is JSON");
+        assert_eq!(recorded["godot"], json!("4.8.0"), "every attempt carries the version: {recorded}");
+    }
 }
 
 /// The `userTools` path every user-tool case names.

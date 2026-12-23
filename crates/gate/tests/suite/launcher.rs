@@ -480,18 +480,17 @@ fn a_run_desktop_value_given_as_its_own_word_reaches_gate_exe() {
     }
 }
 
-/// A `run` holding a lock writes its name as a word of its own: the launcher must read it as the option's value and not
-/// as the command's first word, whichever side of `--slot` the option falls.
-#[test]
-fn a_run_lock_value_given_as_its_own_word_reaches_gate_exe() {
-    let case = Case::new("a_run_lock_value_given_as_its_own_word_reaches_gate_exe");
+/// A `run` given `option` with `value` as a word of its own: the launcher must read it as the option's value and not as
+/// the command's first word, whichever side of `--slot` the option falls, so the request holds it as `key`.
+fn assert_value_reaches_gate_exe(name: &str, [option, value]: [&str; 2], key: &str) {
+    let case = Case::new(name);
     let exe = install_gate(&case);
     let command = ["cmd", "/c", "echo", "hi"];
     let orderings = [
         [
             "run",
-            "--lock",
-            "mac-signing",
+            option,
+            value,
             "--log",
             "out.log",
             "--timeout",
@@ -508,8 +507,8 @@ fn a_run_lock_value_given_as_its_own_word_reaches_gate_exe() {
             "5",
             "--slot",
             "heavy",
-            "--lock",
-            "mac-signing",
+            option,
+            value,
             "--test-print-request",
         ],
     ];
@@ -531,7 +530,7 @@ fn a_run_lock_value_given_as_its_own_word_reaches_gate_exe() {
             serde_json::json!(command),
             "a command word was split or lost: {options:?}"
         );
-        assert_eq!(handed.request()["lock"], "mac-signing", "the lock was lost: {options:?}");
+        assert_eq!(handed.request()[key], value, "{option} was lost: {options:?}");
 
         let filed = run_launcher(&case, &restored);
 
@@ -540,8 +539,20 @@ fn a_run_lock_value_given_as_its_own_word_reaches_gate_exe() {
             direct.request(),
             "the -File call with its -- was split: {options:?}: {filed:?}"
         );
-        assert_eq!(filed.request()["lock"], "mac-signing", "the lock was lost through -File: {options:?}");
+        assert_eq!(filed.request()[key], value, "{option} was lost through -File: {options:?}");
     }
+}
+
+#[test]
+fn a_run_lock_value_given_as_its_own_word_reaches_gate_exe() {
+    let name = "a_run_lock_value_given_as_its_own_word_reaches_gate_exe";
+    assert_value_reaches_gate_exe(name, ["--lock", "mac-signing"], "lock");
+}
+
+#[test]
+fn a_run_godot_option_value_given_as_its_own_word_reaches_gate_exe() {
+    let name = "a_run_godot_option_value_given_as_its_own_word_reaches_gate_exe";
+    assert_value_reaches_gate_exe(name, ["--godot", "4.8.0"], "godot");
 }
 
 #[test]
@@ -888,6 +899,35 @@ fn a_lock_run_without_gate_exe_is_refused_and_runs_nothing() {
         assert_eq!(
             lines(&ran.stderr),
             "gate: --lock needs gate.exe: a --lock run runs only on a builder",
+            "{call:?}: {ran:?}"
+        );
+        assert!(!marker.exists(), "the command never ran: {call:?}");
+    }
+}
+
+/// A run naming its Godot is refused as one holding a lock is, and one given both names its lock.
+#[test]
+fn a_godot_option_run_without_gate_exe_is_refused_and_runs_nothing() {
+    let case = Case::new("a_godot_option_run_without_gate_exe_is_refused_and_runs_nothing");
+    let marker = case.folder().join("marker.txt");
+    let marked = shown(&marker);
+    let calls: [(&[&str], &str); 4] = [
+        (&["--godot", "4.8.0"], "--godot"),
+        (&["--godot=4.8.0"], "--godot"),
+        (&["--Godot=4.8.0"], "--godot"),
+        (&["--godot", "4.8.0", "--lock", "mac-signing"], "--lock"),
+    ];
+
+    for (options, named) in calls {
+        let mut call = vec!["run", "--log", "out.log", "--timeout", "5", "--slot", "heavy"];
+        call.extend(options);
+        call.extend(["--", FAKE_TOOL, "mark", &marked]);
+        let ran = run_launcher(&case, &call);
+        assert_eq!(ran.code, Some(2), "{call:?}: {ran:?}");
+        assert_eq!(ran.stdout, "", "{call:?}: {ran:?}");
+        assert_eq!(
+            lines(&ran.stderr),
+            format!("gate: {named} needs gate.exe: a {named} run runs only on a builder"),
             "{call:?}: {ran:?}"
         );
         assert!(!marker.exists(), "the command never ran: {call:?}");

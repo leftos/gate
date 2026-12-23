@@ -1420,6 +1420,7 @@ mod tests {
             alone: false,
             builder: None,
             desktop_hidden: false,
+            godot: None,
             reason: None,
             bring_tracked: Vec::new(),
             lock: None,

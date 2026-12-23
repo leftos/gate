@@ -39,8 +39,8 @@ const BUSY_RETRY: Duration = Duration::from_millis(100);
 pub(crate) const REMOTE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The whole time a routed run of `request` waits for remote slots, across every builder it tries:
-/// `--test-remote-wait-ms`, else the run's own ceiling for a `desktop` run or a `--lock` run, which never run here and
-/// so wait for the builder as long as they may run there, else [`REMOTE_LIMIT`].
+/// `--test-remote-wait-ms`, else the run's own ceiling for a `desktop`, `--lock` or `--godot` run, which never runs here and
+/// so waits for the builder as long as it may run there, else [`REMOTE_LIMIT`].
 pub(crate) fn remote_budget(request: &RunRequest, desktop: bool) -> Duration {
     let unseamed = if never_runs_here(request, desktop) {
         Duration::from_secs(request.timeout.floor())
@@ -50,10 +50,10 @@ pub(crate) fn remote_budget(request: &RunRequest, desktop: bool) -> Duration {
     request.test_seams.remote_wait_ms.map_or(unseamed, Duration::from_millis)
 }
 
-/// Whether a routed run of `request` never runs here once its builders did not run it: a `desktop` run, or one holding
-/// a `--lock`, which runs only on a builder.
+/// Whether a routed run of `request` never runs here once its builders did not run it: a `desktop` run, or one
+/// given an option only a builder can do ([`RunRequest::builder_only`]).
 pub(crate) fn never_runs_here(request: &RunRequest, desktop: bool) -> bool {
-    desktop || request.lock.is_some()
+    desktop || request.builder_only().is_some()
 }
 
 /// A probe of a pool's slots: for each, whether some gate has it open, `None` for a slot that could not be probed.
@@ -1491,6 +1491,7 @@ pub(crate) mod scratch {
             alone: false,
             builder: None,
             desktop_hidden: false,
+            godot: None,
             reason: None,
             bring_tracked: Vec::new(),
             lock: None,

@@ -1888,8 +1888,8 @@ struct PastBound<'p> {
     key: &'p str,
     /// The builder's alias, which the past-bound line names.
     host: &'p str,
-    /// Whether the wait may go past its bound at all: not for a run that never runs here (a desktop, --lock or pinned
-    /// run, [`Run::not_here`]), which ends rather than run here.
+    /// Whether the wait may go past its bound at all: not for a run that never runs here (a desktop, --lock, --godot
+    /// or pinned run, [`Run::not_here`]), which ends rather than run here.
     allowed: bool,
     /// The run's own ceiling.
     ceiling: Duration,
@@ -2141,6 +2141,7 @@ fn call_of<'r>(parts: CallParts<'r>, remote: &'r RemoteRun) -> Result<RemoteCall
         no_markers: request.no_markers,
         bring_tracked: &request.bring_tracked,
         lock: request.lock.as_deref(),
+        godot: request.godot.as_deref(),
         env,
         interrupt: host.interrupt,
         state: &root.root,
@@ -2562,7 +2563,7 @@ impl<'r> Run<'r> {
     /// is not routed ([`Run::on_parent`]) but is decided as a lent gate ([`Nested::Lent`]), so a desktop command says it
     /// runs here ([`gate_router::LocalReason::DesktopUnderParent`]); a covered gate also says a routable one does
     /// ([`gate_router::LocalReason::RoutableUnderParent`]); a run that is never lent ([`never_lent`]), pinned with
-    /// `--builder`, given `--desktop hidden` or holding a `--lock`, asks for no lend, so it is decided as itself whatever
+    /// `--builder`, or given `--desktop hidden`, `--lock` or `--godot`, asks for no lend, so it is decided as itself whatever
     /// a critical request is doing. The route, and what the decision learnt of the gate's place in its worktree. The
     /// hash of the warm-up file the route asks the builder's work folder to be warm with is kept for the call. `given`
     /// holds the words as the caller wrote them for a run that dropped its `--no-build` before its route
@@ -3208,12 +3209,12 @@ impl<'r> Run<'r> {
     /// client's work-folder key lock once, the worktree's on every builder, both held until the remote attempt ends
     /// ([`Run::take_locks`]), then tries each builder in turn ([`Run::attempt`]), its remote slot taken into `hold` and
     /// freed when it falls back. A key lock another run of the worktree holds is waited for up to its bound, and one
-    /// that stays held, like a client not ready, falls back here before any remote slot is taken; a pinned, desktop or
-    /// `--lock` run ends instead ([`Run::pin_ended`]). Each later candidate is built when it is tried
+    /// that stays held, like a client not ready, falls back here before any remote slot is taken; a pinned, desktop,
+    /// `--lock` or `--godot` run ends instead ([`Run::pin_ended`]). Each later candidate is built when it is tried
     /// ([`Run::next_candidate`]) and says its route lines once the fallback line naming it is said; the run's remote tag
     /// names it from its take on. A run whose last attempt fell back runs here, its local take counting from the run's
     /// queue line only when that fallback was the full remote pool; one a Ctrl+C or the client ended ends as it did,
-    /// and a desktop or `--lock` run whose walk found no builder left ends failed.
+    /// and a desktop, `--lock` or `--godot` run whose walk found no builder left ends failed.
     fn routed(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> Remotely {
         let (remotely, last) = self.try_builders(remote, hold, console);
         // Only a run whose last fallback is the full remote pool counts its local take from its own queue line; the
@@ -3228,7 +3229,7 @@ impl<'r> Run<'r> {
     /// locked desktop run first takes this PC's desktop queue ([`Run::take_desktop_queue`]), so while another locked
     /// run is ahead of it it waits holding no key and no slot; then every run takes its work folder's key
     /// ([`Run::take_key`]). The walk's remote budget is already spent by the queue and key waits of a run that never
-    /// runs here, a desktop or `--lock` run ([`key_walk`]). Else how
+    /// runs here, a desktop, `--lock` or `--godot` run ([`key_walk`]). Else how
     /// the run goes on, as the take that failed ended it; a queue it could not take holds nothing.
     ///
     /// A run that took a later work folder of its worktree goes on as the run in that folder ([`RemoteRun::for_lane`]),
@@ -3320,8 +3321,8 @@ impl<'r> Run<'r> {
     /// noted before anything of the next builder is built, then looks for the next builder of the routed run `first`
     /// ([`Run::next_candidate`]). The next builder's run, once the fallback line naming it and its route lines are said
     /// and the run's remote tag names it; else how the run ends: here, saying so, or, when a Ctrl+C ended the walk, as
-    /// an interrupt before the command started, saying only why the builder did not run it. A desktop or `--lock` run
-    /// never runs here ([`Run::never_here`]): its next builder is looked for before the attempt is given up, and a walk
+    /// an interrupt before the command started, saying only why the builder did not run it. A desktop, `--lock` or
+    /// `--godot` run never runs here ([`Run::never_here`]): its next builder is looked for before the attempt is given up, and a walk
     /// with none left ends the run on `current` ([`Run::pin_ended`]), its slot kept in `hold` for the release to let go.
     fn after_refusal(
         &mut self,
@@ -3653,8 +3654,8 @@ impl<'r> Run<'r> {
         Some(runs)
     }
 
-    /// What is left of the run's remote budget ([`wait::remote_budget`]), a `desktop` or `--lock` run's its ceiling,
-    /// after `waited`, the time its remote waits took so far: none for a light run a critical request sent here, which
+    /// What is left of the run's remote budget ([`wait::remote_budget`]), a `desktop`, `--lock` or `--godot` run's
+    /// its ceiling, after `waited`, the time its remote waits took so far: none for a light run a critical request sent here, which
     /// never waits for the remote.
     fn remote_left(&self, desktop: bool, waited: Duration) -> Duration {
         remote_left(self.request, desktop, self.rerouted_for.is_some(), waited)
@@ -4225,13 +4226,13 @@ impl<'r> Run<'r> {
     }
 
     /// Whether the routed run `remote` keeps to the worktree's own work folder: one that pulls its outputs back whole
-    /// ([`pulls_outputs`]), carries siblings, uses the builder's desktop, holds a `--lock`, is a commit's stage, or is a
-    /// light run a critical request sent here.
+    /// ([`pulls_outputs`]), carries siblings, uses the builder's desktop, is given an option only a builder can do
+    /// ([`RunRequest::builder_only`]), is a commit's stage, or is a light run a critical request sent here.
     fn keeps_one_folder(&self, remote: &RemoteRun) -> bool {
         pulls_outputs(remote)
             || !remote.siblings.is_empty()
             || self.is_desktop(remote)
-            || self.request.lock.is_some()
+            || self.request.builder_only().is_some()
             || self.staged()
             || self.rerouted_for.is_some()
     }
@@ -4357,8 +4358,8 @@ impl<'r> Run<'r> {
     }
 
     /// Gives up the remote attempt of the routed run `run` for `reason`, before it took a remote slot
-    /// ([`Run::give_up`]), and says the run goes on here; a run pinned with `--builder`, a desktop run and a `--lock` run
-    /// end instead ([`Run::pin_ended`]).
+    /// ([`Run::give_up`]), and says the run goes on here; a run pinned with `--builder`, a desktop run and a `--lock` or
+    /// `--godot` run end instead ([`Run::pin_ended`]).
     fn fell_back(&mut self, run: &RemoteRun, reason: FallbackReason, outcome: &RemoteOutcome, console: &mut Console) -> Remotely {
         if let Some(not_here) = self.not_here(run) {
             return self.pin_ended(reason, outcome, None, not_here, console);
@@ -4378,18 +4379,19 @@ impl<'r> Run<'r> {
         }
     }
 
-    /// Why the routed run `run` ends rather than running here once no builder ran it: it holds a `--lock`, which names
-    /// it before a desktop run does ([`Run::is_desktop`]); `None` for a run that runs here.
+    /// Why the routed run `run` ends rather than running here once no builder ran it: it was given an option
+    /// only a builder can do ([`RunRequest::builder_only`]), which names it before a desktop run does
+    /// ([`Run::is_desktop`]); `None` for a run that runs here.
     fn never_here(&self, run: &RemoteRun) -> Option<NotHere<'r>> {
         let request: &'r RunRequest = self.request;
-        match request.lock.as_deref() {
-            Some(name) => Some(NotHere::Lock(name)),
+        match request.builder_only() {
+            Some((option, value)) => Some(NotHere::BuilderOnly { option, value }),
             None => self.is_desktop(run).then_some(NotHere::Desktop),
         }
     }
 
-    /// Ends a run pinned with `--builder`, a desktop run or a `--lock` run, whose builder did not run it, for `reason`,
-    /// as `not_here` says: no other builder is tried, nothing runs here and no fallback is journaled. Says why after the
+    /// Ends a run pinned with `--builder`, a desktop run or a `--lock` or `--godot` run, whose builder did not run it,
+    /// for `reason`, as `not_here` says: no other builder is tried, nothing runs here and no fallback is journaled. Says why after the
     /// fallback head ([`not_here_line`]), then `said`, the line of a warm-up record the refusal dropped, and ends the
     /// log; the run ends failed, its release journaled with the run's remote tag.
     fn pin_ended(
@@ -6718,8 +6720,8 @@ fn fallback_head(host: &str, reason: FallbackReason, detail: Option<&str>) -> St
     }
 }
 
-/// Whether a routed run of `request` waits out its work folder's other holders up to its own ceiling: a `desktop` run
-/// or a `--lock` run, which never run here ([`wait::never_runs_here`]), and a heavy run, which here would take a heavy slot
+/// Whether a routed run of `request` waits out its work folder's other holders up to its own ceiling: a `desktop`,
+/// `--lock` or `--godot` run, which never runs here ([`wait::never_runs_here`]), and a heavy run, which here would take a heavy slot
 /// for its whole length and build again what the work folder already holds. A commit's stage (`staged`) and a light
 /// run keep the short wait.
 fn waits_its_ceiling(request: &RunRequest, desktop: bool, staged: bool) -> bool {
@@ -6727,15 +6729,15 @@ fn waits_its_ceiling(request: &RunRequest, desktop: bool, staged: bool) -> bool 
 }
 
 /// Whether a run of `request` is never lent its light parent's slot, so it is decided as itself whatever a critical
-/// request is doing: one pinned with `--builder`, given `--desktop hidden`, or holding a `--lock`, none of which a
-/// parent's slot here can run.
+/// request is doing: one pinned with `--builder`, given `--desktop hidden`, or given an option only a builder can
+/// do ([`RunRequest::builder_only`]), none of which a parent's slot here can run.
 fn never_lent(request: &RunRequest) -> bool {
-    request.builder.is_some() || request.desktop_hidden || request.lock.is_some()
+    request.builder.is_some() || request.desktop_hidden || request.builder_only().is_some()
 }
 
 /// How long a routed run of `request` waits for its worktree's work folder while another of its runs holds it
-/// ([`Run::take_key`]): `--test-key-wait-ms`, else the run's own ceiling for a `desktop` run or a `--lock` run, which
-/// never run here ([`wait::never_runs_here`]) and wait for the folder as long as they may run there, else the longer of
+/// ([`Run::take_key`]): `--test-key-wait-ms`, else the run's own ceiling for a `desktop`, `--lock` or `--godot` run,
+/// which never runs here ([`wait::never_runs_here`]) and waits for the folder as long as it may run there, else the longer of
 /// that ceiling and [`KEY_WAIT`] for a run that `patient` waits its ceiling ([`waits_its_ceiling`]), else
 /// [`KEY_WAIT`].
 fn key_limit(request: &RunRequest, desktop: bool, patient: bool) -> Duration {
@@ -6802,20 +6804,20 @@ enum NotHere<'a> {
     Pinned,
     /// The run is a desktop run.
     Desktop,
-    /// The run holds the `--lock` of this name, which only a builder holds.
-    Lock(&'a str),
+    /// The run was given `option` with `value`, which only a builder can do ([`RunRequest::builder_only`]).
+    BuilderOnly { option: &'static str, value: &'a str },
 }
 
 /// The line a routed run says as it ends, not running here, for `reason` from the builder `host` ([`NotHere`]): the
-/// fallback head ([`fallback_head`]), then [`PIN_NOT_HERE`], [`DESKTOP_NOT_HERE`] or `a --lock <name> run never runs
-/// here`; a run whose `outcome` says the run call's connection was lost after the start says before it that the
+/// fallback head ([`fallback_head`]), then [`PIN_NOT_HERE`], [`DESKTOP_NOT_HERE`] or `a <option> <value> run never
+/// runs here`; a run whose `outcome` says the run call's connection was lost after the start says before it that the
 /// command may have run there.
 fn not_here_line(host: &str, reason: FallbackReason, outcome: &RemoteOutcome, not_here: NotHere<'_>) -> String {
     let head = fallback_head(host, reason, outcome.detail.as_deref());
     let why = match not_here {
         NotHere::Pinned => PIN_NOT_HERE.to_owned(),
         NotHere::Desktop => DESKTOP_NOT_HERE.to_owned(),
-        NotHere::Lock(name) => format!("a --lock {name} run never runs here"),
+        NotHere::BuilderOnly { option, value } => format!("a {option} {value} run never runs here"),
     };
     if outcome.lost_mid_run {
         format!("{head} after the command started; it may have run there; {why}")
@@ -6826,7 +6828,7 @@ fn not_here_line(host: &str, reason: FallbackReason, outcome: &RemoteOutcome, no
 
 /// The fallback reasons worth another builder: a builder that is full, busy, cannot be reached, or lacks the version,
 /// parity, install, tools or `--lock` the run needs may be one another builder has. Every other reason runs here, and a
-/// desktop or `--lock` run ends instead: the PC's own failures (`client`, a copy of a user tool this PC cannot read
+/// desktop, `--lock` or `--godot` run ends instead: the PC's own failures (`client`, a copy of a user tool this PC cannot read
 /// among them, `inputs`, `lfs`, and `push`, a snapshot push that failed other than as a connection fails) and those of
 /// the worktree, the desktop or a lost run.
 const RETRIED: [FallbackReason; 8] = [
@@ -7391,6 +7393,19 @@ mod tests {
     }
 
     #[test]
+    fn a_godot_option_run_waits_its_ceiling_as_a_lock_run_does() {
+        let mut request = crate::wait::scratch::request(Slot::Light);
+        request.timeout = gate_args::Ceiling::Given(900);
+        request.godot = Some("4.8.0".to_owned());
+        let ceiling = Duration::from_mins(15);
+        assert_eq!(crate::wait::remote_budget(&request, false), ceiling, "for a full builder");
+        assert_eq!(super::key_limit(&request, false, false), ceiling, "for its work folder's key");
+        assert!(super::waits_its_ceiling(&request, false, true), "even a light one");
+        assert!(super::wait::never_runs_here(&request, false), "it never runs here");
+        assert!(super::never_lent(&request), "nor on a parent's slot");
+    }
+
+    #[test]
     fn a_desktop_runs_key_bound_is_what_its_queue_wait_left_of_its_ceiling() {
         let mut request = crate::wait::scratch::request(Slot::Heavy);
         request.timeout = gate_args::Ceiling::Given(900);
@@ -7643,6 +7658,7 @@ mod tests {
                 no_markers: false,
                 bring_tracked: &[],
                 lock: None,
+                godot: None,
                 env: &[],
                 interrupt: Some(interrupt),
                 state: &scratch.root.root,

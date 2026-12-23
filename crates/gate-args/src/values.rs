@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 
-use crate::problem::{LockProblem, MAX_WHOLE_NUMBER, Problem};
+use crate::problem::{GodotProblem, LockProblem, MAX_WHOLE_NUMBER, Problem};
 use crate::request::{Ceiling, Slot};
 #[cfg(feature = "test-seams")]
 use crate::request::{DESKTOP_MODES, DESKTOP_SESSIONS, DesktopMode, DesktopSession};
@@ -290,6 +290,28 @@ pub(crate) fn lock_name(value: &str) -> Result<String, Problem> {
         Ok(value.to_owned())
     } else {
         Err(Problem::Lock(LockProblem::BadName(value.to_owned())))
+    }
+}
+
+/// The most digits a part of a `--godot` version holds, as the wire's version rule has it.
+const MOST_VERSION_PART_DIGITS: usize = 10;
+
+/// The `--godot` version `value`: three parts of 1 to [`MOST_VERSION_PART_DIGITS`] ASCII digits, none with a leading
+/// zero but a part that is `0`, the one spelling an install's folder is named; else the problem naming the value.
+pub(crate) fn godot_version(option: &str, value: &str) -> Result<String, Problem> {
+    let parts: Vec<&str> = value.split('.').collect();
+    let canonical = |part: &&str| {
+        (1..=MOST_VERSION_PART_DIGITS).contains(&part.len())
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && (*part == "0" || !part.starts_with('0'))
+    };
+    if parts.len() == 3 && parts.iter().all(canonical) {
+        Ok(value.to_owned())
+    } else {
+        Err(Problem::Godot(GodotProblem::BadVersion {
+            option: option.to_owned(),
+            value: value.to_owned(),
+        }))
     }
 }
 

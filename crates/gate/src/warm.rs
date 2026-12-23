@@ -750,6 +750,7 @@ fn call_of<'a>(
         user_tools: &[],
         bring_tracked: &[],
         lock: None,
+        godot: None,
         env: &[],
         log,
         timeout,

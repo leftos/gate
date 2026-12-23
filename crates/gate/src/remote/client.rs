@@ -1138,9 +1138,10 @@ fn csproj_pins(
 impl Tree {
     /// The `Needs` the preflight sends for the tree ([`toolchain::routed_needs`]): the tools its manifest declares, and
     /// the exact versions its project files pin of godot when the manifest does not name godot itself; a Godot command
-    /// (`godot_command`) has the builder list its installs even when the repo requires no version.
-    fn needs(&self, godot_command: bool) -> Vec<(String, String)> {
-        toolchain::routed_needs(self.manifest.as_ref(), &self.godot_pins, godot_command)
+    /// (`godot_command`) has the builder list its installs even when the repo requires no version, and the version `named`
+    /// by `--godot` is the one sent when there is one.
+    fn needs(&self, named: Option<Pin>, godot_command: bool) -> Vec<(String, String)> {
+        toolchain::routed_needs(self.manifest.as_ref(), &self.godot_pins, named, godot_command)
     }
 
     /// Whether the repo's Godot pins were read ([`toolchain::godot_pins_read`]): its manifest reads or is absent, and
@@ -1805,11 +1806,7 @@ impl Attempt<'_, '_> {
         let (sibling_snapshots, sibling_bases) = sibling_fields(&repos, siblings);
         let trees = self.trees(&repos, &snapshots)?;
         let lfs = self.lfs_sending(&repos, &snapshots, &trees)?;
-        let mut needs = trees
-            .first()
-            .and_then(Option::as_ref)
-            .map(|tree| tree.needs(self.godot_command()))
-            .unwrap_or_default();
+        let mut needs = self.preflight_needs(&trees);
         let git_lfs = self.git_lfs_needed(!lfs.is_empty(), &repos, &trees, &mut needs)?;
         let prepared = self.preflighted(&location, &needs)?;
         let chosen = self.parity(&repos, &snapshots, &trees, &prepared, git_lfs)?;
@@ -2132,6 +2129,21 @@ impl Attempt<'_, '_> {
             End::Refused(FallbackReason::Inputs) => inputs::run_refused(self),
             End::Refused(FallbackReason::Lfs) => lfs::run_refused(self, last_error),
             end => end,
+        }
+    }
+
+    /// The Godot version `--godot` names for the run, which it uses in place of the versions the repo pins.
+    fn named_godot(&self) -> Option<Pin> {
+        self.call.godot.and_then(Pin::parse)
+    }
+
+    /// The `Needs` the preflight sends for the main repository, the first of `trees` ([`Tree::needs`]); for one that
+    /// could not be listed, the version `--godot` names alone.
+    fn preflight_needs(&self, trees: &[Option<Tree>]) -> Vec<(String, String)> {
+        let named = self.named_godot();
+        match trees.first().and_then(Option::as_ref) {
+            Some(tree) => tree.needs(named, self.godot_command()),
+            None => toolchain::routed_needs(None, &[], named, false),
         }
     }
 
@@ -2803,7 +2815,12 @@ impl Attempt<'_, '_> {
             None if gate_is_no_folder(&entries) => (None, None),
             None => self.declared_manifest(),
         };
-        let (godot_pins, godot_skips) = self.godot_pins(&git, &entries)?;
+        // A version `--godot` names replaces the project files' pins, so none is read and no file is said left unread.
+        let (godot_pins, godot_skips) = if self.call.godot.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.godot_pins(&git, &entries)?
+        };
         Ok(Some(Tree {
             git,
             folder,
@@ -2971,22 +2988,66 @@ impl Attempt<'_, '_> {
     /// installs, or the repo's pins could not be read. A pin no listed install meets is refused as the parity mismatch it
     /// is.
     ///
+    /// The version `--godot` names is the one version the run requires, in place of all the repo's pins, judged even for
+    /// a `tree` that is `None`, and the run says it uses it where the warning would be said
+    /// ([`toolchain::named_godot_line`]).
+    ///
     /// The Unreal Engine version is chosen beside it ([`toolchain::unreal_choice`]): the highest the builder listed that
     /// meets the main repo's manifest `unreal` pin, none for no pin or any version, and the Blender version the same way
     /// from its `blender` pin ([`toolchain::blender_choice`]); the manifest's `[env]` names are carried beside them
     /// ([`toolchain::engine_env`]).
     fn parity(&mut self, repos: &[Repo], snapshots: &[Snapshot], trees: &[Option<Tree>], prepared: &Prepared, lfs: bool) -> Result<Chosen, End> {
-        let mut refused = false;
         let main = trees.first().and_then(Option::as_ref);
+        let manifest = main.and_then(|tree| tree.manifest.as_ref());
+        let pins = main.map_or(&[][..], |tree| tree.godot_pins.as_slice());
+        let required = toolchain::named_or_required(self.named_godot(), manifest, pins);
+        let mut refused = self.any_lacking(repos, snapshots, trees, prepared, (required.as_deref(), lfs))?;
         let pins_read = main.is_some_and(Tree::godot_pins_read);
-        let required = main.and_then(|tree| toolchain::godot_required(tree.manifest.as_ref(), &tree.godot_pins));
+        let (godot, said) = match self.godot_used(required.as_deref(), pins_read, prepared) {
+            Ok(used) => used,
+            Err(line) => {
+                self.say(line);
+                refused = true;
+                (None, None)
+            }
+        };
+        if refused {
+            return Err(End::Refused(FallbackReason::Parity));
+        }
+        // Said here, on the run's `Ok` path alone, so a refused run is not told which version it would have used; still
+        // before the push and the run start.
+        if let Some(line) = said {
+            self.say(line);
+        }
+        let unreal = toolchain::unreal_required(manifest);
+        let blender = toolchain::blender_required(manifest);
+        Ok(Chosen {
+            godot,
+            unreal: toolchain::unreal_choice(unreal.as_deref(), &prepared.tools),
+            blender: toolchain::blender_choice(blender.as_deref(), &prepared.tools),
+            engine_env: toolchain::engine_env(manifest),
+        })
+    }
+
+    /// Whether the builder lacks anything a repository of `repos` needs, each checked in order against its snapshot and
+    /// tree, one mismatch line said per need: its SDK ([`Attempt::repo_needs`]) and, for the main one, the tools and the
+    /// `godot` versions the run requires, with git-lfs when `lfs` ([`Attempt::tool_needs`]).
+    fn any_lacking(
+        &mut self,
+        repos: &[Repo],
+        snapshots: &[Snapshot],
+        trees: &[Option<Tree>],
+        prepared: &Prepared,
+        (godot, lfs): (Option<&[Pin]>, bool),
+    ) -> Result<bool, End> {
+        let mut refused = false;
         for (at, ((repo, snapshot), tree)) in repos.iter().zip(snapshots).zip(trees).enumerate() {
-            let Some(tree) = tree else {
-                continue;
+            let mut needs = match tree {
+                Some(tree) => self.repo_needs(at, repo, snapshot, tree, prepared)?,
+                None => Vec::new(),
             };
-            let mut needs = self.repo_needs(at, repo, snapshot, tree, prepared)?;
             if at == 0 {
-                needs.extend(self.tool_needs(tree, prepared, required.as_deref(), lfs));
+                needs.extend(self.tool_needs(tree.as_ref(), prepared, godot, lfs));
             }
             if needs.is_empty() {
                 continue;
@@ -2997,46 +3058,29 @@ impl Attempt<'_, '_> {
             }
             refused = true;
         }
-        let mut warning = None;
+        Ok(refused)
+    }
+
+    /// The builder's Godot install the run uses, `None` when none is chosen, and the line to say of it, if any, given
+    /// the versions `required` ([`toolchain::named_or_required`]), whether the repo's pins were `pins_read` and what the
+    /// `prepared` preflight listed; `Err` with the line of a Godot console run no version can be chosen for, which is
+    /// refused.
+    fn godot_used(&self, required: Option<&[Pin]>, pins_read: bool, prepared: &Prepared) -> Result<(Option<String>, Option<String>), String> {
+        let host = self.call.host();
         let godot_command = self.godot_command();
-        let chosen = match toolchain::godot_choice(required.as_deref(), &prepared.tools) {
-            GodotChoice::None => match toolchain::no_chosen_godot(required.as_deref(), pins_read, godot_command, &prepared.tools, self.call.host()) {
-                NoChosenGodot::None => None,
-                NoChosenGodot::Newest { version, warning: why } => {
-                    warning = why;
-                    Some(version)
-                }
-                NoChosenGodot::Refuse(line) => {
-                    self.say(line);
-                    refused = true;
-                    None
-                }
-            },
-            GodotChoice::Version(version) => Some(version),
-            GodotChoice::Several(list) => {
-                if godot_command {
-                    self.say(toolchain::several_godot_line(&list));
-                    refused = true;
-                }
-                None
+        match toolchain::godot_choice(required, &prepared.tools) {
+            GodotChoice::Version(version) => {
+                let said = self.call.godot.map(|_| toolchain::named_godot_line(&version, host));
+                Ok((Some(version), said))
             }
-        };
-        if refused {
-            return Err(End::Refused(FallbackReason::Parity));
+            GodotChoice::Several(list) if godot_command => Err(toolchain::several_godot_line(&list)),
+            GodotChoice::Several(_) => Ok((None, None)),
+            GodotChoice::None => match toolchain::no_chosen_godot(required, pins_read, godot_command, &prepared.tools, host) {
+                NoChosenGodot::None => Ok((None, None)),
+                NoChosenGodot::Newest { version, warning } => Ok((Some(version), warning)),
+                NoChosenGodot::Refuse(line) => Err(line),
+            },
         }
-        // Said here, on the run's `Ok` path alone, so a refused run is not told which version it would have used; still
-        // before the push and the run start.
-        if let Some(warning) = warning {
-            self.say(warning);
-        }
-        let unreal = main.and_then(|tree| toolchain::unreal_required(tree.manifest.as_ref()));
-        let blender = main.and_then(|tree| toolchain::blender_required(tree.manifest.as_ref()));
-        Ok(Chosen {
-            godot: chosen,
-            unreal: toolchain::unreal_choice(unreal.as_deref(), &prepared.tools),
-            blender: toolchain::blender_choice(blender.as_deref(), &prepared.tools),
-            engine_env: main.map(|tree| toolchain::engine_env(tree.manifest.as_ref())).unwrap_or_default(),
-        })
     }
 
     /// What the builder lacks for the repository `repo`, at `at` in the run's order, whose `snapshot` has the tree
@@ -3049,12 +3093,16 @@ impl Attempt<'_, '_> {
     }
 
     /// What the builder lacks of the tools the main repository's tree `tree` declares and of the Godot versions `godot`
-    /// it requires ([`toolchain::godot_required`]), as the `prepared` preflight said of them, each manifest problem, tool
+    /// the run requires ([`toolchain::named_or_required`]), those versions alone for a tree that could not be listed, as
+    /// the `prepared` preflight said of them, each manifest problem, tool
     /// not checked and project file left unread said; with `lfs`, a snapshot holding LFS pointers or a repository whose
     /// tracked attributes name the LFS filter ([`Attempt::lfs_filtered`]), git-lfs at 3.1.3 or later, or the manifest's
     /// own minimum when higher, too ([`toolchain::judge_with_git_lfs`]).
-    fn tool_needs(&mut self, tree: &Tree, prepared: &Prepared, godot: Option<&[Pin]>, lfs: bool) -> Vec<parity::Need> {
+    fn tool_needs(&mut self, tree: Option<&Tree>, prepared: &Prepared, godot: Option<&[Pin]>, lfs: bool) -> Vec<parity::Need> {
         let host = self.call.host();
+        let Some(tree) = tree else {
+            return toolchain::judge(None, godot, &prepared.sent, &prepared.tools, host).needs;
+        };
         let file = tree.manifest_file.as_deref().unwrap_or(toolchain::MANIFEST_SAID);
         let manifest = tree.manifest.as_ref().map(|read| (read, file));
         let judge = if lfs { toolchain::judge_with_git_lfs } else { toolchain::judge };
@@ -6897,6 +6945,7 @@ mod tests {
             no_markers: false,
             bring_tracked: &[],
             lock: None,
+            godot: None,
             env: &[],
             interrupt: Some(raised()),
             state: &STATE,
@@ -7170,6 +7219,45 @@ mod tests {
         assert!(matches!(sending, Ok(ref none) if none.is_empty()), "no LFS phase and no refusal");
         assert!(attempt.lines.is_empty(), "nothing said: {:?}", attempt.lines);
         assert!(!log.exists(), "nothing logged");
+    }
+
+    /// The version `--godot` names is judged and chosen though the main tree could not be listed, which skips every other
+    /// toolchain check: a builder without it is refused `parity`.
+    #[test]
+    fn a_named_godot_is_judged_though_the_main_tree_could_not_be_listed() {
+        for (listed, wanted) in [("4.7.2,4.8.0", Some("4.8.0")), ("4.7.2", None)] {
+            let log = crate::test_support::temp_dir().join(format!("gate-client-godot-unlisted-{}-{}.log", listed.len(), std::process::id()));
+            let call = RemoteCall {
+                commit_stage: false,
+                interrupt: None,
+                godot: Some("4.8.0"),
+                ..call(&log)
+            };
+            let transport = nowhere();
+            let mut attempt = attempt(&call, &transport);
+            let prepared = super::Prepared {
+                created: Vec::new(),
+                new_tree: false,
+                boot: None,
+                sdks: None,
+                sent: vec!["godot".to_owned()],
+                tools: vec![("godot".to_owned(), super::Reported::Version(listed.to_owned()))],
+                user_tools: Vec::new(),
+            };
+            let repos = attempt.repos();
+
+            let judged = attempt.parity(&repos, &[snapshot()], &[None], &prepared, false);
+
+            match judged {
+                Ok(chosen) => assert_eq!(chosen.godot.as_deref(), wanted, "{listed}"),
+                Err(end) => {
+                    assert!(matches!(end, End::Refused(FallbackReason::Parity)), "{listed}: {end:?}");
+                    assert_eq!(wanted, None, "{listed}");
+                }
+            }
+            drop(attempt);
+            let _ = fs::remove_file(&log);
+        }
     }
 
     /// A sibling whose worktree lock another run's sync-back holds past the lock wait keeps the run here naming it.
@@ -10657,6 +10745,7 @@ mod tests {
             no_markers: false,
             bring_tracked: &[],
             lock: None,
+            godot: None,
             env: &[],
             interrupt,
             state,

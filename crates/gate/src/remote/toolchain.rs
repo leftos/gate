@@ -392,14 +392,20 @@ pub(crate) fn needs_of(manifest: &Manifest) -> Vec<(String, String)> {
 /// versions `pins`: the manifest's own tools ([`needs_of`]) with `godot` moved last, carrying the versions
 /// [`godot_required`] reads of the repo, joined by `,`, or empty for any version. A Godot command (`godot_command`) of a
 /// repo requiring no version of godot still sends its name, so the builder lists the installs the run may choose from.
-/// The box ignores the text, and reads only the names.
-pub(crate) fn routed_needs(manifest: Option<&Result<Manifest, String>>, pins: &[Pin], godot_command: bool) -> Vec<(String, String)> {
+/// The version `named` by `--godot` is sent in place of all of them, whatever the command ([`named_or_required`]). The
+/// box ignores the text, and reads only the names.
+pub(crate) fn routed_needs(
+    manifest: Option<&Result<Manifest, String>>,
+    pins: &[Pin],
+    named: Option<Pin>,
+    godot_command: bool,
+) -> Vec<(String, String)> {
     let mut needs = match manifest {
         Some(Ok(manifest)) => needs_of(manifest),
         _ => Vec::new(),
     };
     needs.retain(|(name, _)| name != GODOT);
-    match godot_required(manifest, pins) {
+    match named_or_required(named, manifest, pins) {
         Some(godot) => {
             let versions: Vec<String> = godot.iter().map(ToString::to_string).collect();
             needs.push((GODOT.to_owned(), versions.join(",")));
@@ -428,6 +434,15 @@ pub(crate) fn godot_required(manifest: Option<&Result<Manifest, String>>, pins: 
         return Some(exact_pins(godot));
     }
     (!pins.is_empty()).then(|| distinct(pins))
+}
+
+/// The versions a routed run requires of its builder's Godot installs: the one `named` by `--godot` alone, in place of
+/// all its repo requires, else those the repo requires ([`godot_required`]).
+pub(crate) fn named_or_required(named: Option<Pin>, manifest: Option<&Result<Manifest, String>>, pins: &[Pin]) -> Option<Vec<Pin>> {
+    match named {
+        Some(pin) => Some(vec![pin]),
+        None => godot_required(manifest, pins),
+    }
 }
 
 /// The versions a repo requires of a routed run's builder Unreal Engine installs: the manifest's own `unreal` entry,
@@ -508,8 +523,13 @@ pub(crate) fn no_pin_godot_warning(version: &str, host: &str) -> String {
     )
 }
 
-/// Which of the builder's Godot installs a routed run uses, given the versions `required` the repo requires
-/// ([`godot_required`]; `None` when it requires nothing) and what the preflight `reported` of each tool: none for no pin
+/// The line a run says as it uses the `version` its `--godot` names on the builder `host`.
+pub(crate) fn named_godot_line(version: &str, host: &str) -> String {
+    format!("gate: using Godot {version} on {host}, as --godot asks")
+}
+
+/// Which of the builder's Godot installs a routed run uses, given the versions `required` the run requires
+/// ([`named_or_required`]; `None` when it requires nothing) and what the preflight `reported` of each tool: none for no pin
 /// or any version, several for more than one pin, else the highest version the builder listed that meets the one pin
 /// ([`Pin::met_by`]), none when no listed version meets it.
 pub(crate) fn godot_choice(required: Option<&[Pin]>, reported: &[(String, Reported)]) -> GodotChoice {
@@ -1210,15 +1230,31 @@ mod tests {
     use super::{
         Exact, GodotChoice, Judged, MANIFEST_SAID, Manifest, NoChosenGodot, Pin, Pinned, Reported, Standing, ToolNeed, Version, add_git_lfs,
         blender_choice, blender_required, dotnet_tools, engine_env, godot_choice, godot_not_listed_line, godot_pins_read, godot_required,
-        godot_sdk_pins, is_sent, judge, judge_with_git_lfs, meets, needs_of, newest_godot, no_chosen_godot, no_godot_install_line,
-        no_pin_godot_warning, pinned, read, read_bytes, reported, reported_as, routed_needs, several_godot_line, skip_line, standing,
-        unreadable_godot_pins_line, unreadable_line, unreal_choice, with_git_lfs,
+        godot_sdk_pins, is_sent, judge, judge_with_git_lfs, meets, named_godot_line, named_or_required, needs_of, newest_godot, no_chosen_godot,
+        no_godot_install_line, no_pin_godot_warning, pinned, read, read_bytes, reported, reported_as, routed_needs, several_godot_line, skip_line,
+        standing, unreadable_godot_pins_line, unreadable_line, unreal_choice, with_git_lfs,
     };
     use crate::remote::git::FAILURE_BYTES;
     use crate::remote::parity::{Need, NeedKind};
 
     fn version(major: u64, minor: u64, patch: u64) -> Version {
         Version { major, minor, patch }
+    }
+
+    /// `gate-args` depends on no crate of the wire, so it holds the version rule a second time: both take the same values.
+    #[test]
+    fn the_godot_option_and_the_wire_take_the_same_versions() {
+        let taken = |version: &str| {
+            let option = format!("--godot={version}");
+            let words = ["run", "--slot", "heavy", "--timeout", "5", "--log", "out.log", &option, "--", "cmd"];
+            gate_args::parse(words.map(std::ffi::OsString::from).to_vec()).is_ok()
+        };
+        for version in ["4.7.2", "0.0.0", "4.0.10", "9999999999.0.1"] {
+            assert!(taken(version) && gate_wire::is_canonical_version(version), "{version}");
+        }
+        for version in ["04.7.2", "4.07.2", "4.7.00", "4.7.02", "99999999999.0.1", "4.7.12345678901"] {
+            assert!(!taken(version) && !gate_wire::is_canonical_version(version), "{version}");
+        }
     }
 
     /// The pins `texts` spell.
@@ -1805,7 +1841,10 @@ mod tests {
     /// builder said the lines `said` to a preflight sending its needs.
     fn judged_with(text: &str, pins: &[Pin], said: &[&str]) -> Judged {
         let readable: Result<Manifest, String> = Ok(manifest(text));
-        let sent: Vec<String> = routed_needs(Some(&readable), pins, false).into_iter().map(|(name, _)| name).collect();
+        let sent: Vec<String> = routed_needs(Some(&readable), pins, None, false)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         let said = owned(said);
         let godot = godot_required(Some(&readable), pins);
         judge(
@@ -2477,21 +2516,21 @@ mod tests {
         assert_eq!(manifest("[tools]\ngodot = \"\"\n").godot, Some(Exact::Any));
         assert_eq!(manifest("[tools]\nnode = \"24\"\n").godot, None, "a manifest naming no godot");
         assert_eq!(
-            routed_needs(Some(&Ok(manifest("[tools]\ngodot = \"4.7\"\n"))), &pins, false),
+            routed_needs(Some(&Ok(manifest("[tools]\ngodot = \"4.7\"\n"))), &pins, None, false),
             [("godot".to_owned(), "4.7".to_owned())]
         );
         assert_eq!(
-            routed_needs(Some(&Ok(manifest("[tools]\nnode = \"24\"\n"))), &pins, false),
+            routed_needs(Some(&Ok(manifest("[tools]\nnode = \"24\"\n"))), &pins, None, false),
             [("node".to_owned(), "24.0.0".to_owned()), ("godot".to_owned(), "4.8.0".to_owned())],
             "with no entry the files' pins apply, after the manifest's own tools"
         );
         assert_eq!(
-            routed_needs(Some(&Ok(manifest("[tools]\nnode = \"24\"\n"))), &[], false),
+            routed_needs(Some(&Ok(manifest("[tools]\nnode = \"24\"\n"))), &[], None, false),
             [("node".to_owned(), "24.0.0".to_owned())],
             "a repo requiring no godot sends no need for it to a command that is no Godot console"
         );
         assert_eq!(
-            routed_needs(Some(&Ok(manifest("[tools]\nnode = \"24\"\n"))), &[], true),
+            routed_needs(Some(&Ok(manifest("[tools]\nnode = \"24\"\n"))), &[], None, true),
             [("node".to_owned(), "24.0.0".to_owned()), ("godot".to_owned(), String::new())],
             "a Godot command of a repo requiring none has the builder list its installs"
         );
@@ -2504,6 +2543,39 @@ mod tests {
         assert_eq!(godot_required(None, &pins), Some(pins.to_vec()), "and so does no manifest at all");
         assert_eq!(godot_required(None, &[]), None, "a repo pinning nothing requires nothing");
         assert_eq!(godot_required(Some(&Ok(manifest("[tools]\ngodot = \"\"\n"))), &pins), Some(Vec::new()));
+    }
+
+    /// The version `--godot` names is the one version required, whatever the repo pins and whatever the command, and the
+    /// repo's other tools stay required.
+    #[test]
+    fn a_named_godot_replaces_every_pin_of_the_repo() {
+        let named = Some(pin(4, 8, 0));
+        let pinned_by_entry: Result<Manifest, String> = Ok(manifest("[tools]\ngodot = \"4.7.2\"\nnode = \"24\"\n"));
+        let unreadable: Result<Manifest, String> = Err("line 1, column 1: x".to_owned());
+        let files = [pin(4, 7, 2), pin(4, 3, 0)];
+        let sent = ("godot".to_owned(), "4.8.0".to_owned());
+        for godot_command in [true, false] {
+            assert_eq!(
+                routed_needs(Some(&pinned_by_entry), &files, named, godot_command),
+                [("node".to_owned(), "24.0.0".to_owned()), sent.clone()]
+            );
+            for (read, pins) in [(None, &[][..]), (None, &files[..]), (Some(&unreadable), &files[..])] {
+                assert_eq!(routed_needs(read, pins, named, godot_command), std::slice::from_ref(&sent));
+            }
+        }
+        let required = named_or_required(named, Some(&pinned_by_entry), &files);
+        assert_eq!(required, Some(vec![pin(4, 8, 0)]));
+        assert_eq!(
+            named_or_required(None, None, &files),
+            Some(files.to_vec()),
+            "with none named, the repo's own"
+        );
+        let listed = godot_listed("4.7.2,4.8.0,4.9.0");
+        assert_eq!(godot_choice(required.as_deref(), &listed), GodotChoice::Version("4.8.0".to_owned()));
+        assert_eq!(
+            named_godot_line("4.8.0", "builder"),
+            "gate: using Godot 4.8.0 on builder, as --godot asks"
+        );
     }
 
     /// Every pin of several must be an install the builder has, and the same version pinned twice is one pin.

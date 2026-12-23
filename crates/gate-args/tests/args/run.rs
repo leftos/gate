@@ -30,6 +30,7 @@ fn run_reads_every_option_and_the_defaults() {
             alone: false,
             builder: None,
             desktop_hidden: false,
+            godot: None,
             reason: None,
             bring_tracked: Vec::new(),
             lock: None,
@@ -965,4 +966,79 @@ fn lock_cannot_go_with_local_or_a_critical_or_none_slot() {
         "cmd",
     ]);
     assert_eq!(light.lock.as_deref(), Some("mac-signing"), "a light run may hold a lock");
+}
+
+#[test]
+fn run_takes_a_godot_option() {
+    assert_eq!(run_with(&["--godot", "4.8.0", "--", "cmd"]).godot.as_deref(), Some("4.8.0"));
+    assert_eq!(
+        run_with(&["--godot=4.8.0", "--", "cmd"]).godot.as_deref(),
+        Some("4.8.0"),
+        "the inline form"
+    );
+    assert_eq!(run_with(&["--", "cmd"]).godot, None, "none by default");
+    assert!(
+        USAGE.lines().any(|line| line
+            == "  --godot <x.y.z>      run on a builder with its Godot <x.y.z> in place of the repo's pins; a --godot run never runs here"),
+        "the usage lists --godot:\n{USAGE}"
+    );
+}
+
+#[test]
+fn a_godot_option_that_is_no_exact_version_is_refused() {
+    for value in ["4.8", "4.8.0.1", "v4.8.0", "04.8.0", "4.8.00", "4.8.x", "4..0", "4.8.12345678901"] {
+        let line = format!("gate: --godot takes a version like 4.8.0, not '{value}'");
+        assert_eq!(problems_with(&["--godot", value, "--", "cmd"]), [line.as_str()], "{value:?}");
+        let given = format!("--godot={value}");
+        assert_eq!(problems_with(&[&given, "--", "cmd"]), [line.as_str()], "{value:?}, the inline form");
+    }
+    assert_eq!(problems_with(&["--godot=", "--", "cmd"]), ["gate: --godot needs a value"]);
+    assert_eq!(problems_with(&["--godot", "", "--", "cmd"]), ["gate: --godot needs a value"]);
+}
+
+#[test]
+fn a_godot_option_given_twice_is_refused() {
+    assert_eq!(
+        problems_with(&["--godot", "4.7.2", "--godot", "4.8.0", "--", "cmd"]),
+        ["gate: --godot is given twice"]
+    );
+}
+
+#[test]
+fn a_godot_option_cannot_go_with_local_or_a_critical_or_none_slot() {
+    assert_eq!(
+        problems_with(&["--godot", "4.8.0", "--local", "--reason", "trial", "--", "cmd"]),
+        ["gate: --godot cannot go with --local: a --godot run runs only on a builder"]
+    );
+    let on = |slot: &str, extra: &[&str]| {
+        let mut words = vec!["run", "--slot", slot, "--timeout", "5", "--log", "out.log", "--godot", "4.8.0"];
+        words.extend(extra);
+        words.extend(["--", "cmd"]);
+        words.into_iter().map(str::to_owned).collect::<Vec<String>>()
+    };
+    for slot in ["critical", "none"] {
+        assert_eq!(
+            problems(&refs(&on(slot, &["--reason", "r"]))),
+            [format!(
+                "gate: --godot cannot go with --slot {slot}: a --godot run runs only on a builder"
+            )],
+            "{slot}"
+        );
+    }
+    assert_eq!(
+        run_request(&refs(&on("light", &[]))).godot.as_deref(),
+        Some("4.8.0"),
+        "a light run may name its Godot"
+    );
+}
+
+#[test]
+fn a_lock_and_a_godot_option_are_both_refused_the_lock_first() {
+    assert_eq!(
+        problems_with(&["--godot", "4.8.0", "--lock", "mac-signing", "--local", "--reason", "trial", "--", "cmd"]),
+        [
+            "gate: --lock cannot go with --local: a --lock run runs only on a builder",
+            "gate: --godot cannot go with --local: a --godot run runs only on a builder",
+        ]
+    );
 }

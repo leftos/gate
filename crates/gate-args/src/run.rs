@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::iter::Peekable;
 use std::path::PathBuf;
 
-use crate::problem::{LockProblem, Problem, Required, Spelling};
+use crate::problem::{GodotProblem, LockProblem, Problem, Required, Spelling};
 use crate::request::{
     BurnRequest, Ceiling, CheckRequest, CheckSeams, CutoverRequest, CutoverSeams, DEFAULT_STALL_SECONDS, DEFAULT_TAIL_LINES, DrainAction,
     DrainRequest, DrainSeams, ExpectRequest, PruneRequest, PruneSeams, PushRequest, PushSeams, RunRequest, Slot, StopRequest, TestSeams, WarmRequest,
@@ -47,6 +47,7 @@ pub(crate) enum ValueOption {
     Reason,
     Builder,
     Desktop,
+    Godot,
     Lock,
     #[cfg(feature = "test-seams")]
     SampleMs,
@@ -278,6 +279,8 @@ pub(crate) struct RunBuilder {
     builder: Option<String>,
     /// `--desktop hidden`: the run's desktop command runs on a hidden desktop.
     desktop_hidden: bool,
+    /// `--godot <x.y.z>`: the builder's Godot install the run uses.
+    godot: Option<String>,
     /// `--lock <name>`: the builder-wide lock the run holds on its builder.
     lock: Option<String>,
     /// `gate check`'s own seams (`CheckSeams`); its builder seams are read into `test_seams`, as a run's are.
@@ -393,6 +396,7 @@ impl RunBuilder {
             ValueOption::Reason => self.reason = Some(Self::reason_value(spelled, value)?),
             ValueOption::Builder => self.builder = Some(value.to_owned()),
             ValueOption::Desktop => self.desktop_hidden = Self::desktop_value(spelled, value)?,
+            ValueOption::Godot => self.godot = Some(values::godot_version(spelled, value)?),
             ValueOption::Lock => self.lock = Some(values::lock_name(value)?),
             #[cfg(feature = "test-seams")]
             ValueOption::SampleMs
@@ -541,6 +545,7 @@ impl RunBuilder {
             | ValueOption::Reason
             | ValueOption::Builder
             | ValueOption::Desktop
+            | ValueOption::Godot
             | ValueOption::Lock => {}
         }
         Ok(())
@@ -670,6 +675,7 @@ impl RunBuilder {
                 alone: self.alone,
                 builder: self.builder,
                 desktop_hidden: self.desktop_hidden,
+                godot: self.godot,
                 lock: self.lock,
                 reason: self.reason,
                 bring_tracked: self.bring_tracked,
@@ -685,12 +691,16 @@ impl RunBuilder {
         }
     }
 
-    /// Refuses a `--builder` pin, `--desktop hidden` and `--lock` on a run that can never route ([`Self::never_routes`]).
+    /// Refuses `--lock`, `--godot`, a `--builder` pin and `--desktop hidden` on a run that can never route
+    /// ([`Self::never_routes`]).
     fn check_never_routes(&mut self) {
-        if self.lock.is_some()
-            && let Some(with) = self.kept_here_by()
-        {
-            self.problems.push(Problem::Lock(LockProblem::CannotRoute { with }));
+        if let Some(with) = self.kept_here_by() {
+            if self.lock.is_some() {
+                self.problems.push(Problem::Lock(LockProblem::CannotRoute { with: with.clone() }));
+            }
+            if self.godot.is_some() {
+                self.problems.push(Problem::Godot(GodotProblem::CannotRoute { with }));
+            }
         }
         let Some(why) = self.never_routes() else {
             return;
