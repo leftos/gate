@@ -432,8 +432,10 @@ pub(crate) struct Look<'a> {
     pub(crate) departed: Vec<Departed>,
 }
 
-/// The processes outside the job a watch has recorded, parents first, as its last sample found them, each with the CPU
-/// its last read found: what a kill of the run ends, though the process of the job that started them has ended.
+/// The processes outside the job a watch has recorded, parents first, as the last sample whose process list was read
+/// found them, each with the CPU its last read found: what a kill of the run ends, though the process of the job that
+/// started them has ended. A sample whose process list cannot be read keeps the record and reads each one's CPU again by
+/// its own times.
 #[derive(Debug, Default)]
 pub(crate) struct Recorded {
     escaped: Vec<Escaped>,
@@ -642,14 +644,15 @@ impl Members {
 }
 
 /// What two looks found together: `earlier`'s processes, then those of `later` it did not find, each told by its pid
-/// and start; the processes neither could judge; and each look's problem once.
+/// and start; the processes neither could judge, leaving out any process `earlier` found; and each look's problem once.
 fn union(earlier: Found, later: Found) -> Found {
     let mut found = earlier;
     let known: HashSet<(u32, Option<Timestamp>)> = found.escaped.iter().map(Escaped::key).collect();
+    let held: HashSet<u32> = found.escaped.iter().map(|process| process.node.pid).collect();
     found
         .escaped
         .extend(later.escaped.into_iter().filter(|process| !known.contains(&process.key())));
-    found.unjudged.extend(later.unjudged);
+    found.unjudged.extend(later.unjudged.into_iter().filter(|pid| !held.contains(pid)));
     for problem in later.problems {
         if !found.problems.contains(&problem) {
             found.problems.push(problem);
@@ -735,10 +738,16 @@ fn still_unjudged(listed: Option<Timestamp>, parent: Option<Timestamp>) -> bool 
     !matches!((listed, parent), (Some(listed), Some(parent)) if listed < parent)
 }
 
-/// The children in `tree` of the processes `ended` that are none of `seen` and started while their parent ran; one of
-/// which that cannot be told is counted as not judged while `running` says a process still has its pid, unless the
-/// system's list of starts, read once by `listed_starts` when the first such process is met, lists it as started before
-/// its parent ([`still_unjudged`]).
+/// Whether `seen`, the processes a look found, holds the process `pid`, started at `created`: by its pid and start, or
+/// by its pid alone when the new look cannot read its start.
+fn already_seen(seen: &HashSet<(u32, Option<Timestamp>)>, pid: u32, created: Option<Timestamp>) -> bool {
+    seen.contains(&(pid, created)) || (created.is_none() && seen.iter().any(|&(seen_pid, _)| seen_pid == pid))
+}
+
+/// The children in `tree` of the processes `ended` that are none of `seen` and started while their parent ran; a
+/// process of unknown start whose pid `seen` already holds is left out too; one of which that cannot be told is counted
+/// as not judged while `running` says a process still has its pid, unless the system's list of starts, read once by
+/// `listed_starts` when the first such process is met, lists it as started before its parent ([`still_unjudged`]).
 fn children_since(
     ended: &[Ended],
     seen: &HashSet<(u32, Option<Timestamp>)>,
@@ -755,7 +764,7 @@ fn children_since(
         let Some(parent) = ended.iter().find(|parent| parent.process.node.pid == process.parent_pid) else {
             continue;
         };
-        if seen.contains(&(process.pid, process.created)) {
+        if already_seen(seen, process.pid, process.created) {
             continue;
         }
         match kinship(process.created, parent) {
@@ -1235,6 +1244,37 @@ mod tests {
         assert_eq!(third.gained, 2_000, "only what it used since the read before the missed one");
     }
 
+    #[test]
+    fn a_recorded_escapee_s_cpu_moves_only_while_the_same_process_is_read() {
+        #[derive(Clone, Copy)]
+        enum Read {
+            Times(u64, u64),
+            Failed,
+        }
+        let tree = ProcessTree::new(vec![process(1, 0, "cmd.exe", 0), process(2, 1, "pwsh.exe", 1)]);
+        let rows = [
+            ("the CPU moved", Read::Times(filetime(1), 7_000), 7_000),
+            ("the read failed", Read::Failed, 5_000),
+            ("another process took the pid", Read::Times(filetime(2), 9_000), 5_000),
+        ];
+        for (case, read, expected) in rows {
+            let mut recorded = Recorded::default();
+            record(&mut recorded, &[1], &tree);
+            let first = recorded.cpu(|_| {
+                Ok(Some(ProcessTimes {
+                    created: filetime(1),
+                    cpu: 5_000,
+                }))
+            });
+            let now = recorded.cpu(|_| match read {
+                Read::Times(created, cpu) => Ok(Some(ProcessTimes { created, cpu })),
+                Read::Failed => Err(io::Error::other("the times cannot be read")),
+            });
+            assert_eq!(first, BTreeMap::from([((2, filetime(1)), 5_000)]), "{case}: the first read");
+            assert_eq!(now, BTreeMap::from([((2, filetime(1)), expected)]), "{case}: the CPU after the next read");
+        }
+    }
+
     fn escaped(image: &str, pid: u32) -> Escaped {
         Escaped {
             node: Node {
@@ -1503,6 +1543,27 @@ mod tests {
     }
 
     #[test]
+    fn a_later_process_whose_start_is_unknown_is_not_counted_as_unjudged_when_earlier_holds_its_pid() {
+        let earlier = Found {
+            escaped: vec![Escaped::of(&process(2, 1, "pwsh.exe", 1))],
+            ..Found::default()
+        };
+        let later = Found {
+            unjudged: HashSet::from([2, 3]),
+            ..Found::default()
+        };
+
+        let found = union(earlier, later);
+
+        assert_eq!(pids(&found), vec![2], "the earlier look's process is kept");
+        assert_eq!(
+            found.unjudged,
+            HashSet::from([3]),
+            "the pid the earlier look holds is not counted as not judged again"
+        );
+    }
+
+    #[test]
     fn the_second_pass_takes_the_children_an_ended_process_started_since_the_first_look() {
         let pwsh = ended(&process(2, 1, "pwsh.exe", 1), Some(9));
         let known = Escaped::of(&process(3, 2, "fake-tool.exe", 2));
@@ -1519,6 +1580,20 @@ mod tests {
 
         assert_eq!(pids(&found), vec![5], "not the one already seen, an older one, nor another's child");
         assert_eq!(found.unjudged, HashSet::from([7]));
+    }
+
+    #[test]
+    fn the_second_pass_does_not_count_again_a_seen_process_whose_start_it_cannot_read() {
+        // pwsh 2 started at second 1 and ended at second 9; the first look saw its child 7, and the second snapshot
+        // cannot read 7's start.
+        let pwsh = ended(&process(2, 1, "pwsh.exe", 1), Some(9));
+        let tree = ProcessTree::new(vec![unknown_start(7, 2, "fake-tool.exe")]);
+        let seen = HashSet::from([(7, Some(at(2)))]);
+
+        let found = children_since(&[pwsh], &seen, &tree, all_run, no_list);
+
+        assert_eq!(pids(&found), Vec::<u32>::new(), "no process escaped again");
+        assert!(found.unjudged.is_empty(), "the seen process is not counted again as not judged");
     }
 
     #[test]

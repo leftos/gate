@@ -109,6 +109,9 @@ pub(crate) struct Watcher<'a> {
     /// Whether the last sample found the job's prek waiting while another prek runs on this PC: kept over a sample
     /// whose process list could not be read, which says nothing either way.
     prek_waiting: bool,
+    /// Whether the last sample whose process list was read found a job member that is a gate under this one: kept over
+    /// a sample whose process list could not be read, which says nothing either way.
+    nested_gate: bool,
     /// Whether a sample has said that the command's thread states could not be read, which a watch says once.
     runnable_said: bool,
     /// Whether a sample has said that a process's threads could not be decoded, which a watch says once.
@@ -574,7 +577,7 @@ struct ProcessReads {
     /// The ended members the job remembers.
     departed: Vec<Departed>,
     /// The members created since the command started, each with its creation time in 100 ns ticks since 1601; when the
-    /// machine's processes could not be read, those of the last sample the job still holds.
+    /// machine's processes could not be read, the members the job still holds and any new one read by its own times.
     started: BTreeMap<u32, u64>,
     /// The machine's processes.
     listing: Listing,
@@ -652,6 +655,7 @@ impl<'a> Watcher<'a> {
             sample_trace: request.test_seams.sample_trace.clone(),
             prek_image: request.test_seams.prek_image.clone().unwrap_or_else(|| PREK_IMAGE.to_owned()),
             prek_waiting: false,
+            nested_gate: false,
             runnable_said: false,
             undecoded_said: false,
             prek_held_said: false,
@@ -1119,7 +1123,7 @@ impl<'a> Watcher<'a> {
         }
         let (out_bytes, err_bytes) = self.output.read();
         let reads = self.read_processes(console)?;
-        let nested_gate = holds_nested_gate(&reads.listing.tree, &reads.started, std::process::id());
+        let nested_gate = self.nested_gate_holds(&reads);
         let prek_waiting = self.prek_waits(&reads);
         let escaped = self.record_escaped(&reads);
         let vm = self.vm_cpu(&reads.listing, console);
@@ -1161,19 +1165,12 @@ impl<'a> Watcher<'a> {
     /// The error of a clock outside a timestamp's range, or of a read of the job's processes.
     fn read_processes(&mut self, console: &mut Console) -> io::Result<ProcessReads> {
         let looked = escaped::now().ok_or_else(|| io::Error::other(escaped::NO_CLOCK))?;
-        let before = self.job.process_ids()?;
-        let listing = Listing::of(system_list::process_list());
-        let after = self.job.process_ids()?;
+        let job = self.job;
+        let since = self.since;
+        let (before, listing, after) = read_views(&mut self.members, since, || job.process_ids(), system_list::process_list, own_times)?;
         let (departed, trouble) = escaped::departed(self.job);
         if let Some(line) = escaped::memory_line(&mut self.memory_said, trouble.as_deref()) {
             console.err(&line);
-        }
-        if listing.listed() {
-            self.members = members(before.iter().copied(), self.since, |pid| listing.times.get(&pid).copied());
-        } else {
-            // An unread list tells no member's start: the known ones are kept, so the next sample does not take them for
-            // new processes, which would count as progress.
-            self.members.retain(|pid, _| before.contains(pid));
         }
         Ok(ProcessReads {
             looked,
@@ -1185,14 +1182,24 @@ impl<'a> Watcher<'a> {
         })
     }
 
+    /// Whether the job's members hold a nested gate now ([`holds_nested_gate`]). A sample whose process list could not
+    /// be read keeps the last one's answer, since an unread list says nothing about it.
+    fn nested_gate_holds(&mut self, reads: &ProcessReads) -> bool {
+        self.nested_gate = kept_over_unlisted(reads.listing.listed(), self.nested_gate, || {
+            holds_nested_gate(&reads.listing.tree, &reads.started, std::process::id())
+        });
+        self.nested_gate
+    }
+
     /// Whether the job's prek waits while another prek runs on this PC ([`holds_waiting_prek`]). A sample whose process
     /// list could not be read keeps the last one's answer, since an unread list says nothing about another prek.
     fn prek_waits(&mut self, reads: &ProcessReads) -> bool {
-        if reads.listing.listed() {
+        let waiting = kept_over_unlisted(reads.listing.listed(), self.prek_waiting, || {
             let tree = &reads.listing.tree;
             let ancestors: HashSet<u32> = tree.ancestors(std::process::id()).map(|info| info.pid).collect();
-            self.prek_waiting = holds_waiting_prek(tree, &reads.started, &reads.members(), &self.prek_image, &ancestors);
-        }
+            holds_waiting_prek(tree, &reads.started, &reads.members(), &self.prek_image, &ancestors)
+        });
+        self.prek_waiting = waiting;
         self.prek_waiting
     }
 
@@ -1205,10 +1212,12 @@ impl<'a> Watcher<'a> {
             tree: &reads.listing.tree,
             departed: reads.departed.clone(),
         };
-        let escaped = outside_the_job(&mut self.recorded.borrow_mut(), look, |pid| Ok(reads.listing.times.get(&pid).copied()));
+        let escaped = outside_the_job(&mut self.recorded.borrow_mut(), look, &reads.listing, own_times);
         // What the members that had ended before the look began started is recorded now, and they start nothing more;
-        // a list that could not be read recorded nothing under them, so they are kept.
-        escaped::forget(self.job, &reads.departed, reads.looked, &reads.listing.tree);
+        // a list that could not be read records nothing under them, so they are kept.
+        if reads.listing.listed() {
+            escaped::forget(self.job, &reads.departed, reads.looked, &reads.listing.tree);
+        }
         escaped
     }
 
@@ -1299,11 +1308,52 @@ fn threads_undecoded_line(pid: u32, message: &str) -> String {
     )
 }
 
+/// The process's creation time and CPU as its own handle gives them, `None` when it has ended or cannot be opened.
+fn own_times(pid: u32) -> Option<ProcessTimes> {
+    gate_win32::process_times(pid).ok().flatten()
+}
+
 /// What one sample finds outside the job at `look` and records in `recorded` ([`Recorded::record`]): the CPU of each
-/// recorded process as `times` reads it.
-fn outside_the_job(recorded: &mut Recorded, look: Look<'_>, times: impl Fn(u32) -> io::Result<Option<ProcessTimes>>) -> EscapedCpu {
-    recorded.record(look);
-    recorded.cpu(times)
+/// recorded process as `listing`'s times or, when the process list could not be read, `own_times` reads it. A sample
+/// whose process list could not be read records nothing: it keeps the last record and reads each one's CPU again.
+fn outside_the_job(recorded: &mut Recorded, look: Look<'_>, listing: &Listing, own_times: impl Fn(u32) -> Option<ProcessTimes>) -> EscapedCpu {
+    if listing.listed() {
+        recorded.record(look);
+        return recorded.cpu(|pid| Ok(listing.times.get(&pid).copied()));
+    }
+    recorded.cpu(|pid| Ok(own_times(pid)))
+}
+
+/// The answer a sample keeps when the process list could not be read: `read`'s answer when `listed`, else `last`, since
+/// an unread list says nothing about the processes it would list.
+fn kept_over_unlisted<T: Copy>(listed: bool, last: T, read: impl FnOnce() -> T) -> T {
+    if listed { read() } else { last }
+}
+
+/// Reads the job's processes on both sides of the machine's process list and the job's members since the command
+/// started, each by its start in 100 ns ticks since 1601. The list takes a while to read, so the job is read on both
+/// sides of it: a process that joined the job meanwhile is a member, not one that left it. When the list was read, each
+/// member's start is the list's; when it could not be read, the members the job still holds are kept and a new one is
+/// added by its own times, so the next sample does not take it for a new process, and one started before `since` is no
+/// member.
+fn read_views(
+    members: &mut BTreeMap<u32, u64>,
+    since: u64,
+    mut job: impl FnMut() -> io::Result<Vec<u32>>,
+    list: impl FnOnce() -> io::Result<Vec<u64>>,
+    times: impl Fn(u32) -> Option<ProcessTimes>,
+) -> io::Result<(Vec<u32>, Listing, Vec<u32>)> {
+    let before = job()?;
+    let listing = Listing::of(list());
+    let after = job()?;
+    if listing.listed() {
+        *members = self::members(before.iter().copied(), since, |pid| listing.times.get(&pid).copied());
+    } else {
+        members.retain(|pid, _| before.contains(pid));
+        let added: Vec<u32> = before.iter().copied().filter(|pid| !members.contains_key(pid)).collect();
+        members.extend(self::members(added, since, &times));
+    }
+    Ok((before, listing, after))
 }
 
 /// The facts the diagnostics block keeps of `sample`: its own figures, the watch's load-adjusted seconds and the free
@@ -1456,9 +1506,10 @@ fn process_facts(pid: u32, info: &ProcessInfo) -> ProcessFacts {
 
 /// Whether the job's `members`, each by its pid and the creation time the process list gave (100 ns ticks since 1601), hold
 /// a gate other than the watching gate `own`: the snapshot `tree` lists the pid as `gate.exe`, in any case, with that
-/// same start. A member that ended and whose pid a newer process took before the snapshot is not taken for a gate, nor
-/// is one the snapshot does not list or whose start it cannot read. A nested gate is progress while it lives; a process
-/// outside the job counts for nothing here.
+/// same start. Both the members and the snapshot come from one read of the list, so these checks are defensive: a member
+/// the snapshot no longer lists is no gate, and a stranger that took a member's pid between the job read and the list
+/// read counts for one sample. A nested gate is progress while it lives; a process outside the job counts for nothing
+/// here.
 fn holds_nested_gate(tree: &ProcessTree, members: &BTreeMap<u32, u64>, own: u32) -> bool {
     members.iter().filter(|&(&pid, _)| pid != own).any(|(&pid, &created)| {
         tree.get(pid)
@@ -1481,6 +1532,8 @@ fn holds_waiting_prek(tree: &ProcessTree, started: &BTreeMap<u32, u64>, members:
 }
 
 /// Whether the snapshot `tree` lists `pid` as a prek, in any case, that started at `created` (100 ns ticks since 1601).
+/// The members and the snapshot come from one read of the list, so these checks are defensive: a stranger that took a
+/// member's pid between the job read and the list read counts for one sample.
 fn is_started_prek(tree: &ProcessTree, pid: u32, created: u64, image: &str) -> bool {
     tree.get(pid)
         .is_some_and(|info| info.created.is_some() && info.created == start_instant(created) && escaped::is_image(&info.name, image))
@@ -1552,7 +1605,7 @@ pub(crate) fn system_times() -> io::Result<SystemTimes> {
 #[expect(clippy::expect_used, reason = "a sample that cannot be read must fail the test loudly")]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::ffi::OsString;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -1569,8 +1622,9 @@ mod tests {
     use gate_win32::Priority;
 
     use super::{
-        CONTROL_C_EXIT, CeilingReading, Desk, Listing, Rewrite, Thread, ThreadKey, VmReader, config, ended_as_interrupted, holds_nested_gate,
-        holds_waiting_prek, is_ssh, lowered, machine, members, own_kind_after_take, sample_due, sample_facts, slice, waiting_of,
+        CONTROL_C_EXIT, CeilingReading, Desk, Listing, Look, Recorded, Rewrite, Thread, ThreadKey, VmReader, config, ended_as_interrupted,
+        holds_nested_gate, holds_waiting_prek, is_ssh, kept_over_unlisted, lowered, machine, members, outside_the_job, own_kind_after_take,
+        read_views, sample_due, sample_facts, slice, waiting_of,
     };
 
     /// The test moment `second` seconds past 10:00 on the test day.
@@ -1945,6 +1999,124 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failed_pass_keeps_the_recorded_escapees_and_the_next_good_pass_finds_none_new() {
+        let tree = || proc_table::ProcessTree::new(vec![listed(1, "cmd.exe", 0), listed(2, "pwsh.exe", 1)]);
+        let listing = |cpu: u64| Listing {
+            list: Ok(Vec::new()),
+            tree: tree(),
+            times: HashMap::from([(2, ProcessTimes { created: filetime(1), cpu })]),
+        };
+        let own = |cpu: u64| move |pid: u32| (pid == 2).then_some(ProcessTimes { created: filetime(1), cpu });
+        let mut recorded = Recorded::default();
+        let first_tree = tree();
+        let first_look = Look {
+            before: vec![1],
+            after: vec![1],
+            since: at(9),
+            tree: &first_tree,
+            departed: Vec::new(),
+        };
+        let first = outside_the_job(&mut recorded, first_look, &listing(5_000), own(0));
+        assert_eq!(first, BTreeMap::from([((2, filetime(1)), 5_000)]), "the escapee recorded with its CPU");
+
+        let empty = proc_table::ProcessTree::new(Vec::new());
+        let failed_look = Look {
+            before: vec![1],
+            after: vec![1],
+            since: at(9),
+            tree: &empty,
+            departed: Vec::new(),
+        };
+        let unlisted = Listing::of(Err(io::Error::other("the list cannot be read")));
+        let failed = outside_the_job(&mut recorded, failed_look, &unlisted, own(9_000));
+        assert_eq!(
+            failed,
+            BTreeMap::from([((2, filetime(1)), 9_000)]),
+            "a failed pass keeps the escapee and its CPU keeps counting"
+        );
+        let kept: Vec<u32> = recorded.processes(&first_tree).iter().map(|info| info.pid).collect();
+        assert_eq!(kept, vec![2], "the escapee stays recorded, not dropped by a record over the empty tree");
+
+        let next_tree = tree();
+        let next_look = Look {
+            before: vec![1],
+            after: vec![1],
+            since: at(9),
+            tree: &next_tree,
+            departed: Vec::new(),
+        };
+        let next = outside_the_job(&mut recorded, next_look, &listing(12_000), own(0));
+        let moved = gate_watchdog::measure_cpu(&failed, &next);
+        assert!(!moved.appeared, "the next good pass finds no new process");
+        assert_eq!(moved.gained, 3_000, "only the CPU it gained since the failed pass read it");
+    }
+
+    #[test]
+    fn a_failed_pass_adds_a_new_job_member_by_its_own_times_and_drops_one_the_job_no_longer_holds() {
+        let since = filetime(5);
+        let mut members = BTreeMap::from([(10, filetime(5)), (4, filetime(5))]);
+        let reads = Cell::new(0);
+        let job = || -> io::Result<Vec<u32>> { Ok(vec![10, 2, 3]) };
+        let times = |pid: u32| match pid {
+            2 => Some(ProcessTimes {
+                created: filetime(6),
+                cpu: 0,
+            }),
+            3 => Some(ProcessTimes {
+                created: filetime(4),
+                cpu: 0,
+            }),
+            _ => None,
+        };
+        let (before, listing, after) = read_views(
+            &mut members,
+            since,
+            job,
+            || {
+                reads.set(reads.get() + 1);
+                Err(io::Error::other("the list cannot be read"))
+            },
+            times,
+        )
+        .expect("the job reads on both sides");
+
+        assert!(!listing.listed(), "the list could not be read");
+        assert_eq!(reads.get(), 1, "one read of the list");
+        assert_eq!(before, vec![10, 2, 3], "the job read before the list");
+        assert_eq!(after, vec![10, 2, 3], "and after it");
+        assert_eq!(
+            members,
+            BTreeMap::from([(10, filetime(5)), (2, filetime(6))]),
+            "10 kept, 4 dropped, 2 added by its own start, 3 started before the command"
+        );
+
+        let list = process_list(&[(10, filetime(5)), (2, filetime(6)), (3, filetime(4))]);
+        let (_, listing, _) = read_views(&mut members, since, job, || Ok(list), times).expect("the job reads");
+        assert!(listing.listed(), "the list was read");
+        assert_eq!(
+            members,
+            BTreeMap::from([(10, filetime(5)), (2, filetime(6))]),
+            "a good pass after the failed one gives the same members, none counted twice"
+        );
+    }
+
+    #[test]
+    fn an_unlisted_pass_keeps_the_nested_gate_answer_of_the_last_listed_one() {
+        let read = Cell::new(false);
+        let kept = kept_over_unlisted(false, true, || {
+            read.set(true);
+            false
+        });
+        assert!(kept, "an unlisted pass keeps the last listed answer");
+        assert!(!read.get(), "an unlisted pass does not read the tree");
+        assert!(kept_over_unlisted(true, false, || true), "a listed pass takes the new answer");
+        assert!(
+            !kept_over_unlisted(true, true, || false),
+            "a listed pass takes the new answer, kept or not"
+        );
+    }
+
     /// The process list of one process: `pid`, created at `created`, with one thread `tid` in state `state`. The
     /// offsets are the x64 ones of `SYSTEM_PROCESS_INFORMATION` and `SYSTEM_THREAD_INFORMATION`.
     fn one_process_list(pid: u64, created: u64, tid: u64, state: u32) -> Vec<u64> {
@@ -1956,6 +2128,28 @@ mod tests {
         put(80, &pid.to_le_bytes());
         put(THREADS + 48, &tid.to_le_bytes());
         put(THREADS + 68, &state.to_le_bytes());
+        bytes.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect()
+    }
+
+    /// The process list of `processes`, each `(pid, created)`, linked one to the next, with one running thread each.
+    fn process_list(processes: &[(u64, u64)]) -> Vec<u64> {
+        const THREADS: usize = 256;
+        const ENTRY: usize = THREADS + 80;
+        let mut bytes = vec![0_u8; ENTRY * processes.len()];
+        for (index, &(pid, created)) in processes.iter().enumerate() {
+            let at = index * ENTRY;
+            let next = if index + 1 == processes.len() {
+                0_u32
+            } else {
+                u32::try_from(ENTRY).expect("an entry fits its offset")
+            };
+            bytes[at..at + 4].copy_from_slice(&next.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&1_u32.to_le_bytes());
+            bytes[at + 32..at + 40].copy_from_slice(&created.to_le_bytes());
+            bytes[at + 80..at + 88].copy_from_slice(&pid.to_le_bytes());
+            bytes[at + THREADS + 48..at + THREADS + 56].copy_from_slice(&(pid + 100).to_le_bytes());
+            bytes[at + THREADS + 68..at + THREADS + 72].copy_from_slice(&2_u32.to_le_bytes());
+        }
         bytes.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect()
     }
 

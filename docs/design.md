@@ -2372,10 +2372,12 @@ All kept, with each knob's default unchanged:
 
     A process whose start the snapshot could not read is looked up once in the system's process list, which holds every process's start; one listed as started before the process it names as parent is not counted, since its real parent ended and the pid was reused (Windows' boot csrss.exe, wininit.exe and winlogon.exe name a dead smss.exe, and this user cannot open them).
   - `gate: could not end <image> <pid>, which left the job: <reason>` for a process that could not be terminated or waited for (one already ending says nothing), and the same line for a nested gate whose job could not be opened or terminated. `gate: could not look for processes that left the job: <reason>` when the snapshot listed no processes or the system time is outside the range a timestamp holds.
-  - On Ctrl+C the look happens as the interrupt arrives, and the terminate adds what a second look finds.
+  - On Ctrl+C the look happens as the interrupt arrives, and the terminate adds what a second look finds; a process there whose start is unknown, under a pid the first look holds, is not counted again.
   - The watch records the escaped tree (below), and every kill of a running command also ends the recorded processes with what is under them, though the process of the job that started them has ended, and the children started after the last sample.
   - These passes wait only while a process that left the job has not ended, at most 5 s for both together. So a stall, ceiling or backstop kill takes at most about 5 s for them plus the 5 s wait for the command, and a Ctrl+C whose command still runs about 15 s in all (the 5 s it gives the command, these passes, then the 5 s wait).
   - The watch counts the tree while the command runs. Each sample takes the processes outside the job under its members as the kill's look does, from the sample's process list (members read before and after it), and records them in `escaped::Recorded`, in place of the last sample's record: each one's pid, creation time and the parent it was seen under.
+
+    A sample whose process list cannot be read records and forgets nothing: it keeps the last record and reads each recorded process's CPU by the process's own handle, keeping its last read when that fails.
 
     A recorded process the list still gives as itself (by pid and start) stays recorded and the walk goes on below it after the launcher in the job has ended; one whose start, or whose parent's, is unknown is dropped. Each one's CPU is read by pid and start (`Recorded::cpu`); a read that fails once keeps the last read, so the process is neither dropped nor counted anew.
 
@@ -2442,6 +2444,8 @@ All kept, with each knob's default unchanged:
 - What a sample reads: the job's CPU by accounting (exited members included), the job's pids the process list gives a start at or after the command's start (a pid the list lacks is not a member), the bytes the command wrote to its stdout and stderr, and the system times.
 
   It also reads the system's process list once, with the job's members read before and after it, and takes from it the CPU of the escaped tree under the members (`crates/gate/src/watch.rs`).
+
+  A sample whose process list cannot be read keeps the last listed one's nested-gate and waiting-prek answers and its recorded processes outside the job, whose CPU it reads one by one. It keeps the members the job still holds and adds a new one by its own times, unless it started before the command.
 
   A critical run counts as High priority for the free share, and a light gate's demand is `min(cores, light threads)`.
 - Ctrl+C and Ctrl+Break (X5): the gate handles them itself and prints `gate: interrupted; stopping the command` during a run. The command got the same Ctrl+C through the shared console, so the gate waits up to 5 s for it to exit on its own and exits with its status, then terminates whatever is left in the job and the processes that left it. The gate takes Ctrl+C even when its starter turned it off (a process group of its own, as herdr starts each pane's shell, or `SetConsoleCtrlHandler(NULL, TRUE)`): installing its handler clears the inherited ignore flag, so the commands it starts take Ctrl+C again too.
