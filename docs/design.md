@@ -4538,13 +4538,13 @@ The box seams go in any order before the verb, each also as `--<seam>=<value>`. 
 
 `--test-box-park-launch <path>` parks the launch after the donor is in the job and before the output lock, writes the empty file `<path>.parked`, and goes on once `<path>` exists (at most 600 s).
 
-`--test-box-lock-wait-ms <n>` (above 0, test-seams builds) replaces `RunLockWait` on the Unix box, in milliseconds, and `--test-box-park-pack <path>` parks a passing Unix run just before its pack, after its cross build, writing `<path>.parked` and going on once `<path>` exists, as the launch park does.
+`--test-box-lock-wait-ms <n>` (above 0, test-seams builds) replaces how long a run waits for a lock another run holds, in milliseconds: the Unix box's `RunLockWait`, and on both boxes the tool restore lock's 300 s. `--test-box-park-pack <path>` parks a passing Unix run just before its pack, after its cross build, writing `<path>.parked` and going on once `<path>` exists, as the launch park does.
 
 `--test-box-park-outputs <path>` parks the run just before it decides what to pack, and `--test-box-park-back-paths <path>` just before it reads its back commit's paths (`diff-tree`); each writes `<path>.parked` and goes on once `<path>` exists, as the launch park does. `--test-box-pack-delay-ms <n>` (whole milliseconds above 0) makes the pack sleep after its archive file is created and before its first byte. The Unix box reads `--test-box-pack-delay-ms` (the sleep falls between the archive's shared lock and its first byte) and `--test-box-park-outputs`, which on the Unix box parks right after the command ends, before its back commit and every pack decision (the Windows box parks after its back commit; GATE-1160 tracks aligning it).
 
 The box's ceiling has three seams: `--test-box-sample-ms <n>` replaces the 5 s sample period, in milliseconds, `--test-box-sampler-fail true|false` makes every sample fail (`true`), so only the backstop watches and no adjusted line is said, and `--test-box-free-percent <1-100>` makes the samples find that share of the machine free, so the load-adjusted clock runs at that share of wall time.
 
-`--test-box-kill-leaves <n>` stands in for the number of processes the last ending of a ceiling or backstop kill leaves (a whole number above 0), so the box says its note for a job that is still not ended.
+`--test-box-kill-leaves <n>` stands in for the number of processes the last ending of a ceiling or backstop kill leaves (a whole number above 0), so the box says its note for a job that is still not ended. It stands in the same way for the ending of the Windows box's dotnet tool restore job.
 
 `--test-box-git-limit <step>:<ms>` replaces the bound of the one git step it names (as the box's lines name it, `checkout`, `git init --bare`, `push lib`) with `ms` milliseconds, every other step keeping its own; a value that is not `<step>:<ms>` with `ms` a whole number above 0 is `gate: --test-box-git-limit must be <step>:<ms>, got '<value>'`.
 
@@ -4991,9 +4991,25 @@ Built verbs:
 
   The broken `.venv` clear (`venvs_cleared` in `boxside/run.rs`) runs before the restores, on every routed run, for the top of each tree (the work folder on a run of one repo, each repo's folder on a pair run). A `.venv` there with no `pyvenv.cfg`, or with one but no interpreter (none of `Scripts\python.exe`, `bin\python` or `bin\python3`, the last two a venv WSL made; a half-made one makes every `uv` run in it fail), is broken. It is judged through a handle that reads attributes alone and shares everything, so a healthy `.venv` another process holds open is never mistaken for one that cannot be cleared. A broken one under which git tracks any file (`git ls-files -- .venv` in that tree, asked only once it is judged broken) is kept and nothing is said; a listing that fails says the could-not-clear line below and keeps it. Otherwise it is opened again with delete access and removed with everything in it, the tree and the `.venv` opened as themselves and held, so a link or junction at either is never followed; `uv` then makes it anew. It says `gate: remote cleared a broken .venv in <tree>` on stderr (`<tree>` is `.` on a run of one repo, the repo's name on a pair run); a removal that fails says `gate: remote could not clear the broken .venv in <tree>: <error>` and the run goes on. A healthy `.venv`, a `.venv` that is a link or junction, and any other venv name are left alone and nothing is said.
 
-  The tool restore (`boxside/tools.rs`) runs `dotnet tool restore` in `{Work}\{Subfolder}` (`{Work}\{Leaf}\{Subfolder}` on a pair run) on a hidden console, in a job of its own named `{job}-tools`, created kill-on-close and never handed to dotnet, so the box's own handle keeps it: a box that dies or is killed takes the restore and everything it started with it, and a process the restore leaves running is terminated before the command starts.
+  The tool restore (`boxside/tools.rs`) runs `dotnet tool restore` in `{Work}\{Subfolder}` (`{Work}\{Leaf}\{Subfolder}` on a pair run) on a hidden console, in a job of its own named `{job}-tools`, created kill-on-close and never handed to dotnet, so the box's own handle keeps it: a box that dies or is killed takes the restore and everything it started with it.
 
-  Its stdout and stderr are forwarded into the run's output line by line under the box's output lock, as the command's are, so they never split a heartbeat line. It has no time limit: a hung restore holds the work-folder lock, so every routed run of that worktree falls back `busy` meanwhile, and the run's stall watch does not see it, since the box heartbeat goes on outside the command (whether to cap it is GATE-159, which decides the package restore's cap too).
+  One tool restore runs at a time on a builder: two that fetch one new package at once collide in the builder user's shared package folder. No retry would do, since a losing restore's rollback can delete the winner's package after the winner's record is written. So each holds the lock file `{root}\tools.lock`, never deleted, from before it starts until its job holds no process.
+
+  Only a restore that is due takes the lock (one whose `<Work>.tools` record does not match), and it lets the lock go before it writes the record. The wait is bounded at 300 s. A run that finds the lock busy says `gate: remote waiting for the dotnet tool restore lock` once, on stderr, and nothing more when it takes it.
+
+  A lock still held at the bound says `gate: remote the dotnet tool restore lock stayed held past 300 s; nothing ran`. One that cannot be opened says `gate: remote could not open the dotnet tool restore lock <path>: <error>`, and a root that cannot be told from the work folder `gate: remote could not tell the builder's root of <work>`.
+
+  After any of the three come `gate-remote-refused: <nonce> tools` and `gate: remote work folder <key> could not restore its dotnet tools`, status 75, and no dotnet starts.
+
+  A stop ends the wait as it ends a run whose restore has not started (below, naming `{job}`). A client gone during the wait says `gate: remote the client closed the connection while waiting for the dotnet tool restore lock` and exits 255. A box that dies lets the lock go, and dotnet may outlive the freed lock for a moment, until its kill-on-close job ends it.
+
+  With a `--timeout` under about 48 s, the PC's backstop (five ceilings and 60 s) cuts the run call before the 300 s wait ends, so such a run ends `BACKSTOP` and not as a fallback. The lock covers only the box's own tool restore, not a `dotnet tool restore` the command runs itself.
+
+  Once the restore exits, its job is terminated and waited for. A job that still holds a process says `gate: remote job {job}-tools still has <n> process(es) 10 s after it was terminated`, and one that cannot be stopped `gate: remote could not stop job {job}-tools: <error>`. Either refuses the run `tools` (status 75, the tag and line above) and writes no record.
+
+  Its stdout and stderr are forwarded into the run's output line by line under the box's output lock, as the command's are, so they never split a heartbeat line.
+
+  It has no time limit: a hung restore holds the work-folder lock, so every routed run of that worktree falls back `busy` meanwhile and every other run on the builder whose restore is due waits for the restore lock, and the run's stall watch does not see it, since the box heartbeat goes on outside the command (whether to cap it is GATE-159, which decides the package restore's cap too).
 
   A stop already set when the restore would start runs none: status 1, `gate: the gate failed while running the command: the job {job} was stopped before the command started`. A stop during the restore ends its job (dotnet and anything it started) and gives the same line naming `{job}-tools`.
 
@@ -6323,6 +6339,16 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   The restore runs along the login `PATH` with no deadline, as the leader of a process group of its own recorded in `<Work>.tools.pgid` (job `<Job>-tools`), so `box stop` ends it; it starts with the inherited signal state reset, as the command does, and both its streams are forwarded like the command's. A live group in `<Work>.tools.pgid` left by an earlier run refuses the next run `busy` (75), as one in `<Work>.pgid` does; a stale one is removed.
 
   It says `gate: dotnet tool restore took <s> s`. A nonzero exit says `gate: remote tool restore failed (status <n>)`, then the `tools` refusal tag and `gate: remote work folder <key> could not restore its dotnet tools`, and the run ends 75, so the PC runs the command itself. A restore that never started (no `dotnet`, its group record not readied, or the lock lost first) says `gate: remote could not start the dotnet tool restore: <error>`, then the same three lines, status 75.
+
+  One tool restore runs at a time on the Mac, as on the Windows box ([The box side](#the-box-side): why, and why no retry). Each due restore holds the builder-wide lock `<root>/locks/dotnet_tools.lock`, with the holder record `<root>/locks/dotnet_tools.holder.json` beside it, both kept as a `--lock` run's are (above); the underscore keeps the name from being a `--lock` name.
+
+  Only a restore whose record does not match takes the lock, and it lets the lock go before it writes the record. The record's `job` is `<Job>-tools`, its `work` is `<Work>.tools`, and `repo` and `pc` are `?` when the payload gives none. The wait is bounded at 300 s.
+
+  A waiting run says `gate: remote waiting for lock dotnet_tools: held by <repo> from <pc> for <n> s`, `gate: remote waiting for lock dotnet_tools: held by another run`, or `gate: remote waiting for lock dotnet_tools: held by <repo> from <pc>, whose box ended; its command still runs`, on the `--lock` wait's schedule. A take after a wait says `gate: remote took lock dotnet_tools after <n> s`.
+
+  A wait that runs out says `gate: remote lock dotnet_tools stayed held past 300 s; nothing ran`, and a lock that cannot be taken `gate: remote could not take lock dotnet_tools: <why>`. Either is followed by the `tools` refusal tag and `gate: remote work folder <key> could not restore its dotnet tools`, status 75. A client gone during the wait ends 255 having started nothing.
+
+  A `box stop` does not end the wait, as it does not end a `--lock` wait. A killed box's restore keeps the next taker waiting until the restore's process group has ended, and a group that outlives its kill keeps the holder record. The short `--timeout` case and what the lock does not cover are as on the Windows box.
 
   A restore ended by a signal, a `box stop` among them, says `gate: remote tool restore failed (signal <n>)` and ends 1 with no tag.
 
