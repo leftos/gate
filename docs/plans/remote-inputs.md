@@ -1,6 +1,6 @@
 # Remote inputs (GATE-22)
 
-A routed run sends a repo's declared ignored inputs to the builder's work folder before the run. All four steps are built; the design is in [design.md, Routing](../design.md#routing) (Inputs, and The remote client's run, Inputs) and [The box side](../design.md#the-box-side) (the `inputs` verb). The decisions I1 to I17 are there as current behaviour; this file keeps what the open issues GATE-332, GATE-334, GATE-335 and GATE-337 still name.
+A routed run sends a repo's declared ignored inputs to the builder's work folder before the run. All four steps are built; the design is in [design.md, Routing](../design.md#routing) (Inputs, and The remote client's run, Inputs) and [The box side](../design.md#the-box-side) (the `inputs` verb). The decisions I1 to I17 are there as current behaviour; this file keeps what the open issues GATE-334, GATE-335 and GATE-337 still name.
 
 ## Decisions the open issues name
 
