@@ -691,6 +691,82 @@ function Install-Godot {
     }
     Add-BuilderWriteDeny $godotRoot
 }
+
+# Where the builder user's Godot looks for the export templates of $Release: 4.8-stable's folder is 4.8.stable.mono.
+function Get-GodotTemplateDir([string]$Release) {
+    return Join-Path $env:APPDATA "Godot\export_templates\$($Release.Replace('-', '.')).mono"
+}
+
+# Whether $Dir holds every archive entry of $Entries as a file of the entry's size.
+function Test-GodotTemplateSet([string]$Dir, [object[]]$Entries) {
+    foreach ($entry in $Entries) {
+        $path = Join-Path $Dir $entry.Name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+        if ((Get-Item -LiteralPath $path -Force).Length -ne $entry.Length) { return $false }
+    }
+    return $true
+}
+
+# Throws when one of $Paths exists and is a reparse point: a recursive delete or an ACL change could follow the link.
+function Assert-GodotTemplateNotLink([string[]]$Paths) {
+    foreach ($item in $Paths) {
+        if (-not (Test-Path -LiteralPath $item)) { continue }
+        if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "$item is a reparse point; the export templates are installed only in a real folder"
+        }
+    }
+}
+
+# The entries of the open template archive $Zip that make up the Windows x86_64 set. One that is missing throws, named.
+function Get-GodotTemplateEntry($Zip, [string]$ArchiveName) {
+    foreach ($name in 'windows_debug_x86_64.exe', 'windows_debug_x86_64_console.exe', 'windows_release_x86_64.exe',
+        'windows_release_x86_64_console.exe', 'icudt_godot.dat', 'version.txt') {
+        $entry = $Zip.GetEntry("templates/$name")
+        if (-not $entry) { throw "$ArchiveName lacks templates/$name" }
+        $entry
+    }
+}
+
+# Extracts $Entries into $Tmp, checks them there and renames the set to $Target, an earlier set renamed into $Tmp first, so
+# $Target never holds part of a set.
+function Expand-GodotTemplateSet([object[]]$Entries, [string]$Target, [string]$Tmp) {
+    $new = Join-Path $Tmp 'new'
+    New-Item -ItemType Directory -Force $new | Out-Null
+    foreach ($entry in $Entries) {
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $new $entry.Name))
+    }
+    if (-not (Test-GodotTemplateSet $new $Entries)) { throw "the export templates did not extract whole into $new" }
+    if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination (Join-Path $Tmp 'old') }
+    Move-Item -LiteralPath $new -Destination $Target
+    Remove-Item -LiteralPath $Tmp -Recurse -Force
+}
+
+# Installs the Windows x86_64 export templates of one Godot release for the builder user, and no other platform's.
+function Install-GodotExportTemplate {
+    param(
+        [Parameter(Mandatory = $true)][string]$Release,
+        [Parameter(Mandatory = $true)][string]$Sha512
+    )
+    $tpz = "Godot_v${Release}_mono_export_templates.tpz"
+    $f = Get-File "https://github.com/godotengine/godot-builds/releases/download/$Release/$tpz"
+    $got = (Get-FileHash -Path $f -Algorithm SHA512).Hash
+    if ($got -ne $Sha512) { throw "$tpz SHA-512 is $got, expected $Sha512" }
+    $target = Get-GodotTemplateDir $Release
+    $tmp = "$target.partial"
+    Assert-GodotTemplateNotLink (Split-Path -Parent $target), $target, $tmp
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    # Windows PowerShell's Expand-Archive refuses the .tpz extension, and only some entries of the archive are wanted.
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($f)
+    try {
+        $entries = @(Get-GodotTemplateEntry $zip $tpz)
+        Remove-BuilderWriteDeny $target
+        if (Test-GodotTemplateSet $target $entries) { Write-InstallLog "Godot export templates: already installed in $target" }
+        else { Expand-GodotTemplateSet $entries $target $tmp }
+    }
+    finally { $zip.Dispose() }
+    Add-BuilderWriteDeny $target
+}
 Invoke-Step 'Godot 4.7.2 mono' {
     # From https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/SHA512-SUMS.txt
     Install-Godot -Version '4.7.2' -Release '4.7.2-stable' `
@@ -700,6 +776,16 @@ Invoke-Step 'Godot 4.8.0 mono' {
     # From https://github.com/godotengine/godot-builds/releases/download/4.8-stable/SHA512-SUMS.txt
     Install-Godot -Version '4.8.0' -Release '4.8-stable' `
         -Sha512 '949D5E8CB5C6E59D6C62BA925E41EB944500A11F5BF3F1959BFC6ADF7B416B61229814DE9A9AB6F834F40DB6324C7A7DD76C16BDD631A7829D1E128C234FCA79'
+}
+Invoke-Step 'Godot 4.7.2 export templates' {
+    # From https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/SHA512-SUMS.txt
+    Install-GodotExportTemplate -Release '4.7.2-stable' `
+        -Sha512 'bb5c41d72370ed743660361f6228006f808ab04ca33abdc545d740b044f3fe057f32ae8cb7873a1bc86ddcd82ae683b9f6dfdfe4179852f2c0f1acde2ff6bd5a'
+}
+Invoke-Step 'Godot 4.8.0 export templates' {
+    # From https://github.com/godotengine/godot-builds/releases/download/4.8-stable/SHA512-SUMS.txt
+    Install-GodotExportTemplate -Release '4.8-stable' `
+        -Sha512 '50110c0834c8a5bd183aba85842d6836798084f22f25874d8289f2a4605e2192b732aba35d9298deb46314765f36f8461526fa655f0660fc58495535b130992c'
 }
 # Godot falls back to its Dummy audio driver when no audio render endpoint is active, and the builder's sound cards have
 # nothing plugged in, so a routed Godot run would hear nothing. VB-CABLE adds a virtual render endpoint that is active
@@ -1277,6 +1363,14 @@ $checks = [ordered]@{
 foreach ($exe in $checks.Keys) {
     $out = try { (& $exe @($checks[$exe]) 2>&1) -join ' | ' } catch { "error: $($_.Exception.Message)" }
     Write-InstallLog "$exe $($checks[$exe] -join ' ') -> $out"
+}
+foreach ($release in '4.7.2-stable', '4.8-stable') {
+    $versionFile = Join-Path (Get-GodotTemplateDir $release) 'version.txt'
+    $out = try {
+        if (Test-Path -LiteralPath $versionFile) { (Get-Content -LiteralPath $versionFile) -join ' | ' } else { 'missing' }
+    }
+    catch { "error: $($_.Exception.Message)" }
+    Write-InstallLog "Godot export templates $versionFile -> $out"
 }
 $out = try {
     $task = Get-ScheduledTask -TaskName $wslKeepaliveTask -ErrorAction SilentlyContinue

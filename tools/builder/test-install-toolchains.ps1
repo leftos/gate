@@ -7,7 +7,8 @@
 # regex over the file. The gate work root checks (its owner, DACL, mandatory label and link refusal) run on their
 # function definitions taken from the AST, fed SDDL strings, icacls lines and a scratch junction, and the sccache server
 # log's assignment is read from the AST. The Smart App Control step's block runs against a stubbed registry read and
-# write. Prints ok/FAIL per case and exits with the failure count.
+# write. The Godot export template cases run the installer's function under Windows PowerShell 5.1 on a small fake
+# archive with a scratch APPDATA. Prints ok/FAIL per case and exits with the failure count.
 #
 #   pwsh -NoProfile -File tools/builder/test-install-toolchains.ps1
 param()
@@ -400,6 +401,99 @@ function Get-SmartAppControlNoChangeProblem {
     return ''
 }
 
+# Writes a small stand-in for a Godot export template archive to $Path: every file the step installs except $Without, each
+# holding its own name, and two files the step leaves out. Returns the archive's SHA-512.
+function New-FakeTemplateArchive {
+    param([Parameter(Mandatory)][string]$Path, [string[]]$Without)
+    $zip = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($name in @($godotTemplateNames) + @('macos.zip', 'windows_release_arm64.exe')) {
+            if ($name -in $Without) { continue }
+            $writer = [IO.StreamWriter]::new($zip.CreateEntry("templates/$name").Open())
+            try { $writer.Write("fake $name") } finally { $writer.Dispose() }
+        }
+    }
+    finally { $zip.Dispose() }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA512).Hash
+}
+
+# Runs install-toolchains.ps1's Install-GodotExportTemplate $Runs times for 4.7.2-stable, in one Windows PowerShell 5.1
+# child with a scratch APPDATA. Its functions come from the AST, and Get-File answers the fake archive for the release's
+# own URL and throws for any other. $Arrange runs first, given the version folder's path. Returns each run's result, the
+# log lines, the deny ACEs on the version folder, that folder's path and the archive's.
+function Invoke-GodotTemplateInstall {
+    param([string[]]$Without, [switch]$WrongHash, [int]$Runs = 1, [scriptblock]$Arrange)
+    $dir = Join-Path $root "godot-templates-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $target = Join-Path $dir 'Godot\export_templates\4.7.2.stable.mono'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $archive = Join-Path $dir 'Godot_v4.7.2-stable_mono_export_templates.tpz'
+    $sha = New-FakeTemplateArchive -Path $archive -Without $Without
+    if ($WrongHash) { $sha = '0' * 128 }
+    if ($Arrange) { & $Arrange $target }
+    $functions = Get-InstallerFunctionText 'Add-BuilderWriteDeny', 'Remove-BuilderWriteDeny', 'Get-GodotTemplateDir',
+        'Test-GodotTemplateSet', 'Assert-GodotTemplateNotLink', 'Get-GodotTemplateEntry', 'Expand-GodotTemplateSet',
+        'Install-GodotExportTemplate'
+    $child = Join-Path $dir 'run.ps1'
+    Set-Content -LiteralPath $child -Value (@'
+param([string]$Dir, [string]$Archive, [string]$Sha, [string]$Target, [int]$Runs)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$env:APPDATA = $Dir
+# This test's PowerShell 7 hands down its own module path, on which Windows PowerShell finds no Get-FileHash.
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
+$userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+function Write-InstallLog([string]$Message) { "LOG $Message" }
+function Get-File([string]$Url) {
+    $want = 'https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/' + [IO.Path]::GetFileName($Archive)
+    if ($Url -ne $want) { throw "stub: Get-File was asked for $Url" }
+    return $Archive
+}
+'@ + "`n$functions`n" + @'
+for ($i = 0; $i -lt $Runs; $i++) {
+    try { Install-GodotExportTemplate -Release '4.7.2-stable' -Sha512 $Sha; 'RUN ok' }
+    catch { "RUN $($_.Exception.Message)" }
+}
+if (Test-Path -LiteralPath $Target) {
+    $rules = (New-Object IO.DirectoryInfo $Target).GetAccessControl().GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])
+    "DENY $(@($rules | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -eq $userSid }).Count)"
+    Remove-BuilderWriteDeny $Target
+}
+'@)
+    $r = Invoke-Child -Path $child -ScriptArguments @($dir, $archive, $sha, $target, "$Runs")
+    if ($r.ExitCode -or $r.StdErr) { throw "the child exited $($r.ExitCode): $($r.StdErr)" }
+    $lines = @($r.StdOut -split '\r?\n')
+    return [pscustomobject]@{
+        Runs    = @($lines -like 'RUN *' -replace '^RUN ')
+        Log     = @($lines -like 'LOG *' -replace '^LOG ')
+        Deny    = "$($lines -like 'DENY *' -replace '^DENY ')"
+        Target  = $target
+        Archive = $archive
+    }
+}
+
+# What is wrong with a finished template install: a run that failed, a version folder that does not hold exactly the six
+# files with the archive's content, anything left beside it, a missing write-deny or a deleted download; else ''.
+function Get-GodotTemplateProblem {
+    param([Parameter(Mandatory)]$Result)
+    $bad = @($Result.Runs | Where-Object { $_ -ne 'ok' })
+    if ($bad.Count) { return "a run failed: $($bad -join ' | ')" }
+    $held = @(Get-ChildItem -LiteralPath $Result.Target -Recurse -Force | ForEach-Object Name | Sort-Object)
+    $want = @($godotTemplateNames | Sort-Object)
+    if (($held -join ', ') -ne ($want -join ', ')) { return "the version folder holds $($held -join ', ')" }
+    foreach ($name in $want) {
+        $text = [IO.File]::ReadAllText((Join-Path $Result.Target $name))
+        if ($text -ne "fake $name") { return "$name holds '$text'" }
+    }
+    $beside = @(Get-ChildItem -LiteralPath (Split-Path -Parent $Result.Target) -Force | ForEach-Object Name)
+    if ($beside.Count -ne 1) { return "export_templates holds $($beside -join ', ')" }
+    if ($Result.Deny -ne '2') { return "the version folder has '$($Result.Deny)' write-deny ACEs for the user, expected 2" }
+    if (-not (Test-Path -LiteralPath $Result.Archive)) { return 'the download is gone' }
+    return ''
+}
+
+$godotTemplateNames = @(
+    'windows_debug_x86_64.exe', 'windows_debug_x86_64_console.exe', 'windows_release_x86_64.exe',
+    'windows_release_x86_64_console.exe', 'icudt_godot.dat', 'version.txt')
 New-Item -ItemType Directory -Force $root | Out-Null
 $sourceText =Get-Content -LiteralPath $sourceScript -Raw
 $sourceAst = [System.Management.Automation.Language.Parser]::ParseInput($sourceText, [ref]$null, [ref]$null)
@@ -1437,6 +1531,41 @@ try {
         if (-not $text.Contains('Merge-CargoBuildConfig $lines $exe')) { return 'the step does not call Merge-CargoBuildConfig' }
         if (-not $text.Contains('[build] rustc-wrapper -> $exe, incremental = false"')) { return 'the log line does not name both keys' }
         return ''
+    }
+
+    Test-Case 'Godot export templates: the six files land in the version folder and nothing else of the archive does' {
+        Get-GodotTemplateProblem (Invoke-GodotTemplateInstall)
+    }
+
+    Test-Case 'Godot export templates: a wrong hash fails and leaves no target' {
+        $r = Invoke-GodotTemplateInstall -WrongHash
+        if ("$($r.Runs)" -notlike '*_mono_export_templates.tpz SHA-512 is *, expected 000*') { return "the run said: $($r.Runs)" }
+        if (Test-Path -LiteralPath $r.Target) { return 'the version folder exists' }
+        return ''
+    }
+
+    Test-Case 'Godot export templates: an archive that lacks a file fails naming it and leaves no target' {
+        $r = Invoke-GodotTemplateInstall -Without 'icudt_godot.dat'
+        if ("$($r.Runs)" -notlike '*lacks templates/icudt_godot.dat') { return "the run said: $($r.Runs)" }
+        if (Test-Path -LiteralPath $r.Target) { return 'the version folder exists' }
+        return ''
+    }
+
+    Test-Case 'Godot export templates: a leftover temporary folder and an incomplete version folder are replaced' {
+        Get-GodotTemplateProblem (Invoke-GodotTemplateInstall -Arrange {
+                param($Target)
+                foreach ($stale in "$Target.partial\new", $Target) {
+                    New-Item -ItemType Directory -Force $stale | Out-Null
+                    Set-Content -LiteralPath (Join-Path $stale 'version.txt') -Value 'stale and of another size'
+                }
+            })
+    }
+
+    Test-Case 'Godot export templates: a second run over a finished folder passes and leaves it alone' {
+        $r = Invoke-GodotTemplateInstall -Runs 2
+        if ($r.Runs.Count -ne 2) { return "$($r.Runs.Count) runs reported, expected 2" }
+        if (@($r.Log -like '*already installed*').Count -ne 1) { return "the log says: $($r.Log -join ' | ')" }
+        Get-GodotTemplateProblem $r
     }
 }
 finally {
