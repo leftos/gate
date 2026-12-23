@@ -12,7 +12,7 @@ use gate_win32::{NamedEvent, StoppableProcess};
 use crate::harness::pin_to_one_core_at_normal;
 use crate::support::{
     Case, Escapee, FAKE_TOOL, GATE, Go, assert_in_order, copy_tool, events, exit_of, finish, log_texts, none_words, process_lines, run_words,
-    said_pid, shown, spawn_of, start, wait_for_file, wait_for_journal_line, wait_until, wait_until_closed, write_counts,
+    said_pid, shown, spawn_of, start, wait_for_file, wait_until, wait_until_closed, write_counts,
 };
 
 /// The exit code a process the gate ends at its run's end is given.
@@ -488,7 +488,7 @@ fn a_takeover_line_comes_before_the_command_output_in_the_log() {
     let go = shown(&case.folder().join("go"));
     let held_log = case.folder().join("held.log");
     let holder = case.start(&run_words("held.log", &[], &[FAKE_TOOL, "out", "holding", "wait", &go]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, holder.id()));
+    holder.wait_for_journal_event("take");
     wait_until("the holder's command writing its log", || {
         log_texts(&held_log).lines().any(|text| text == "holding")
     });

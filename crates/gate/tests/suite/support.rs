@@ -325,6 +325,7 @@ pub fn start_with_stdin(mut command: Command) -> (Running, ChildStdin) {
 fn gathered(mut command: Command) -> Running {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let stop_tree = stop_tree_of(&command);
+    let journal = journal_mark_of(&command);
     let mut child = command.spawn().expect("the program starts");
     let (stdout, stdout_reader) = gather(child.stdout.take().expect("stdout is piped"));
     let (stderr, stderr_reader) = gather(child.stderr.take().expect("stderr is piped"));
@@ -334,6 +335,7 @@ fn gathered(mut command: Command) -> Running {
         stderr,
         readers: vec![stdout_reader, stderr_reader],
         stop_tree,
+        journal,
     }
 }
 
@@ -343,6 +345,7 @@ fn gathered(mut command: Command) -> Running {
 pub fn start_with_closed_stdout(mut command: Command) -> (Running, ChildStdin) {
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let stop_tree = stop_tree_of(&command);
+    let journal = journal_mark_of(&command);
     let mut child = command.spawn().expect("the program starts");
     let stdin = child.stdin.take().expect("stdin is piped");
     let out_pipe = child.stdout.take().expect("stdout is piped");
@@ -355,6 +358,7 @@ pub fn start_with_closed_stdout(mut command: Command) -> (Running, ChildStdin) {
         stderr,
         readers: vec![reader],
         stop_tree,
+        journal,
     };
     (running, stdin)
 }
@@ -368,6 +372,7 @@ const CANCEL_STEP: Duration = Duration::from_millis(10);
 pub fn start_with_closable_stderr(mut command: Command) -> (Running, ChildStdin, StderrCloser) {
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let stop_tree = stop_tree_of(&command);
+    let journal = journal_mark_of(&command);
     let mut child = command.spawn().expect("the program starts");
     let stdin = child.stdin.take().expect("stdin is piped");
     let (stdout, stdout_reader) = gather(child.stdout.take().expect("stdout is piped"));
@@ -390,6 +395,7 @@ pub fn start_with_closable_stderr(mut command: Command) -> (Running, ChildStdin,
         stderr,
         readers: vec![stdout_reader],
         stop_tree,
+        journal,
     };
     (
         running,
@@ -483,6 +489,16 @@ pub struct Running {
     /// The `gate stop-tree` the drop runs for this program while it still runs, so the command the program left behind
     /// goes with it; its words and environment are ready but for the pid it is given then.
     stop_tree: Command,
+    /// Where the program's own journal lines start, or none when its words name no `--state-dir`.
+    journal: Option<JournalMark>,
+}
+
+/// A program's journal, and how long it was just before the program was started.
+struct JournalMark {
+    path: PathBuf,
+    /// The length in bytes, none of it for a journal not made yet. A failure to read it fails the wait that needs it, not
+    /// the start: a case may start a gate on a root no journal can be read in.
+    length: io::Result<u64>,
 }
 
 impl Running {
@@ -590,6 +606,24 @@ impl Running {
             );
             thread::sleep(LOOK_AGAIN);
         }
+    }
+
+    /// Returns once the program has journalled a line of `event` in the root its `--state-dir` names; fails as
+    /// [`Running::wait_until`] does, and at once when its words name no root. Only a line past the journal's length just
+    /// before the program was started counts, so the line of an earlier gate whose pid was given out again does not:
+    /// that gate ended before the start, and this program's pid is its own while this value holds its handle. A gate
+    /// that ends between the length's read and the start could still leave a line past that length under a pid given
+    /// out at once.
+    pub fn wait_for_journal_event(&self, event: &str) {
+        let mark = self
+            .journal
+            .as_ref()
+            .expect("the program's words name no --state-dir, so there is no journal to wait on");
+        let length = *mark.length.as_ref().expect("the journal's length before the start can be read");
+        let pid = self.id();
+        self.wait_until(&format!("the program {pid} journalling its {event:?} line"), || {
+            has_event_after(&journal_bytes(&mark.path), length, event, pid)
+        });
     }
 
     /// Returns once `check` holds, as [`Running::wait_until`] does, but with its hang guard clocked from the last
@@ -782,6 +816,16 @@ fn state_dir_of(command: &Command) -> Option<OsString> {
     let words: Vec<&OsStr> = command.get_args().collect();
     let at = words.iter().position(|word| *word == OsStr::new("--state-dir"))?;
     words.get(at + 1).copied().map(OsStr::to_os_string)
+}
+
+/// The journal of the root `command`'s words name and its length now, or none when they name no root.
+fn journal_mark_of(command: &Command) -> Option<JournalMark> {
+    let path = Path::new(&state_dir_of(command)?).join(JOURNAL);
+    let length = match fs::metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        read => read.map(|journal| journal.len()),
+    };
+    Some(JournalMark { path, length })
 }
 
 /// Ends the tree of the program `pid`, which still runs, by running the `stop-tree` command prepared for that program,
@@ -1055,12 +1099,29 @@ fn bytes(buffer: &Buffer) -> Vec<u8> {
     buffer.lock().expect("no reader panicked holding the buffer").clone()
 }
 
+/// The journal's name in its state root.
+const JOURNAL: &str = "events.jsonl";
+
 /// The text of `root`'s journal, a missing journal read as no lines yet.
 fn journal_text(root: &Path) -> String {
-    match fs::read_to_string(root.join("events.jsonl")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+    String::from_utf8(journal_bytes(&root.join(JOURNAL))).expect("the journal is UTF-8")
+}
+
+/// The bytes of the journal at `path`, a missing journal read as none yet.
+fn journal_bytes(path: &Path) -> Vec<u8> {
+    match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         read => read.expect("the journal can be read"),
     }
+}
+
+/// Whether `journal` has a line of `event` by the gate `pid` past its first `length` bytes. A journal shorter than
+/// `length` was rolled since and is read whole; a line that does not parse, as one still being written, is no match.
+pub fn has_event_after(journal: &[u8], length: u64, event: &str, pid: u32) -> bool {
+    let own = usize::try_from(length).ok().and_then(|length| journal.get(length..)).unwrap_or(journal);
+    own.split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .any(|line| line["event"] == event && line["pid"] == pid)
 }
 
 /// Returns once `holds` holds over `root`'s journal; fails after the hang guard with `what` and the journal so far.

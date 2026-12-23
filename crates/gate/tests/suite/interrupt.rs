@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NEW_PROCE
 
 use crate::support::{
     Case, Escapee, FAKE_TOOL, UNTIL_KILLED, assert_in_order, events, finish, log_texts, process_lines, release, run_words, said_pid, shown, start,
-    wait_for_journal_line, wait_until, write_counts,
+    wait_until, write_counts,
 };
 
 /// The status Windows reports for a process Ctrl+C ended, `STATUS_CONTROL_C_EXIT`, as a signed exit code.
@@ -150,7 +150,7 @@ fn a_ctrl_c_in_the_queue_abandons_the_wait() {
     let go = case.folder().join("go");
     let go_shown = shown(&go);
     let holder = case.start(&run_words("held.log", &[], &[FAKE_TOOL, "out", "holding", "wait", &go_shown]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, holder.id()));
+    holder.wait_for_journal_event("take");
 
     let queued = case.start(&run_words("queued.log", &["--test-interrupt-queued"], &[FAKE_TOOL, "exit", "0"]));
     let pid = queued.id();

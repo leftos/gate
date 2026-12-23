@@ -22,8 +22,7 @@ use crate::routing::{
 };
 use crate::support::{
     Case, FAKE_TOOL, GATE, LOCAL_REASON, POLL, Running, UNTIL_KILLED, USAGE, assert_in_order, critical_words, events, events_of, finish, git,
-    heavy_words, log_texts, none_words, run_words, shown, start, take_of, wait_for_file, wait_for_journal_line, wait_until, write_counts,
-    write_remote_json,
+    heavy_words, log_texts, none_words, run_words, shown, start, take_of, wait_for_file, wait_until, write_counts, write_remote_json,
 };
 
 /// The status Windows reports for a process Ctrl+C ended, `STATUS_CONTROL_C_EXIT`, as a signed exit code.
@@ -77,7 +76,7 @@ fn sorted(slots: &Value) -> Vec<String> {
 /// Starts the gate with `words` and returns once it has journalled its take.
 fn holder(case: &Case, words: &[&str]) -> Running {
     let running = case.start(words);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, running.id()));
+    running.wait_for_journal_event("take");
     running
 }
 
@@ -387,11 +386,6 @@ fn light_gates_keep_working_beside_a_holding_critical_gate() {
     assert_passed(&critical.finish());
 }
 
-/// What a journal line of the release of the gate `pid` contains.
-fn release_needle(pid: u32) -> String {
-    format!(r#""event":"release","pid":{pid},"#)
-}
-
 #[test]
 fn a_no_slot_run_starts_while_a_critical_gate_holds_the_machine() {
     let case = Case::new("a_no_slot_run_starts_while_a_critical_gate_holds_the_machine");
@@ -403,7 +397,7 @@ fn a_no_slot_run_starts_while_a_critical_gate_holds_the_machine() {
 
     let none = case.start(&none_words("none.log", &POLL, &[FAKE_TOOL, "exit", "0"]));
     let none_pid = none.id();
-    wait_for_journal_line(&case.root(), &release_needle(none_pid));
+    none.wait_for_journal_event("release");
     let outcome = none.finish();
 
     assert_passed(&outcome);
@@ -426,7 +420,7 @@ fn a_critical_gate_does_not_wait_for_a_running_no_slot_run() {
 
     let critical = case.start(&critical_words("critical.log", &POLL, &[FAKE_TOOL, "exit", "0"]));
     let critical_pid = critical.id();
-    wait_for_journal_line(&case.root(), &release_needle(critical_pid));
+    critical.wait_for_journal_event("release");
     let outcome = critical.finish();
 
     assert_passed(&outcome);
@@ -1268,7 +1262,7 @@ fn a_wait_with_no_remote_budget_is_not_held_off_by_a_drain_marker() {
     let remote_go = case.folder().join("remote-go");
     let holder_steps = shown(&stub(&case, &[&format!("wait {}", shown(&remote_go))]));
     let remote = case.start(&routed_words("remote.log", &holder_steps, &[], &ROUTED_COMMAND));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, remote.id()));
+    remote.wait_for_journal_event("take");
     let marker = hold_marker(&case, None);
     let held = HeldBack::start(&case, true, 0);
     let critical_pid = held.critical_pid();
@@ -1277,7 +1271,7 @@ fn a_wait_with_no_remote_budget_is_not_held_off_by_a_drain_marker() {
 
     let light = light_with_client(&case, "light.log", &steps, &POLL, &ROUTED_COMMAND);
     let pid = light.id();
-    wait_for_journal_line(&case.root(), &format!(r#""event":"fallback","pid":{pid},"#));
+    light.wait_for_journal_event("fallback");
     held.finish();
     let outcome = light.finish();
     drop(marker);
@@ -1314,7 +1308,7 @@ fn a_light_run_rerouted_by_a_critical_request_keeps_file_order() {
     let remote_go = case.folder().join("remote-go");
     let holder_steps = shown(&stub(&case, &[&format!("wait {}", shown(&remote_go))]));
     let remote = case.start(&routed_words("remote.log", &holder_steps, &["--builder", FIRST], &ROUTED_COMMAND));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, remote.id()));
+    remote.wait_for_journal_event("take");
     let held = HeldBack::start(&case, false, 2);
     let critical_pid = held.critical_pid();
     let call = case.folder().join("call.json");
@@ -1391,7 +1385,7 @@ fn a_light_gate_finds_no_spare_remote_slot_and_waits_here_in_its_place() {
 
     let light = light_with_client(&case, "light.log", &steps, &with_heartbeat(), &ROUTED_COMMAND);
     let pid = light.id();
-    wait_for_journal_line(&case.root(), &format!(r#""event":"fallback","pid":{pid},"#));
+    light.wait_for_journal_event("fallback");
     light.wait_for_stderr(&still_beside(critical_pid));
 
     let waiting = own(&case, pid);
@@ -1698,7 +1692,7 @@ fn a_critical_gate_waits_while_more_than_two_light_gates_run_and_a_release_on_th
 
     let_go(&last_go);
     assert_passed(&last.finish());
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{critical_pid},"#));
+    critical.wait_for_journal_event("take");
     let names = json!([name(&case, KernelObject::HeavySlot(0)), name(&case, KernelObject::LightSlot(2))]);
     assert_eq!(
         sorted(&take_of(&case, critical_pid)["slots"]),
@@ -1907,7 +1901,7 @@ fn a_light_gate_starts_beside_a_waiting_critical_while_a_heavy_it_waits_on_runs(
     let_go(&first_go);
     let first_pid = first.id();
     assert_passed(&first.finish());
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{critical_pid},"#));
+    critical.wait_for_journal_event("take");
     assert!(at(&case, "release", heavy_pid) < at(&case, "take", critical_pid));
     assert!(at(&case, "release", first_pid) < at(&case, "take", critical_pid));
     let mut names = vec![json!(name(&case, KernelObject::HeavySlot(0)))];

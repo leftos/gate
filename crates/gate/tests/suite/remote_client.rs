@@ -33,7 +33,7 @@ use crate::support::{
     ANSWERING, Case, FAKE_GATE, FAKE_SSH, FAKE_TOOL, GATE, GATE_VARIABLE, GIT_REDIRECTS, Go, HANG_GUARD, Junction, LOCAL_REASON, NetfxKey, Outcome,
     PREFLIGHT_SEAMS_VARIABLE, Running, STEPS_VARIABLE, allow_breakaway, assert_in_order, beside, build_version, calls, copy_tool, events, finish,
     git, git_init, heavy_words, hold_folder_mutex, latest_run_of, log_texts, nothing_back, refuse_breakaway, release, run_words, shown, ssh_steps,
-    start, wait_for_journal_line, wait_until, wait_until_closed, write_remote_json,
+    start, wait_until, wait_until_closed, write_remote_json,
 };
 
 pub(super) const HOST: &str = "builder";
@@ -282,7 +282,7 @@ fn a_left_over_index_copy_is_replaced() {
     let mut holder_seams = vec!["--test-remote-client", steps.as_str()];
     holder_seams.extend(GIT_HANG_GUARDS);
     let holder = case.start(&heavy_words("holder.log", &holder_seams, &[r".\tool.exe", "out", "hi"]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, holder.id()));
+    holder.wait_for_journal_event("take");
     let waiter = case.start(&snapshot_words("waiter.log", &["--test-remote-wait-ms", "3600000"]));
     waiter.wait_for_stderr(REMOTE_WAITING);
     let left = case.folder().join(".git").join(format!("gate-remote-{}.index", waiter.id()));
@@ -15066,7 +15066,7 @@ fn a_second_locked_desktop_run_waits_on_this_pc_and_takes_no_remote_slot() {
     let case = desktop_case("client-desktop-queue", false);
     let go = case.folder().join("go");
     let (first, first_marker) = start_marking(&case, "first.log", &[&format!("wait {}", shown(&go)), "status 0"], &[], "3600");
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, first.id()));
+    first.wait_for_journal_event("take");
     assert!(holds_a_claim(&case, first.id()), "the first run's claim is read as its own");
     let (second, second_marker) = start_marking(&case, "second.log", &["status 0"], &[], "3600");
     let pid = second.id();

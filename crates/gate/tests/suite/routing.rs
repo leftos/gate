@@ -23,7 +23,7 @@ use crate::remote_client::{PREK_SHIM, STAGE_COMMIT, Tuned, client_case, client_g
 use crate::support::{
     Case, DenyEntry, FAKE_TOOL, GATE, Go, Junction, LOCAL_REASON, Outcome, Running, UNTIL_KILLED, assert_in_order, beside, calls, copy_tool,
     critical_words, events, finish, git, git_init, heavy_words, hold_folder_mutex, latest_run_of, log_texts, none_words, nothing_back,
-    powershell_folder, record_path, release, run_words, shown, ssh_steps, start, wait_for_journal_line, wait_until, write_counts, write_remote_json,
+    powershell_folder, record_path, release, run_words, shown, ssh_steps, start, wait_until, write_counts, write_remote_json,
 };
 
 pub(crate) const HOST: &str = "builder";
@@ -119,7 +119,7 @@ pub(crate) fn remote_claim(case: &Case) -> PathBuf {
 fn remote_holder(case: &Case, log: &str, go: &Path) -> Running {
     let steps = stub(case, &[&format!("wait {}", shown(go))]);
     let running = case.start(&routed_words(log, &shown(&steps), &[], &[r".\tool.exe", "out", "hi"]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, running.id()));
+    running.wait_for_journal_event("take");
     running
 }
 
@@ -1373,7 +1373,7 @@ fn a_cd_run_s_journal_and_claim_carry_the_cd_folder_as_cwd() {
     let there = shown(&cd_folder(&case, "there"));
     let go = Go(case.folder().join("go"));
     let holder = case.start(&run_words("holder.log", &["--cd", "there"], &[FAKE_TOOL, "wait", &shown(go.path())]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, holder.id()));
+    holder.wait_for_journal_event("take");
     let claimed = json_file(&case.root().join("slots").join("gate-light-slot-0.json"));
     fs::write(go.path(), "").expect("the go file can be made");
     let holder = holder.finish();
@@ -5045,7 +5045,7 @@ fn a_full_fallback_says_the_whole_wait_in_its_still_waiting_lines() {
         &["--local", LOCAL_REASON[0], LOCAL_REASON[1]],
         &[r".\tool.exe", "wait", &local_go_word],
     ));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, local_holder.id()));
+    local_holder.wait_for_journal_event("take");
     let go = case.folder().join("go");
     let holder = remote_holder(&case, "holder.log", &go);
     let steps = shown(&stub(&case, &["status 0"]));
@@ -5091,7 +5091,7 @@ fn a_ctrl_c_in_the_local_wait_after_a_full_fallback_journals_the_abandon_from_th
         &["--local", LOCAL_REASON[0], LOCAL_REASON[1]],
         &[r".\tool.exe", "wait", &local_go_word],
     ));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, local_holder.id()));
+    local_holder.wait_for_journal_event("take");
     let go = case.folder().join("go");
     let holder = remote_holder(&case, "holder.log", &go);
     let steps = shown(&stub(&case, &["status 0"]));
@@ -5161,7 +5161,7 @@ fn remote_and_local_waiters_do_not_queue_behind_each_other() {
         &["--local", LOCAL_REASON[0], LOCAL_REASON[1]],
         &[r".\tool.exe", "wait", &local_go_word],
     ));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, local_holder.id()));
+    local_holder.wait_for_journal_event("take");
     let mut local_waiter = case.start(&heavy_words_with_limit(
         "lw.log",
         &["--local", LOCAL_REASON[0], LOCAL_REASON[1]],
@@ -5269,7 +5269,7 @@ fn a_ctrl_c_in_the_local_wait_after_a_fallback_abandons_without_the_remote_field
         &["--local", LOCAL_REASON[0], LOCAL_REASON[1]],
         &[r".\tool.exe", "wait", &go_word],
     ));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, holder.id()));
+    holder.wait_for_journal_event("take");
     let steps = shown(&stub(&case, &["refuse busy"]));
     let gate = case.start(&routed_words(
         "out.log",
@@ -6426,7 +6426,7 @@ fn full_pools_on_both_builders_share_one_remote_wait() {
     let ticket = ticket_of(&case, pid);
     // The second-listed builder's slot frees first: the run takes it.
     let_go(&host_go);
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{pid},"#));
+    waiter.wait_for_journal_event("take");
     wait_until("the call on host", || call.exists());
     let claim: Value =
         serde_json::from_str(&fs::read_to_string(remote_claim(&case)).expect("host's slot has the run's claim")).expect("the claim is JSON");
@@ -6560,7 +6560,7 @@ fn a_run_going_on_to_the_next_builder_says_the_refusing_attempt_s_lines_first() 
         ],
     ));
     let running = case.start(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "hi"]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, running.id()));
+    running.wait_for_journal_event("take");
     // The route has read the declarations by the Mac's take, so host's build is the first read to find this file.
     let local = folder.join("local.toml");
     fs::write(&local, "patterns = ['*matches nothing*']\n").expect("the local file can be written");
@@ -6581,23 +6581,22 @@ fn the_refusing_builder_s_slot_is_let_go_before_the_next_builder_takes_its_own()
     let (host_go, mac_go) = (case.folder().join("host-go"), case.folder().join("mac-go"));
     let host_steps = shown(&stub(&case, &[&format!("wait {}", shown(&host_go))]));
     let host_holder = case.start(&routed_words("holder.log", &host_steps, &[], &[r".\host.exe", "out", "hi"]));
-    let holder_pid = host_holder.id();
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{holder_pid},"#));
+    host_holder.wait_for_journal_event("take");
     let wait_mac = format!("wait {}", shown(&mac_go));
     let steps = shown(&stub(&case, &["on mac-1", &wait_mac, "refuse version", "on builder", "status 0"]));
     // Both remote waits last as long as the hang guard, so only the awaited events end them, however loaded the PC.
     let budget = ["--test-remote-wait-ms", "600000"];
     let running = case.start(&routed_words("out.log", &steps, &budget, &[r".\tool.exe", "out", "hi"]));
     let pid = running.id();
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{pid},"#));
+    running.wait_for_journal_event("take");
     // A run waiting on the Mac's pool takes its slot once the refusing run lets it go.
     let waiter_steps = shown(&stub(&case, &["status 0"]));
     let waiter = case.start(&routed_words("waiter.log", &waiter_steps, &budget, &[r".\tool.exe", "out", "hi"]));
     let waiter_pid = waiter.id();
-    wait_for_journal_line(&case.root(), &format!(r#""event":"queue","pid":{waiter_pid},"#));
+    waiter.wait_for_journal_event("queue");
     let_go(&mac_go);
     // Host's pool stays full until the waiter holds the Mac's slot: the refusing run cannot take its own before.
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{waiter_pid},"#));
+    waiter.wait_for_journal_event("take");
     let_go(&host_go);
     let outcome = running.finish();
     let waited = waiter.finish();
@@ -7818,7 +7817,7 @@ fn a_builder_with_a_free_slot_wins_over_a_full_builder_listed_first() {
         &["--builder", SLOT_FIRST],
         &[r".\tool.exe", "out", "hi"],
     ));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, holder.id()));
+    holder.wait_for_journal_event("take");
 
     let (pid, outcome, call) = balanced_run(&case, "out.log");
     let_go(&go);
@@ -8365,7 +8364,7 @@ fn a_local_run_logging_into_another_worktree_of_its_repo_runs_here_as_before() {
 fn several_pool_holder(case: &Case, log: &str, program: &str, extra: &[&str], go: &Path) -> Running {
     let steps = shown(&stub(case, &[&format!("wait {}", shown(go))]));
     let running = case.start(&routed_words(log, &steps, extra, &[program, "out", "hi"]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, running.id()));
+    running.wait_for_journal_event("take");
     running
 }
 

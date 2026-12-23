@@ -12,8 +12,8 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::support::{
-    Case, FAKE_TOOL, Outcome, Running, assert_in_order, events_of, heavy_words, log_texts, none_words, run_words, shown, wait_for_file,
-    wait_for_journal_line, wait_until, wait_until_closed, write_counts,
+    Case, FAKE_TOOL, Outcome, Running, assert_in_order, events_of, heavy_words, log_texts, none_words, run_words, shown, wait_for_file, wait_until,
+    wait_until_closed, write_counts,
 };
 
 /// A light pool of one slot.
@@ -41,7 +41,7 @@ fn run_once(case: &Case) -> Outcome {
 /// and its command runs.
 fn holder(case: &Case, log: &str, go: &Path) -> Running {
     let running = start(case, log, Some(go), &[]);
-    wait_for_journal_line(&case.root(), &take_needle(running.id()));
+    running.wait_for_journal_event("take");
     let path = case.folder().join(log);
     wait_until("the holder's command writing its log", || {
         log_texts(&path).lines().any(|line| line == HOLDING)
@@ -125,12 +125,12 @@ fn a_no_slot_run_starts_while_every_heavy_and_light_slot_is_held() {
     let go = case.folder().join("go");
     let go_word = shown(&go);
     let heavy = case.start(&heavy_words("heavy.log", &[], &[FAKE_TOOL, "wait", &go_word, "exit", "0"]));
-    wait_for_journal_line(&case.root(), &take_needle(heavy.id()));
+    heavy.wait_for_journal_event("take");
     let light = holder(&case, "light.log", &go);
 
     let none = case.start(&none_words("none.log", &[], &[FAKE_TOOL, "exit", "0"]));
     let none_pid = none.id();
-    wait_for_journal_line(&case.root(), &format!(r#""event":"release","pid":{none_pid},"#));
+    none.wait_for_journal_event("release");
     let outcome = none.finish();
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
@@ -148,7 +148,7 @@ fn a_no_slot_run_writes_no_claim_or_ticket() {
     let go = case.folder().join("go");
     let go_word = shown(&go);
     let running = case.start(&none_words("none.log", &[], &[FAKE_TOOL, "wait", &go_word, "exit", "0"]));
-    wait_for_journal_line(&case.root(), &take_needle(running.id()));
+    running.wait_for_journal_event("take");
 
     for folder in ["slots", "waiting", "covered"] {
         assert_eq!(
@@ -191,7 +191,7 @@ fn waiters_of_one_kind_take_a_freed_slot_in_ticket_order() {
     second.wait_for_stderr("gate: waiting for a light slot (");
 
     let_go(&go_h);
-    wait_for_journal_line(&case.root(), &take_needle(first.id()));
+    first.wait_for_journal_event("take");
 
     assert!(second.is_running(), "the second waiter still waits");
     assert!(
@@ -199,7 +199,7 @@ fn waiters_of_one_kind_take_a_freed_slot_in_ticket_order() {
         "the second waiter has not taken the slot the first holds"
     );
     let_go(&go_1);
-    wait_for_journal_line(&case.root(), &take_needle(second.id()));
+    second.wait_for_journal_event("take");
     let_go(&go_2);
     let order = [take_needle(first.id()), take_needle(second.id())];
     for running in [holding, first, second] {
@@ -273,7 +273,7 @@ fn simultaneous_arrivals_with_free_slots_do_not_wait() {
     let runs: Vec<Running> = gos.iter().zip(&logs).map(|(go, log)| start(&case, log, Some(go), &[])).collect();
 
     for running in &runs {
-        wait_for_journal_line(&case.root(), &take_needle(running.id()));
+        running.wait_for_journal_event("take");
     }
 
     for go in &gos {
@@ -410,10 +410,7 @@ fn a_test_root_names_its_slots_with_its_hash() {
     let running = start(&case, "out.log", Some(&go), &[]);
     let claim = claim_path(&case);
 
-    let needle = take_needle(running.id());
-    running.wait_until("the gate journalling its take", || {
-        fs::read_to_string(case.root().join("events.jsonl")).is_ok_and(|text| text.contains(&needle))
-    });
+    running.wait_for_journal_event("take");
 
     let read = read_claim(&claim).expect("the claim is written before the take is journalled");
     assert_eq!(read.pid, running.id());

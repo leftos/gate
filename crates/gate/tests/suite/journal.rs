@@ -22,7 +22,7 @@ use crate::nesting::{marked, test_marker};
 use crate::routing::{BUSY_LINE, HOST, routed_case, routed_words, stub};
 use crate::support::{
     CORE_SECOND, Case, FAKE_TOOL, LOCAL_REASON, Outcome, TAILSCALE_STATUS_VARIABLE, assert_in_order, cpu_ticks, events, finish, heavy_words,
-    log_texts, none_words, release, run_words, shown, wait_for_journal_line, wait_until,
+    log_texts, none_words, release, run_words, shown, wait_until,
 };
 
 /// The words of a light run logging to `log` whose command exits with `status`.
@@ -328,7 +328,7 @@ fn journal_command_is_quoted_like_format_command_text() {
     let running = case.start(&run_words("out.log", &[], &[FAKE_TOOL, "wait", &go_word, "argv", "a b", "x\"y"]));
     // The claim is written (by rename) before the take is journalled, so it is complete once the take line is there.
     let claim_path = case.root().join("slots").join("gate-light-slot-0.json");
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, running.id()));
+    running.wait_for_journal_event("take");
     let claim = fs::read_to_string(&claim_path).expect("the held slot's claim can be read");
     fs::write(&go, "").expect("the go file can be made");
     let outcome = running.finish();

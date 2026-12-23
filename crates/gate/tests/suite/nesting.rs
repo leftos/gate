@@ -25,8 +25,8 @@ use crate::launch::{HIDDEN_LINE, LOCAL_HIDDEN, hidden_desktop_named};
 use crate::routing::{HOST, UNDER_PARENT_LINE, declare_desktop, heavy_words_with_limit, repo, routed_case, with_submodule};
 use crate::support::{
     Case, Escapee, FAKE_TOOL, GATE, Outcome, POLL, Running, assert_in_order, critical_words, events, events_of, finish, heavy_words, latest_run_of,
-    log_texts, none_words, run_words, said_pid, shown, start, take_of, tool, wait_for_file, wait_for_journal_line, wait_for_journal_line_where,
-    wait_until, write_counts, write_remote_json,
+    log_texts, none_words, run_words, said_pid, shown, start, take_of, tool, wait_for_file, wait_for_journal_line_where, wait_until, write_counts,
+    write_remote_json,
 };
 
 /// The line a covered gate says when its command matches the routing pattern `*tool*`.
@@ -126,7 +126,7 @@ fn has_tickets(case: &Case) -> bool {
 fn heavy_holder(case: &Case, go: &Path) -> Running {
     let go = shown(go);
     let holder = case.start(&heavy_words("holder.log", &[], &[FAKE_TOOL, "out", "holding", "wait", &go]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, holder.id()));
+    holder.wait_for_journal_event("take");
     holder
 }
 
@@ -1126,7 +1126,7 @@ fn a_gate_started_as_its_parent_gate_ends_runs_covered_by_the_gate_whose_command
         &heavy_words("a.log", &LOOK_OFTEN, &a_command),
         &test_marker(&case, "heavy"),
     ));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"covered","pid":{},"#, a.id()));
+    a.wait_for_journal_event("covered");
 
     let_go(go);
     let (e, first) = first_event(&case, e_pid);
@@ -1442,7 +1442,7 @@ const ONE_LIGHT: &str = r#"{"v":1,"light":1}"#;
 fn light_holder(case: &Case, go: &Path) -> Running {
     let go = shown(go);
     let holder = case.start(&run_words("holder.log", &[], &[FAKE_TOOL, "out", "holding", "wait", &go]));
-    wait_for_journal_line(&case.root(), &format!(r#""event":"take","pid":{},"#, holder.id()));
+    holder.wait_for_journal_event("take");
     holder
 }
 

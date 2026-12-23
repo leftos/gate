@@ -5,14 +5,14 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::os::windows::io::AsHandle;
 use std::os::windows::process::CommandExt;
-use std::panic::catch_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use gate_desktop::HelperExit;
 use serde_json::Value;
 
-use crate::support::{Case, FAKE_DESKTOP_HELPER, FAKE_TOOL, GATE, Outcome, finish, git, git_init, print_run, shown};
+use crate::support::{Case, FAKE_DESKTOP_HELPER, FAKE_TOOL, GATE, Outcome, finish, git, git_init, has_event_after, print_run, run_words, shown};
 
 #[test]
 fn each_case_gets_its_own_root() {
@@ -95,6 +95,54 @@ fn a_failed_git_setup_call_names_its_status_and_output() {
     assert!(message.contains("exit code: 1"), "the exit status is named: {message}");
     assert!(message.contains("nothing to commit"), "what git printed on stdout is named: {message}");
     assert!(message.contains("\"commit\""), "the arguments are named: {message}");
+}
+
+/// A journal line of `event` by the gate `pid`, with its line end.
+fn journal_line(event: &str, pid: u32) -> String {
+    format!("{{\"v\":1,\"event\":\"{event}\",\"pid\":{pid},\"slots\":[]}}\n")
+}
+
+/// Windows gives an ended gate's pid out again, so a line written before the running gate was started is not its own.
+#[test]
+fn a_journal_line_of_an_earlier_gate_with_the_same_pid_is_not_the_running_gates() {
+    let earlier = journal_line("take", 7);
+    let length = u64::try_from(earlier.len()).expect("a length fits");
+    let has_take = |later: &str| has_event_after(format!("{earlier}{later}").as_bytes(), length, "take", 7);
+
+    assert!(!has_take(""), "the earlier gate's line is not the running gate's");
+    assert!(has_take(&journal_line("take", 7)), "the running gate's own line is");
+    assert!(!has_take(&journal_line("take", 8)), "another gate's line is not");
+    assert!(!has_take(&journal_line("release", 7)), "another event's line is not");
+}
+
+#[test]
+fn a_torn_or_rolled_journal_is_read_as_far_as_it_goes() {
+    let earlier = journal_line("queue", 7);
+    let length = u64::try_from(earlier.len()).expect("a length fits");
+    let take = journal_line("take", 7);
+    let torn = format!("{earlier}{}", &take[..take.len() / 2]);
+
+    assert!(!has_event_after(torn.as_bytes(), length, "take", 7), "a line cut in half is no match");
+    let past_its_end = u64::try_from(take.len()).expect("a length fits") + 1;
+    assert!(
+        has_event_after(take.as_bytes(), past_its_end, "take", 7),
+        "a journal shorter than it was is read whole"
+    );
+}
+
+#[test]
+fn a_gate_that_ends_without_the_event_fails_the_wait_at_once() {
+    let case = Case::new("a_gate_that_ends_without_the_event_fails_the_wait_at_once");
+    let running = case.start(&run_words("out.log", &[], &[FAKE_TOOL, "exit", "0"]));
+
+    let payload = catch_unwind(AssertUnwindSafe(|| running.wait_for_journal_event("covered"))).expect_err("the gate is never covered");
+    let message = panic_text(&*payload);
+
+    assert!(message.contains("\"covered\""), "the event is named: {message}");
+    assert!(
+        message.contains("before the program exited with exit code: 0"),
+        "the program's status is named: {message}"
+    );
 }
 
 /// Pins this process, and so the gate it starts and the command under it, to its lowest core at normal priority. Each
