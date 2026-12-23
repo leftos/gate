@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::console::{Forwarding, GAT, Stamp, Stream};
 use crate::files::{self, HeldLock};
-use crate::forward::{Readers, Take};
+use crate::forward::{COMMAND_SOURCE, GIT_SOURCE, Readers, Take};
 use crate::lines::{Login, leader_start_text};
 use crate::pid_info;
 use crate::process_lines::{ProcessLines, image_of};
@@ -76,10 +76,10 @@ pub enum Forward {
     /// Standard output kept up to the cap, the end of standard error kept.
     Kept,
     /// Standard output kept up to the cap, standard error's lines said through the output as standard error, stamped as
-    /// this says.
+    /// this says, as a git step's streams are.
     Err(Stamp),
     /// Both streams' lines said through the output, each as itself, standard output stamped as the first says and
-    /// standard error as the second; nothing kept.
+    /// standard error as the second; nothing kept; the command's and its restores' streams.
     Both(Stamp, Stamp),
 }
 
@@ -452,10 +452,10 @@ fn unstamped_said(watch: &Watch<'_>, record: &Path, why: &str) {
 fn readers_started(readers: &mut Readers, child: &mut Child, watch: &Watch<'_>) -> io::Result<()> {
     let (out, err) = match (&watch.output, watch.forward) {
         (Some(output), Forward::Both(out, err)) => (
-            Take::Lines(Arc::clone(output), Stream::Out, out),
-            Take::Lines(Arc::clone(output), Stream::Err, err),
+            Take::Lines(Arc::clone(output), Stream::Out, out, COMMAND_SOURCE),
+            Take::Lines(Arc::clone(output), Stream::Err, err, COMMAND_SOURCE),
         ),
-        (Some(output), Forward::Err(err)) => (Take::Capped(watch.cap), Take::Lines(Arc::clone(output), Stream::Err, err)),
+        (Some(output), Forward::Err(err)) => (Take::Capped(watch.cap), Take::Lines(Arc::clone(output), Stream::Err, err, GIT_SOURCE)),
         _ => (Take::Capped(watch.cap), Take::Tail(STDERR_TAIL)),
     };
     match child.stdout.take() {

@@ -35,6 +35,9 @@ use crate::run::group_record;
 const END_GRACE: Duration = Duration::from_secs(2);
 /// The failing sampler's failure, as the Windows box's seam says it.
 const SAMPLER_FAIL: &str = "--test-box-sampler-fail makes every sample fail (test seam only)";
+/// The line said when a leftover process still holds the command's output open once the command ended, as the Windows
+/// box says it.
+const LEFTOVER: &str = "gate: remote command's output is still held open by a leftover process; stopped reading";
 
 /// What the command of a run is started with.
 pub struct Launch<'a> {
@@ -668,7 +671,8 @@ fn cross_of(end: CommandEnd, took: Duration) -> CrossEnd {
 /// How the cross build of `program`, run as `launch` started the command, that ran as `ran` ended, the ceiling's
 /// `verdict` on it: gone once the client is; the box's kill said as the box's kill of the command is ([`killed`]),
 /// naming the command; else the line of its ceiling's sampler's failure said when there is one, then the line of a
-/// start that failed or of the box's own failure.
+/// leftover still holding its output open when one did, then the line of a start that failed or of the box's own
+/// failure.
 fn cross_end<S: LineSink>(launch: &Launch<'_>, program: &str, ran: Result<Ran, NotRan>, verdict: &Verdict, output: &Output<S>) -> CommandEnd {
     if output.client_gone() {
         return CommandEnd::Gone;
@@ -677,7 +681,8 @@ fn cross_end<S: LineSink>(launch: &Launch<'_>, program: &str, ran: Result<Ran, N
     match (verdict.kill, ran) {
         (Some(kill), ran) => killed(launch, kill, ran, verdict, output),
         (None, Ok(ran)) => {
-            said_together(output, &failed.collect::<Vec<_>>());
+            let lines: Vec<(Stamp, String)> = failed.chain(leftover_line(ran.leftover)).collect();
+            said_together(output, &lines);
             end_of(&ran, false)
         }
         (None, Err(NotRan::Start(error))) => {
@@ -747,14 +752,14 @@ fn ended<S: LineSink>(launch: &Launch<'_>, record: &str, ran: Result<Ran, NotRan
     if matches!(end, CommandEnd::Exited(_)) && ran.ended_by.is_none() && !ran.leftover {
         removed_if_held(record, launch.lock, output);
     }
-    said_end_lines(launch, verdict, end, output);
+    said_end_lines(launch, verdict, end, ran.leftover, output);
     end
 }
 
 /// Says the ceiling's end lines after a command that ran and ended as `end`, nothing once the client is gone: the line
-/// of its sampler's failure when `verdict` holds one, then, after an exit or a signal, its load-adjusted seconds when
-/// `verdict` has them.
-fn said_end_lines<S: LineSink>(launch: &Launch<'_>, verdict: &Verdict, end: CommandEnd, output: &Output<S>) {
+/// of its sampler's failure when `verdict` holds one, then the line of a leftover still holding its output open when
+/// `leftover`, then, after an exit or a signal, its load-adjusted seconds when `verdict` has them.
+fn said_end_lines<S: LineSink>(launch: &Launch<'_>, verdict: &Verdict, end: CommandEnd, leftover: bool, output: &Output<S>) {
     if matches!(end, CommandEnd::Gone | CommandEnd::Cut) {
         return;
     }
@@ -762,8 +767,20 @@ fn said_end_lines<S: LineSink>(launch: &Launch<'_>, verdict: &Verdict, end: Comm
         .adjusted
         .filter(|_| matches!(end, CommandEnd::Exited(_) | CommandEnd::Signalled(_)))
         .map(|seconds| (Stamp::Bare, adjusted_line(launch.nonce, seconds)));
-    let lines: Vec<(Stamp, String)> = verdict.failed.iter().map(|line| (GAT, line.clone())).chain(adjusted).collect();
+    let lines: Vec<(Stamp, String)> = verdict
+        .failed
+        .iter()
+        .map(|line| (GAT, line.clone()))
+        .chain(leftover_line(leftover))
+        .chain(adjusted)
+        .collect();
     said_together(output, &lines);
+}
+
+/// The line saying a leftover process still holds the command's output open once the command ended, as the Windows box
+/// says it, when `leftover`; `None` otherwise.
+fn leftover_line(leftover: bool) -> Option<(Stamp, String)> {
+    leftover.then(|| (GAT, LEFTOVER.to_owned()))
 }
 
 /// Says `lines` on standard error together, each as its stamp says, nothing for none; a client gone meanwhile hears
@@ -778,16 +795,17 @@ fn said_together<S: LineSink>(output: &Output<S>, lines: &[(Stamp, String)]) {
 
 /// How the run whose command the box killed for `kill` ended, its group's ending as `ran` says, every record kept:
 /// [`CommandEnd::Gone`] and nothing said once the client is gone; else, said together, the line of the
-/// ceiling's sampler's failure when `verdict` holds one, a note when the ending failed (that the group could not be
-/// ended when it was still there after `SIGKILL`, else what failed after the kill), the kill line, the kill tag and the
-/// load-adjusted seconds when `verdict` has them, then [`CommandEnd::Killed`], as the run is a kill whatever its
-/// ending left.
+/// ceiling's sampler's failure when `verdict` holds one, the line of a leftover still holding the output open when one
+/// did, a note when the ending failed (that the group could not be ended when it was still there after `SIGKILL`, else
+/// what failed after the kill), the kill line, the kill tag and the load-adjusted seconds when `verdict` has them, then
+/// [`CommandEnd::Killed`], as the run is a kill whatever its ending left.
 fn killed<S: LineSink>(launch: &Launch<'_>, kill: Kill, ran: Result<Ran, NotRan>, verdict: &Verdict, output: &Output<S>) -> CommandEnd {
     if output.client_gone() {
         return CommandEnd::Gone;
     }
     let tag = BoxKill::of(kill.is_backstop());
     let what = kill.note_word();
+    let leftover = leftover_line(ran.as_ref().is_ok_and(|ran| ran.leftover));
     let note = ran.err().map(|not| match not {
         NotRan::Failed(why) if is_still_there(&why) => format!("gate: note: the box's {what} kill could not end job {}: {why}", launch.job),
         not => format!("gate: note: after the box's {what} kill: {}", unran(not)),
@@ -800,9 +818,10 @@ fn killed<S: LineSink>(launch: &Launch<'_>, kill: Kill, ran: Result<Ran, NotRan>
         .failed
         .iter()
         .cloned()
-        .chain(note)
-        .chain([line])
         .map(|line| (GAT, line))
+        .chain(leftover)
+        .chain(note.map(|note| (GAT, note)))
+        .chain([(GAT, line)])
         .chain([(Stamp::Bare, tagged)])
         .chain(adjusted)
         .collect();
@@ -984,7 +1003,7 @@ mod tests {
     use std::io;
     use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
-    use std::process::ExitStatus;
+    use std::process::{Command, ExitStatus};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex, PoisonError};
@@ -993,11 +1012,11 @@ mod tests {
 
     use gate_watchdog::{CpuSource, Kill, Pump};
     use gate_wire::stamp::{is_process_line, unstamped};
-    use gate_wire::{BoxKill, adjusted_prefix, killed_line, started_line};
+    use gate_wire::{BoxKill, adjusted_line, adjusted_prefix, killed_line, started_line};
 
     use super::{
-        Beat, Ceiling, CrossEnd, Launch, Sampler, Verdict, command_record, cross_end, cross_of, end_of, ended, removed_if_held, run_command,
-        run_with, with_folder,
+        Beat, Ceiling, CrossEnd, LEFTOVER, Launch, Sampler, Verdict, command_record, cross_end, cross_of, end_of, ended, removed_if_held,
+        run_command, run_with, with_folder,
     };
     use crate::console::{Forwarding, HungUpSink, LineSink, Output, RecordingSink, Stamp, Stream};
     use crate::files::{HeldLock, held_for_test};
@@ -1240,6 +1259,17 @@ mod tests {
         }
     }
 
+    /// A command that ran and exited 0, a leftover holding its output open.
+    fn leftover_ran() -> Ran {
+        Ran {
+            status: ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            leftover: true,
+            ended_by: None,
+        }
+    }
+
     /// A backstop kill of a 1 s ceiling.
     fn backstop() -> Kill {
         Kill::Backstop {
@@ -1368,6 +1398,107 @@ mod tests {
         assert!(case.record().exists(), "the command's record is kept");
         assert!(!case.group_record().exists(), "the group record is removed");
         assert!(group_gone_soon(group), "the command's group is ended");
+    }
+
+    #[test]
+    fn an_ordinary_end_with_a_leftover_says_its_line_before_the_adjusted_line() {
+        let case = Case::new("leftover-end");
+        let output = recording();
+        fs::write(case.record(), "ours").expect("the record is written");
+        let words = ["/bin/sh".to_owned()];
+        let record = command_record(&case.work);
+        let verdict = Verdict {
+            adjusted: Some(1.5),
+            ..Verdict::default()
+        };
+        let end = ended(&case.launch(&words, &unwatched()), &record, Ok(leftover_ran()), &verdict, &output);
+        assert_eq!(command_status(end), 0, "{:?}", output.sink().lines());
+        assert_eq!(said(&output, Stream::Err), [LEFTOVER.to_owned(), adjusted_line(NONCE, 1.5)]);
+        assert!(case.record().exists(), "a leftover keeps the record");
+
+        let output = recording();
+        let verdict = Verdict {
+            failed: vec!["gate: sampler failed".to_owned()],
+            ..Verdict::default()
+        };
+        let end = cross_end(&case.launch(&words, &unwatched()), "dotnet", Ok(leftover_ran()), &verdict, &output);
+        assert_eq!(end, CommandEnd::Exited(0));
+        assert_eq!(
+            said(&output, Stream::Err),
+            ["gate: sampler failed".to_owned(), LEFTOVER.to_owned()],
+            "the cross build says the same line after the sampler's failure"
+        );
+    }
+
+    #[test]
+    fn a_backstop_kill_with_a_leftover_says_its_line_before_the_kill_line_and_the_tag() {
+        let case = Case::new("leftover-kill");
+        let output = recording();
+        fs::write(case.record(), "ours").expect("the record is written");
+        let words = ["/bin/sh".to_owned()];
+        let record = command_record(&case.work);
+        let ran = Ran {
+            status: ExitStatus::from_raw(libc::SIGKILL),
+            ended_by: Some(EndedBy::Halted(Halt("backstop".to_owned()))),
+            ..leftover_ran()
+        };
+        let status = command_status(ended(&case.launch(&words, &unwatched()), &record, Ok(ran), &backstop_verdict(), &output));
+        assert_eq!(status, 124, "{:?}", output.sink().lines());
+        assert_eq!(
+            said(&output, Stream::Err),
+            [LEFTOVER.to_owned(), backstop().line("/bin/sh"), killed_line(NONCE, BoxKill::Backstop)]
+        );
+        assert!(case.record().exists(), "the record is kept");
+    }
+
+    #[test]
+    fn a_leftover_with_the_client_gone_says_nothing() {
+        let case = Case::new("leftover-gone");
+        let words = ["/bin/sh".to_owned()];
+        let record = command_record(&case.work);
+        let killed = Ran {
+            status: ExitStatus::from_raw(libc::SIGKILL),
+            ended_by: Some(EndedBy::Halted(Halt("backstop".to_owned()))),
+            ..leftover_ran()
+        };
+        for (ran, verdict) in [(leftover_ran(), Verdict::default()), (killed, backstop_verdict())] {
+            let output = recording();
+            output.mark_gone();
+            fs::write(case.record(), "ours").expect("the record is written");
+            let status = command_status(ended(&case.launch(&words, &unwatched()), &record, Ok(ran), &verdict, &output));
+            assert_eq!(status, 255, "{:?}", output.sink().lines());
+            assert!(
+                output.sink().lines().is_empty(),
+                "nothing is said to a gone client: {:?}",
+                output.sink().lines()
+            );
+            assert!(case.record().exists(), "the record is kept");
+        }
+    }
+
+    #[test]
+    fn a_command_that_leaves_a_holder_of_its_output_says_the_leftover_line_and_keeps_its_status() {
+        let case = Case::new("leftover-real");
+        let marker = case.base.join("escaped");
+        let output = recording();
+        let script = format!(
+            "perl -e 'use POSIX; POSIX::setsid(); open(F, \">\", $ARGV[0]); close F; sleep 60' '{0}' & \
+             while [ ! -e '{0}' ]; do sleep 0.05; done; echo $!; exit 4",
+            marker.display()
+        );
+        let status = case.run(&["/bin/sh", "-c", script.as_str()], &[], None, &output);
+        let escaped: i32 = said(&output, Stream::Out)
+            .first()
+            .and_then(|line| line.trim().parse().ok())
+            .expect("the command said the escaped process's pid");
+        // SAFETY: `escaped` is the perl this case started; the kill only ends it.
+        unsafe {
+            libc::kill(escaped, libc::SIGKILL);
+        }
+        let _ = fs::remove_file(&marker);
+        assert_eq!(status, 4, "{:?}", output.sink().lines());
+        assert_eq!(said(&output, Stream::Err), [started_line(NONCE), LEFTOVER.to_owned()]);
+        assert!(case.record().exists(), "a leftover keeps the record");
     }
 
     #[test]
@@ -1730,20 +1861,42 @@ mod tests {
         assert!(output.sink().lines().is_empty(), "nothing is said: {:?}", output.sink().lines());
     }
 
+    /// Set in the child of [`a_command_whose_parent_ignores_term_still_dies_on_term_and_keeps_its_record`] that runs
+    /// the case, so only that child ignores `SIGTERM`.
+    const IGNORED_TERM: &str = "GATE_BOX_TEST_COMMAND_IGNORES_TERM";
+
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the spawn lock is the Windows gate's; this re-runs this test's own binary"
+    )]
     fn a_command_whose_parent_ignores_term_still_dies_on_term_and_keeps_its_record() {
+        if std::env::var_os(IGNORED_TERM).is_none() {
+            let exe = std::env::current_exe().expect("the test binary's path is readable");
+            let run = Command::new(exe)
+                .args([
+                    "--exact",
+                    "command::tests::a_command_whose_parent_ignores_term_still_dies_on_term_and_keeps_its_record",
+                ])
+                .env(IGNORED_TERM, "1")
+                .output()
+                .expect("the test's own binary runs");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "the child case did not run once and pass: {stdout}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
         let case = Case::new("term-ignored");
         let output = recording();
-        // SAFETY: setting a disposition touches no memory; nextest runs this case in a process of its own, and the
-        // default is put back before any assertion.
+        // SAFETY: setting a disposition touches no memory; this process runs only this case, its parent having re-run
+        // the binary for it.
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
         }
         let status = case.run(&["/bin/sh", "-c", "kill -TERM $$; exit 0"], &[], None, &output);
-        // SAFETY: as above.
-        unsafe {
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-        }
         assert_eq!(status, 143, "the command took TERM with its default action");
         assert!(case.record().exists(), "a signalled command keeps its record");
     }

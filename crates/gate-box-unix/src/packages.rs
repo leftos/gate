@@ -512,11 +512,14 @@ mod restore {
     use crate::files::{self, HeldLock};
     use crate::git::{CLOSED_STATUS, GitClass, RunGit, exit_failed};
     use crate::lines::{Along, FAILED_STATUS, NUGET_SCRATCH_VARIABLE};
-    use crate::process::{self, EndedBy, Ending, Forward, GroupRecord, NotRan, Watch, run_watched};
+    use crate::process::{self, EndedBy, Ending, Forward, GroupRecord, NotRan, Ran, Watch, run_watched};
     use crate::run::{REFUSED_STATUS, Request, Unready};
 
     /// How long the install's group has, once asked to end with `SIGTERM`, before `SIGKILL`: the command's grace.
     const END_GRACE: Duration = Duration::from_secs(2);
+    /// The line said when a leftover process still holds the install's output open once it ended, as the Windows box
+    /// says it.
+    const LEFTOVER: &str = "gate: remote the package restore's output is still held open by a leftover process; stopped reading";
 
     /// The group record of the install in the work folder `work`, `<work>.packages.pgid`, which `box stop` reads and
     /// the next run looks at before its first git step.
@@ -835,7 +838,8 @@ mod restore {
     /// of `along.blender_names` removed from the environment it inherits, as the leader of a process group of its own
     /// recorded in `<work>.packages.pgid` under the job `<job>-packages`, which `box stop` reads; both its streams forwarded
     /// through `output`, no deadline, and a client gone ending its group. An install that exited or was ended by a
-    /// signal is followed by a line saying how long it ran.
+    /// signal is followed by the line of a leftover still holding its output open when one did, then a line saying how
+    /// long it ran.
     fn ran_install<S: LineSink + 'static>(restore: &Restore<'_, '_, S>, manager: &Manager, folder: &Path, place: &str) -> Installed {
         let (request, output) = (restore.request, restore.output);
         let job = format!("{}-packages", request.job);
@@ -891,19 +895,28 @@ mod restore {
         if output.client_gone() || ran.ended_by == Some(EndedBy::Gone) {
             return Installed::Ended(CLOSED_STATUS);
         }
-        // Said after the install's own output and before any line saying it failed.
-        let shown = if place == "." {
-            String::new()
-        } else {
-            format!(" in {}", escaped(place))
-        };
-        let took = format!("gate: {} install took {:.1} s{shown}", manager.name, started.elapsed().as_secs_f64());
-        let _ = output.say(Stream::Err, GAT, &took);
+        ended_said(&ran, manager, place, started.elapsed(), output);
         match (ran.status.code(), ran.status.signal()) {
             (Some(code), _) => Installed::Exited(code),
             (None, Some(signal)) => Installed::Signalled(signal),
             (None, None) => Installed::Ended(said(output, &[&unseen("it gave no status".to_owned())], FAILED_STATUS)),
         }
+    }
+
+    /// Says the line of a leftover process still holding the install's output open when `ran` says one did and the
+    /// client is there, then the line saying `manager`'s install took `took` s in `place`, as the Windows box does: the
+    /// leftover line before the took line, both after the install's own output and before any line saying it failed.
+    fn ended_said<S: LineSink>(ran: &Ran, manager: &Manager, place: &str, took: Duration, output: &Output<S>) {
+        if ran.leftover && !output.client_gone() {
+            let _ = output.say(Stream::Err, GAT, LEFTOVER);
+        }
+        let shown = if place == "." {
+            String::new()
+        } else {
+            format!(" in {}", escaped(place))
+        };
+        let line = format!("gate: {} install took {:.1} s{shown}", manager.name, took.as_secs_f64());
+        let _ = output.say(Stream::Err, GAT, &line);
     }
 
     /// Why the runner gave no exit for the install, `not`.
@@ -936,27 +949,70 @@ mod restore {
     mod tests {
         use std::fs;
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+        use std::os::unix::process::ExitStatusExt;
         use std::path::{Path, PathBuf};
-        use std::process::{Command, Stdio};
+        use std::process::{Command, ExitStatus, Stdio};
         use std::sync::Arc;
+        use std::time::Duration;
 
         use base64::Engine;
         use base64::engine::general_purpose::STANDARD;
         use gate_wire::{PathForm, Payload, Refusal, refused_line};
         use serde_json::json;
 
-        use super::{lockfile_for, packages_group_record, real_folder, update};
-        use crate::console::{Output, RecordingSink};
+        use super::{LEFTOVER, ended_said, lockfile_for, packages_group_record, real_folder, update};
+        use crate::console::{Forwarding, Output, RecordingSink, Stream};
         use crate::files::{effective_uid, held_for_test};
         use crate::git::test_program;
         use crate::lines::{Along, Godot};
-        use crate::packages::packages_line;
+        use crate::packages::{MANAGERS, packages_line};
+        use crate::process::Ran;
         use crate::run::{REFUSED_STATUS, Request, Unready, run_git};
 
         const KEY: &str = "repo-0123abcd";
         const NONCE: &str = "0123456789abcdef0123456789abcdef";
         /// A pnpm lockfile's text.
         const LOCKFILE: &str = "lockfileVersion: '9.0'\n";
+
+        /// An install that exited 0, a leftover holding its output open when `leftover`.
+        fn ran(leftover: bool) -> Ran {
+            Ran {
+                status: ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                leftover,
+                ended_by: None,
+            }
+        }
+
+        #[test]
+        fn a_leftover_install_says_its_line_before_the_took_line_and_a_gone_client_hears_nothing() {
+            let manager = MANAGERS[0];
+            let output = Arc::new(Output::new(RecordingSink::default()));
+            ended_said(&ran(true), manager, "web", Duration::from_millis(1200), &output);
+            assert_eq!(
+                output.sink().said(),
+                [
+                    (Stream::Err, LEFTOVER.to_owned()),
+                    (Stream::Err, "gate: pnpm install took 1.2 s in web".to_owned()),
+                ]
+            );
+            let output = Arc::new(Output::new(RecordingSink::default()));
+            ended_said(&ran(false), manager, "web", Duration::from_millis(1200), &output);
+            assert_eq!(
+                output.sink().said(),
+                [(Stream::Err, "gate: pnpm install took 1.2 s in web".to_owned())],
+                "no leftover, no line"
+            );
+            let output = Arc::new(Output::new(RecordingSink::default()));
+            output.mark_gone();
+            ended_said(&ran(true), manager, "web", Duration::from_millis(1200), &output);
+            assert!(
+                output.sink().lines().is_empty(),
+                "a gone client hears nothing: {:?}",
+                output.sink().lines()
+            );
+        }
 
         /// A work root in a temp folder of the case `name`, private to this process and removed when the case ends:
         /// its `<root>/work`, the work folder a git repository ignoring `node_modules`, and a folder for the manager

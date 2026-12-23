@@ -34,7 +34,7 @@ use crate::console::{Forwarding, GAT, LineSink, Output, Stamp, Stream};
 use crate::files::{self, HeldLock};
 use crate::git::CLOSED_STATUS;
 use crate::lines::{Along, FAILED_STATUS, NUGET_SCRATCH_VARIABLE};
-use crate::process::{self, EndedBy, Ending, Forward, GroupRecord, NotRan, Watch, run_watched};
+use crate::process::{self, EndedBy, Ending, Forward, GroupRecord, NotRan, Ran, Watch, run_watched};
 use crate::run::{REFUSED_STATUS, Request, Unready};
 use crate::run_lock;
 
@@ -42,6 +42,9 @@ use crate::run_lock;
 const MANIFEST_NAMES: [&str; 2] = [".config/dotnet-tools.json", "dotnet-tools.json"];
 /// How long the restore's group has, once asked to end with `SIGTERM`, before `SIGKILL`: the command's grace.
 const END_GRACE: Duration = Duration::from_secs(2);
+/// The line said when a leftover process still holds the restore's output open once it ended, as the Windows box says
+/// it.
+const LEFTOVER: &str = "gate: remote the restore's output is still held open by a leftover process; stopped reading";
 /// The builder-wide lock around every tool restore: its underscore keeps it from ever being a `--lock` name.
 const RESTORE_LOCK: &str = "dotnet_tools";
 /// How long a tool restore waits for [`RESTORE_LOCK`].
@@ -386,7 +389,7 @@ fn restore_command(place: &Path, restoring: &Restoring<'_>) -> Command {
 /// Runs `dotnet` as [`restore_command`] gives it for `restoring` in `place`, as the leader of a process group of its
 /// own recorded in `<work>.tools.pgid` under the job `<job>-tools`, which `box stop` reads; both its streams forwarded
 /// through `output`, no deadline, and a client gone ending its group. A restore that exited or was ended by a signal is
-/// followed by a line saying how long it ran.
+/// followed by the line of a leftover still holding its output open when one did, then a line saying how long it ran.
 fn restored<S: LineSink + 'static>(
     request: &Request<'_>,
     place: &Path,
@@ -436,9 +439,7 @@ fn restored<S: LineSink + 'static>(
     if output.client_gone() || ran.ended_by == Some(EndedBy::Gone) {
         return Restored::Ended(CLOSED_STATUS);
     }
-    // Said after the restore's own output and before any line saying it failed.
-    let took = format!("gate: {called} took {:.1} s", started.elapsed().as_secs_f64());
-    let _ = output.say(Stream::Err, GAT, &took);
+    ended_said(&ran, called, started.elapsed(), output);
     match (ran.status.code(), ran.status.signal()) {
         (Some(code), _) => Restored::Exited(code),
         (None, Some(signal)) => Restored::Signalled(signal),
@@ -448,6 +449,17 @@ fn restored<S: LineSink + 'static>(
             FAILED_STATUS,
         )),
     }
+}
+
+/// Says the line of a leftover process still holding the restore's output open when `ran` says one did and the client
+/// is there, then the line saying `called` took `took` s, as the Windows box does: the leftover line before the took
+/// line, both after the restore's own output and before any line saying it failed.
+fn ended_said<S: LineSink>(ran: &Ran, called: &str, took: Duration, output: &Output<S>) {
+    if ran.leftover && !output.client_gone() {
+        let _ = output.say(Stream::Err, GAT, LEFTOVER);
+    }
+    let line = format!("gate: {called} took {:.1} s", took.as_secs_f64());
+    let _ = output.say(Stream::Err, GAT, &line);
 }
 
 /// Why the runner gave no exit for the restore, `not`.
@@ -479,9 +491,15 @@ fn said_as<S: LineSink>(output: &Output<S>, lines: &[(Stamp, &str)], status: u8)
 #[expect(clippy::expect_used, reason = "a test that cannot make its folders or files must fail loudly")]
 mod tests {
     use std::fs;
+    use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
+    use std::process::ExitStatus;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::{hash, manifests, walk};
+    use super::{LEFTOVER, ended_said, hash, manifests, walk};
+    use crate::console::{Forwarding, Output, RecordingSink, Stream};
+    use crate::process::Ran;
 
     /// A folder for one test, removed when it ends.
     struct Scratch(PathBuf);
@@ -590,6 +608,45 @@ mod tests {
         assert!(
             said.starts_with(&format!("gate: remote could not read the tool manifest {}: ", folder.display())),
             "{said}"
+        );
+    }
+
+    /// A restore that exited 0, a leftover holding its output open when `leftover`.
+    fn ran(leftover: bool) -> Ran {
+        Ran {
+            status: ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            leftover,
+            ended_by: None,
+        }
+    }
+
+    #[test]
+    fn a_leftover_restore_says_its_line_before_the_took_line_and_a_gone_client_hears_nothing() {
+        let output = Arc::new(Output::new(RecordingSink::default()));
+        ended_said(&ran(true), "dotnet tool restore", Duration::from_millis(1200), &output);
+        assert_eq!(
+            output.sink().said(),
+            [
+                (Stream::Err, LEFTOVER.to_owned()),
+                (Stream::Err, "gate: dotnet tool restore took 1.2 s".to_owned()),
+            ]
+        );
+        let output = Arc::new(Output::new(RecordingSink::default()));
+        ended_said(&ran(false), "dotnet tool restore", Duration::from_millis(1200), &output);
+        assert_eq!(
+            output.sink().said(),
+            [(Stream::Err, "gate: dotnet tool restore took 1.2 s".to_owned())],
+            "no leftover, no line"
+        );
+        let output = Arc::new(Output::new(RecordingSink::default()));
+        output.mark_gone();
+        ended_said(&ran(true), "dotnet tool restore", Duration::from_millis(1200), &output);
+        assert!(
+            output.sink().lines().is_empty(),
+            "a gone client hears nothing: {:?}",
+            output.sink().lines()
         );
     }
 }

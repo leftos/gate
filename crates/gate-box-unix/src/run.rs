@@ -2858,6 +2858,9 @@ mod tests {
     const KEY: &str = "repo-0123abcd";
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    /// Set in the child of [`a_restore_under_a_box_that_ignores_sigterm_still_ends_on_the_first_signal`] that runs the
+    /// case, so only that child ignores `SIGTERM`.
+    const IGNORED_TERM: &str = "GATE_BOX_TEST_RESTORE_IGNORES_TERM";
 
     /// Runs git with `args` to set a case up or look at it; its standard output, trimmed, and whether it exited 0.
     #[expect(
@@ -7001,10 +7004,33 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the spawn lock is the Windows gate's; this re-runs this test's own binary"
+    )]
     fn a_restore_under_a_box_that_ignores_sigterm_still_ends_on_the_first_signal() {
+        if std::env::var_os(IGNORED_TERM).is_none() {
+            let exe = std::env::current_exe().expect("the test binary's path is readable");
+            let run = Command::new(exe)
+                .args([
+                    "--exact",
+                    "run::tests::a_restore_under_a_box_that_ignores_sigterm_still_ends_on_the_first_signal",
+                ])
+                .env(IGNORED_TERM, "1")
+                .output()
+                .expect("the test's own binary runs");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "the child case did not run once and pass: {stdout}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
         let case = Case::new("tools-stop-ignored");
         // An ssh session can start the box with SIGTERM ignored, which a child keeps across its exec unless reset.
-        // SAFETY: `SIG_IGN` for SIGTERM in this case's own process (nextest runs each case in one) touches no memory.
+        // SAFETY: setting a disposition touches no memory; this process runs only this case, its parent having re-run
+        // the binary for it.
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
         }

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::console::{Forwarding, Stamp, Stream};
+use crate::console::{Forwarding, GAT, Stamp, Stream};
 
 /// How long the drain waits for every reader to reach its pipe's end.
 pub const DRAIN: Duration = Duration::from_secs(2);
@@ -26,10 +26,16 @@ const SLICE: Duration = Duration::from_millis(50);
 /// The most bytes of one forwarded line handed on: the rest of a longer line is dropped.
 pub const LINE_CAP: usize = 64 * 1024;
 
+/// The source word the Windows box gives the command's streams in a read failure.
+pub const COMMAND_SOURCE: &str = "the command's";
+/// The source word the Windows box gives a git step's streams in a read failure.
+pub const GIT_SOURCE: &str = "git's";
+
 /// What a reader does with what it reads.
 pub enum Take {
-    /// Says each line ([`LineSplitter`]) on the stream through the output, stamped as the caller says.
-    Lines(Arc<dyn Forwarding>, Stream, Stamp),
+    /// Says each line ([`LineSplitter`]) on the stream through the output, stamped as the caller says; a read failure
+    /// is said through the output naming `source`, as the Windows box says it, and is not recorded.
+    Lines(Arc<dyn Forwarding>, Stream, Stamp, &'static str),
     /// Keeps the first bytes, this many, and notes whether more came.
     Capped(usize),
     /// Keeps the last bytes, this many.
@@ -46,7 +52,7 @@ struct Shared {
     kept: Mutex<Vec<u8>>,
     /// Set once more bytes came than [`Take::Capped`] keeps.
     over: AtomicBool,
-    /// Why a read failed, when one did.
+    /// Why a kept reader's read failed, when one did: a forwarding reader says its read failure and records nothing.
     failed: Mutex<Option<io::Error>>,
     /// Set once the reader reached its pipe's end or a failed read.
     ended: AtomicBool,
@@ -217,7 +223,7 @@ impl Reader {
                 Ok(read) => self.took(&chunk[..read], &mut lines),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+                    self.read_failed(error);
                     break;
                 }
             }
@@ -228,6 +234,22 @@ impl Reader {
         self.shared.in_flight.store(false, Ordering::SeqCst);
         // A drain that stopped waiting has dropped its receiver; nothing is left to tell.
         let _ = self.ended.send(());
+    }
+
+    /// Does with a read failure as the reader's [`Take`] says: a forwarding reader says the line on standard error as
+    /// the Windows box says it and records nothing, so the run keeps its status; a keeping reader records the failure
+    /// for its caller.
+    fn read_failed(&mut self, error: io::Error) {
+        let forwarding = match &self.take {
+            Take::Lines(output, stream, _, source) => Some((Arc::clone(output), stream_name(*stream), *source)),
+            Take::Capped(_) | Take::Tail(_) => None,
+        };
+        let Some((output, stream, source)) = forwarding else {
+            *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+            return;
+        };
+        let line = format!("gate: remote could not read {source} {stream}: {error}");
+        self.say(&output, Stream::Err, GAT, &line);
     }
 
     /// Does with `bytes` as the reader's [`Take`] says.
@@ -253,22 +275,38 @@ impl Reader {
         }
     }
 
-    /// Says `line` through the output, unless the readers were stopped, a write of this reader's failed before, or the
-    /// client is gone, looked at before the output lock is taken, so a reader never waits on the lock to write to no
-    /// one; a write that fails marks the client gone in the output and drops every later line.
-    fn forward(&mut self, line: &[u8]) {
-        let Take::Lines(output, stream, stamp) = &self.take else {
-            return;
-        };
+    /// Says `line` through `output` on `stream` as `stamp` says, unless the readers were stopped, a write of this
+    /// reader's failed before, or the client is gone, looked at before the output lock is taken, so a reader never
+    /// waits on the lock to write to no one; `writing` is set around the write so a drain that gives up on a client
+    /// stalled in it sees the reader there, and a write that fails marks the client gone in the output and drops every
+    /// later line.
+    fn say(&mut self, output: &Arc<dyn Forwarding>, stream: Stream, stamp: Stamp, line: &str) {
         if self.write_failed || self.stopped.load(Ordering::SeqCst) || output.client_gone() {
             return;
         }
         self.shared.writing.store(true, Ordering::SeqCst);
-        let said = output.say_unless(&self.stopped, *stream, *stamp, &String::from_utf8_lossy(line));
+        let said = output.say_unless(&self.stopped, stream, stamp, line);
         self.shared.writing.store(false, Ordering::SeqCst);
         if said.is_err() {
             self.write_failed = true;
         }
+    }
+
+    /// Forwards `line` through the output as this reader's take says, through [`Reader::say`].
+    fn forward(&mut self, line: &[u8]) {
+        let Take::Lines(output, stream, stamp, _) = &self.take else {
+            return;
+        };
+        let (output, stream, stamp) = (Arc::clone(output), *stream, *stamp);
+        self.say(&output, stream, stamp, &String::from_utf8_lossy(line));
+    }
+}
+
+/// The stream's name as a read-failure line gives it, as the Windows box does.
+fn stream_name(stream: Stream) -> &'static str {
+    match stream {
+        Stream::Out => "stdout",
+        Stream::Err => "stderr",
     }
 }
 
@@ -316,7 +354,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{LINE_CAP, LineSplitter, Readers, Take};
+    use super::{COMMAND_SOURCE, GIT_SOURCE, LINE_CAP, LineSplitter, Readers, Take};
     use gate_wire::stamp::{Tag, unstamped};
 
     use crate::console::{FailingSink, Forwarding, LineSink, Output, RecordingSink, Stamp, Stream};
@@ -404,7 +442,7 @@ mod tests {
         for (tag, stream) in [("out", Stream::Out), ("err", Stream::Err)] {
             let forwarding: Arc<dyn Forwarding> = output.clone();
             readers
-                .read(Lines::new(tag, LINES), Take::Lines(forwarding, stream, Stamp::Bare))
+                .read(Lines::new(tag, LINES), Take::Lines(forwarding, stream, Stamp::Bare, COMMAND_SOURCE))
                 .expect("the reader starts");
         }
         let drained = readers.drain();
@@ -447,7 +485,10 @@ mod tests {
         let mut readers = Readers::default();
         let forwarding: Arc<dyn Forwarding> = output.clone();
         readers
-            .read(Held { given: false, release: held }, Take::Lines(forwarding, Stream::Err, Stamp::Bare))
+            .read(
+                Held { given: false, release: held },
+                Take::Lines(forwarding, Stream::Err, Stamp::Bare, COMMAND_SOURCE),
+            )
             .expect("the reader starts");
         let started = Instant::now();
         let drained = readers.drain_within(Duration::from_millis(300), Duration::from_secs(30));
@@ -471,6 +512,37 @@ mod tests {
         }
     }
 
+    /// A pipe whose every read fails at once with `error`.
+    struct Refuses {
+        error: &'static str,
+    }
+
+    impl Read for Refuses {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other(self.error))
+        }
+    }
+
+    #[test]
+    fn a_read_failure_stalled_in_its_write_marks_the_client_gone_and_is_not_taken_for_a_leftover() {
+        let (release, held) = mpsc::channel();
+        let output = Arc::new(Output::new(Stuck { release: Mutex::new(held) }));
+        let mut readers = Readers::default();
+        let forwarding: Arc<dyn Forwarding> = output.clone();
+        readers
+            .read(
+                Refuses { error: "the pipe broke" },
+                Take::Lines(forwarding, Stream::Out, Stamp::Bare, COMMAND_SOURCE),
+            )
+            .expect("the reader starts");
+        let drained = readers.drain_within(Duration::from_millis(100), Duration::from_millis(500));
+        drop(release);
+        assert!(drained.stalled, "a reader stalled in the failure line's write is in a write");
+        assert!(!drained.all_ended, "the stalled write has not ended");
+        assert!(output.client_gone(), "a client stalled in the write is marked gone");
+        assert!(drained.kept.iter().all(Result::is_ok), "the forwarded read failure is not recorded");
+    }
+
     #[test]
     fn a_reader_still_in_a_write_when_the_drain_gives_up_marks_the_client_gone_within_the_whole_bound() {
         let (release, held) = mpsc::channel();
@@ -478,7 +550,7 @@ mod tests {
         let mut readers = Readers::default();
         let forwarding: Arc<dyn Forwarding> = output.clone();
         readers
-            .read(&b"a\nb\n"[..], Take::Lines(forwarding, Stream::Err, Stamp::Bare))
+            .read(&b"a\nb\n"[..], Take::Lines(forwarding, Stream::Err, Stamp::Bare, COMMAND_SOURCE))
             .expect("the reader starts");
         let started = Instant::now();
         let drained = readers.drain_within(Duration::from_millis(100), Duration::from_millis(500));
@@ -494,7 +566,7 @@ mod tests {
         let mut readers = Readers::default();
         let forwarding: Arc<dyn Forwarding> = output.clone();
         readers
-            .read(Lines::new("err", 50), Take::Lines(forwarding, Stream::Err, Stamp::Bare))
+            .read(Lines::new("err", 50), Take::Lines(forwarding, Stream::Err, Stamp::Bare, COMMAND_SOURCE))
             .expect("the reader starts");
         assert!(readers.drain().all_ended);
         assert!(output.client_gone());
@@ -532,7 +604,7 @@ mod tests {
         let mut readers = Readers::default();
         let forwarding: Arc<dyn Forwarding> = output.clone();
         readers
-            .read(&b"a\nb\n"[..], Take::Lines(forwarding, Stream::Err, Stamp::Bare))
+            .read(&b"a\nb\n"[..], Take::Lines(forwarding, Stream::Err, Stamp::Bare, COMMAND_SOURCE))
             .expect("the reader starts");
         // Far past what a reader that takes no lock needs to reach its pipe's end.
         let drained = readers.drain_within(Duration::from_secs(10), Duration::from_secs(10));
@@ -552,7 +624,9 @@ mod tests {
             (&b"gate-remote-heartbeat: 5\n"[..], Stream::Err, Stamp::Bare),
         ] {
             let forwarding: Arc<dyn Forwarding> = output.clone();
-            readers.read(pipe, Take::Lines(forwarding, stream, stamp)).expect("the reader starts");
+            readers
+                .read(pipe, Take::Lines(forwarding, stream, stamp, COMMAND_SOURCE))
+                .expect("the reader starts");
         }
         assert!(readers.drain().all_ended);
 
@@ -588,5 +662,70 @@ mod tests {
         readers.read(&b"0123"[..], Take::Capped(4)).expect("the reader starts");
         let kept: Vec<(Vec<u8>, bool)> = readers.drain().kept.into_iter().map(|kept| kept.expect("read")).collect();
         assert_eq!(kept, [(b"0123".to_vec(), true), (b"6789".to_vec(), false), (b"0123".to_vec(), false)]);
+    }
+
+    /// A pipe that gives one line, then fails every read with `error`.
+    struct Breaks {
+        given: bool,
+        error: &'static str,
+    }
+
+    impl Read for Breaks {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.given, true) {
+                return Err(io::Error::other(self.error));
+            }
+            buffer[..2].copy_from_slice(b"a\n");
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn a_forwarded_reader_whose_read_fails_says_the_line_and_records_nothing() {
+        for (stream, source, expected) in [
+            (
+                Stream::Out,
+                COMMAND_SOURCE,
+                "gate: remote could not read the command's stdout: the pipe broke",
+            ),
+            (Stream::Err, GIT_SOURCE, "gate: remote could not read git's stderr: the pipe broke"),
+        ] {
+            let output = Arc::new(Output::new(RecordingSink::default()));
+            let mut readers = Readers::default();
+            let forwarding: Arc<dyn Forwarding> = output.clone();
+            readers
+                .read(
+                    Breaks {
+                        given: false,
+                        error: "the pipe broke",
+                    },
+                    Take::Lines(forwarding, stream, Stamp::Bare, source),
+                )
+                .expect("the reader starts");
+            let drained = readers.drain();
+            assert!(drained.all_ended, "the failed read ends the reader");
+            let kept = drained.kept.into_iter().next().expect("one reader's result");
+            assert!(kept.is_ok(), "a forwarded reader records no read failure: {kept:?}");
+            assert_eq!(output.sink().said(), [(stream, "a".to_owned()), (Stream::Err, expected.to_owned())]);
+        }
+    }
+
+    #[test]
+    fn a_capped_reader_whose_read_fails_still_records_it() {
+        let mut readers = Readers::default();
+        readers
+            .read(
+                Breaks {
+                    given: false,
+                    error: "the pipe broke",
+                },
+                Take::Capped(4),
+            )
+            .expect("the reader starts");
+        let drained = readers.drain();
+        assert!(drained.all_ended, "the failed read ends the reader");
+        let kept = drained.kept.into_iter().next().expect("one reader's result");
+        let error = kept.expect_err("a kept reader records the read failure");
+        assert_eq!(error.to_string(), "the pipe broke");
     }
 }

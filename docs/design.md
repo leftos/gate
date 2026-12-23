@@ -6545,6 +6545,10 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   - **Ending.** The box learns of the leader's exit without reaping it, judges the group ended only when the leader has exited and the group lists no other process, ends the group's leftovers (`SIGTERM` with `SIGCONT` right after it, `SIGKILL` after 2 s), removes the record, then reaps, so no signal reaches the group after the reap. The step keeps git's status.
 
     The drain then waits for the readers, bounded at 30 s from its start. A reader still blocked in a read is a leftover process's and is left behind, with `gate: remote git's output is still held open by a leftover process; stopped reading` on stderr, said only for a step whose output is forwarded; a reader still in a write is held by a client that stopped reading, which counts as gone.
+
+    A command, a cross build, a tool restore, a pre-restore and a package restore say the Windows box's own line for it, `gate: remote command's output is still held open by a leftover process; stopped reading` or its restore forms, on an ordinary end and before the kill line of a ceiling or backstop kill. The status stays the command's own, and a client that is gone is told nothing. The box counts no leftover processes, so it says no number.
+
+    A read of a forwarded stream that fails says `gate: remote could not read the command's stdout: <error>` (`stderr` alike, and `git's` for a git step) and leaves the status alone. A read of captured git output that fails still fails the step, which needs the bytes.
   - **Client gone.** No line is written once the client is gone. A failed write to stdout or stderr marks the client gone, and so does a `POLLHUP` probe of both before each step and during every wait. A gone client ends the step's group and the run with status 255 and `gate: remote the client closed the connection during git <step>`.
   - **The record.** The group is written to `<Work>.pgid` from the child before git runs, atomically at 0600, as `<job>\n<pgid>\n<sid>\n` with the session id from `getsid(0)`, and removed by the runner once the group has ended, so `box stop` ends a running step.
 
