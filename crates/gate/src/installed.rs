@@ -53,7 +53,8 @@ pub(crate) struct PushPending {
 
 /// The push-pending marker at `path`, read through one handle, its last write and its text from that same handle, so a
 /// marker replaced between the two is never read as one: its text, one trailing `\n` or `\r\n` left out, UTF-8 with
-/// no byte-order mark, one line and not empty, at most [`PUSH_PENDING_CAP`] bytes. `Ok(None)` when there is none.
+/// no byte-order mark, one line and not empty, at most [`PUSH_PENDING_CAP`] bytes. `Ok(None)` when there is none, or
+/// when its delete is under way.
 ///
 /// # Errors
 ///
@@ -64,6 +65,9 @@ pub(crate) fn read_push_pending(path: &Path) -> Result<Option<PushPending>, Stri
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && matches!(gate_win32::delete_pending(path), Ok(true)) => {
+            return Ok(None);
+        }
         Err(error) => return Err(cannot(&error)),
     };
     let written = file.metadata().and_then(|metadata| metadata.modified()).map_err(|error| cannot(&error))?;
@@ -187,6 +191,33 @@ mod tests {
         fs::remove_file(&path).expect("the marker can be removed");
 
         assert_eq!(read_push_pending(&path), Ok(None));
+    }
+
+    #[test]
+    fn a_marker_whose_delete_is_pending_reads_as_none() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
+
+        let path = marker_file("delete-pending", b"0.1.0+abc\n");
+        let holder = fs::File::open(&path).expect("a handle holds the marker open");
+        let deleting = fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(gate_win32::Share::All.mode())
+            .open(&path)
+            .expect("the marker can be opened for its delete");
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).expect("the structure is small");
+        // SAFETY: `deleting` is open for the whole call, and `info` is a filled-in structure of `size` bytes.
+        let marked = unsafe { SetFileInformationByHandle(deleting.as_raw_handle(), FileDispositionInfo, (&raw const info).cast(), size) };
+        assert_ne!(marked, 0, "the legacy delete is set: {}", std::io::Error::last_os_error());
+
+        let read = read_push_pending(&path);
+
+        assert_eq!(read, Ok(None), "a marker whose delete is pending reads as none");
+        drop(deleting);
+        drop(holder);
     }
 
     #[test]

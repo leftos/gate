@@ -6,10 +6,10 @@
 //! ([`disk_space`]).
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -27,10 +27,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileRemoteProtocolInfo, GetDiskFreeSpaceExW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, MoveFileExW, ReOpenFile, SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_ID_INFO,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfoEx, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileRemoteProtocolInfo, GetDiskFreeSpaceExW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, ReOpenFile, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -326,6 +326,36 @@ pub fn delete_opened(file: &File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Whether the file `path` names is going away: `true` when its name still stands in its folder but its delete is
+/// pending (the open is refused `STATUS_DELETE_PENDING`, the legacy delete another handle holds the file open through),
+/// or when the name is not there (the delete finished in between); `false` when the file opens.
+///
+/// # Errors
+///
+/// An error of kind [`io::ErrorKind::InvalidInput`] for a path with no parent folder or no file name, else the system's
+/// error for any other failure, such as a parent folder that cannot be opened.
+pub fn delete_pending(path: &Path) -> io::Result<bool> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the path {} has no parent folder or no file name", path.display()),
+        ));
+    };
+    let folder = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(Share::All.mode())
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(parent)?;
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let opening = Opening {
+        access: FILE_READ_ATTRIBUTES,
+        share: Share::All,
+        make: Make::Open,
+        security: None,
+    };
+    Ok(open_walked(&folder, &wide, opening)?.is_none())
 }
 
 /// The names of every entry inside the open folder `folder`, opened with list access (`FILE_GENERIC_READ` holds it),
@@ -1043,8 +1073,9 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_ID_128, FILE_ID_INFO};
 
     use super::{
-        Fresh, Make, Share, delete_fresh_beneath, delete_opened, delete_tree_opened, deleted_if_fresh, identity_by_either, make_file_beneath,
-        move_no_replace, names_beneath, open_beneath, open_beneath_as, rename_beneath, rename_beneath_no_replace, same_file, verbatim,
+        Fresh, Make, Share, delete_fresh_beneath, delete_opened, delete_pending, delete_tree_opened, deleted_if_fresh, identity_by_either,
+        make_file_beneath, move_no_replace, names_beneath, open_beneath, open_beneath_as, rename_beneath, rename_beneath_no_replace, same_file,
+        verbatim,
     };
 
     #[test]
@@ -1073,17 +1104,14 @@ mod tests {
         std::fs::remove_dir_all(&folder).expect("the folder can be removed");
     }
 
-    #[test]
-    fn a_file_whose_delete_is_pending_counts_as_gone() {
-        let folder = folder("fresh-delete-pending");
-        let (pending, fresh_file) = (folder.join("pending.txt"), folder.join("fresh.txt"));
-        std::fs::write(&pending, "pending").expect("the pending file can be written");
-        std::fs::write(&fresh_file, "fresh").expect("the fresh file can be written");
-        let holder = File::open(&pending).expect("a second handle holds the pending file");
+    /// Marks `path`'s delete pending through a handle opened with `DELETE` access, as the legacy delete does, and
+    /// closes that handle; returns the handle that holds the file open, keeping its name and its delete pending.
+    fn mark_delete_pending(path: &Path) -> File {
+        let holder = File::open(path).expect("a second handle holds the pending file");
         let marker = OpenOptions::new()
             .access_mode(DELETE)
             .share_mode(Share::All.mode())
-            .open(&pending)
+            .open(path)
             .expect("the pending file can be opened to delete");
         let info = FILE_DISPOSITION_INFO { DeleteFile: true };
         let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).expect("the structure is small");
@@ -1091,7 +1119,17 @@ mod tests {
         let marked = unsafe { SetFileInformationByHandle(marker.as_raw_handle(), FileDispositionInfo, (&raw const info).cast(), size) };
         assert_ne!(marked, 0, "the legacy delete is set: {}", io::Error::last_os_error());
         drop(marker);
-        assert!(pending.exists(), "the name stays while the holder's handle is open");
+        assert!(path.exists(), "the name stays while the holder's handle is open");
+        holder
+    }
+
+    #[test]
+    fn a_file_whose_delete_is_pending_counts_as_gone() {
+        let folder = folder("fresh-delete-pending");
+        let (pending, fresh_file) = (folder.join("pending.txt"), folder.join("fresh.txt"));
+        std::fs::write(&pending, "pending").expect("the pending file can be written");
+        std::fs::write(&fresh_file, "fresh").expect("the fresh file can be written");
+        let holder = mark_delete_pending(&pending);
         let fresh = Fresh {
             since: Some(std::time::SystemTime::now() - std::time::Duration::from_secs(60)),
             tries: 1,
@@ -1105,6 +1143,41 @@ mod tests {
         assert!(!fresh_file.exists(), "the fresh file goes");
         drop(holder);
         assert!(!pending.exists(), "the pending file goes with its last handle");
+        std::fs::remove_dir_all(&folder).expect("the folder can be removed");
+    }
+
+    #[test]
+    fn delete_pending_tells_a_file_going_away_from_one_that_is_there() {
+        let folder = folder("delete-pending");
+        let (pending, ordinary, exclusive, gone) = (
+            folder.join("pending.txt"),
+            folder.join("ordinary.txt"),
+            folder.join("exclusive.txt"),
+            folder.join("gone.txt"),
+        );
+        std::fs::write(&pending, "pending").expect("the pending file can be written");
+        std::fs::write(&ordinary, "ordinary").expect("the ordinary file can be written");
+        std::fs::write(&exclusive, "exclusive").expect("the exclusive file can be written");
+        let holder = mark_delete_pending(&pending);
+        let held_exclusive = OpenOptions::new()
+            .read(true)
+            .share_mode(Share::None.mode())
+            .open(&exclusive)
+            .expect("the file can be opened sharing nothing");
+
+        let answer = |path: &Path| delete_pending(path).map_err(|error| error.kind());
+        assert_eq!(answer(&pending), Ok(true), "a delete pending with a handle still open");
+        assert_eq!(answer(&gone), Ok(true), "no such file");
+        assert_eq!(answer(&ordinary), Ok(false), "an ordinary file");
+        let crowded = delete_pending(&exclusive);
+        assert!(
+            matches!(crowded, Ok(false) | Err(_)),
+            "a file sharing nothing is never reported gone: {crowded:?}"
+        );
+        assert!(delete_pending(Path::new(r"C:\")).is_err(), "a path with no file name is an error");
+
+        drop(held_exclusive);
+        drop(holder);
         std::fs::remove_dir_all(&folder).expect("the folder can be removed");
     }
     use crate::security::{Descriptor, is_protected_file, protected_descriptor, security_text};

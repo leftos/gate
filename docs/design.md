@@ -2685,7 +2685,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   The wait also ends when the marker stops being fresh and this build's, saying `gate: stopped waiting for the builder <alias>: <why>`, `<why>` being `the push is no longer pending`, `a later install is pending, gate <v>`, `the pending push is over 10 minutes old` or `the push-pending marker cannot be read`; the builder is then called once more and the run goes on with that outcome: a handover, a fallback or a run there.
 
-  A marker that cannot be read or is malformed is noted to the log once per wait.
+  A marker that cannot be read or is malformed is noted to the log once per wait. One whose delete is under way (Windows refuses the open with `STATUS_DELETE_PENDING`; `gate_win32::delete_pending`) counts as gone, never as one that cannot be read.
 
   The wait keeps the run's work-folder key and remote slot, holds a drain marker as the drain wait does (so other runs' remote-slot and key waits are held off), and adds nothing to the remote budget. A commit's pre-commit stage and a rerouted held-back run never wait, and a stale PC gate (its own build differs from the marker's) never waits, so the stale-gate handover above is unchanged.
 
