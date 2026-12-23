@@ -90,6 +90,8 @@ A reason work can remove never makes a family truly local: it is a blocker to bo
 3. `## Sort`: every heavy family with local runs, its state and its evidence in one line. Families that share one state and one reason may share a row that names each of them.
 4. `## Bookings`: each booking made (issue, config change or `local.toml` line), filled by whoever books.
 
+A private repo that no tracked file here names yet (`gh repo view <url> --json visibility`, then `git grep`) is written "private repo A", its `--local` rows collapse into one, and its script names and reasons are left out. An issue's title never names it either, since the plan snapshot publishes titles.
+
 ## Common mistakes
 
 - Reading an empty `notRouted` cell as "no reason": a run released before the gate copied its routing facts onto its `release` keeps none.
