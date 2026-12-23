@@ -98,6 +98,9 @@ pub enum JournalEvent {
         /// The words the run's patterns were asked about, joined as they were matched, written after `pinned` as
         /// `sentWords`; `None` writes no field.
         sent_words: Option<String>,
+        /// Whether the run's command runs here on a hidden desktop, written after `sentWords` as `desktop: "hidden"`;
+        /// `false` writes no field.
+        desktop_hidden: bool,
     },
     /// The gate took its slot.
     Take {
@@ -608,6 +611,7 @@ fn insert_own_fields(line: &mut Map<String, Value>, event: &JournalEvent) {
             reason,
             pinned,
             sent_words,
+            desktop_hidden,
         } => {
             line.insert("log".to_owned(), Value::from(log.as_str()));
             if let Some(not_routed) = not_routed {
@@ -621,6 +625,9 @@ fn insert_own_fields(line: &mut Map<String, Value>, event: &JournalEvent) {
             }
             if let Some(sent_words) = sent_words {
                 line.insert("sentWords".to_owned(), Value::from(sent_words.as_str()));
+            }
+            if *desktop_hidden {
+                line.insert("desktop".to_owned(), Value::from("hidden"));
             }
         }
         JournalEvent::Take {

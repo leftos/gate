@@ -231,6 +231,7 @@ fn a_routed_queue_line_ends_with_the_remote_fields_as_the_fixture_does() {
         reason: None,
         pinned: false,
         sent_words: None,
+        desktop_hidden: false,
     };
     let line = journal_line(&identity(), ts(NOW), &queue, Some(&tag()), None);
 
@@ -246,6 +247,7 @@ fn a_queue_kept_local_writes_not_routed_after_the_log() {
         reason: None,
         pinned: false,
         sent_words: None,
+        desktop_hidden: false,
     };
     let line = journal_line(&identity(), ts(NOW), &queue, None, None);
 
@@ -264,6 +266,7 @@ fn a_queue_with_a_reason_writes_it_after_not_routed() {
         reason: Some("checking routing".to_owned()),
         pinned: false,
         sent_words: None,
+        desktop_hidden: false,
     };
     let line = journal_line(&identity(), ts(NOW), &queue, None, None);
 
@@ -276,6 +279,7 @@ fn a_queue_with_a_reason_writes_it_after_not_routed() {
         reason: Some("checking routing".to_owned()),
         pinned: false,
         sent_words: None,
+        desktop_hidden: false,
     };
     assert_eq!(own_keys(&journal_line(&identity(), ts(NOW), &without, None, None)), ["log", "reason"]);
 }
@@ -288,6 +292,7 @@ fn a_pinned_run_s_queue_line_says_pinned() {
         reason: Some("trial".to_owned()),
         pinned,
         sent_words: None,
+        desktop_hidden: false,
     };
     let line = journal_line(&identity(), ts(NOW), &queue(true), None, None);
     assert_eq!(own_keys(&line), ["log", "reason", "pinned"]);
@@ -618,6 +623,7 @@ fn a_line_without_a_remote_tag_has_no_remote_field() {
             reason: None,
             pinned: false,
             sent_words: None,
+            desktop_hidden: false,
         },
         JournalEvent::Take {
             slots: Vec::new(),
@@ -660,6 +666,7 @@ fn line_starts_with_v_then_the_common_keys_in_order() {
             reason: None,
             pinned: false,
             sent_words: None,
+            desktop_hidden: false,
         },
         None,
         None,
@@ -751,6 +758,7 @@ fn time_has_seven_fractional_digits_and_z() {
             reason: None,
             pinned: false,
             sent_words: None,
+            desktop_hidden: false,
         },
         None,
         None,
@@ -769,6 +777,7 @@ fn time_has_seven_fractional_digits_and_z() {
             reason: None,
             pinned: false,
             sent_words: None,
+            desktop_hidden: false,
         },
         None,
         None,
@@ -891,6 +900,7 @@ fn a_queue_writes_its_sent_words_after_pinned() {
         reason: None,
         pinned: true,
         sent_words: sent_words.map(str::to_owned),
+        desktop_hidden: false,
     };
     let line = journal_line(&identity(), ts(NOW), &queue(Some("cargo test a.txt")), None, None);
     assert_eq!(own_keys(&line), ["log", "notRouted", "pinned", "sentWords"]);
@@ -898,6 +908,27 @@ fn a_queue_writes_its_sent_words_after_pinned() {
     assert_eq!(
         own_keys(&journal_line(&identity(), ts(NOW), &queue(None), None, None)),
         ["log", "notRouted", "pinned"]
+    );
+}
+
+/// A queue line writes the hidden desktop after `sentWords`, and writes no field when its command runs on the screen.
+#[test]
+fn a_queue_writes_its_hidden_desktop_after_its_sent_words() {
+    let queue = |desktop_hidden: bool| JournalEvent::Queue {
+        log: "x".to_owned(),
+        not_routed: Some("no pattern".to_owned()),
+        reason: None,
+        pinned: true,
+        sent_words: Some("cargo test a.txt".to_owned()),
+        desktop_hidden,
+    };
+    let line = journal_line(&identity(), ts(NOW), &queue(true), None, None);
+    assert_eq!(own_keys(&line), ["log", "notRouted", "pinned", "sentWords", "desktop"]);
+    assert_eq!(parsed(&line)["desktop"], "hidden");
+    assert_eq!(
+        own_keys(&journal_line(&identity(), ts(NOW), &queue(false), None, None)),
+        ["log", "notRouted", "pinned", "sentWords"],
+        "a run on the screen writes no desktop field"
     );
 }
 
@@ -1471,6 +1502,7 @@ fn journal_line_lists_the_lock_on_a_queue_line() {
             reason: None,
             pinned: false,
             sent_words: None,
+            desktop_hidden: false,
         },
         None,
         Some(r"Local\gate-test-journal"),
@@ -1518,6 +1550,7 @@ fn a_line_appended_under_an_abandoned_journal_lock_lists_the_lock() {
                     reason: None,
                     pinned: false,
                     sent_words: None,
+                    desktop_hidden: false,
                 },
                 None,
                 abandoned,

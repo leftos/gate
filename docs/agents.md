@@ -29,6 +29,8 @@ A routed run does not carry the caller's environment. `--env NAME=value` sets a 
 
 The gate passes a value through as it receives it, so quote it as the calling shell needs: in Bash, an unquoted backslash is an escape the shell removes before the gate sees it (`--env X=C:\Windows\x.exe` arrives as `C:Windowsx.exe`), so write `--env 'X=C:\Windows\x.exe'` or use forward slashes.
 
+Start a windowed program nobody is meant to look at with `--desktop hidden`, so it neither covers the owner's work nor takes the focus. A command that needs input or the foreground does not work there.
+
 ### Commits and pushes
 
 A gated commit holds a slot for all of its hooks: `--slot light` when the hooks only check the staged files, `--slot heavy` when they build or test across cores. A commit on `--slot none` takes a light slot and says `gate: a commit's hooks take a slot: pass --slot heavy or --slot light`.

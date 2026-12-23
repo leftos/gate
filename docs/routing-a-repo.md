@@ -348,9 +348,11 @@ The PC consents with an exact entry in `desktop.<repo>` or `desktopSession.<repo
 
 To prove a command there before moving it, run `gate run --desktop hidden -- <command>`: a command matching a declared and consented pattern of any mode runs as a hidden run, this run only, and `--builder <host>` may pin it. The log's hand-off line (`gate: the desktop helper pid=<h> started the command pid=<c> on the hidden desktop gate-<32 hex>`) shows it ran there; a locked or session run says `on the visible desktop`.
 
-A command no consented desktop pattern routes runs on this PC instead, on a hidden desktop of its own, whatever its slot or parent gate: one matching no pattern says `gate: not routed: --desktop hidden routes only a command matching a pattern of .gate/desktop.toml`, and one whose pattern is not allowed says the `not allowed` line above. The log then says `gate: running here on the hidden desktop gate-<32 hex>`.
+A command no consented desktop pattern routes, and any command under a parent gate, runs on this PC instead, on a hidden desktop of its own, whatever its slot. With no parent gate, one matching no pattern says `gate: not routed: --desktop hidden routes only a command matching a pattern of .gate/desktop.toml`, and one whose pattern is not allowed says the `not allowed` line above. The log then says `gate: running here on the hidden desktop gate-<32 hex>`.
 
-It is still refused, exit 2, when a required sibling is absent, when a `--builder` or `--os` run would run here, or when a consented desktop run would be kept here; a builder that no longer proves it is skipped, and a consented desktop run its builders refuse ends failed, never running here.
+It is still refused, exit 2, when a required sibling is absent, when a `--builder`, `--os`, `--lock` or `--godot` run would run here, or when a consented desktop run would be kept here; a builder that no longer proves it is skipped, and a consented desktop run its builders refuse ends failed, never running here.
+
+Give `--desktop hidden` alone to a windowed command nobody is meant to look at, such as a Godot render: it needs no pattern and no consent, is taken on every slot, and stays on this PC unless a consented desktop pattern matches it. Add `--local` (with `--reason`) only to keep here a command such a pattern would send to a builder, by the same rule as any other `--local` run.
 
 A command matching a `hidden` pattern that `remote.json` does not allow, run without `--desktop hidden`, is no desktop run: it runs here with the `not allowed` line above, never the `a desktop run never runs here` refusal of a consented desktop run.
 

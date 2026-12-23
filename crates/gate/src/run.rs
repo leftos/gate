@@ -2792,6 +2792,8 @@ impl<'r> Run<'r> {
     /// journals `covered` with the parent's pid in place of the queue, then writes its covered marker ([`Covered`]). A
     /// gate its light parent lent its slot before it queued journals nothing here. A routed run keeps the moment of its
     /// queue line in [`Run::queued_at`], which its local take counts from when the full remote pool sent it back.
+    /// A queue line of a run whose command runs here on a hidden desktop writes `desktop: "hidden"` after its last
+    /// routing field; a routed run leaves it out, as its `remote` fields say it left this machine.
     fn queue(&mut self, route: &Route, console: &mut Console) {
         if self.lent {
             return;
@@ -2819,6 +2821,7 @@ impl<'r> Run<'r> {
             reason: self.routing.reason.clone(),
             pinned: self.request.builder.is_some(),
             sent_words: self.routing.sent_words.clone(),
+            desktop_hidden: self.request.desktop_hidden && !matches!(route, Route::Routed(_)),
         };
         self.journal.write(&event, self.tag.as_ref(), console);
     }

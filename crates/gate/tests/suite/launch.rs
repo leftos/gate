@@ -925,6 +925,14 @@ fn a_local_hidden_run_runs_its_command_on_a_desktop_of_its_own_and_names_it() {
     let line = format!("{HIDDEN_LINE}{name}\n");
     assert!(outcome.stderr.contains(&line), "{outcome:?}");
     assert_in_order(&log_text(&case), &[&line, "ran\n"]);
+    let journalled = events(&case);
+    let queue = journalled.iter().find(|event| event["event"] == "queue").expect("the run queued");
+    assert_eq!(queue["desktop"], "hidden", "{queue}");
+    let release = journalled
+        .iter()
+        .find(|event| event["event"] == "release")
+        .expect("the run released its slot");
+    assert!(release.get("desktop").is_none(), "the release line repeats no desktop: {release}");
     wait_until_desktop_gone(&name);
 }
 
@@ -937,6 +945,9 @@ fn a_plain_local_run_names_no_hidden_desktop() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(!outcome.stderr.contains(HIDDEN_LINE), "{outcome:?}");
     assert!(!log_text(&case).contains(HIDDEN_LINE), "{outcome:?}");
+    let journalled = events(&case);
+    let queue = journalled.iter().find(|event| event["event"] == "queue").expect("the run queued");
+    assert!(queue.get("desktop").is_none(), "a plain run names no hidden desktop: {queue}");
 }
 
 #[test]

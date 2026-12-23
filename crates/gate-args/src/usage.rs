@@ -27,7 +27,7 @@ run options:
   --local              never route this run to a builder
   --builder <host>     route this run to the builder <host> alone, never another and never here; heavy and light runs
   --os windows|macos   route this run to a builder of that OS, never another OS and never here
-  --desktop hidden     run a command matching an allowed desktop pattern on a desktop of its own no one sees, this run only
+  --desktop hidden     run the command on a desktop no one sees: on a builder when a heavy or light run routes by an allowed desktop pattern, else here
   --godot <x.y.z>      run on a builder with its Godot <x.y.z> in place of the repo's pins; a --godot run never runs here
   --lock <name>        hold the builder-wide lock <name> while the command runs on its builder; a --lock run never runs here
   --reason \"<why>\"     why this run is local, critical or alone; required with --local, --slot critical and --alone

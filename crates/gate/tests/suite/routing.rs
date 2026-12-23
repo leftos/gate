@@ -2657,6 +2657,9 @@ fn a_desktop_hidden_run_of_a_consented_locked_pattern_asks_the_client_for_a_hidd
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     let call = recorded(&call);
     assert_eq!((&call["desktop"], &call["desktopHidden"]), (&json!(true), &json!(true)), "{call}");
+    let journalled = events(&case);
+    let queue = journalled.iter().find(|event| event["event"] == "queue").expect("the run queued");
+    assert!(queue.get("desktop").is_none(), "a routed run's desktop is not this PC's: {queue}");
 }
 
 #[test]
