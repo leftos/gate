@@ -55,9 +55,17 @@ Merging is the agents' call too. Once every item under a feature marker has land
 - Implementer: `implementer`. Review: `code-review` at `high`. No routine `security-auditor` pass: the owner is the gate's only user ("Decisions", functional work first); run one only when the owner asks.
 - Concurrency ceiling: five implementers.
 
+## Watches
+
+Every start arms both watches as soon as this profile is loaded, before anything else in `nextup`'s step 0. They are not pre-loop hooks: a quick start arms them too.
+
+- **Inbox.** Invoke the `monitor-inbox` skill and keep its Monitor armed for the whole run. A request it brings is worked when it arrives, ahead of the queue, not only booked.
+
+  At a context pause, `nextup`'s checkpoint handoff takes the place of the `/handoff monitor-inbox` that skill names.
+- **Local runs.** Invoke the `route-local-runs` skill and arm its watch. Each report is handled ahead of the queue, and the watch is armed again after it.
+
 ## Pre-loop hooks
 
-- **Local-run watch.** Arm it as the `route-local-runs` skill says, and handle each report it gives during the run ahead of the queue.
 - **Weekly local-run census.** On a full start, when the newest `docs/research/*-local-run-census.md` is 7 or more days old, run the `local-run-census` skill (`.claude/skills/local-run-census/SKILL.md`) over the days since that note, and book its findings as the skill says, before the slice is cut. Its bookings join the queue like any **add**.
 - **Builder .NET SDK.** On a full start, take each .NET channel this PC has (`dotnet --list-sdks`: `10.0`, `11.0`, ...) and read Microsoft's latest SDK of it with `curl -s https://builds.dotnet.microsoft.com/dotnet/release-metadata/<channel>/releases.json | jq -r '[."latest-sdk", ."support-phase"] | @tsv'`. Leave out a channel whose phase is `eol`.
 
@@ -85,7 +93,7 @@ The tests, by test mode:
 
   The brief writes that union from exactly the rows its diff touches, with no module added for safety, and each step's proving command runs the step's named tests alone: on a PC whose heavy slots other gates share, every extra module in a reached set costs minutes of wall time.
 
-  The full suite, `-Slot heavy -TimeoutSeconds 1800 -- cargo nextest run --workspace --all-features --cargo-profile test-release --no-fail-fast` (`--all-features` builds the black-box suite, which needs the `test-seams` feature), runs before every reinstall (the release step), before every push (an unstable repo pushes at the /nextup checkpoint only), and before a cutover or a feature-branch merge; a red full run holds them and becomes the next item, Urgent.
+  The full suite, `-Slot heavy -TimeoutSeconds 1800 -- cargo nextest run --workspace --all-features --cargo-profile test-release --no-fail-fast` (`--all-features` builds the black-box suite, which needs the `test-seams` feature), runs before every reinstall (the release step), before every push (an unstable repo pushes only at the /nextup checkpoint or a `monitor-inbox` Ship), and before a cutover or a feature-branch merge; a red full run holds them and becomes the next item, Urgent.
 - **stable**: each item runs the full suite as its last gate. A step's proving loop still narrows to the test map.
 
 The map is kept true by the docs sweep: an item that adds a suite module, a seam flag or a source area adds its row.
