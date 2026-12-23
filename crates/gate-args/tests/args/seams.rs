@@ -2376,8 +2376,8 @@ fn desktop_mutex_takes_the_longest_name(longest: &str) {
 #[cfg(feature = "test-seams")]
 fn desktop_seam_refusals_hold(too_long: &str) {
     // The faults and the states a refusal line lists, as the seams' own words give them.
-    let modes = "ok, exit-before-hello, hang, wrong-version, lie-handle, exit-after-create, task-not-registered, \
-                 task-set-up-wrong, task-failed, task-no-pid or wrong-version-once <path>";
+    let modes = "ok, exit-before-hello, hang, wrong-version, lie-handle, exit-after-create, no-desktop, \
+                 task-not-registered, task-set-up-wrong, task-failed, task-no-pid or wrong-version-once <path>";
     let sessions = "active, none, locked, other-user or disconnected";
     let mutex = "1 to 64 ASCII letters, digits and '-'";
     let refused = |words: &[&str], want: String| assert_eq!(problems(words), [want], "{words:?}");
@@ -2469,6 +2469,7 @@ fn the_desktop_seams_parse_and_refuse_bad_values() {
         ("wrong-version", DesktopMode::WrongVersion),
         ("lie-handle", DesktopMode::LieHandle),
         ("exit-after-create", DesktopMode::ExitAfterCreate),
+        ("no-desktop", DesktopMode::NoDesktop),
         ("task-not-registered", DesktopMode::TaskNotRegistered),
         ("task-set-up-wrong", DesktopMode::TaskSetUpWrong),
         ("task-failed", DesktopMode::TaskFailed),

@@ -243,12 +243,30 @@ fn cmd_spawn(command: &str, probe: &str, stdout: u64, stderr: u64) -> Spawn {
 /// The child a `Child` message reports: its pid, process handle value and thread handle value.
 fn child_of(message: &Message) -> (u32, usize, usize) {
     let (pid, process, thread) = match message {
-        &Message::Child { pid, process, thread } => Some((pid, process, thread)),
+        &Message::Child { pid, process, thread, .. } => Some((pid, process, thread)),
         _ => None,
     }
     .expect("the helper reports its child");
     let value = |value: u64| usize::try_from(value).expect("a handle value fits");
     (pid, value(process), value(thread))
+}
+
+/// The error a `SetupFailed` message carries.
+fn setup_error_of(message: &Message) -> &str {
+    match message {
+        Message::SetupFailed { error } => Some(error.as_str()),
+        _ => None,
+    }
+    .expect("the helper reports the failed setup")
+}
+
+/// The hidden desktop's name a `Child` message reports, empty for a command on the visible one.
+fn desktop_of(message: &Message) -> &str {
+    match message {
+        Message::Child { desktop, .. } => Some(desktop.as_str()),
+        _ => None,
+    }
+    .expect("the helper reports its child")
 }
 
 #[test]
@@ -261,7 +279,9 @@ fn a_spawned_command_runs_with_its_environment_and_output() {
     drop((out_write, err_write));
 
     session.send(&Message::Spawn(cmd_spawn(&format!("echo %{PROBE}%"), "from-the-box", stdout, stderr)));
-    let (pid, process, thread) = child_of(&session.receive());
+    let report = session.receive();
+    assert_eq!(desktop_of(&report), "", "a command on the visible desktop is reported with no name");
+    let (pid, process, thread) = child_of(&report);
     let process = session.remote.pull(process).expect("the process is taken");
     let thread = session.remote.pull(thread).expect("the thread is taken");
     let child = Suspended::adopt(process, thread, pid, unended()).expect("the child is adopted");
@@ -473,11 +493,10 @@ fn a_spawn_with_a_bad_field_is_refused() {
 }
 
 #[test]
-fn a_hidden_spawn_s_command_holds_the_desktop_named_for_the_pipe() {
+fn a_hidden_spawn_s_command_holds_the_desktop_its_report_names() {
     let mut session = Session::start(Some(ROOMY_LIMIT_MS));
     let arg = arg0(std::process::id(), session.server.name()).expect("the pipe's name makes an Arg0");
     let (_, random) = arg.split_once(':').expect("an Arg0 is <pid>:<random part>");
-    let desktop = format!("gate-{random}");
     let exists = |name: &str| gate_win32::desktop_exists(name).expect("the desktop is looked for");
     let (_out_read, out_write) = std::io::pipe().expect("the stdout pipe is made");
     let (_err_read, err_write) = std::io::pipe().expect("the stderr pipe is made");
@@ -488,19 +507,27 @@ fn a_hidden_spawn_s_command_holds_the_desktop_named_for_the_pipe() {
     };
 
     session.send(&Message::Spawn(spawn));
-    let (pid, process, thread) = child_of(&session.receive());
+    let report = session.receive();
+    let (pid, process, thread) = child_of(&report);
+    let desktop = desktop_of(&report);
 
-    assert!(exists(&desktop), "the helper made the desktop {desktop}, named for its pipe");
+    let digits = desktop.strip_prefix("gate-").unwrap_or_default();
+    assert!(
+        digits.len() == 32 && digits.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "the desktop is named gate- and 32 lowercase hex digits: {desktop:?}"
+    );
+    assert_ne!(digits, random, "the name is not the pipe's, which is public before the desktop is made");
+    assert!(exists(desktop), "the helper made the desktop {desktop}");
     let watch = LeftChild::open(pid);
     let process: OwnedHandle = session.remote.pull(process).expect("the process is taken");
     let thread: OwnedHandle = session.remote.pull(thread).expect("the thread is taken");
     let suspended = Suspended::adopt(process, thread, pid, unended()).expect("the child is adopted");
     session.send(&Message::Done);
     assert_eq!(exit_of(&mut session.helper), code(HelperExit::Done));
-    assert!(exists(&desktop), "the suspended command still holds the desktop once the helper is gone");
+    assert!(exists(desktop), "the suspended command still holds the desktop once the helper is gone");
     drop(suspended);
     assert!(watch.wait(HANG_GUARD).expect("the child is waited on"), "the test ended the child");
-    assert!(!exists(&desktop), "the desktop is gone with its last holder");
+    assert!(!exists(desktop), "the desktop is gone with its last holder");
 }
 
 #[test]
@@ -533,6 +560,7 @@ fn a_hidden_spawn_whose_desktop_cannot_be_made_is_a_setup_failure() {
 
     session.send(&Message::Spawn(spawn));
 
+    assert_ne!(setup_error_of(&session.receive()), "", "the box is told why");
     assert_eq!(exit_of(&mut session.helper), code(HelperExit::SetupFailed));
     assert_eq!(session.children(), Vec::<u32>::new(), "the helper started nothing");
 }
@@ -612,8 +640,9 @@ fn a_launch_that_fails_before_create_process_exits_setup_failed_without_failed()
 
     session.send(&Message::Spawn(spawn));
 
+    assert_ne!(setup_error_of(&session.receive()), "", "the box is told why");
     assert_eq!(exit_of(&mut session.helper), code(HelperExit::SetupFailed));
-    let after = read_message(&session.server, guard(), HELPER_FRAME_LIMIT, &[]).expect_err("nothing follows the spawn");
+    let after = read_message(&session.server, guard(), HELPER_FRAME_LIMIT, &[]).expect_err("nothing follows the setup failure");
     assert!(matches!(after, gate_desktop::protocol::ReadError::Closed), "no Failed was sent: {after}");
     assert_eq!(session.children(), Vec::<u32>::new(), "the helper started nothing");
 }

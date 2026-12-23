@@ -1108,12 +1108,12 @@ fn desktop_named(path: &Path) -> String {
     fs::read_to_string(path).expect("the command wrote its desktop's name")
 }
 
-/// Asserts `name` is a hidden desktop's, as the helper names one: `gate-` and the run's random part, never `Default`.
+/// Asserts `name` is a hidden desktop's, as the helper names one: `gate-` and 32 random hex digits, never `Default`.
 fn is_hidden_desktop(name: &str, outcome: &Outcome) {
     let random = name.strip_prefix("gate-").unwrap_or_default();
     assert!(
         random.len() == 32 && random.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
-        "the command ran on a desktop of its own, gate- and the run's 32-hex random part, not {name:?}: {outcome:?}"
+        "the command ran on a desktop of its own, gate- and 32 random hex digits, not {name:?}: {outcome:?}"
     );
 }
 
@@ -1148,6 +1148,20 @@ fn a_hidden_desktop_run_runs_its_command_on_a_desktop_of_its_own() {
     // The stand-in helper made it in the suite's own window station, where the case can look for it.
     let left = gate_win32::desktop_exists(&name).expect("the desktop is looked for");
     assert!(!left, "the hidden desktop is gone once the run has ended: {outcome:?}");
+}
+
+#[test]
+fn a_hidden_run_whose_desktop_cannot_be_made_is_refused_with_the_helper_s_error() {
+    let case = Case::new("desktop_hidden_no_desktop");
+    let mark = case.folder().join("marked");
+    let payload = hidden_payload(&case, "k", &[FAKE_TOOL, "mark", &shown(&mark), "out", "ran"]);
+
+    let outcome = handed_off(&case, &payload, "no-desktop");
+
+    let line = format!("{NO_DESKTOP}the desktop helper failed: the command's start could not be set up: the no-desktop fault refused the desktop");
+    refused_with(&outcome, &payload, &line);
+    assert_eq!(lines_starting(&outcome, NO_DESKTOP), [line.as_str()], "one refusal line: {outcome:?}");
+    assert!(!mark.exists(), "the command never ran: {outcome:?}");
 }
 
 #[test]

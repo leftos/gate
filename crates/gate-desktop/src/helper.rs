@@ -12,8 +12,8 @@ use gate_win32::{DesktopLaunch, EnvironmentBlock, HiddenDesktop, LaunchError, Pi
 use gate_wire::build_version;
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
 
-use crate::protocol::{DEFAULT_DESKTOP, FRAME_LIMIT, Message, ReadError, Spawn, WriteError, read_message, write_message};
-use crate::{CONNECT_LIMIT, DONE_LIMIT, HelperExit, MESSAGE_LIMIT, desktop_name, parse_arg0};
+use crate::protocol::{DEFAULT_DESKTOP, FRAME_LIMIT, Message, ReadError, Spawn, TEXT_LIMIT, WriteError, read_message, write_message};
+use crate::{CONNECT_LIMIT, DONE_LIMIT, HelperExit, MESSAGE_LIMIT, parse_arg0};
 
 /// `ERROR_FILE_NOT_FOUND`: no pipe of the name exists yet.
 const ERROR_FILE_NOT_FOUND: i32 = 2;
@@ -131,7 +131,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> HelperExit {
     let (Some(arg0), None) = (args.next(), args.next()) else {
         return HelperExit::BadArgument;
     };
-    let Some((box_pid, name, random)) = arg0.to_str().and_then(parse_arg0) else {
+    let Some((box_pid, name)) = arg0.to_str().and_then(parse_arg0) else {
         return HelperExit::BadArgument;
     };
     #[cfg(feature = "test-seams")]
@@ -146,7 +146,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> HelperExit {
     };
     #[cfg(not(feature = "test-seams"))]
     let owner = PipeOwner::Administrators;
-    match serve(box_pid, &name, random, limits, owner) {
+    match serve(box_pid, &name, limits, owner) {
         Ok(exit) | Err(exit) => exit,
     }
 }
@@ -162,9 +162,8 @@ fn pipe_owner_seam() -> Option<PipeOwner> {
     }
 }
 
-/// The run once `Arg0` is read, its pipe `name` and that name's `random` part: every step in order, the first that ends
-/// the run giving its exit.
-fn serve(box_pid: u32, name: &str, random: &str, limits: Limits, owner: PipeOwner) -> Result<HelperExit, HelperExit> {
+/// The run once `Arg0` is read, on its pipe `name`: every step in order, the first that ends the run giving its exit.
+fn serve(box_pid: u32, name: &str, limits: Limits, owner: PipeOwner) -> Result<HelperExit, HelperExit> {
     check_integrity()?;
     let pipe = connect(name, limits.connect, owner)?;
     match pipe.server_pid() {
@@ -179,7 +178,7 @@ fn serve(box_pid: u32, name: &str, random: &str, limits: Limits, owner: PipeOwne
     let spawn = receive_spawn(&pipe, limits.message)?;
     // A hidden spawn's desktop is held until the run ends, after `Done`: the command holds its own inherited copy from
     // its creation on.
-    let (child, _desktop) = start(&pipe, spawn, random, limits.message)?;
+    let (child, desktop) = start(&pipe, spawn, limits.message)?;
     let released = child.release().map_err(|_| HelperExit::Internal)?;
     #[cfg(feature = "test-seams")]
     record_child(released.pid)?;
@@ -187,7 +186,7 @@ fn serve(box_pid: u32, name: &str, random: &str, limits: Limits, owner: PipeOwne
     if Fault::asked() == Some(Fault::ExitAfterCreate) {
         return Err(HelperExit::Internal);
     }
-    let report = report_of(&released);
+    let report = report_of(&released, desktop.as_ref());
     match write_message(&pipe, &report, Instant::now() + limits.message, &[]) {
         Ok(()) => Ok(await_done(&pipe, &released, limits)),
         Err(WriteError::Closed) => Err(box_gone(&released, limits.message)),
@@ -253,9 +252,10 @@ fn hang(pipe: &PipeClient, limits: Limits) -> HelperExit {
     }
 }
 
-/// The `Child` report for `released`: its pid and the values of its process and thread handles, the process value
-/// alone replaced, by the thread's, under a `lie-handle` fault.
-fn report_of(released: &Released) -> Message {
+/// The `Child` report for `released`: its pid, the values of its process and thread handles, the process value alone
+/// replaced, by the thread's, under a `lie-handle` fault, and the name of the hidden `desktop` it was started on, empty
+/// for none.
+fn report_of(released: &Released, desktop: Option<&HiddenDesktop>) -> Message {
     #[cfg(feature = "test-seams")]
     let process = match Fault::asked() {
         Some(Fault::LieHandle) => released.thread.addr() as u64,
@@ -267,6 +267,7 @@ fn report_of(released: &Released) -> Message {
         pid: released.pid,
         process,
         thread: released.thread.addr() as u64,
+        desktop: desktop.map(|desktop| desktop.name().to_owned()).unwrap_or_default(),
     }
 }
 
@@ -362,27 +363,45 @@ fn receive_spawn(pipe: &PipeClient, limit: Duration) -> Result<Spawn, HelperExit
     }
 }
 
-/// The desktop of its own a `hidden` spawn's command runs on, created in this process's window station and named
-/// `gate-<random>`, `random` the control pipe's random part; `None` for a spawn that is not hidden. A desktop that
-/// cannot be created ends the run as `SetupFailed`, as a launch that fails before `CreateProcessW` does.
-fn hidden_desktop(hidden: bool, random: &str) -> Result<Option<HiddenDesktop>, HelperExit> {
+/// `text` as a message's text field takes it: each control character a space, and no more than [`TEXT_LIMIT`]
+/// characters.
+fn fitted(text: &str) -> String {
+    text.chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .take(TEXT_LIMIT)
+        .collect()
+}
+
+/// The exit for a command's start that could not be set up: the box is told `error` in a `SetupFailed`, written within
+/// `limit`.
+fn setup_failed(pipe: &PipeClient, error: &str, limit: Duration) -> HelperExit {
+    // The exit says the setup failed whether or not the box reads why.
+    let _reported = send(pipe, &Message::SetupFailed { error: fitted(error) }, limit);
+    HelperExit::SetupFailed
+}
+
+/// The desktop of its own a `hidden` spawn's command runs on, created in this process's window station under a fresh
+/// random name, which no other process can know before the desktop exists; `None` for a spawn that is not hidden. A
+/// desktop that cannot be created ends the run as [`setup_failed`] says, as a launch that fails before `CreateProcessW`
+/// does.
+fn hidden_desktop(pipe: &PipeClient, hidden: bool, limit: Duration) -> Result<Option<HiddenDesktop>, HelperExit> {
     if !hidden {
         return Ok(None);
     }
     #[cfg(feature = "test-seams")]
     if Fault::asked() == Some(Fault::NoDesktop) {
-        return Err(HelperExit::SetupFailed);
+        return Err(setup_failed(pipe, "the no-desktop fault refused the desktop", limit));
     }
-    HiddenDesktop::create(&desktop_name(random))
+    HiddenDesktop::create_fresh()
         .map(Some)
-        .map_err(|_| HelperExit::SetupFailed)
+        .map_err(|error| setup_failed(pipe, &error.to_string(), limit))
 }
 
 /// The command `spawn` asks for, created suspended with the two output handles the box placed in this process, once
 /// they and the environment pass their checks: on the interactive desktop, or, for a hidden spawn, on a desktop of its
 /// own ([`hidden_desktop`]) made only then, and returned for the caller to hold. A command `CreateProcessW` refuses is
-/// reported to the box as `Failed`, written within `limit`; a launch that fails before that call is not.
-fn start(pipe: &PipeClient, spawn: Spawn, random: &str, limit: Duration) -> Result<(Suspended, Option<HiddenDesktop>), HelperExit> {
+/// reported to the box as `Failed`, written within `limit`; a launch that fails before that call as `SetupFailed`.
+fn start(pipe: &PipeClient, spawn: Spawn, limit: Duration) -> Result<(Suspended, Option<HiddenDesktop>), HelperExit> {
     let Spawn {
         application,
         command_line,
@@ -401,7 +420,7 @@ fn start(pipe: &PipeClient, spawn: Spawn, random: &str, limit: Duration) -> Resu
         return Err(HelperExit::BadSpawn);
     }
     let environment = EnvironmentBlock::from_wide(environment).map_err(|_| HelperExit::BadSpawn)?;
-    let desktop = hidden_desktop(hidden, random)?;
+    let desktop = hidden_desktop(pipe, hidden, limit)?;
     let launch = DesktopLaunch {
         application: PathBuf::from(OsString::from_wide(&application)),
         command_line,
@@ -415,7 +434,7 @@ fn start(pipe: &PipeClient, spawn: Spawn, random: &str, limit: Duration) -> Resu
             let _reported = send(pipe, &Message::Failed { code }, limit);
             HelperExit::SpawnFailed
         }
-        LaunchError::Setup { .. } => HelperExit::SetupFailed,
+        LaunchError::Setup { .. } => setup_failed(pipe, &error.to_string(), limit),
     })?;
     Ok((suspended, desktop))
 }
@@ -490,12 +509,25 @@ mod tests {
 
     use gate_win32::{EnvironmentBlock, Launch, LaunchOutput, StoppableProcess};
 
-    use super::{ENDED_UNSTARTED, end_child, integrity_refused, send_exit};
+    use super::{ENDED_UNSTARTED, end_child, fitted, integrity_refused, send_exit};
     use crate::HelperExit;
-    use crate::protocol::WriteError;
+    use crate::protocol::{Message, TEXT_LIMIT, WriteError, decode, encode};
 
     /// The longest the test waits for the child to end: it never runs out unless the code is broken.
     const HANG_GUARD: Duration = Duration::from_secs(600);
+
+    #[test]
+    fn a_setup_error_is_made_to_fit_its_message() {
+        let error = fitted(&format!("a\r\nb\u{9b}{}", "é".repeat(300)));
+
+        assert_eq!(
+            error,
+            format!("a  b {}", "é".repeat(TEXT_LIMIT - 5)),
+            "spaces for controls, cut in characters"
+        );
+        let message = Message::SetupFailed { error };
+        assert_eq!(decode(&encode(&message)), Ok(message), "the box reads it");
+    }
 
     #[cfg(feature = "test-seams")]
     #[test]

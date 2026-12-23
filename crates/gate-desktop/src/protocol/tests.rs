@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use gate_win32::{NamedEvent, PipeClient, PipeOwner, PipeRead, PipeServer, PipeWrite};
 
 use super::{
-    DecodeError, FRAME_LIMIT, FramePipe, HELLO_TEXT_LIMIT, HELPER_FRAME_LIMIT, Message, ReadError, Spawn, WriteError, decode, encode, read_message,
+    DecodeError, FRAME_LIMIT, FramePipe, HELPER_FRAME_LIMIT, Message, ReadError, Spawn, TEXT_LIMIT, WriteError, decode, encode, read_message,
     write_message,
 };
 
@@ -141,8 +141,18 @@ fn every_message_round_trips_through_a_frame() {
             pid: u32::MAX,
             process: u64::MAX,
             thread: 4,
+            desktop: String::new(),
+        },
+        Message::Child {
+            pid: 1,
+            process: 4,
+            thread: 8,
+            desktop: "gate-0123456789abcdef0123456789abcdef".to_owned(),
         },
         Message::Failed { code: 2 },
+        Message::SetupFailed {
+            error: "Access is denied. (os error 5)".to_owned(),
+        },
         Message::Done,
     ];
 
@@ -194,6 +204,10 @@ fn a_missing_field_is_refused_by_name() {
         Err(DecodeError::Missing("desktop"))
     );
     assert_eq!(decoded(r#"{"type":"child","pid":1,"process":4}"#), Err(DecodeError::Missing("thread")));
+    assert_eq!(
+        decoded(r#"{"type":"child","pid":1,"process":4,"thread":8}"#),
+        Err(DecodeError::Missing("desktop"))
+    );
     assert_eq!(decoded(r#"{"type":"failed"}"#), Err(DecodeError::Missing("code")));
     for field in ["application", "command_line", "directory", "environment", "stdout", "stderr"] {
         assert_eq!(decoded(&spawn_json_with(field, None)), Err(DecodeError::Missing(field)), "{field}");
@@ -372,12 +386,12 @@ fn hello_json(version: &str, desktop: &str, ok: bool) -> String {
 
 #[test]
 fn a_hello_text_that_is_too_long_or_holds_a_control_character_is_refused_by_name() {
-    let longest = "v".repeat(HELLO_TEXT_LIMIT);
-    let too_long = "é".repeat(HELLO_TEXT_LIMIT + 1);
+    let longest = "v".repeat(TEXT_LIMIT);
+    let too_long = "é".repeat(TEXT_LIMIT + 1);
 
     assert!(
         decoded(&hello_json(&longest, "Default", true)).is_ok(),
-        "{HELLO_TEXT_LIMIT} characters are allowed"
+        "{TEXT_LIMIT} characters are allowed"
     );
     assert_eq!(decoded(&hello_json(&too_long, "Default", true)), Err(DecodeError::Overlong("version")));
     assert_eq!(decoded(&hello_json("v", &too_long, false)), Err(DecodeError::Overlong("desktop")));
@@ -391,6 +405,55 @@ fn a_hello_text_that_is_too_long_or_holds_a_control_character_is_refused_by_name
         assert_eq!(
             decoded(&hello_json("v", &text, false)),
             Err(DecodeError::HoldsControl("desktop")),
+            "{control:?}"
+        );
+    }
+}
+
+/// A child's JSON with this desktop name.
+fn child_json(desktop: &str) -> String {
+    serde_json::json!({"type": "child", "pid": 1, "process": 4, "thread": 8, "desktop": desktop}).to_string()
+}
+
+#[test]
+fn a_child_desktop_that_is_too_long_or_holds_a_control_character_is_refused_by_name() {
+    assert!(
+        decoded(&child_json(&"é".repeat(TEXT_LIMIT))).is_ok(),
+        "{TEXT_LIMIT} characters are allowed"
+    );
+    assert_eq!(decoded(&child_json(&"é".repeat(TEXT_LIMIT + 1))), Err(DecodeError::Overlong("desktop")));
+    for control in ["\u{0}", "\n", "\u{7f}", "\u{9b}"] {
+        assert_eq!(
+            decoded(&child_json(&format!("gate-{control}"))),
+            Err(DecodeError::HoldsControl("desktop")),
+            "{control:?}"
+        );
+    }
+}
+
+/// A setup failure's JSON with this error.
+fn setup_failed_json(error: &str) -> String {
+    serde_json::json!({"type": "setup_failed", "error": error}).to_string()
+}
+
+#[test]
+fn a_setup_failure_s_error_is_required_short_and_free_of_control_characters() {
+    assert_eq!(decoded(r#"{"type":"setup_failed"}"#), Err(DecodeError::Missing("error")));
+    assert_eq!(decoded(r#"{"type":"setup_failed","error":5}"#), Err(DecodeError::WrongType("error")));
+    let longest = "é".repeat(TEXT_LIMIT);
+    assert_eq!(
+        decoded(&setup_failed_json(&longest)),
+        Ok(Message::SetupFailed { error: longest }),
+        "{TEXT_LIMIT} characters are allowed"
+    );
+    assert_eq!(
+        decoded(&setup_failed_json(&"é".repeat(TEXT_LIMIT + 1))),
+        Err(DecodeError::Overlong("error"))
+    );
+    for control in ["\u{0}", "\n", "\u{7f}", "\u{9b}"] {
+        assert_eq!(
+            decoded(&setup_failed_json(&format!("a{control}b"))),
+            Err(DecodeError::HoldsControl("error")),
             "{control:?}"
         );
     }

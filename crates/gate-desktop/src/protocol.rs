@@ -26,12 +26,13 @@ use serde_json::{Map, Value};
 /// environment block.
 pub const FRAME_LIMIT: u32 = 4 * 1024 * 1024;
 
-/// The longest frame body, in bytes, of a message the box reads from the helper: `Hello`, `Child` and `Failed` are
-/// small.
+/// The longest frame body, in bytes, of a message the box reads from the helper: `Hello`, `Child`, `Failed` and
+/// `SetupFailed` are small.
 pub const HELPER_FRAME_LIMIT: u32 = 64 * 1024;
 
-/// The most characters a `Hello`'s `version` or `desktop` may hold.
-pub const HELLO_TEXT_LIMIT: usize = 256;
+/// The most characters a text field may hold: a `Hello`'s `version` and `desktop`, a `Child`'s `desktop`,
+/// and a `SetupFailed`'s `error`.
+pub const TEXT_LIMIT: usize = 256;
 
 /// The input desktop's name when it is the user's own.
 pub const DEFAULT_DESKTOP: &str = "Default";
@@ -58,11 +59,19 @@ pub enum Message {
         process: u64,
         /// The value of the helper's handle to the command's first thread.
         thread: u64,
+        /// The name of the hidden desktop the command was started on, without its window station; empty for a command on
+        /// the visible one.
+        desktop: String,
     },
     /// Helper to box: the command could not be created.
     Failed {
         /// The system's error code.
         code: u32,
+    },
+    /// Helper to box: the command's start could not be set up, which is no failure of the command itself.
+    SetupFailed {
+        /// The error's text.
+        error: String,
     },
     /// Box to helper: the box has what it needs; the helper may exit.
     Done,
@@ -132,7 +141,7 @@ pub enum DecodeError {
     HoldsNul(&'static str),
     /// This field is empty.
     Empty(&'static str),
-    /// This text field holds more than [`HELLO_TEXT_LIMIT`] characters.
+    /// This text field holds more than [`TEXT_LIMIT`] characters.
     Overlong(&'static str),
     /// This text field holds a control character (C0, DEL or C1).
     HoldsControl(&'static str),
@@ -157,7 +166,7 @@ impl fmt::Display for DecodeError {
             DecodeError::HoldsNul(field) => write!(formatter, "the message's {field} holds a NUL"),
             DecodeError::Empty(field) => write!(formatter, "the message's {field} is empty"),
             DecodeError::DuplicateField => write!(formatter, "the message holds one field twice"),
-            DecodeError::Overlong(field) => write!(formatter, "the message's {field} is longer than {HELLO_TEXT_LIMIT} characters"),
+            DecodeError::Overlong(field) => write!(formatter, "the message's {field} is longer than {TEXT_LIMIT} characters"),
             DecodeError::HoldsControl(field) => write!(formatter, "the message's {field} holds a control character"),
             DecodeError::Contradicts(field) => write!(formatter, "the message's {field} contradicts its other fields"),
             DecodeError::NotAbsolute(field) => write!(formatter, "the message's {field} is not an absolute path"),
@@ -187,13 +196,22 @@ pub fn encode(message: &Message) -> Vec<u8> {
             fields.insert("stderr".to_owned(), Value::from(spawn.stderr));
             fields.insert("hidden".to_owned(), Value::from(spawn.hidden));
         }
-        Message::Child { pid, process, thread } => {
+        Message::Child {
+            pid,
+            process,
+            thread,
+            desktop,
+        } => {
             fields.insert("pid".to_owned(), Value::from(*pid));
             fields.insert("process".to_owned(), Value::from(*process));
             fields.insert("thread".to_owned(), Value::from(*thread));
+            fields.insert("desktop".to_owned(), Value::from(desktop.as_str()));
         }
         Message::Failed { code } => {
             fields.insert("code".to_owned(), Value::from(*code));
+        }
+        Message::SetupFailed { error } => {
+            fields.insert("error".to_owned(), Value::from(error.as_str()));
         }
         Message::Done => {}
     }
@@ -207,6 +225,7 @@ fn kind_of(message: &Message) -> &'static str {
         Message::Spawn(_) => "spawn",
         Message::Child { .. } => "child",
         Message::Failed { .. } => "failed",
+        Message::SetupFailed { .. } => "setup_failed",
         Message::Done => "done",
     }
 }
@@ -276,9 +295,13 @@ pub fn decode(body: &[u8]) -> Result<Message, DecodeError> {
             pid: take_u32(&mut fields, "pid")?,
             process: take_u64(&mut fields, "process")?,
             thread: take_u64(&mut fields, "thread")?,
+            desktop: take_text(&mut fields, "desktop")?,
         },
         "failed" => Message::Failed {
             code: take_u32(&mut fields, "code")?,
+        },
+        "setup_failed" => Message::SetupFailed {
+            error: take_text(&mut fields, "error")?,
         },
         "done" => Message::Done,
         _ => return Err(DecodeError::UnknownType),
@@ -323,21 +346,26 @@ fn take_spawn(fields: &mut Map<String, Value>) -> Result<Spawn, DecodeError> {
 /// The fields of a `Hello`, taken out of `fields` and checked: `version` and `desktop` short and free of control
 /// characters, and `ok` saying exactly whether `desktop` is [`DEFAULT_DESKTOP`].
 fn take_hello(fields: &mut Map<String, Value>) -> Result<Message, DecodeError> {
-    let version = take_string(fields, "version")?;
-    let desktop = take_string(fields, "desktop")?;
+    let version = take_text(fields, "version")?;
+    let desktop = take_text(fields, "desktop")?;
     let ok = take_bool(fields, "ok")?;
-    for (field, text) in [("version", &version), ("desktop", &desktop)] {
-        if text.chars().count() > HELLO_TEXT_LIMIT {
-            return Err(DecodeError::Overlong(field));
-        }
-        if text.chars().any(char::is_control) {
-            return Err(DecodeError::HoldsControl(field));
-        }
-    }
     if ok != (desktop == DEFAULT_DESKTOP) {
         return Err(DecodeError::Contradicts("ok"));
     }
     Ok(Message::Hello { version, desktop, ok })
+}
+
+/// The text field `name`, taken out of `fields` and checked: at most [`TEXT_LIMIT`] characters, none a control
+/// character.
+fn take_text(fields: &mut Map<String, Value>, name: &'static str) -> Result<String, DecodeError> {
+    let text = take_string(fields, name)?;
+    if text.chars().count() > TEXT_LIMIT {
+        return Err(DecodeError::Overlong(name));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(DecodeError::HoldsControl(name));
+    }
+    Ok(text)
 }
 
 /// The field `name`, taken out of `fields`.

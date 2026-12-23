@@ -182,8 +182,9 @@ impl Pinned {
 
 /// How the exchange with the helper ended, where it did not fail.
 enum Exchanged {
-    /// The command, taken into the run's job and still suspended, and the read ends of its output pipes.
-    Taken(Suspended, Pipes),
+    /// The command, taken into the run's job and still suspended, the read ends of its output pipes, and the name of the
+    /// hidden desktop the helper made for it, `None` for a command on the visible one.
+    Taken(Suspended, Pipes, Option<String>),
     /// The helper could not create the command, with the system's error code.
     NotCreated(u32),
 }
@@ -205,13 +206,13 @@ pub(super) fn hand_off(here: &Here<'_, '_>, console: &mut Console) -> Result<Ran
     };
     // Kept until the command's wait is over: the seam's stand-in helper's job holds the command too, nested.
     let (pinned, _stand_in) = pinned_helper(here, &job, console)?;
-    let (suspended, pipes) = match exchange(here, &pinned, &job, program) {
-        Ok(Exchanged::Taken(suspended, pipes)) => (suspended, pipes),
+    let (suspended, pipes, desktop) = match exchange(here, &pinned, &job, program) {
+        Ok(Exchanged::Taken(suspended, pipes, desktop)) => (suspended, pipes, desktop),
         Ok(Exchanged::NotCreated(code)) => return Ok(not_created(here, pinned, code, console)),
         Err(fault) => return Err(ended_on(here, fault, pinned, &job, console)),
     };
     let helper = pinned.pid;
-    let desktop = desktop_said(here.take, &pinned.arg0);
+    let desktop = desktop_said(desktop.as_deref());
     release_helper(here, pinned, console);
     let beat = here.beat;
     beat.say(console, &parent_line(helper, suspended.pid(), &desktop));
@@ -272,16 +273,23 @@ fn parent_line(helper: u32, command: u32, desktop: &str) -> String {
     format!("gate: the desktop helper pid={helper} started the command pid={command} on {desktop}")
 }
 
-/// The desktop a run's command runs on, as its hand-off line names it: the hidden desktop the helper made, by its
-/// name, or the visible one.
-fn desktop_said(take: DesktopTake, arg0: &str) -> String {
-    if take.hidden() {
-        match gate_desktop::hidden_desktop_name(arg0) {
-            Some(name) => format!("the hidden desktop {name}"),
-            None => format!("a hidden desktop whose name the box cannot read from Arg0 '{arg0}'"),
-        }
-    } else {
-        "the visible desktop".to_owned()
+/// The desktop a run's command runs on, as its hand-off line names it: the hidden desktop the helper reported it made,
+/// by its name, escaped, or the visible one.
+fn desktop_said(hidden: Option<&str>) -> String {
+    match hidden {
+        Some(name) => format!("the hidden desktop {}", escaped(name)),
+        None => "the visible desktop".to_owned(),
+    }
+}
+
+/// The hidden desktop's name in the helper's report, whose `desktop` is empty for a command on the visible one: `None`
+/// for a run that is not `hidden`. A name that does not fit the run, a hidden run's empty or a visible run's not, is
+/// refused with why the helper did not start.
+fn hidden_name(hidden: bool, desktop: String) -> Result<Option<String>, &'static str> {
+    match (hidden, desktop.is_empty()) {
+        (true, false) => Ok(Some(desktop)),
+        (false, true) => Ok(None),
+        (true, true) | (false, false) => Err(NOT_A_MESSAGE),
     }
 }
 
@@ -405,8 +413,9 @@ fn pin_owned(command_line: Option<&str>, arg0: &str) -> Result<bool, DesktopRefu
 }
 
 /// The exchange with the pinned helper: its connect, its `Hello`, the command sent with the two write ends of its output
-/// pipes, its report, the command it reported checked against the `program` file and taken into `job` ([`taken`]), and
-/// `Done`. The helper is marked spawned as the command is sent, from when it may hold a child.
+/// pipes, its report, whose desktop name must fit the run ([`hidden_name`]), the command it reported checked against the
+/// `program` file and taken into `job` ([`taken`]), and `Done`. The helper is marked spawned as the command is sent, from
+/// when it may hold a child.
 fn exchange(here: &Here<'_, '_>, pinned: &Pinned, job: &Job, program: FileIdentity) -> Result<Exchanged, Fault> {
     let wake = [here.stop(), pinned.process.handle()];
     connected(pinned, &wake)?;
@@ -444,11 +453,18 @@ fn exchange(here: &Here<'_, '_>, pinned: &Pinned, job: &Job, program: FileIdenti
     };
     pinned.spawned.set(true);
     write(pinned, &Message::Spawn(spawn), here.limits, &wake)?;
-    let (pid, process, thread) = match read(pinned, here.limits, &wake)? {
-        Message::Child { pid, process, thread } => (pid, process, thread),
+    let (pid, process, thread, desktop) = match read(pinned, here.limits, &wake)? {
+        Message::Child {
+            pid,
+            process,
+            thread,
+            desktop,
+        } => (pid, process, thread, desktop),
         Message::Failed { code } => return Ok(Exchanged::NotCreated(code)),
+        Message::SetupFailed { error } => return Err(Fault::Refused(DesktopRefusal::HelperSetup(error))),
         Message::Hello { .. } | Message::Spawn(_) | Message::Done => return Err(Fault::did_not_start(OUT_OF_TURN)),
     };
+    let desktop = hidden_name(here.take.hidden(), desktop).map_err(Fault::did_not_start)?;
     let reported = Reported {
         pid,
         helper: pinned.pid,
@@ -458,7 +474,7 @@ fn exchange(here: &Here<'_, '_>, pinned: &Pinned, job: &Job, program: FileIdenti
     };
     let suspended = taken(&pinned.process, (process, thread), job, &reported).map_err(Fault::Refused)?;
     write(pinned, &Message::Done, here.limits, &wake)?;
-    Ok(Exchanged::Taken(suspended, pipes))
+    Ok(Exchanged::Taken(suspended, pipes, desktop))
 }
 
 /// Waits for the helper to connect by the deadline it shares with the task start: a client that is not the pinned
@@ -1133,6 +1149,7 @@ fn run_helper_task(
         SeamFault::WrongVersion => "wrong-version",
         SeamFault::LieHandle => "lie-handle",
         SeamFault::ExitAfterCreate => "exit-after-create",
+        SeamFault::NoDesktop => "no-desktop",
     };
     match stand_in(fault, task.argument, seams.desktop_ms) {
         Ok((pid, job)) => (Ok(StartedTask::Process(pid)), job),
@@ -1245,8 +1262,8 @@ mod tests {
     use crate::boxside::desktop::lines::DesktopRefusal;
 
     use super::{
-        DesktopTake, EndingHelper, HelperEnd, SweptHelper, SweptMachine, SweptProcess, desktop_said, end_within, helper_not_ended, identity_of,
-        sweep_on, unlisted_line,
+        EndingHelper, HelperEnd, NOT_A_MESSAGE, SweptHelper, SweptMachine, SweptProcess, desktop_said, end_within, escaped, helper_not_ended,
+        hidden_name, identity_of, sweep_on, unlisted_line,
     };
 
     /// A case's own temp folder, removed with everything in it when the case ends, also when it fails.
@@ -1261,15 +1278,24 @@ mod tests {
 
     #[test]
     fn desktop_said_names_the_desktop_its_command_runs_on() {
-        let hex = "0123456789abcdef0123456789abcdef";
-        let pipe = format!(r"\\.\pipe\{}-{hex}", gate_desktop::PIPE_PREFIX);
-        let made = gate_desktop::arg0(4242, &pipe).expect("the pipe's name makes an Arg0");
-        let hidden = DesktopTake::Session { hidden: true };
+        let name = "gate-0123456789abcdef0123456789abcdef";
 
-        assert_eq!(desktop_said(hidden, &made), format!("the hidden desktop gate-{hex}"));
-        assert_eq!(desktop_said(DesktopTake::Session { hidden: false }, &made), "the visible desktop");
-        assert_eq!(desktop_said(DesktopTake::Locked { wait: 5 }, &made), "the visible desktop");
-        assert_eq!(desktop_said(hidden, "x"), "a hidden desktop whose name the box cannot read from Arg0 'x'");
+        assert_eq!(desktop_said(Some(name)), format!("the hidden desktop {name}"));
+        assert_eq!(
+            desktop_said(Some("gate-\u{202e}x")),
+            format!("the hidden desktop {}", escaped("gate-\u{202e}x"))
+        );
+        assert_eq!(desktop_said(None), "the visible desktop");
+    }
+
+    #[test]
+    fn a_reported_desktop_name_that_does_not_fit_the_run_is_refused() {
+        let name = || "gate-0123456789abcdef0123456789abcdef".to_owned();
+
+        assert_eq!(hidden_name(true, name()), Ok(Some(name())), "a hidden run's name is taken");
+        assert_eq!(hidden_name(true, String::new()), Err(NOT_A_MESSAGE), "a hidden run needs a name");
+        assert_eq!(hidden_name(false, String::new()), Ok(None), "a visible run has no name");
+        assert_eq!(hidden_name(false, name()), Err(NOT_A_MESSAGE), "a visible run takes no name");
     }
 
     #[test]

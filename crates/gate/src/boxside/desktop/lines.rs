@@ -74,6 +74,8 @@ pub(crate) enum DesktopRefusal {
     HelperNotOnDesktop,
     /// The helper ended with this exit code.
     HelperFailed(u32),
+    /// The helper could not set the command's start up, for this error.
+    HelperSetup(String),
     /// The command the helper started is not the one the box asked for, for this reason.
     WrongCommand(WrongFact),
     /// The command the helper started could not be taken, for this reason, with the system's error.
@@ -114,6 +116,7 @@ impl DesktopRefusal {
             DesktopRefusal::HelperOtherVersion { helper, box_version } => format!("the desktop helper runs gate {helper}, the box {box_version}"),
             DesktopRefusal::HelperNotOnDesktop => "the desktop helper is not on the console's Default desktop".to_owned(),
             DesktopRefusal::HelperFailed(code) => format!("the desktop helper failed: {}", helper_exit_why(*code)),
+            DesktopRefusal::HelperSetup(error) => format!("the desktop helper failed: the command's start could not be set up: {error}"),
             DesktopRefusal::WrongCommand(fact) => format!("the desktop helper failed: the command it started {}", fact.why()),
             DesktopRefusal::WrongCommandFor(fact, error) => {
                 format!("the desktop helper failed: the command it started {}: {error}", fact.why())
@@ -148,6 +151,7 @@ impl DesktopRefusal {
             | DesktopRefusal::HelperDidNotStart(_)
             | DesktopRefusal::HelperNotOnDesktop
             | DesktopRefusal::HelperFailed(_)
+            | DesktopRefusal::HelperSetup(_)
             | DesktopRefusal::WrongCommand(_)
             | DesktopRefusal::WrongCommandFor(..)
             | DesktopRefusal::CommandUnread { .. }
@@ -384,6 +388,7 @@ mod tests {
         CONNECT_LIMIT, DesktopHolder, DesktopRefusal, END_LIMIT, Limits, MESSAGE_LIMIT, TaskVerdict, WAIT_STEP, abandoned_line, busy_timeout_line,
         busy_wait_line, capped_wait, could_not_end_line, end_report, session_verdict, task_verdict,
     };
+    use crate::remote::Refusal;
     use gate_router::escaped;
 
     /// The box's own user in every session case.
@@ -649,6 +654,18 @@ mod tests {
             refused("the desktop helper failed: it exited with code 23"),
             "an exit this build does not know is its own code"
         );
+    }
+
+    #[test]
+    fn a_setup_error_the_helper_sent_is_said_after_what_failed() {
+        let refusal = DesktopRefusal::HelperSetup("Access is denied. (os error 5)".to_owned());
+
+        assert_eq!(
+            refusal.line(),
+            "gate: not routed: the builder has no desktop session: the desktop helper failed: the command's start could not be set up: \
+             Access is denied. (os error 5)"
+        );
+        assert!(matches!(refusal.tag(), Refusal::Desktop), "the refusal's tag is desktop");
     }
 
     #[test]

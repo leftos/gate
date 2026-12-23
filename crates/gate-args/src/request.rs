@@ -280,6 +280,8 @@ pub enum DesktopMode {
     LieHandle,
     /// The helper exits right after it created the child.
     ExitAfterCreate,
+    /// The helper cannot make a hidden run's desktop.
+    NoDesktop,
     /// The task is not registered.
     TaskNotRegistered,
     /// The task is set up wrong.
@@ -314,6 +316,7 @@ pub(crate) const DESKTOP_MODES: &[(&str, DesktopMode)] = &[
     ("wrong-version", DesktopMode::WrongVersion),
     ("lie-handle", DesktopMode::LieHandle),
     ("exit-after-create", DesktopMode::ExitAfterCreate),
+    ("no-desktop", DesktopMode::NoDesktop),
     ("task-not-registered", DesktopMode::TaskNotRegistered),
     ("task-set-up-wrong", DesktopMode::TaskSetUpWrong),
     ("task-failed", DesktopMode::TaskFailed),

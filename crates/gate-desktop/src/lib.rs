@@ -1,8 +1,8 @@
 //! The desktop helper and the protocol the box speaks with it. The box starts the helper in the logged-on session
 //! with an `Arg0` naming the box's pid and its control pipe; the helper connects, says which desktop takes input
 //! ([`protocol::Message::Hello`]), starts the command the box sends ([`protocol::Message::Spawn`]) suspended on that
-//! desktop with the box's two output pipes, reports it ([`protocol::Message::Child`] or
-//! [`protocol::Message::Failed`]), and waits for [`protocol::Message::Done`]. Its exit code is a [`HelperExit`].
+//! desktop with the box's two output pipes, reports it ([`protocol::Message::Child`], [`protocol::Message::Failed`] or
+//! [`protocol::Message::SetupFailed`]), and waits for [`protocol::Message::Done`]. Its exit code is a [`HelperExit`].
 
 mod helper;
 pub mod protocol;
@@ -77,8 +77,9 @@ pub enum HelperExit {
     /// Any other failure of the system, a `Hello` the box did not take within the message limit among them; a child
     /// already created was left as it was.
     Internal = 19,
-    /// The launch failed before `CreateProcessW` was called (a refused application or folder, or a handle or attribute
-    /// list that could not be made); no `Failed` was sent, since this is no failure of the command itself.
+    /// The launch failed before `CreateProcessW` was called (a hidden desktop, a handle or an attribute list that could
+    /// not be made, or a refused application or folder); the box was sent `SetupFailed` with the error's text, not
+    /// `Failed`, since this is no failure of the command itself.
     SetupFailed = 20,
     /// The box's pipe closed or failed after the child was created (it read closed, or a read or write of it failed
     /// with `ERROR_BROKEN_PIPE`, `ERROR_PIPE_NOT_CONNECTED` or `ERROR_NO_DATA`), and the helper could not show the
@@ -155,28 +156,16 @@ pub fn arg0(box_pid: u32, pipe: &str) -> Option<String> {
     (box_pid != 0 && is_pipe_hex(hex)).then(|| format!("{box_pid}:{hex}"))
 }
 
-/// The name of the hidden desktop a run's command gets, `gate-<random>`, from the run's `Arg0` as [`arg0`] writes it;
-/// `None` for an `Arg0` not of that form.
-#[must_use]
-pub fn hidden_desktop_name(arg0: &str) -> Option<String> {
-    parse_arg0(arg0).map(|(_, _, random)| desktop_name(random))
-}
-
-/// The hidden desktop's name for a pipe's random part.
-pub(crate) fn desktop_name(random: &str) -> String {
-    format!("gate-{random}")
-}
-
-/// The box's pid, the pipe's full name and its random part, the checked hex, from `Arg0`; `None` unless it is
-/// `<pid>:<hex>`, the pid all ASCII digits, with no leading 0, and not 0, and the hex exactly 32 lowercase hex digits:
-/// the form [`arg0`] writes. The name is always built here, never taken from `Arg0`.
-fn parse_arg0(text: &str) -> Option<(u32, String, &str)> {
+/// The box's pid and the pipe's full name from `Arg0`; `None` unless it is `<pid>:<hex>`, the pid all ASCII digits, with
+/// no leading 0, and not 0, and the hex exactly 32 lowercase hex digits: the form [`arg0`] writes. The name is always
+/// built here, never taken from `Arg0`.
+fn parse_arg0(text: &str) -> Option<(u32, String)> {
     let (pid, hex) = text.split_once(':')?;
     if pid.is_empty() || pid.starts_with('0') || !pid.bytes().all(|byte| byte.is_ascii_digit()) || !is_pipe_hex(hex) {
         return None;
     }
     let pid = pid.parse::<u32>().ok().filter(|&pid| pid != 0)?;
-    Some((pid, format!(r"\\.\pipe\{PIPE_PREFIX}-{hex}"), hex))
+    Some((pid, format!(r"\\.\pipe\{PIPE_PREFIX}-{hex}")))
 }
 
 /// Whether `hex` is a pipe name's random part: exactly 32 digits of `0-9a-f`.
@@ -189,7 +178,7 @@ fn is_pipe_hex(hex: &str) -> bool {
 mod tests {
     use gate_win32::TaskArgument;
 
-    use super::{HELPER_FILE, HelperExit, PIPE_PREFIX, arg0, helper_path, hidden_desktop_name, parse_arg0};
+    use super::{HELPER_FILE, HelperExit, PIPE_PREFIX, arg0, helper_path, parse_arg0};
 
     #[test]
     fn every_exit_code_has_a_why_and_maps_back() {
@@ -237,27 +226,17 @@ mod tests {
     }
 
     #[test]
-    fn an_arg0_read_back_gives_its_pid_its_pipe_and_the_pipe_s_random_part() {
+    fn an_arg0_read_back_gives_its_pid_and_its_pipe() {
         let random = "0123456789abcdef0123456789abcdef";
         let pipe = format!(r"\\.\pipe\{PIPE_PREFIX}-{random}");
         let written = arg0(4242, &pipe).expect("the pipe's name makes an Arg0");
 
-        assert_eq!(parse_arg0(&written), Some((4242, pipe, random)));
+        assert_eq!(parse_arg0(&written), Some((4242, pipe)));
         assert_eq!(
             parse_arg0(&format!("4242:{}", random.to_uppercase())),
             None,
             "the random part is lowercase hex"
         );
-    }
-
-    #[test]
-    fn a_hidden_desktop_is_named_from_the_runs_arg0() {
-        let hex = "0123456789abcdef0123456789abcdef";
-        let pipe = format!(r"\\.\pipe\{PIPE_PREFIX}-{hex}");
-        let written = arg0(7, &pipe).expect("the pipe's name makes an Arg0");
-
-        assert_eq!(hidden_desktop_name(&written), Some(format!("gate-{hex}")));
-        assert_eq!(hidden_desktop_name("7:xyz"), None, "an Arg0 not of the form names no desktop");
     }
 
     #[test]
