@@ -835,13 +835,13 @@ fn a_local_desktop_hidden_run_given_a_builder_is_refused_for_the_builder_alone()
 }
 
 #[test]
-fn a_desktop_hidden_run_on_a_critical_or_no_slot_is_refused_without_local_and_taken_with_it_or_on_light() {
+fn a_desktop_hidden_run_is_taken_on_every_slot() {
     assert!(
         run_with(&["--desktop", "hidden", "--local", "--reason", "trial", "--", "cmd"]).desktop_hidden,
         "--local runs it here"
     );
-    let on = |slot: &str| {
-        problems(&[
+    for slot in ["heavy", "light", "critical", "none"] {
+        let request = run_request(&[
             "run",
             "--slot",
             slot,
@@ -855,30 +855,9 @@ fn a_desktop_hidden_run_on_a_critical_or_no_slot_is_refused_without_local_and_ta
             "r",
             "--",
             "cmd",
-        ])
-    };
-    for slot in ["none", "critical"] {
-        assert_eq!(
-            on(slot),
-            [format!(
-                "gate: --desktop hidden cannot route this run: only a heavy or light run routes, and this one is --slot {slot}"
-            )]
-        );
+        ]);
+        assert!(request.desktop_hidden, "--slot {slot}");
     }
-    let light = run_request(&[
-        "run",
-        "--slot",
-        "light",
-        "--timeout",
-        "5",
-        "--log",
-        "out.log",
-        "--desktop",
-        "hidden",
-        "--",
-        "cmd",
-    ]);
-    assert!(light.desktop_hidden, "a light run may run hidden");
     assert!(
         run_with(&["--desktop", "hidden", "--builder", "win-1", "--", "cmd"]).desktop_hidden,
         "a pinned run may run hidden"

@@ -76,6 +76,8 @@ const LEAF_NOT_LAID_OUT: &str = "leaf not laid out";
 const DESKTOP_FILE: &str = "desktop file";
 /// The `notRouted` value of a matched command kept here because the routing file does not allow its desktop pattern.
 const DESKTOP_NOT_ALLOWED: &str = "desktop not allowed";
+/// The `notRouted` value of a hidden run kept here because no pattern of `.gate/desktop.toml` routes it.
+const NO_DESKTOP_PATTERN: &str = "no desktop pattern";
 /// The `notRouted` value of a dotnet `--no-build` run kept here because its last build ran here and cannot be sent.
 const BUILT_HERE: &str = "built here";
 /// The `notRouted` value of a command none of its repo's patterns matched.
@@ -678,6 +680,8 @@ fn consented_hash(remote: &RemoteRun, machine: &Machine<'_>) -> Option<String> {
 /// - `leaf not laid out`: a worktree folder name the builder cannot lay out ([`LocalReason::LeafNotLaidOut`]);
 /// - `desktop file`: a desktop file that cannot be read or has a problem ([`LocalReason::DesktopFile`]);
 /// - `desktop not allowed`: a desktop pattern the routing file does not allow ([`LocalReason::DesktopNotAllowed`]);
+/// - `no desktop pattern`: a `--desktop hidden` run no desktop pattern of `.gate/desktop.toml` routes
+///   ([`LocalReason::NoDesktopPattern`]);
 /// - `declared local`: one its repo's `.gate/local.toml` keeps here, by a pattern or by a problem
 ///   ([`LocalReason::DeclaredLocal`], [`LocalReason::LocalFile`]);
 /// - `gitignored input`: one whose word names a gitignored project input it cannot carry
@@ -711,6 +715,7 @@ pub(crate) fn not_routed(route: &Route, sent: Option<&Sent>) -> Option<String> {
             LocalReason::LeafNotLaidOut { .. } => LEAF_NOT_LAID_OUT,
             LocalReason::DesktopFile { .. } => DESKTOP_FILE,
             LocalReason::DesktopNotAllowed { .. } => DESKTOP_NOT_ALLOWED,
+            LocalReason::NoDesktopPattern => NO_DESKTOP_PATTERN,
             LocalReason::LocalFile { .. } | LocalReason::DeclaredLocal { .. } => DECLARED_LOCAL,
             LocalReason::GitignoredPastCap { .. } | LocalReason::GitignoredUnsent { .. } => GITIGNORED_INPUT,
             LocalReason::BuiltHere { .. } => BUILT_HERE,
@@ -5017,6 +5022,7 @@ mod tests {
                 },
                 "desktop not allowed",
             ),
+            (LocalReason::NoDesktopPattern, "no desktop pattern"),
             (LocalReason::LocalFile { file: x(), problem: x() }, "declared local"),
             (LocalReason::DeclaredLocal { file: x(), pattern: x() }, "declared local"),
             (

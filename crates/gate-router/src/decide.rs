@@ -269,10 +269,12 @@ pub struct Inputs<'a> {
     /// `--os windows|macos`: the OS whose builders alone the run may go to, by the ordinary pick among them; never given
     /// with `pin`. `None` for a run any builder may take.
     pub os: Option<BuilderOs>,
-    /// `--desktop hidden`: the run must match a declared desktop pattern of any mode that `remote.json` allows its
-    /// repo, and then runs as a hidden run ([`DesktopMode::Hidden`]), else it is refused; with [`Inputs::local`] it needs
-    /// no pattern and is never refused, but stays here as any `--local` run does. `false` for a run whose matched pattern
-    /// gives its mode.
+    /// `--desktop hidden`: the run is a hidden run ([`DesktopMode::Hidden`]) when a declared desktop pattern of any
+    /// mode matches it and `remote.json` allows its repo that pattern; otherwise it runs here saying why, as any run
+    /// the decision keeps here does, but for a required sibling absent, which refuses it ([`PinRefusal::HiddenKeptHere`]).
+    /// A desktop run the decision would keep here is refused too ([`PinRefusal::DesktopNotHere`]). With [`Inputs::local`]
+    /// it needs no pattern and stays here as any `--local` run does. `false` for a run whose matched pattern gives its
+    /// mode.
     pub desktop_hidden: bool,
     /// The run was given an option only a builder can do, `--lock` or `--godot`, so it runs only on a builder: no speed
     /// check keeps it here.
@@ -666,16 +668,16 @@ pub enum PinRefusal {
     /// the text of the [`LocalReason::reason`] it would have said, or [`NO_DESKTOP_BUILDER`] for one it would have kept
     /// here silently. A desktop run never runs here.
     DesktopNotHere { why: String },
-    /// A `--desktop hidden` run ([`Inputs::desktop_hidden`]) whose command matches no `.gate/desktop.toml` pattern.
+    /// A pinned or `--os` `--desktop hidden` run ([`Inputs::desktop_hidden`]), or the earlier routed run's later builder
+    /// ([`later_run`]), whose command matches no `.gate/desktop.toml` pattern.
     HiddenUnmatched,
-    /// A `--desktop hidden` run whose first matching desktop pattern, `pattern`, `remote.json` does not allow its repo;
-    /// `problem` is why the consent's key cannot be used, when it cannot.
+    /// A pinned or `--os` `--desktop hidden` run, or the earlier routed run's later builder ([`later_run`]), whose first
+    /// matching desktop pattern, `pattern`, `remote.json` does not allow its repo; `problem` is why the consent's key
+    /// cannot be used, when it cannot.
     HiddenNotAllowed { pattern: String, problem: Option<String> },
-    /// A `--desktop hidden` run the decision would keep here before any desktop pattern matched, for `reason`, `None`
-    /// for one it would keep here silently.
+    /// A `--desktop hidden` run refused instead of kept here, for `reason`, `None` for one it would keep here silently:
+    /// a pinned or `--os` run the decision would keep here, or any run with a required sibling absent.
     HiddenKeptHere { reason: Option<LocalReason> },
-    /// A `--desktop hidden` run on a covering parent's slot or inside a box run, which can never route.
-    HiddenCovered,
     /// A run given `option`, `--lock` or `--godot`, with `value` that would run here, for `why`: such a run runs only on
     /// a builder ([`Inputs::builder_only`]).
     BuilderOnlyCannotRoute {
@@ -743,7 +745,6 @@ impl PinRefusal {
                 "gate: --desktop hidden cannot route this run: {}",
                 reason.as_ref().map_or_else(|| "nothing routes it".to_owned(), LocalReason::reason)
             ),
-            Self::HiddenCovered => "gate: --desktop hidden cannot route under a parent gate".to_owned(),
             Self::BuilderOnlyCannotRoute { option, value, why } => format!("gate: {option} {} cannot route this run: {why}", escaped(value)),
         }
     }
@@ -817,6 +818,8 @@ pub enum LocalReason {
         mode: DesktopMode,
         problem: Option<String>,
     },
+    /// A `--desktop hidden` run whose command matches no pattern of the worktree's `.gate/desktop.toml`.
+    NoDesktopPattern,
     /// The local file `file` ([`Facts::declaration_said`]) cannot be read or has a problem; `problem` is its first, on
     /// one line.
     LocalFile { file: String, problem: String },
@@ -930,6 +933,7 @@ impl LocalReason {
                     ),
                 }
             }
+            Self::NoDesktopPattern => "--desktop hidden routes only a command matching a pattern of .gate/desktop.toml".to_owned(),
         }
     }
 }
@@ -1307,18 +1311,15 @@ fn absent_line(names: &[String]) -> Option<String> {
 /// ([`pinned`]). A run given `--os` ([`Inputs::os`]) goes to the best builder of that OS, the others of it its later
 /// candidates, or is refused ([`picked_by_os`]).
 ///
-/// A `--desktop hidden` run ([`Inputs::desktop_hidden`]) is refused under a covering parent's slot or inside a box run
-/// before anything is read; else it is a desktop run of [`DesktopMode::Hidden`] once its command matches a declared
-/// pattern of any mode that the routing file allows its repo, and refused when it matches none or that pattern is not
-/// allowed ([`hidden_refusal`]), or, with the reason it would say, when the decision would keep it here before any
-/// desktop pattern matched ([`PinRefusal::HiddenKeptHere`]). Given `--local` too, it asks for a hidden desktop here, so
-/// none of these refuse it: it stays here as any `--local` run does.
+/// A `--desktop hidden` run ([`Inputs::desktop_hidden`]) is a desktop run of [`DesktopMode::Hidden`] once its command
+/// matches a declared pattern of any mode that the routing file allows its repo; when none matches, or that pattern is
+/// not allowed, it runs here saying why ([`LocalReason::NoDesktopPattern`], [`LocalReason::DesktopNotAllowed`]). A
+/// hidden run the decision would keep here before any desktop pattern matched runs here too, but for a required
+/// sibling absent, which refuses it ([`PinRefusal::HiddenKeptHere`]). A desktop run never runs here: it is refused
+/// when the decision would keep it here ([`PinRefusal::DesktopNotHere`]). Given `--local` too, it asks for a hidden
+/// desktop here, so none of these refuse it: it stays here as any `--local` run does.
 #[must_use]
 pub fn decide(inputs: &Inputs<'_>, facts: &dyn Facts) -> Route {
-    let must_route = inputs.desktop_hidden && !inputs.local;
-    if must_route && inputs.parent != Nested::None {
-        return Route::Refused(PinRefusal::HiddenCovered);
-    }
     if let Some(named) = to_named_builders(inputs, facts) {
         return match named {
             Ok(run) => Route::Routed(Box::new(run)),
@@ -1328,9 +1329,11 @@ pub fn decide(inputs: &Inputs<'_>, facts: &dyn Facts) -> Route {
     match route(inputs, facts) {
         Ok(Decided::Routed(run)) => Route::Routed(Box::new(run)),
         Ok(Decided::Stage(run)) => Route::Stage(Box::new(run)),
-        // A hidden run kept here is one no desktop pattern has matched yet: once one has, it is a desktop run, which is
-        // refused instead ([`Unrouted::kept`]).
-        Err(Unrouted::Here(reason)) if must_route => Route::Refused(PinRefusal::HiddenKeptHere { reason }),
+        // A required sibling keeps a run here before its desktop file is read, so whether a pattern routes a hidden run
+        // is not known.
+        Err(Unrouted::Here(Some(reason @ LocalReason::SiblingAbsent { .. }))) if inputs.desktop_hidden => {
+            Route::Refused(PinRefusal::HiddenKeptHere { reason: Some(reason) })
+        }
         Err(Unrouted::Here(reason)) => Route::Local { reason },
         Err(Unrouted::Refused(refusal)) => Route::Refused(refusal),
     }
@@ -1582,7 +1585,7 @@ struct Matched {
 
 fn route(inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Decided, Unrouted> {
     let config = configured(inputs, facts)?;
-    // A commit is no desktop command: a hidden run is never asked for its stage, and is refused as nothing routing it.
+    // A hidden run is never asked for its stage: a hidden commit runs here whole, with no stage.
     if inputs.desktop_hidden && stays_local(inputs.words) {
         return Err(Unrouted::Here(None));
     }
@@ -1767,7 +1770,7 @@ fn covered_here(inputs: &Inputs<'_>, facts: &dyn Facts) -> Here {
     if let Some(reason) = desktop_under_parent(inputs.words, facts) {
         return Some(reason);
     }
-    // A pinned, `--os` or `--desktop hidden` covered gate was refused before `configured`, so none is set here.
+    // A pinned or `--os` covered gate was refused before `configured`, so neither is set here.
     let uncovered = Inputs {
         parent: Nested::None,
         ..*inputs
@@ -2234,8 +2237,8 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
     check_local(&opened.place, &[&sent.words, &given], facts)?;
     // Known before any steer-off, speed check or settling, so none of them keeps a desktop run here.
     let found = desktop_pattern(&opened.place, &sent.words, facts)?;
-    if hidden && let Some(refusal) = hidden_refusal(config, &opened.repo, found.as_ref()) {
-        return Err(Unrouted::Refused(refusal));
+    if hidden {
+        desktop_routes(config, &opened.repo, found.as_ref())?;
     }
     let desktop_run = found
         .as_ref()
@@ -3258,7 +3261,9 @@ fn pinned(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<RemoteRu
 ///
 /// # Errors
 ///
-/// The refusal of a hidden run that would run here or whose pattern is missing or not allowed, as an unpinned one's.
+/// The refusal of a pinned or `--os` hidden run: one the decision would keep here ([`PinRefusal::HiddenKeptHere`]), one
+/// whose pattern is missing ([`PinRefusal::HiddenUnmatched`]), or one whose matching pattern `remote.json` does not allow
+/// ([`PinRefusal::HiddenNotAllowed`]). An unpinned hidden run in those places runs here instead, saying why.
 fn proven_hidden(
     config: &Config,
     inputs: &Inputs<'_>,
@@ -3702,6 +3707,21 @@ fn hidden_refusal(config: &Config, repo: &str, found: Option<&(String, DesktopMo
         })
 }
 
+/// Keeps a `--desktop hidden` run here when no desktop pattern routes it: none matches, or `remote.json` does not allow
+/// the one that does.
+fn desktop_routes(config: &Config, repo: &str, found: Option<&(String, DesktopMode)>) -> Result<(), Here> {
+    let Some((pattern, mode)) = found else {
+        return Err(Some(LocalReason::NoDesktopPattern));
+    };
+    desktop_consent(config, repo, pattern, *mode).map_err(|problem| {
+        Some(LocalReason::DesktopNotAllowed {
+            pattern: pattern.clone(),
+            mode: *mode,
+            problem,
+        })
+    })
+}
+
 /// The pick `first` of the opened worktree's command `words`, kept unless it is a macOS builder and a declared desktop
 /// pattern matches the command ([`desktop_pattern`]), as a macOS builder has no desktop to run it on, or the command is
 /// a `dotnet test` of a Windows-only test project ([`macos_windows_only`]), or the change touches the paths of the
@@ -3874,7 +3894,8 @@ impl DesktopRead {
 /// patterns see them, when `remote.json` allows the repo that pattern, listed exactly (letter case included): its
 /// `desktop` for a locked pattern, its `desktopSession` for a session one, either for a hidden one; `None` when no
 /// declared pattern matches. A run given `--desktop hidden` (`hidden`), whose pattern its caller already found allowed
-/// ([`hidden_refusal`]), is a hidden run whatever the pattern's mode, with no consent asked again. Keeps the command
+/// ([`desktop_routes`] for an unpinned run, [`hidden_refusal`] for a pinned or `--os` one), is a hidden run whatever the
+/// pattern's mode, with no consent asked again. Keeps the command
 /// here, saying why, when the file has a problem, shown [`escaped`], or when that pattern is not allowed, every one of
 /// a mode when its key cannot be used.
 ///
@@ -3893,7 +3914,8 @@ fn check_desktop(
     let Some((pattern, mode)) = found else {
         return Ok(None);
     };
-    // A hidden run's pattern was found allowed when it was matched ([`hidden_refusal`]).
+    // A hidden run's pattern was found allowed by its caller: [`desktop_routes`] for an unpinned run, [`hidden_refusal`]
+    // for a pinned or `--os` one.
     if hidden {
         return Ok(Some(DesktopMode::Hidden));
     }

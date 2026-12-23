@@ -16,6 +16,7 @@ use gate_state::{KernelObject, StateRoot, key_hash};
 use gate_win32::NamedMutex;
 use serde_json::{Value, json};
 
+use crate::launch::{HIDDEN_LINE, hidden_desktop_named};
 use crate::nesting::{LOOK_OFTEN, commit_with_hook_gate, end_parent, first_event, marked, orphaned_as, spawned, test_marker, wait_for_line_of};
 
 use crate::remote_client::{PREK_SHIM, STAGE_COMMIT, Tuned, client_case, client_gate, client_gate_tuned, fallbacks};
@@ -2659,21 +2660,85 @@ fn a_desktop_hidden_run_of_a_consented_locked_pattern_asks_the_client_for_a_hidd
 }
 
 #[test]
-fn a_desktop_hidden_run_matching_no_desktop_pattern_is_refused_and_never_calls_the_client() {
+fn a_desktop_hidden_run_matching_no_desktop_pattern_runs_here_on_a_hidden_desktop_and_journals_no_desktop_pattern() {
     let case = routed_case("routing-desktop-hidden-unmatched");
     declare_desktop(&case, &["*tool* argv*"]);
     let call = case.folder().join("call.json");
+    let named = case.folder().join("desktop-name");
+    let named_word = shown(&named);
     let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
-    let outcome = finish(case.gate(&routed_words("out.log", &steps, &["--desktop", "hidden"], &[r".\tool.exe", "out", "a"])));
+    let outcome = finish(case.gate(&routed_words(
+        "out.log",
+        &steps,
+        &["--desktop", "hidden"],
+        &[r".\tool.exe", "desktop-name-to", &named_word],
+    )));
 
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(!call.exists(), "the client never ran: {outcome:?}");
-    assert_eq!(outcome.code, Some(2), "{outcome:?}");
     assert!(
         outcome
             .stderr
-            .contains("gate: --desktop hidden needs a command matching a pattern of .gate/desktop.toml\n"),
+            .contains("gate: not routed: --desktop hidden routes only a command matching a pattern of .gate/desktop.toml\n"),
         "{outcome:?}"
     );
+    let name = hidden_desktop_named(&named);
+    assert!(outcome.stderr.contains(&format!("{HIDDEN_LINE}{name}\n")), "{outcome:?}");
+    assert_local(&events(&case), Some("no desktop pattern"));
+}
+
+#[test]
+fn a_desktop_hidden_run_of_an_unconsented_pattern_runs_here_on_a_hidden_desktop() {
+    let case = routed_case("routing-desktop-hidden-unconsented");
+    declare_desktop(&case, &["*TOOL* argv*"]);
+    let call = case.folder().join("call.json");
+    let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
+    let outcome = finish(case.gate(&routed_words("out.log", &steps, &["--desktop", "hidden"], &[r".\tool.exe", "argv", "a"])));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(!call.exists(), "the client never ran: {outcome:?}");
+    assert!(
+        outcome
+            .stderr
+            .contains("gate: not routed: desktop pattern '*tool* argv*' not allowed in remote.json\n"),
+        "{outcome:?}"
+    );
+    assert!(outcome.stderr.contains(HIDDEN_LINE), "{outcome:?}");
+    assert_local(&events(&case), Some("desktop not allowed"));
+}
+
+#[test]
+fn a_desktop_hidden_run_of_a_consented_pattern_its_builder_refuses_is_refused_and_runs_nothing() {
+    let case = routed_case("routing-desktop-hidden-refused");
+    declare_marking_desktop(&case);
+    let marker = case.folder().join("marker");
+    let marker_word = shown(&marker);
+    let steps = shown(&stub(
+        &case,
+        &["err gate: not routed: the builder's desktop stayed busy for 1 s", "refuse desktop"],
+    ));
+    let outcome = finish(case.gate(&routed_words(
+        "out.log",
+        &steps,
+        &["--desktop", "hidden"],
+        &[r".\tool.exe", "mark", &marker_word, "out", "x"],
+    )));
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert!(
+        outcome.stderr.contains("gate: not routed: the builder's desktop stayed busy for 1 s\n"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .stderr
+            .lines()
+            .any(|line| line == format!("gate: remote {HOST} desktop; a desktop run never runs here")),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stderr.contains("; running here"), "{outcome:?}");
+    assert!(!outcome.stderr.contains(HIDDEN_LINE), "{outcome:?}");
+    assert!(!marker.exists(), "the command never ran here: {outcome:?}");
 }
 
 /// Declares `*tool* mark*` in the case's `.gate/desktop.toml` and writes a routing file routing `*tool*` that consents

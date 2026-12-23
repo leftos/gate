@@ -14,7 +14,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::durations::seed;
-use crate::launch::{HIDDEN_LINE, LOCAL_HIDDEN};
+use crate::launch::{HIDDEN_LINE, LOCAL_HIDDEN, hidden_desktop_named};
 use crate::nesting::{first_event, marked, test_marker};
 use crate::routing::{
     BUSY_LINE, GIT_HANG_GUARDS, HOST, UNDER_PARENT_LINE, balance_case, declarations_holding, declare_desktop, declare_marking_desktop,
@@ -646,6 +646,62 @@ fn a_heavy_desktop_hidden_run_under_a_light_parent_while_a_critical_request_drai
         json!(true),
         "decided as itself, it routes as a hidden run: {recorded}"
     );
+    assert_passed(&critical.finish());
+    assert_passed(&held.finish());
+}
+
+#[test]
+fn a_heavy_unrouted_hidden_run_under_a_light_parent_while_a_critical_request_drains_is_lent_as_it_waits() {
+    let case = routed_case("critical-lent-unrouted-hidden");
+    declare_desktop(&case, &["*tool* argv*"]);
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":4}"#);
+    let go = case.folder().join("go");
+    let go_word = shown(&go);
+    let mut held_extra = POLL.to_vec();
+    held_extra.push("--local");
+    held_extra.extend(LOCAL_REASON);
+    let held = holder(
+        &case,
+        &heavy_words("holder.log", &held_extra, &[FAKE_TOOL, "wait", &go_word, "exit", "0"]),
+    );
+    let critical = case.start(&critical_words("critical.log", &POLL, &[FAKE_TOOL, "exit", "0"]));
+    critical.wait_for_stderr(WAITING);
+    write_claim(&case, KernelObject::LightSlot(3), ClaimKind::Light, (process::id(), own_start()));
+
+    let call = case.folder().join("call.json");
+    let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
+    let named = case.folder().join("desktop-name");
+    let named_word = shown(&named);
+    let mut extra = POLL.to_vec();
+    extra.extend(["--test-remote-client", steps.as_str(), "--desktop", "hidden"]);
+    extra.extend(GIT_HANG_GUARDS);
+    let marker = test_marker(&case, "light");
+    let outcome = finish(marked(
+        &case,
+        &heavy_words("hidden.log", &extra, &[r".\tool.exe", "desktop-name-to", &named_word]),
+        &marker,
+    ));
+
+    assert_passed(&outcome);
+    assert!(
+        outcome.stderr.contains(&lent(process::id())),
+        "lent its light parent's slot as it waits: {outcome:?}"
+    );
+    let hidden_pid = lent_to(&case, process::id());
+    assert_eq!(
+        events_of(&case, hidden_pid),
+        ["queue", "parent"],
+        "never lent before its route, it queues and is lent its parent's slot as it waits"
+    );
+    let queued = events(&case)
+        .into_iter()
+        .find(|event| event["event"] == "queue" && event["pid"] == json!(hidden_pid))
+        .expect("the hidden run queued");
+    assert_eq!(queued["notRouted"], "no desktop pattern", "{queued}");
+    assert!(!call.exists(), "an unrouted hidden run never calls the client: {outcome:?}");
+    let name = hidden_desktop_named(&named);
+    assert!(outcome.stderr.contains(&format!("{HIDDEN_LINE}{name}\n")), "{outcome:?}");
+    let_go(&go);
     assert_passed(&critical.finish());
     assert_passed(&held.finish());
 }

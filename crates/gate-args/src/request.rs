@@ -665,9 +665,9 @@ pub struct RunRequest {
     /// `--os windows|macos`, in lower case: the OS whose builders alone this run may go to, never another OS and never this
     /// PC; never given with `builder`.
     pub os: Option<&'static str>,
-    /// `--desktop hidden`: the command, which must match a declared desktop pattern its repo is allowed, runs on a
-    /// hidden desktop of the builder's console session, whatever mode its pattern declares; with `local`, any command
-    /// runs here on a hidden desktop of its own.
+    /// `--desktop hidden`: the command runs on a hidden desktop of the builder's console session when a consented
+    /// desktop pattern routes it, whatever mode its pattern declares, else here on a hidden desktop of its own; with
+    /// `local`, any command runs here on one.
     pub desktop_hidden: bool,
     /// `--godot <x.y.z>`: the builder's Godot install the run uses, whatever its command, in place of the versions the
     /// repo pins; a run that names one never runs here.

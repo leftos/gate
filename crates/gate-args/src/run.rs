@@ -733,9 +733,8 @@ impl RunBuilder {
         }
     }
 
-    /// Refuses `--lock`, `--godot`, a `--builder` pin and `--desktop hidden` on a run that can never route
-    /// ([`Self::never_routes`]); `--desktop hidden` with `--local` is no such run, since it asks for a hidden desktop
-    /// here, whatever its slot.
+    /// Refuses `--lock`, `--godot` and a `--builder` pin on a run that can never route ([`Self::never_routes`]); a
+    /// `--desktop hidden` run is no such refusal, since it runs here on a hidden desktop whenever nothing routes it.
     fn check_never_routes(&mut self) {
         if let Some(with) = self.kept_here_by() {
             if self.lock.is_some() {
@@ -753,9 +752,6 @@ impl RunBuilder {
                 host: host.clone(),
                 why: why.clone(),
             });
-        }
-        if self.desktop_hidden && !self.local {
-            self.problems.push(Problem::DesktopCannotRoute { why });
         }
     }
 

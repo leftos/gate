@@ -197,6 +197,28 @@ fn a_covered_local_hidden_gate_runs_its_command_on_a_desktop_of_its_own() {
 }
 
 #[test]
+fn a_covered_unrouted_hidden_gate_runs_its_command_on_a_desktop_of_its_own() {
+    let case = Case::new("a_covered_unrouted_hidden_gate_runs_its_command_on_a_desktop_of_its_own");
+    let named = case.folder().join("desktop-name");
+    let named_word = shown(&named);
+    let mut inner = vec![GATE];
+    inner.extend(run_words(
+        "inner.log",
+        &["--desktop", "hidden"],
+        &[FAKE_TOOL, "desktop-name-to", &named_word],
+    ));
+
+    let outer = case.start(&heavy_words("outer.log", &[], &inner));
+    let outer_pid = outer.id();
+    assert_passed(&outer.finish());
+
+    assert_eq!(covered(&case)["parentPid"], Value::from(outer_pid));
+    let name = hidden_desktop_named(&named);
+    let inner_log = log_texts(&case.folder().join("inner.log"));
+    assert!(inner_log.contains(&format!("{HIDDEN_LINE}{name}\n")), "{inner_log}");
+}
+
+#[test]
 fn a_nested_gate_s_command_reads_its_own_ceiling_file() {
     let case = Case::new("a_nested_gate_s_command_reads_its_own_ceiling_file");
     let mut inner = vec![GATE];

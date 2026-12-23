@@ -4459,10 +4459,13 @@ fn a_hidden_proof_run_of_a_consented_pattern_of_any_mode_routes_hidden() {
 }
 
 #[test]
-fn a_hidden_proof_run_matching_no_desktop_pattern_is_refused() {
+fn a_hidden_run_matching_no_desktop_pattern_runs_here_saying_so() {
     let facts = desktop_facts(Some(r#"{"yaat": ["dotnet test*"]}"#), &["dotnet test*"]);
     let route = decide(&hidden_run(heavy(&words(&["dotnet", "build"]))), &facts);
-    assert_eq!(refused(route).line(), HIDDEN_UNMATCHED);
+    assert_eq!(
+        local_line(&route).as_deref(),
+        Some("gate: not routed: --desktop hidden routes only a command matching a pattern of .gate/desktop.toml")
+    );
 }
 
 /// The refusal line of a `--desktop hidden` run the decision would keep here for `why` before a desktop pattern
@@ -4477,7 +4480,7 @@ fn hidden_consented() -> FakeFacts {
 }
 
 #[test]
-fn a_hidden_proof_run_under_an_unusable_routing_file_is_refused_saying_it_was_ignored() {
+fn a_hidden_run_under_an_unusable_routing_file_runs_here_saying_it_was_ignored() {
     let reason = Config::parse("{").expect_err("broken");
     let unusable = FakeFacts {
         config: Err(ConfigProblem {
@@ -4486,22 +4489,27 @@ fn a_hidden_proof_run_under_an_unusable_routing_file_is_refused_saying_it_was_ig
         }),
         ..hidden_consented()
     };
+    let expected = format!(r"gate: ignored C:\gate\remote.json: {reason}; running locally");
     assert_eq!(
-        refused(decide(&hidden_run(heavy(&words(&["dotnet", "test"]))), &unusable)).line(),
-        hidden_kept_here(&format!(r"ignored C:\gate\remote.json: {reason}"))
+        local_line(&decide(&hidden_run(heavy(&words(&["dotnet", "test"]))), &unusable)).as_deref(),
+        Some(expected.as_str())
     );
 }
 
 #[test]
-fn a_desktop_hidden_gate_under_a_local_parent_is_refused() {
+fn a_desktop_hidden_gate_under_a_local_parent_runs_here() {
     let command = words(&["dotnet", "test"]);
     let inputs = Inputs {
         local_parent: Some("freeze Godot"),
         ..hidden_run(heavy(&command))
     };
     assert_eq!(
-        refused(decide(&inputs, &hidden_consented())).line(),
-        "gate: --desktop hidden cannot route this run: --local parent: freeze Godot"
+        decide(&inputs, &hidden_consented()),
+        Route::Local {
+            reason: Some(LocalReason::LocalParent {
+                reason: "freeze Godot".to_owned()
+            })
+        }
     );
 }
 
@@ -4566,47 +4574,47 @@ fn a_local_hidden_run_of_a_git_commit_is_never_a_commit_stage() {
 }
 
 #[test]
-fn a_hidden_proof_run_no_routing_pattern_matches_is_refused_as_nothing_routes_it() {
-    assert_eq!(
-        refused(decide(&hidden_run(heavy(&words(&["npm", "test"]))), &hidden_consented())).line(),
-        hidden_kept_here("nothing routes it")
-    );
+fn a_hidden_run_no_routing_pattern_matches_runs_here_silently() {
+    assert_eq!(decide(&hidden_run(heavy(&words(&["npm", "test"]))), &hidden_consented()), SILENT);
 }
 
 #[test]
-fn a_hidden_proof_run_its_local_file_keeps_here_is_refused_the_same_with_or_without_a_pin() {
+fn a_hidden_run_its_local_file_keeps_runs_here_unpinned_and_is_refused_pinned() {
     let local = FakeFacts {
         local: Ok(patterns(&["dotnet test*"])),
         ..hidden_consented()
     };
     let test = words(&["dotnet", "test"]);
     let line = hidden_kept_here(".gate/local.toml keeps it here (dotnet test*)");
-    assert_eq!(refused(decide(&hidden_run(heavy(&test)), &local)).line(), line);
+    assert_eq!(
+        decide(&hidden_run(heavy(&test)), &local),
+        Route::Local {
+            reason: Some(LocalReason::DeclaredLocal {
+                file: ".gate/local.toml".to_owned(),
+                pattern: "dotnet test*".to_owned()
+            })
+        },
+        "an unpinned run stays here, saying its local file keeps it here"
+    );
     assert_eq!(
         refused(decide(&hidden_run(pinned_to(&test, "builder-1")), &local)).line(),
         line,
-        "a pinned run says the same"
+        "a pinned run is still refused, with that reason in its hidden refusal line"
     );
 }
 
 #[test]
-fn a_hidden_proof_run_of_a_git_command_is_refused_as_nothing_routes_it() {
-    assert_eq!(
-        refused(decide(&hidden_run(heavy(&words(&["git", "status"]))), &hidden_consented())).line(),
-        hidden_kept_here("nothing routes it")
-    );
+fn a_hidden_run_of_a_git_command_runs_here_silently() {
+    assert_eq!(decide(&hidden_run(heavy(&words(&["git", "status"]))), &hidden_consented()), SILENT);
 }
 
 #[test]
-fn a_hidden_proof_run_of_a_git_commit_is_never_a_commit_stage() {
+fn a_hidden_run_of_a_git_commit_is_never_a_commit_stage() {
     let facts = FakeFacts {
         commit_stage: true,
         ..FakeFacts::with_config(commits_config(r#"{"yaat": ["dotnet *"]}"#, ""))
     };
-    assert_eq!(
-        refused(decide(&hidden_run(heavy(&words(&["git", "commit", "-m", "x"]))), &facts)).line(),
-        hidden_kept_here("nothing routes it")
-    );
+    assert_eq!(decide(&hidden_run(heavy(&words(&["git", "commit", "-m", "x"]))), &facts), SILENT);
 }
 
 #[test]
@@ -4650,44 +4658,175 @@ fn a_pinned_hidden_proof_run_routes_hidden_to_its_builder_or_is_refused() {
 }
 
 #[test]
-fn a_hidden_proof_run_whose_consent_key_cannot_be_used_is_refused_saying_why() {
+fn a_hidden_run_whose_consent_key_cannot_be_used_runs_here_saying_why() {
     let facts = desktop_facts(Some(r#"["dotnet test*"]"#), &["dotnet test*"]);
     assert_eq!(
-        refused(decide(&hidden_run(heavy(&words(&["dotnet", "test"]))), &facts)).line(),
-        "gate: --desktop hidden needs the desktop pattern 'dotnet test*' allowed in remote.json: desktop must be a JSON object"
+        local_line(&decide(&hidden_run(heavy(&words(&["dotnet", "test"]))), &facts)).as_deref(),
+        Some("gate: not routed: desktop pattern 'dotnet test*' not allowed in remote.json: desktop must be a JSON object")
     );
 }
 
 #[test]
-fn a_hidden_proof_run_of_an_unconsented_pattern_is_refused() {
+fn a_hidden_run_of_an_unconsented_pattern_runs_here_saying_so() {
     let facts = desktop_facts(Some(r#"{"yaat": ["dotnet build*"]}"#), &["dotnet test*"]);
     assert_eq!(
-        refused(decide(&hidden_run(heavy(&words(&["dotnet", "test"]))), &facts)).line(),
-        "gate: --desktop hidden needs the desktop pattern 'dotnet test*' allowed in remote.json"
+        local_line(&decide(&hidden_run(heavy(&words(&["dotnet", "test"]))), &facts)).as_deref(),
+        Some("gate: not routed: desktop pattern 'dotnet test*' not allowed in remote.json")
     );
     let escaped = desktop_facts(None, &["dotnet test\t*"]);
     assert_eq!(
-        refused(decide(&hidden_run(heavy(&words(&["dotnet", "test\tx"]))), &escaped)).line(),
-        r"gate: --desktop hidden needs the desktop pattern 'dotnet test\t*' allowed in remote.json"
+        local_line(&decide(&hidden_run(heavy(&words(&["dotnet", "test\tx"]))), &escaped)).as_deref(),
+        Some(r"gate: not routed: desktop pattern 'dotnet test\t*' not allowed in remote.json")
     );
 }
 
 #[test]
-fn a_hidden_proof_run_under_a_covering_parent_or_in_a_box_run_is_refused() {
-    let facts = desktop_facts(Some(r#"{"yaat": ["dotnet test*"]}"#), &["dotnet test*"]);
+fn a_hidden_run_under_a_covering_parent_runs_here_saying_so_and_in_a_box_run_silently() {
     let command = words(&["dotnet", "test"]);
-    for parent in [Nested::Covering, Nested::BoxRun] {
+    let covering_facts = desktop_facts(Some(r#"{"yaat": ["dotnet test*"]}"#), &["dotnet test*"]);
+    let covering = Inputs {
+        parent: Nested::Covering,
+        ..hidden_run(heavy(&command))
+    };
+    assert_eq!(
+        local_line(&decide(&covering, &covering_facts)).as_deref(),
+        Some("gate: a desktop command runs on this PC because its parent gate runs here (desktop pattern 'dotnet test*')")
+    );
+    let box_facts = desktop_facts(Some(r#"{"yaat": ["dotnet test*"]}"#), &["dotnet test*"]);
+    let in_box = Inputs {
+        parent: Nested::BoxRun,
+        ..hidden_run(heavy(&command))
+    };
+    assert_eq!(decide(&in_box, &box_facts), SILENT);
+    assert!(box_facts.asked().is_empty(), "asked {:?}", box_facts.asked());
+}
+
+#[test]
+fn a_hidden_run_with_a_required_sibling_absent_is_refused_with_its_line() {
+    let command = words(&["dotnet", "test"]);
+    let facts = FakeFacts {
+        present: Vec::new(),
+        desktop: Ok(declaration(&["dotnet test*"], &[])),
+        ..consenting(
+            None,
+            &["yaat-server"],
+            r#", "requireSiblings": ["yaat"], "desktop": {"yaat": ["dotnet test*"]}"#,
+        )
+    };
+    assert_eq!(
+        refused(decide(&hidden_run(heavy(&command)), &facts)).line(),
+        hidden_kept_here("required sibling yaat-server is not beside the worktree")
+    );
+}
+
+#[test]
+fn a_hidden_run_of_a_consented_desktop_pattern_with_siblings_not_allowed_is_still_refused() {
+    let command = words(&["dotnet", "test"]);
+    let facts = FakeFacts {
+        desktop: Ok(declaration(&["dotnet test*"], &[])),
+        ..consenting(None, &["b"], r#", "desktop": {"yaat": ["dotnet test*"]}"#)
+    };
+    assert_eq!(
+        refused(decide(&hidden_run(heavy(&command)), &facts)).line(),
+        "gate: not routed: sibling b is not allowed in remote.json; a desktop run never runs here"
+    );
+}
+
+#[test]
+fn a_hidden_run_no_routing_pattern_matches_runs_here_even_with_a_consented_desktop_pattern() {
+    let facts = FakeFacts {
+        config: Ok(Some(
+            Config::parse(r#"{"host": "builder-1", "repos": {"yaat": ["tool *"]}, "desktop": {"yaat": ["dotnet build*"]}}"#).expect("usable"),
+        )),
+        desktop: Ok(declaration(&["dotnet build*"], &[])),
+        ..FakeFacts::at_root()
+    };
+    let route = decide(&hidden_run(heavy(&words(&["dotnet", "build"]))), &facts);
+    assert_eq!(route, SILENT, "no routing pattern matched: the desktop file is not consulted");
+    assert_eq!(facts.desktop_read.get(), 0, "the desktop file is never read");
+}
+
+#[test]
+fn a_hidden_run_on_a_critical_or_no_slot_stays_here_silently_and_asks_nothing() {
+    let command = words(&["dotnet", "test"]);
+    for slot in [Slot::Critical, Slot::None] {
+        let facts = hidden_consented();
         let inputs = Inputs {
-            parent,
+            slot,
             ..hidden_run(heavy(&command))
         };
-        assert_eq!(
-            refused(decide(&inputs, &facts)).line(),
-            "gate: --desktop hidden cannot route under a parent gate",
-            "{parent:?}"
-        );
+        assert_eq!(decide(&inputs, &facts), SILENT, "{slot:?}");
+        assert!(facts.asked().is_empty(), "{slot:?} asked {:?}", facts.asked());
     }
-    assert!(facts.asked().is_empty(), "asked {:?}", facts.asked());
+}
+
+#[test]
+fn a_hidden_run_with_a_broken_desktop_file_runs_here_with_the_file_s_reason() {
+    let command = words(&["dotnet", "test"]);
+    let facts = FakeFacts {
+        desktop: Err("line 1, column 3:\r\n  bad\u{1b}[31m".to_owned()),
+        ..hidden_consented()
+    };
+    let route = decide(&hidden_run(heavy(&command)), &facts);
+    assert_eq!(
+        local_line(&route).as_deref(),
+        Some(r"gate: not routed: .gate/desktop.toml: line 1, column 3: bad\u{1b}[31m")
+    );
+    assert!(
+        matches!(
+            &route,
+            Route::Local {
+                reason: Some(LocalReason::DesktopFile { .. })
+            }
+        ),
+        "{route:?}"
+    );
+}
+
+#[test]
+fn a_hidden_run_naming_a_file_in_another_worktree_runs_here_naming_cd() {
+    let other = r"X:\dev\yaat.wt\rt-780";
+    let script = format!(r"{other}\rt.ps1");
+    let command = words(&["pwsh", "-NoProfile", "-File", &script, "test"]);
+    let facts = with_rt_tree(other, "rt");
+    let route = decide(&hidden_run(heavy(&command)), &facts);
+    assert_eq!(
+        local_line(&route).as_deref(),
+        Some(format!("gate: not routed: the command works in {other}; run it with --cd {other}").as_str())
+    );
+    assert!(
+        matches!(
+            &route,
+            Route::Local {
+                reason: Some(LocalReason::OtherWorktree { .. })
+            }
+        ),
+        "{route:?}"
+    );
+    assert_eq!(facts.desktop_read.get(), 0, "the desktop file is never read");
+}
+
+#[test]
+fn a_hidden_run_whose_place_cannot_be_read_runs_here_saying_why() {
+    let command = words(&["dotnet", "test"]);
+    let facts = FakeFacts {
+        place: Err("git could not be started:\r\n  access\n\n  denied".to_owned()),
+        ..hidden_consented()
+    };
+    let route = decide(&hidden_run(heavy(&command)), &facts);
+    assert_eq!(
+        local_line(&route).as_deref(),
+        Some("gate: not routed: git could not be started: access denied")
+    );
+    assert!(
+        matches!(
+            &route,
+            Route::Local {
+                reason: Some(LocalReason::Failed { .. })
+            }
+        ),
+        "{route:?}"
+    );
 }
 
 /// A gate at the root whose `.gate/desktop.toml` declares `declared`, under a routing file routing `dotnet *` and
@@ -5828,6 +5967,15 @@ fn a_pin_under_a_covering_parent_is_refused() {
     assert_eq!(
         refusal.line(),
         "gate: --builder win-2 cannot route this run: a parent gate's slot covers this gate"
+    );
+    let hidden = Inputs {
+        parent: Nested::Covering,
+        ..hidden_run(pinned_to(&command, "win-2"))
+    };
+    assert_eq!(
+        refused(decide(&hidden, &facts)).line(),
+        "gate: --builder win-2 cannot route this run: a parent gate's slot covers this gate",
+        "--desktop hidden changes nothing for a pin under a covering parent"
     );
     assert!(facts.asked().is_empty(), "asked {:?}", facts.asked());
 }

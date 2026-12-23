@@ -182,11 +182,6 @@ pub enum Problem {
         option: String,
         value: String,
     },
-    /// `--desktop hidden` given without `--local` on a run that can never route, for `why`: a slot other than heavy or
-    /// light.
-    DesktopCannotRoute {
-        why: String,
-    },
     /// A `--godot` the run cannot take ([`GodotProblem`]).
     Godot(GodotProblem),
     /// A `--lock` the run cannot take ([`LockProblem`]).
@@ -379,7 +374,6 @@ impl fmt::Display for Problem {
             Problem::AloneNeedsCritical(Spelling::Compat) => f.write_str("gate: -Alone needs -Slot critical"),
             Problem::BuilderCannotRoute { host, why } => write!(f, "gate: --builder {} cannot route this run: {why}", escaped(host)),
             Problem::BadDesktop { option, value } => write!(f, "gate: {option} takes hidden, got '{value}'"),
-            Problem::DesktopCannotRoute { why } => write!(f, "gate: --desktop hidden cannot route this run: {why}"),
             Problem::Os(problem) => write!(f, "{problem}"),
             Problem::Godot(problem) => write!(f, "{problem}"),
             Problem::Lock(problem) => write!(f, "{problem}"),

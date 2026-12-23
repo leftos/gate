@@ -2578,9 +2578,10 @@ impl<'r> Run<'r> {
     /// here, as does one whose light parent lends it its slot before it queues, while a critical request drains, which
     /// is not routed ([`Run::on_parent`]) but is decided as a lent gate ([`Nested::Lent`]), so a desktop command says it
     /// runs here ([`gate_router::LocalReason::DesktopUnderParent`]); a covered gate also says a routable one does
-    /// ([`gate_router::LocalReason::RoutableUnderParent`]); a run that is never lent ([`never_lent`]), given `--builder`,
-    /// `--os`, `--desktop hidden` without `--local`, `--lock` or `--godot`, asks for no lend, so it is decided as itself
-    /// whatever a critical request is doing. The route, and what the decision learnt of the gate's place in its worktree. The
+    /// ([`gate_router::LocalReason::RoutableUnderParent`]); a run that is never lent before its route ([`never_lent`]), given
+    /// `--builder`, `--os`, `--desktop hidden` without `--local`, `--lock` or `--godot`, asks for no lend, so it is decided
+    /// as itself whatever a critical request is doing; a `--desktop hidden` run kept here is lent its parent's slot as it
+    /// waits. The route, and what the decision learnt of the gate's place in its worktree. The
     /// hash of the warm-up file the route asks the builder's work folder to be warm with is kept for the call. `given`
     /// holds the words as the caller wrote them for a run that dropped its `--no-build` before its route
     /// ([`route::route`]).
@@ -6757,9 +6758,10 @@ fn waits_its_ceiling(request: &RunRequest, desktop: bool, staged: bool) -> bool 
     wait::never_runs_here(request, desktop) || (request.slot == Slot::Heavy && !staged)
 }
 
-/// Whether a run of `request` is never lent its light parent's slot, so it is decided as itself whatever a critical
-/// request is doing: one given `--builder`, `--os` or `--desktop hidden` without `--local`, or given an option only a
-/// builder can do ([`RunRequest::builder_only`]), none of which a parent's slot here can run.
+/// Whether a run of `request` is never lent its light parent's slot before its route, so it is decided as itself whatever
+/// a critical request is doing: one given `--builder`, `--os` or `--desktop hidden` without `--local`, or given an option
+/// only a builder can do ([`RunRequest::builder_only`]). A `--desktop hidden` run the decision routes keeps its route
+/// there; one it keeps here is lent the slot as it waits.
 fn never_lent(request: &RunRequest) -> bool {
     request.names_builders() || (request.desktop_hidden && !request.local) || request.builder_only().is_some()
 }
