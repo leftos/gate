@@ -113,6 +113,37 @@ fn a_gate_whose_starter_turned_ctrl_c_off_still_takes_it() {
 }
 
 #[test]
+fn a_command_that_dies_of_the_ctrl_c_first_ends_as_an_interrupted_run() {
+    let case = Case::new("a_command_that_dies_of_the_ctrl_c_first_ends_as_an_interrupted_run");
+    let log = case.folder().join("out.log");
+    // The command takes the Ctrl+C through the gate's console and dies of it, so its handle can win the gate's wait. It
+    // speaks first, since a Ctrl+C sent before it has joined the console never reaches it.
+    let mut command = case.gate(&run_words("out.log", &[], &[FAKE_TOOL, "out", "ready", "sleep", "60000"]));
+    command.creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
+    let running = start(command);
+    let pid = running.id();
+
+    running.wait_until("the command speaking", || log_texts(&log).lines().any(|line| line == "ready"));
+
+    let mut sender = Command::new(FAKE_TOOL);
+    sender.args(["ctrl-c-console", &pid.to_string()]);
+    let sent = finish(sender);
+    assert_eq!(sent.code, Some(0), "the Ctrl+C is raised on the gate's console: {sent:?}");
+
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "the gate took the Ctrl+C: {outcome:?}");
+    assert!(
+        outcome.stderr.contains("gate: interrupted; stopping the command"),
+        "the gate says it interrupted the command: {outcome:?}"
+    );
+    assert!(
+        !outcome.stderr.contains("still running 5 s after the interrupt"),
+        "the command died of the Ctrl+C itself: {outcome:?}"
+    );
+}
+
+#[test]
 fn a_ctrl_c_in_the_queue_abandons_the_wait() {
     let case = Case::new("a_ctrl_c_in_the_queue_abandons_the_wait");
     write_counts(&case.root(), r#"{"v":1,"light":1}"#);

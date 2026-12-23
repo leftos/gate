@@ -31,6 +31,7 @@ use crate::late::Late;
 use crate::nesting::Parent;
 use crate::pause::PauseReader;
 use crate::resolve::ResolvedRoot;
+use crate::run::CONTROL_C_EXIT;
 use crate::slots::{Pool, Takes, ThisGate, epoch_ms};
 use crate::stall_capture::{self, Capture, PREK_IMAGE, STALL_CAPTURE_BUDGET_MS};
 use crate::trace;
@@ -47,6 +48,9 @@ const SAMPLER_FAIL: &str = "--test-sampler-fail makes every sample fail (test se
 const DIAGNOSTICS_BUDGET_MS: u128 = 2000;
 /// The failure every gathering of the kill's diagnostics has under `--test-diagnostics-fail`.
 const DIAGNOSTICS_FAIL: &str = "--test-diagnostics-fail makes the diagnostics fail (test seam only)";
+/// How long the gate waits for the interrupt to be raised on a command whose own status is `CONTROL_C_EXIT`: the
+/// console handler runs on its own thread, so the command can end before the flag is up.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 /// How the wait for a watched command ended.
 pub(crate) enum Watched {
@@ -588,10 +592,7 @@ impl<'a> Watcher<'a> {
         loop {
             let polling = self.late.as_ref().and_then(Late::polling);
             match self.wait(slice(self.period, self.sampled.elapsed(), polling))? {
-                Waited::Exited(code) => {
-                    self.end(console);
-                    return Ok(Watched::Exited(code));
-                }
+                Waited::Exited(code) => return Ok(self.ended_exited(code, console)),
                 Waited::Interrupted => {
                     self.end(console);
                     return Ok(Watched::Interrupted);
@@ -615,6 +616,34 @@ impl<'a> Watcher<'a> {
             self.hint_if_hung(console);
             if let Some(watched) = self.kill(console)? {
                 return Ok(watched);
+            }
+        }
+    }
+
+    /// The answer for a command that exited with `code`: [`Watched::Interrupted`] when the console was interrupted as
+    /// it ended ([`ended_as_interrupted`]), else [`Watched::Exited`], with the watch brought to its end.
+    fn ended_exited(&mut self, code: u32, console: &mut Console) -> Watched {
+        let interrupted = ended_as_interrupted(
+            code,
+            || self.interrupt.is_some_and(Interrupt::is_raised),
+            || self.raised_within_grace(console),
+        );
+        self.end(console);
+        if interrupted { Watched::Interrupted } else { Watched::Exited(code) }
+    }
+
+    /// Whether the interrupt is raised, waiting for it up to [`INTERRUPT_GRACE`] since a command that died of a Ctrl+C
+    /// can end before the console handler's thread raises the flag; `false` with no interrupt installed, and a wait
+    /// that fails is said on the console and counts as not raised.
+    fn raised_within_grace(&self, console: &mut Console) -> bool {
+        let Some(interrupt) = self.interrupt else {
+            return false;
+        };
+        match interrupt.wait(INTERRUPT_GRACE) {
+            Ok(raised) => raised,
+            Err(error) => {
+                console.err(&format!("gate: cannot wait for the interrupt: {error}"));
+                false
             }
         }
     }
@@ -862,13 +891,11 @@ impl<'a> Watcher<'a> {
         ));
     }
 
-    /// The command's own status once it has exited, or `None` while it still runs; the watch is brought to its end.
+    /// The command's own status once it has exited, or `None` while it still runs; the watch is brought to its end, and
+    /// a failing status with the interrupt raised ends as interrupted ([`Watcher::ended_exited`]).
     fn exit_if_ended(&mut self, console: &mut Console) -> io::Result<Option<Watched>> {
         match self.running.wait(Duration::ZERO)? {
-            Some(code) => {
-                self.end(console);
-                Ok(Some(Watched::Exited(code)))
-            }
+            Some(code) => Ok(Some(self.ended_exited(code, console))),
             None => Ok(None),
         }
     }
@@ -1210,6 +1237,13 @@ fn sample_due(period: Duration, since: Duration, polling: bool) -> bool {
     !polling || since >= period
 }
 
+/// Whether a command that exited with `status` ended as the console was interrupted: its status is not 0 and the
+/// interrupt is `raised`, or its status is `CONTROL_C_EXIT` alone and the interrupt `comes_within` the grace. Status 0
+/// is never an interrupted end: the command finished its work and its log is still scanned for failure markers.
+fn ended_as_interrupted(status: u32, raised: impl FnOnce() -> bool, comes_within: impl FnOnce() -> bool) -> bool {
+    status != 0 && (raised() || (status == CONTROL_C_EXIT && comes_within()))
+}
+
 /// The kind a command run as `runs_as` runs as once a late take gave the gate `kind` a slot of its own kind: its own,
 /// when a critical parent's slot had it run as critical; `None` when it ran as its own kind already.
 fn own_kind_after_take(runs_as: Slot, kind: Slot) -> Option<Slot> {
@@ -1394,7 +1428,7 @@ pub(crate) fn system_times() -> io::Result<SystemTimes> {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a sample that cannot be read must fail the test loudly")]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::ffi::OsString;
     use std::io;
@@ -1412,8 +1446,8 @@ mod tests {
     use gate_win32::Priority;
 
     use super::{
-        ACCESS_DENIED, CeilingReading, Desk, Rewrite, Thread, ThreadKey, VmReader, config, holds_nested_gate, holds_waiting_prek, is_ssh, lowered,
-        machine, members, own_kind_after_take, sample_due, sample_facts, slice, waiting_of,
+        ACCESS_DENIED, CONTROL_C_EXIT, CeilingReading, Desk, Rewrite, Thread, ThreadKey, VmReader, config, ended_as_interrupted, holds_nested_gate,
+        holds_waiting_prek, is_ssh, lowered, machine, members, own_kind_after_take, sample_due, sample_facts, slice, waiting_of,
     };
 
     /// The test moment `second` seconds past 10:00 on the test day.
@@ -1687,6 +1721,60 @@ mod tests {
         assert_eq!(slice(period, almost, None), Duration::from_millis(1));
         let after = slice(period, almost, Some(poll));
         assert!(sample_due(period, almost + after, true), "the pass after that wait samples");
+    }
+
+    #[test]
+    fn only_a_failing_status_with_the_interrupt_up_or_a_control_c_exit_ends_as_interrupted() {
+        // status, flag up, raised within the grace, interrupted, bound asked, why
+        let rows = [
+            (0, true, false, false, false, "status 0 is a finished command, even with the flag up"),
+            (1, true, false, true, false, "a failing status with the flag up is interrupted"),
+            (
+                1,
+                false,
+                true,
+                false,
+                false,
+                "a failing status with the flag down is exited and the bound is not asked",
+            ),
+            (
+                CONTROL_C_EXIT,
+                true,
+                false,
+                true,
+                false,
+                "the control-c status with the flag up is interrupted",
+            ),
+            (
+                CONTROL_C_EXIT,
+                false,
+                true,
+                true,
+                true,
+                "the control-c status with the flag down is interrupted once the flag comes up within the grace",
+            ),
+            (
+                CONTROL_C_EXIT,
+                false,
+                false,
+                false,
+                true,
+                "the control-c status whose flag never comes up is exited",
+            ),
+        ];
+        for (status, raised, within, interrupted, asked, why) in rows {
+            let bound_asked = Cell::new(false);
+            let answer = ended_as_interrupted(
+                status,
+                || raised,
+                || {
+                    bound_asked.set(true);
+                    within
+                },
+            );
+            assert_eq!(answer, interrupted, "{why}");
+            assert_eq!(bound_asked.get(), asked, "the bound asked: {why}");
+        }
     }
 
     #[test]
