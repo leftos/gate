@@ -19,6 +19,7 @@ mod packages;
 mod preflight;
 pub(crate) mod probe;
 mod prune;
+pub(crate) mod reboot;
 mod register;
 mod run;
 mod slots;

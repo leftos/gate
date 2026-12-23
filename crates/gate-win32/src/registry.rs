@@ -5,8 +5,8 @@ use std::io;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WIN32_ERROR};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_WOW64_32KEY, REG_SAM_FLAGS, RRF_RT_REG_SZ, RegCloseKey,
-    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_SAM_FLAGS,
+    RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 
 use crate::wide;
@@ -16,6 +16,8 @@ use crate::wide;
 pub enum Hive {
     /// `HKEY_LOCAL_MACHINE` in its 32-bit view, where a 64-bit process finds what lies under `WOW6432Node`.
     LocalMachine32,
+    /// `HKEY_LOCAL_MACHINE` in its 64-bit view.
+    LocalMachine64,
     /// `HKEY_CURRENT_USER`.
     CurrentUser,
 }
@@ -115,6 +117,7 @@ pub fn registry_subkeys(hive: Hive, path: &str, value: &str, most: usize) -> io:
     let access = KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE;
     let (root, access) = match hive {
         Hive::LocalMachine32 => (HKEY_LOCAL_MACHINE, access | KEY_WOW64_32KEY),
+        Hive::LocalMachine64 => (HKEY_LOCAL_MACHINE, access | KEY_WOW64_64KEY),
         Hive::CurrentUser => (HKEY_CURRENT_USER, access),
     };
     let Some(key) = OpenKey::open(root, path, access)? else {

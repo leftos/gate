@@ -2,7 +2,9 @@
 //! builder's created folders, each item's line in the order manifest tools, the .NET SDK, workloads, the routing file's
 //! `siblings` problem, siblings, the warm-up's items (`warm-up: ...`), a builder's Tailscale path
 //! (`tailscale path: ...`), a builder's held slots (`box slots: ...`, then a `box slot <n>: ...` line per holder), a
-//! builder's data channel (`data channel: ...`), an install hint per missing or too-old item, then a summary, all prefixed `check: <where>: `
+//! builder's pending reboot (`a reboot is pending (Windows updates); ask the owner, then drain the builder before
+//! rebooting`) when its preflight said one, a builder's data channel (`data channel: ...`), an install hint per missing
+//! or too-old item, then a summary, all prefixed `check: <where>: `
 //! (`install: <where>: ` for a hint), `<where>` being `here` for this PC and the host for a builder, and the problems of
 //! the `.gate` files on stderr as `check: .gate/<file>: <problem>`. A builder's hints are commands that work over ssh,
 //! and its SDK line names the builder. The exit status is 0 only when nothing is missing or too old: a skipped item, a
@@ -137,6 +139,7 @@ pub(crate) struct Problem {
 
 /// What the check found of one repo.
 #[derive(Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "each bool is an independent fact of the check, read by name")]
 pub(crate) struct Checked {
     /// The repo's name, as routing names it.
     pub repo: String,
@@ -214,6 +217,8 @@ pub(crate) struct Checked {
     pub tailscale: Option<tailscale::Found>,
     /// The builder's own held slots its preflight said; `None` for this PC and for a builder that said none.
     pub box_slots: Option<BoxSlots>,
+    /// Whether a builder's preflight said a reboot is pending; never for this PC.
+    pub reboot_pending: bool,
     /// What the probe of a builder's data channel found; `None` for this PC and for a builder with no channel to probe.
     pub data_channel: Option<DataChannel>,
 }
@@ -421,10 +426,23 @@ fn items(at: At<'_>, checked: &Checked) -> Vec<Item> {
     if let Some(slots) = &checked.box_slots {
         items.extend(box_slots_items(slots));
     }
+    items.extend(reboot_item(at, checked));
     if let (At::Builder { .. }, Some(channel)) = (at, &checked.data_channel) {
         items.push(data_channel_item(channel));
     }
     items
+}
+
+/// The item of a builder whose preflight said a reboot is pending, never counted; `None` for this PC and for a builder
+/// that said none.
+fn reboot_item(at: At<'_>, checked: &Checked) -> Option<Item> {
+    match at {
+        At::Builder { .. } if checked.reboot_pending => Some(Item::new(
+            "a reboot is pending (Windows updates); ask the owner, then drain the builder before rebooting".to_owned(),
+            Kind::Unchecked,
+        )),
+        _ => None,
+    }
 }
 
 /// The line of a builder's data channel `channel`: open on its address, or closed for why, which is missing and fails
@@ -808,8 +826,61 @@ mod tests {
             warmup: Vec::new(),
             tailscale: None,
             box_slots: None,
+            reboot_pending: false,
             data_channel: None,
         }
+    }
+
+    /// A builder's pending reboot is said after its box slots and before its data channel, never counted: the status and
+    /// the summary are as without it, and this PC says none.
+    #[test]
+    fn a_pending_reboot_is_said_after_the_box_slots_and_never_counted() {
+        let at = At::Builder {
+            host: "builder-1",
+            key: "app-1a2b3c4d",
+        };
+        let slots = BoxSlots {
+            now: "2026-10-28T12:00:04Z".to_owned(),
+            count: Some(2),
+            count_problem: None,
+            unreadable: 0,
+            more: 0,
+            holders: Vec::new(),
+        };
+        let channel = DataChannel::Open(std::net::Ipv4Addr::new(100, 64, 0, 7));
+        let without = Checked {
+            box_slots: Some(slots.clone()),
+            data_channel: Some(channel.clone()),
+            ..checked(Vec::new())
+        };
+        let pending = Checked {
+            reboot_pending: true,
+            box_slots: Some(slots),
+            data_channel: Some(channel),
+            ..checked(Vec::new())
+        };
+
+        let all = items(at, &pending);
+        let said_items: Vec<(&str, Kind)> = all.iter().map(|item| (item.text.as_str(), item.kind)).collect();
+        assert_eq!(
+            said_items,
+            [
+                ("box slots: 0 of 2 held", Kind::Unchecked),
+                (
+                    "a reboot is pending (Windows updates); ask the owner, then drain the builder before rebooting",
+                    Kind::Unchecked
+                ),
+                ("data channel: open on 100.64.0.7", Kind::Ok),
+            ]
+        );
+        let (with_reboot, without_reboot) = (said(at, &pending), said(at, &without));
+        assert_eq!(with_reboot.status, 0);
+        assert_eq!(with_reboot.status, without_reboot.status);
+        assert_eq!(with_reboot.lines.last(), without_reboot.lines.last(), "the summary is the same");
+        assert!(
+            items(HERE, &pending).iter().all(|item| !item.text.contains("reboot")),
+            "this PC says no reboot"
+        );
     }
 
     /// A builder's data channel is said last, as one item: open is ok, and closed is missing and fails the check, its

@@ -2087,18 +2087,32 @@ pub struct NetfxKey {
     path: String,
 }
 
-/// The number of the [`NetfxKey`] made next, so that no two cases of one process share a key.
+/// The number of the test keys made next, so that no two cases of one process share a key.
 static NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// The path under `HKEY_CURRENT_USER` of a key of this test process, named `kind` and numbered so that no other case
+/// of it shares the key, and emptied of what an earlier process of the same id left.
+fn test_key(kind: &str) -> String {
+    let path = format!(r"Software\gate-tests\{kind}-{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    remove_key(&hkcu(&path));
+    path
+}
+
+/// The `reg.exe` name of the key `path` under `HKEY_CURRENT_USER`.
+fn hkcu(path: &str) -> String {
+    format!(r"HKCU\{path}")
+}
+
+/// Removes the key `full` and all it holds; a key that is not there is no failure.
+fn remove_key(full: &str) {
+    let _ = reg_status(&["delete", full, "/f"]);
+}
 
 impl NetfxKey {
     /// The key of this test process, numbered so that no other case of it shares the key, and emptied of what an
     /// earlier process of the same id left.
     pub fn new() -> NetfxKey {
-        let key = NetfxKey {
-            path: format!(r"Software\gate-tests\netfx-{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed)),
-        };
-        key.removed();
-        key
+        NetfxKey { path: test_key("netfx") }
     }
 
     /// The key with an SDK of `version` listed, its `KitsInstallationFolder` the folder `folder`, which is made.
@@ -2122,18 +2136,58 @@ impl NetfxKey {
 
     /// The key's full name, as `reg.exe` takes it.
     fn full(&self) -> String {
-        format!(r"HKCU\{}", self.path)
-    }
-
-    /// Removes the key and all it holds; a key that is not there is no failure.
-    fn removed(&self) {
-        let _ = reg_status(&["delete", &self.full(), "/f"]);
+        hkcu(&self.path)
     }
 }
 
 impl Drop for NetfxKey {
     fn drop(&mut self) {
-        self.removed();
+        remove_key(&self.full());
+    }
+}
+
+/// A key under `HKEY_CURRENT_USER` that the seam `--test-box-reboot-key` points the preflight's reboot check at, so no
+/// case reads the builder's own reboot state; one per case of a test process, made when [`RebootKey::new`] runs and
+/// removed when dropped. While it exists, a check of it finds a reboot pending.
+pub struct RebootKey {
+    /// The key's path under `HKEY_CURRENT_USER`.
+    path: String,
+}
+
+impl RebootKey {
+    /// The key of this test process, numbered so that no other case of it shares the key, made under `HKEY_CURRENT_USER`
+    /// as a builder with a pending reboot has it, and removed when dropped.
+    pub fn new() -> RebootKey {
+        let key = RebootKey { path: test_key("reboot") };
+        reg(&["add", &key.full(), "/f"]);
+        key
+    }
+
+    /// The same key, removed again so the reboot check finds none, as a builder without a pending reboot has none.
+    pub fn absent(self) -> RebootKey {
+        remove_key(&self.full());
+        self
+    }
+
+    /// The seam that points a check at the key, as the words `--test-box-reboot-key <path>`.
+    pub fn seam(&self) -> String {
+        format!("--test-box-reboot-key {}", self.path)
+    }
+
+    /// The key's path under `HKEY_CURRENT_USER`, the value the seam takes.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The key's full name, as `reg.exe` takes it.
+    fn full(&self) -> String {
+        hkcu(&self.path)
+    }
+}
+
+impl Drop for RebootKey {
+    fn drop(&mut self) {
+        remove_key(&self.full());
     }
 }
 

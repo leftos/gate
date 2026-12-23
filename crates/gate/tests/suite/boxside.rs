@@ -24,9 +24,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::support::{
-    Case, Escapee, FAKE_TOOL, GATE, GIT_REDIRECTS, Go, HANG_GUARD, NetfxKey, Outcome, Running, StderrCloser, UNTIL_KILLED, allow_breakaway,
-    box_payload, build_version, copy_tool, finish, junction, log_texts, names, shown, start_with_closable_stderr, start_with_closed_stdout,
-    start_with_stdin, wait_until, wait_until_closed,
+    Case, Escapee, FAKE_TOOL, GATE, GIT_REDIRECTS, Go, HANG_GUARD, NetfxKey, Outcome, RebootKey, Running, StderrCloser, UNTIL_KILLED,
+    allow_breakaway, box_payload, build_version, copy_tool, finish, junction, log_texts, names, shown, start_with_closable_stderr,
+    start_with_closed_stdout, start_with_stdin, wait_until, wait_until_closed,
 };
 
 mod channel_pc;
@@ -2271,6 +2271,61 @@ fn preflight_says_netfx_sdk_is_missing_with_no_key() {
     let outcome = probed_netfx(&case, &key);
 
     assert_eq!(after_sdks(&outcome), ["gate: remote tool netfx-sdk missing"], "{outcome:?}");
+}
+
+/// A preflight whose reboot key exists says a reboot is pending, exactly once, right after the boot line.
+#[test]
+fn preflight_says_a_pending_reboot() {
+    let case = Case::new("preflight_reboot_pending");
+    let folders = Folders::new(&case);
+    let key = RebootKey::new();
+
+    let outcome = preflight_seamed(&case, &folders, &["--test-box-reboot-key", key.path()]);
+
+    let printed = passed(&outcome);
+    assert_eq!(after_boot(&printed).0, Some("gate: remote reboot pending"), "{outcome:?}");
+    assert_eq!(
+        printed.iter().filter(|line| **line == "gate: remote reboot pending").count(),
+        1,
+        "the reboot line is said once: {outcome:?}"
+    );
+}
+
+/// A preflight whose reboot key does not exist says no reboot line.
+#[test]
+fn preflight_says_no_reboot_with_no_key() {
+    let case = Case::new("preflight_reboot_none");
+    let folders = Folders::new(&case);
+    let key = RebootKey::new().absent();
+
+    let outcome = preflight_seamed(&case, &folders, &["--test-box-reboot-key", key.path()]);
+
+    let printed = passed(&outcome);
+    assert!(
+        after_boot(&printed).0.is_some_and(|line| line.starts_with("gate: remote sdks ")),
+        "{outcome:?}"
+    );
+    assert!(!printed.iter().any(|line| line.contains("reboot pending")), "{outcome:?}");
+}
+
+/// A preflight whose reboot key cannot be read says so on stderr and still passes, its stdout holding no reboot line:
+/// the key's last component is longer than a registry key name may be, so the open fails.
+#[test]
+fn preflight_says_an_unreadable_reboot_key_on_stderr_and_still_passes() {
+    let case = Case::new("preflight_reboot_unreadable");
+    let folders = Folders::new(&case);
+    let key = format!(r"Software\gate-tests\{}", "x".repeat(300));
+
+    let outcome = preflight_seamed(&case, &folders, &["--test-box-reboot-key", &key]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(!lines(&outcome.stdout).contains(&"gate: remote reboot pending"), "{outcome:?}");
+    let failures: Vec<&str> = outcome
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("gate: remote could not read the reboot keys: "))
+        .collect();
+    assert_eq!(failures.len(), 1, "{outcome:?}");
 }
 
 /// With no `GATE_UNREAL_ROOT` the engine is missing: nothing is looked for along the `PATH`.

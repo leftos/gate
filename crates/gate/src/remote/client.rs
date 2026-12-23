@@ -79,6 +79,7 @@ use super::{
     adjusted_prefix, install_why, killed_line, refused_line, root_busy_why, root_why, started_line, status_prefix,
 };
 use crate::boxside::outputs::{NAMES_SKIPPED, OUTPUTS_BUDGET};
+use crate::boxside::reboot::REBOOT_PENDING;
 use crate::commit::forward::Checked;
 use crate::durations::{Usual, hang_hint, routed_usual};
 use crate::environment::Variables;
@@ -6338,6 +6339,12 @@ pub(crate) fn sdks_of(lines: &[String]) -> Option<Vec<String>> {
         .map(parity::listed)
 }
 
+/// Whether the builder's preflight said a reboot is pending, from a `gate: remote reboot pending` line matched whole;
+/// `false` when it said none.
+pub(crate) fn reboot_pending(lines: &[String]) -> bool {
+    lines.iter().any(|line| line == REBOOT_PENDING)
+}
+
 /// How long this PC's `dotnet --list-sdks` may take: `--test-dotnet-limit-ms` when given, else [`git::DOTNET_LIMIT`].
 fn dotnet_limit(seams: &TestSeams) -> Duration {
     seams.dotnet_limit_ms.map_or(git::DOTNET_LIMIT, Duration::from_millis)
@@ -6785,8 +6792,8 @@ mod tests {
         Attempt, BoxKill, CallEnd, Called, Capped, Cut, Echo, End, GIT_SSH_FAILED, Heard, LINE_CAP, Limits, Loss, NonZeroU64, OUTPUTS_BUDGET,
         OneCall, ProtocolLines, Push, Raised, Reader, Reading, RustClient, SSH_FAILED, Shared, Split, Ssh, Unfinished, Watch, Watching, after_loss,
         boot_time, called_of, console_of, held, install_refusal, install_refused, install_tag_refusal, install_why, is_heartbeat, last_update,
-        local_sdk_listing, path_outside, paused, preflight_refusal, push_size, relay, relay_raw, relayed_raw, root_refused, run_install_refused,
-        sdks_of, seconds, their_version, version_refusal,
+        local_sdk_listing, path_outside, paused, preflight_refusal, push_size, reboot_pending, relay, relay_raw, relayed_raw, root_refused,
+        run_install_refused, sdks_of, seconds, their_version, version_refusal,
     };
     use super::{CSPROJ_BYTES, CSPROJ_FILES, Entry, csproj_pins, entries_of, manifest_entry, small_blobs_of};
     use super::{Carried, box_slots_kept, created_of, preflight_ended, said_created};
@@ -10916,6 +10923,16 @@ mod tests {
             "the box could not read it"
         );
         assert_eq!(sdks_of(&lines(&["gate: remote sdks  "])), None, "an SDK line with no list");
+    }
+
+    #[test]
+    fn only_the_whole_reboot_line_says_a_reboot_is_pending() {
+        assert!(reboot_pending(&lines(&["gate: remote version 0.1.0", "gate: remote reboot pending"])));
+        assert!(
+            !reboot_pending(&lines(&["gate: remote reboot pending since Tuesday"])),
+            "a longer line with the prefix is no reboot line"
+        );
+        assert!(!reboot_pending(&lines(&["gate: remote version 0.1.0"])), "no reboot line says none");
     }
 
     fn entry(mode: &str, kind: &str, path: &str) -> Entry {

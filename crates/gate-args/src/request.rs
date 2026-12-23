@@ -143,6 +143,10 @@ pub struct BoxSeams {
     /// The key under `HKEY_CURRENT_USER` that `gate box preflight`'s netfx-sdk probe reads the installed .NET Framework
     /// SDKs from, in place of the machine's own list; `None` without the feature.
     pub netfx_key: Option<String>,
+    /// The key under `HKEY_CURRENT_USER` that `gate box preflight`'s reboot check reads, in place of the machine's own
+    /// keys; `None` without the feature. In a build with the feature, a preflight given none reads no reboot key and
+    /// says no reboot line, so no case's lines depend on the builder's pending reboot.
+    pub reboot_key: Option<String>,
     /// The fault `gate box run`'s desktop run takes, in place of the real task start and helper; `None` without the
     /// feature.
     pub desktop: Option<DesktopMode>,

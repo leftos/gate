@@ -1,8 +1,8 @@
 //! `gate box preflight`, the first call of every routed run: readies the work folder and its bare repository as the
 //! PowerShell wrapper's `Initialize-WorkFolder` does, then says the version and warm lines, the new work tree line when
 //! it laid the work folder's tree out now, the boot line, the free-space line of the work root's volume and, under its
-//! floor's low mark, the line of the age prune it started out of schedule, the SDK lines, a line for each tool the
-//! payload's `Needs` names,
+//! floor's low mark, the line of the age prune it started out of schedule, the reboot line when a reboot is pending,
+//! the SDK lines, a line for each tool the payload's `Needs` names,
 //! a line for each user tool its `UserTools` names, and the path line when no trusted Git `bin` was found for the command's `PATH`.
 
 use std::cell::Cell;
@@ -45,6 +45,7 @@ use crate::boxside::helper_trusted;
 use crate::boxside::msys;
 use crate::boxside::probe;
 use crate::boxside::prune;
+use crate::boxside::reboot;
 use crate::boxside::run::{self, FILE_FLAG_OPEN_REPARSE_POINT, Stamp, StopSignal, WaitEnd, Watched, Watching};
 use crate::boxside::slots;
 use crate::boxside::stamping;
@@ -108,8 +109,9 @@ pub(crate) fn git_failed(step: &str, code: i32) -> Failed {
 /// itself and never opened or followed), when its layout record names another layout than the run's, or a pair's has
 /// none yet, as the run then clears the whole folder ([`names_another_layout`]), and when no plain file is at its ran
 /// record ([`crate::boxside::run::ran_record`]), as no command has started in the folder since it was laid out, so
-/// the client raises the ceiling of a run that meets a cold folder; then the boot line, the path line
-/// [`msys::NO_GIT_BIN`] when no trusted Git `bin` was found for the command's `PATH`, the SDK line, its list read
+/// the client raises the ceiling of a run that meets a cold folder; then the boot line, the reboot line when a reboot
+/// is pending ([`reboot::say`]), the path line [`msys::NO_GIT_BIN`] when no trusted Git `bin` was found for the
+/// command's `PATH`, the SDK line, its list read
 /// within `--test-dotnet-limit-ms` when `seams` gives it, else [`git::DOTNET_LIMIT`], and the tool lines, probed
 /// within `--test-probe-limit-ms` when `seams` gives it, else [`probe::PROBE_LIMIT`]; returns the status.
 ///
@@ -202,6 +204,7 @@ pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Conso
     }
     boot::say(console);
     say_free_space(&root, seams, console);
+    reboot::say(seams, console);
     // The run puts Git's `bin` at the front of its command's `PATH` when it finds a trusted one; a machine `PATH` that
     // leaves it untrusted resolves a recipe's bare `bash` to the system folder's WSL launcher, so the log says so
     // before the command runs. The client relays a preflight's lines into the log only, so this one never reaches the

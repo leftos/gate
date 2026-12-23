@@ -300,6 +300,8 @@ enum Seam {
     ProbeDrainMs,
     /// `--test-netfx-key <path>`: the key under `HKEY_CURRENT_USER` the netfx-sdk probe reads.
     NetfxKey,
+    /// `--test-box-reboot-key <path>`: the key under `HKEY_CURRENT_USER` the preflight's reboot check reads.
+    RebootKey,
     /// `--test-box-desktop <fault>`: the fault a desktop run takes, in place of the real task start and helper.
     Desktop,
     /// `--test-box-desktop-session <state>`: the state a desktop run finds the console's session in.
@@ -381,6 +383,7 @@ impl Seam {
             "--test-probe-limit-ms" => Some(Seam::ProbeLimitMs),
             "--test-probe-drain-ms" => Some(Seam::ProbeDrainMs),
             "--test-netfx-key" => Some(Seam::NetfxKey),
+            "--test-box-reboot-key" => Some(Seam::RebootKey),
             "--test-box-desktop" => Some(Seam::Desktop),
             "--test-box-desktop-session" => Some(Seam::DesktopSession),
             "--test-box-desktop-mutex" => Some(Seam::DesktopMutex),
@@ -434,6 +437,7 @@ impl Seam {
             Seam::ProbeLimitMs => "--test-probe-limit-ms",
             Seam::ProbeDrainMs => "--test-probe-drain-ms",
             Seam::NetfxKey => "--test-netfx-key",
+            Seam::RebootKey => "--test-box-reboot-key",
             Seam::Desktop => "--test-box-desktop",
             Seam::DesktopSession => "--test-box-desktop-session",
             Seam::DesktopMutex => "--test-box-desktop-mutex",
@@ -501,7 +505,7 @@ fn seams(words: &mut Peekable<impl Iterator<Item = OsString>>, problems: &mut Ve
 /// whole count above 0 for the processes a kill leaves, a signed whole number of milliseconds the clock can shift by for
 /// the run's start shift, one of the desktop faults for the desktop, one of the session states for the desktop session,
 /// 1 to 64 letters, digits and `-` for the desktop mutex, `ok` or `fail` for the registration, any key path for the netfx
-/// key and any path for the root walk's stop. An empty or missing value is no value.
+/// key and the reboot key, and any path for the root walk's stop. An empty or missing value is no value.
 #[cfg(feature = "test-seams")]
 fn set_seam(seams: &mut BoxSeams, seam: Seam, value: Result<Option<String>, Problem>) -> Result<(), Problem> {
     let name = seam.name();
@@ -538,6 +542,7 @@ fn set_seam(seams: &mut BoxSeams, seam: Seam, value: Result<Option<String>, Prob
         Seam::ProbeLimitMs => seams.probe_limit_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::ProbeDrainMs => seams.probe_drain_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::NetfxKey => seams.netfx_key = Some(value),
+        Seam::RebootKey => seams.reboot_key = Some(value),
         Seam::Desktop => seams.desktop = Some(crate::values::desktop_mode(name, &value)?),
         Seam::DesktopSession => seams.desktop_session = Some(crate::values::desktop_session(name, &value)?),
         Seam::DesktopMutex => seams.desktop_mutex = Some(crate::values::desktop_mutex(name, &value)?),

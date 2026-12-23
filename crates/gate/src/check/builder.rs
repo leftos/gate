@@ -39,8 +39,8 @@ use crate::remote::toolchain::{self, Reported};
 use crate::remote::transport::ssh::Ssh;
 use crate::remote::transport::{Program, Transport, Wire};
 use crate::remote::{
-    SSH_FAILED, Warm, box_slots_cached, box_slots_of, created_of, install_why, no_box, other_build, root_busy_why, root_why, sdks_of, shell_said,
-    their_version, warm_of,
+    SSH_FAILED, Warm, box_slots_cached, box_slots_of, created_of, install_why, no_box, other_build, reboot_pending, root_busy_why, root_why, sdks_of,
+    shell_said, their_version, warm_of,
 };
 use crate::route;
 use crate::tailscale;
@@ -661,6 +661,7 @@ impl Answer<'_> {
             warmup: Vec::new(),
             tailscale: None,
             box_slots: None,
+            reboot_pending: reboot_pending(self.lines),
             data_channel: None,
         }
     }

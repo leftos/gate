@@ -1492,6 +1492,49 @@ fn box_seam_dotnet_limit_ms_is_an_unknown_word_without_the_feature() {
 
 #[cfg(feature = "test-seams")]
 #[test]
+fn box_seam_reboot_key_is_read_before_the_verb() {
+    use gate_args::{BoxRequest, BoxSeams, BoxVerb, Invocation};
+
+    use crate::support::invocation;
+
+    let keyed = |reboot_key: Option<&str>| {
+        Invocation::Box(BoxRequest {
+            verb: BoxVerb::Preflight,
+            seams: BoxSeams {
+                reboot_key: reboot_key.map(str::to_owned),
+                ..BoxSeams::default()
+            },
+            root: None,
+            keys: Vec::new(),
+            hold: None,
+        })
+    };
+    assert_eq!(
+        invocation(&["box", "--test-box-reboot-key", r"Software\gate-tests\x", "preflight", "--stdin"]),
+        keyed(Some(r"Software\gate-tests\x"))
+    );
+    assert_eq!(
+        invocation(&["box", r"--test-box-reboot-key=Software\gate-tests\x", "preflight", "--stdin"]),
+        keyed(Some(r"Software\gate-tests\x"))
+    );
+    assert_eq!(invocation(&["box", "preflight", "--stdin"]), keyed(None), "no seam given, none set");
+}
+
+#[cfg(not(feature = "test-seams"))]
+#[test]
+fn box_seam_reboot_key_is_an_unknown_word_without_the_feature() {
+    assert_eq!(
+        problems(&["box", "--test-box-reboot-key", r"Software\gate-tests\x", "preflight", "--stdin"]),
+        [BOX_USAGE]
+    );
+    assert_eq!(
+        problems(&["box", r"--test-box-reboot-key=Software\gate-tests\x", "preflight", "--stdin"]),
+        [BOX_USAGE]
+    );
+}
+
+#[cfg(feature = "test-seams")]
+#[test]
 fn box_seam_probe_limit_ms_is_read_before_the_verb() {
     use gate_args::{BoxRequest, BoxSeams, BoxVerb, Invocation};
 

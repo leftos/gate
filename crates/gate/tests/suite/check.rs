@@ -15,8 +15,8 @@ use jiff::Timestamp;
 
 use crate::remote_client::{builder_drain, drain_entries, fake_unreal_install, open_to_another_account};
 use crate::support::{
-    ANSWERING, Case, FAKE_SSH, FAKE_TOOL, GATE, GATE_VARIABLE, Go, NetfxKey, Outcome, PREFLIGHT_SEAMS_VARIABLE, STEPS_VARIABLE, build_version, calls,
-    finish, git, ssh_steps, wait_until_closed, write_remote_json,
+    ANSWERING, Case, FAKE_SSH, FAKE_TOOL, GATE, GATE_VARIABLE, Go, NetfxKey, Outcome, PREFLIGHT_SEAMS_VARIABLE, RebootKey, STEPS_VARIABLE,
+    build_version, calls, finish, git, ssh_steps, wait_until_closed, write_remote_json,
 };
 
 /// The repo's folder in the case folder.
@@ -2042,6 +2042,55 @@ fn check_builder_says_a_netfx_sdk_ok_for_an_unreal_pinned_repo() {
     let said = lines(&outcome.stdout);
     assert!(said.contains(&netfx_ok("builder-1").as_str()), "{outcome:?}");
     assert!(said.contains(&"check: builder-1: nothing missing"), "{outcome:?}");
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+}
+
+/// `gate check --builder builder-1` of a repo with no tools, its box preflight's reboot check pointed at the key `key`
+/// by `--test-box-reboot-key`.
+fn check_builder_reboot(case: &Case, key: &RebootKey) -> Outcome {
+    let steps = ssh_steps(case, "ssh", &["ok"]);
+    let mut command = builder_check(case, "builder-1", &[], &steps);
+    command.env(PREFLIGHT_SEAMS_VARIABLE, format!("{ANSWERING} {}", key.seam()));
+    finish(command)
+}
+
+/// A builder whose reboot key exists is said to have a reboot pending, after its other items and before the summary,
+/// never counted: the check still exits 0 with nothing missing.
+#[test]
+fn check_builder_says_a_pending_reboot_and_exits_0() {
+    let case = builder_case("check_builder_reboot_pending");
+    let key = RebootKey::new();
+
+    let outcome = check_builder_reboot(&case, &key);
+
+    let [header, created] = first_lines(&case, "builder-1");
+    assert_eq!(
+        lines(&outcome.stdout),
+        [
+            header.as_str(),
+            created.as_str(),
+            "check: builder-1: app declares no toolchain",
+            "check: builder-1: tailscale path: not checked: tailscale is not installed",
+            "check: builder-1: a reboot is pending (Windows updates); ask the owner, then drain the builder before rebooting",
+            "check: builder-1: nothing missing",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+}
+
+/// A builder whose reboot key does not exist says no reboot line, and the check exits 0.
+#[test]
+fn check_builder_without_a_pending_reboot_says_none() {
+    let case = builder_case("check_builder_reboot_none");
+    let key = RebootKey::new().absent();
+
+    let outcome = check_builder_reboot(&case, &key);
+
+    assert!(
+        lines(&outcome.stdout).iter().all(|line| !line.contains("a reboot is pending")),
+        "{outcome:?}"
+    );
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
 }
 

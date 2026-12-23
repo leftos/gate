@@ -29,8 +29,8 @@ use crate::durations::Usual;
 #[cfg(feature = "test-seams")]
 pub(crate) use client::local_transport;
 pub(crate) use client::{
-    Warm, box_slots_cached, box_slots_of, created_of, local_sdk_listing, no_box, other_build, outside_worktree, sdks_of, shell_said, their_version,
-    unnamed, warm_of,
+    Warm, box_slots_cached, box_slots_of, created_of, local_sdk_listing, no_box, other_build, outside_worktree, reboot_pending, sdks_of, shell_said,
+    their_version, unnamed, warm_of,
 };
 pub(crate) use retry::SSH_FAILED;
 

@@ -356,6 +356,7 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
         warmup: warmed.items,
         tailscale: None,
         box_slots: None,
+        reboot_pending: false,
         data_channel: None,
     }
 }
