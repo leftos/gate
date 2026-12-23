@@ -17,7 +17,9 @@ pwsh -NoProfile -File tools/gate.ps1 stop-tree <pid>
 
 `--log`, `--timeout`, `--slot` and the command are required. `--state-dir <path>` (or `GATE_STATE_DIR`) uses another [state root](GLOSSARY.md) than `%LOCALAPPDATA%\gate\v1`; an ordinary call leaves it out.
 
-The PowerShell spelling (`-Log`, `-TimeoutSeconds`, `-Slot`) is also accepted. Nothing calls `gate.exe` directly: the launcher hands every call to the installed `gate.exe`, and on a machine or a fresh clone without one it says `gate: no gate.exe found; running the command without slots or watchdog` and runs the command itself.
+The PowerShell spelling (`-Log`, `-TimeoutSeconds`, `-Slot`) is also accepted. Nothing calls `gate.exe` directly: the launcher hands every call to the installed `gate.exe`, and on a machine or a fresh clone without one it says `gate: no gate.exe found; running the command without slots or watchdog` and runs the command itself. The launcher with no arguments prints the usage.
+
+A command the launcher runs itself runs at normal priority, with no slot, log, tail or watchdog. To lower it by hand, run `(Get-Process -Id $PID).PriorityClass = 'BelowNormal'; <command>` in PowerShell or `nice -n 10 <command>` in Bash. An MSBuild node or test server left from an earlier build keeps its own priority, so run `dotnet build-server shutdown` first when that matters.
 
 A repo with no launcher yet gets one by copying `tools/gate.ps1` from this repo into its own `tools/` folder, unchanged.
 
@@ -31,14 +33,14 @@ A gated commit holds a slot for all of its hooks: `--slot light` when the hooks 
 
 A push whose pre-push hooks build or test is gated on `--slot heavy`, unless each of those hooks calls the launcher itself, when the push runs bare.
 
-Write a commit's message to a file new to that commit and pass it with `-F`, so a failed write can never ship an earlier commit's message.
+Write a commit's message to a file new to that commit and pass it with `-F`, so a failed write can never ship an earlier commit's message. An agent writes the file in one turn and starts the gated commit in a later one, once the write has succeeded, never both in one parallel batch.
 
 ## Choosing the slot
 
 - **Heavy:** the command itself fans out across cores: a build, `dotnet publish`, an unfiltered `dotnet test`, `cargo nextest run`, `cargo test`, a whole-repo formatter, a test run that builds first.
 - **Light:** the command keeps one or two threads busy for its whole run: a test run filtered to one class with no build, one run of a game engine with no window, a linter on a small project, a script.
 - **None:** the command only dispatches or watches remote work and keeps no core busy: `gh run watch`, a deploy that polls. It takes no slot and waits on nothing.
-- **When unsure, heavy.** A light command on a heavy slot only wastes capacity; a heavy command on a light slot oversubscribes the machine.
+- **When unsure, heavy.** A light command on a heavy slot only wastes capacity; a heavy command on a light slot oversubscribes the machine and, left there, never routes to a builder. A light command kept on heavy holds a slot others wait for, so follow the cores hint.
 - **Critical:** only for a run that load would skew, such as a profiling or timing measurement, never for a test run. See [Critical requests](#critical-requests).
 
 The slot is the caller's judgement of the command's load, not of its importance. The cores hint after a run corrects it ([Reading the result](#reading-the-result)).
@@ -51,7 +53,13 @@ Gate a command as usual and let gate decide where it runs. A command that a repo
 
 A routed run brings back what the command left in the worktree: tracked edits and untracked files git does not ignore come back after the run, passed or failed. Ignored files (build output) come back only through the repo's `outputs` globs in `remote.json`. A formatter or a code generator therefore routes like any other command, and its rewrites land in the worktree.
 
-A `--local` run, a `--slot critical` run and an `--alone` run each need `--reason "<why>"`, a free-text reason that gate records; `--reason` is accepted on any run. A missing or blank reason exits 2 with nothing queued: `gate: --local needs --reason "<why>"`, `gate: --slot critical needs --reason "<why>"`, `gate: --local and --slot critical need --reason "<why>"` or `gate: --reason must not be empty`.
+Those rewrites come with the sync-back (`gate: syncing back from <builder>`), never as outputs, so `gate-remote-outputs: 0` is normal for a formatter. CSharpier's `Formatted N files` counts the files it visited, not the files it changed.
+
+A file a command writes under an ignored folder, such as `--out .tmp/report.txt`, comes back only once a glob names it: `gate remote add outputs <repo> '.tmp/report.txt'` for a passing run, `gate remote add failureOutputs <repo> '<glob>'` for a failed one.
+
+A repo with no `outputs` list brings back `**/bin/**` and `**/.godot/mono/temp/bin/**` (a cargo command its built exes, dlls and pdbs) and loses those defaults once it has a list, so its first `add` names the ones it needs too. `jq '.outputs["<repo>"]' "$LOCALAPPDATA/gate/remote.json"` shows the list, `null` meaning the defaults.
+
+A `--local` run, a `--slot critical` run and an `--alone` run each need `--reason "<why>"`, a free-text reason that gate records; `--reason` is accepted on any run. Every `--local` run is journalled with its reason. A missing or blank reason exits 2 with nothing queued: `gate: --local needs --reason "<why>"`, `gate: --slot critical needs --reason "<why>"`, `gate: --local and --slot critical need --reason "<why>"` or `gate: --reason must not be empty`.
 
 ## Worktrees and `--cd`
 
@@ -74,6 +82,8 @@ Several gate runs in a row (a CI recipe split into routed steps, a list of setup
 - After shells are killed, look for surviving scripts before starting the sequence again, and stop-tree each one.
 - **gate refuses to start for a script that lost its caller.** When the walk up its ancestors ends at a shell running a script or a command whose parent is gone, it exits 2 with `gate: refused: the script that started this gate lost its caller (<image> <pid>, whose parent <ppid> is gone); ...`. A gate started inside another gate's command is never refused by this check.
 
+  The shells that count are `bash`, `sh`, `zsh` and `dash` with `-c` or a script, `pwsh` and `powershell` with `-File`, `-Command`, `-EncodedCommand` or a script (never with `-NoExit`), and `cmd` with `/c` or `/r`. An interactive shell whose parent is gone still starts gates, and an ancestor gate cannot read refuses nothing. A script meant to outlive its caller (`nohup`) can therefore not start gates: run it from a live caller as one background command.
+
   So a killed sequence's running step finishes under its own ceiling and every later step is refused. **Never stop-tree the pid this line names**: it is an ancestor of the refused gate, so the agent reading the line may sit inside that tree and would end itself.
 - In a Git Bash script, a `cmd` call needs `//c` (or `MSYS_NO_PATHCONV=1`), or the shell turns `/c` into a path.
 
@@ -83,8 +93,14 @@ The words after `--` reach the command exactly as `gate.exe` received them. From
 
 - After the first bare `--`, an unquoted word that starts with `-` and a letter or `_` is cut after the `:` that ends its name: `-p:Name=Value` becomes `-p:` and `Name=Value`.
 - With or without `--`, it is cut at `.`, `[`, `,`, `(` or `{`: `-Log=out.txt` becomes `-Log=out` and `.txt`.
+- A word that starts with an en dash is split the same way.
 
-What works from pwsh: quoting the word (`'-p:Name=Value'`, `"-Log=out.txt"`) or putting `--%` before the `--`.
+What works from pwsh:
+
+- quoting the word (`'-p:Name=Value'`, `"-Log=out.txt"`) or only its value (`-Log="out.txt"`);
+- a backtick before the leading dash (`` `-p:Name=Value ``), though not one before the `=` or `:`;
+- splatting an array of the words (`-- dotnet build @words`);
+- putting `--%` before the `--`, which passes every later word as written, so a `$variable` after it is not expanded.
 
 A `.cmd` or `.bat` command runs through `cmd.exe` with its words quoted for it. A word holding a line break, or a `%NAME%` of a variable that is set, is refused with exit 2 before any slot is queued ([design.md, Command launching](design.md#command-launching)).
 
@@ -102,6 +118,8 @@ It logs a load snapshot before and after the command, since processes outside an
 
 A project's own wrapper (a `test-all` script, a task runner recipe) counts as a gate call only when it calls the launcher, `tools/gate.ps1`, itself. Check before trusting one.
 
+A script that runs each of its busy commands through the launcher runs bare, with no gate around it: under an outer gate its inner gates are covered by the outer slot, and a covered gate never routes to a builder, so every command it could have sent away stays on this machine.
+
 ## Reading the result
 
 The command's output goes to the log. The console gets gate's own lines and the last lines of a local run's output (a routed run's output shows as it goes). The last line is the verdict:
@@ -116,6 +134,8 @@ The markers, matched per line ignoring case: `Build FAILED.` at the start of a l
 The word "fail" alone matches none of them. A passing suite whose tests print an error path's message (`<name>: error <text>`) does; such a run takes `--no-markers`, which makes the command's status the whole verdict.
 
 **The log stamps and tags every line**, routed runs included: `<time> <tag> <text>`, where the tag is `out` (the command's standard output), `err` (its standard error) or `gat` (gate's own lines and its process lines). A search of a log therefore never anchors at the line start: `rg ' gat gate: (STALLED|TIMED OUT|BACKSTOP)' <log>` finds the kill lines, and `rg ' (out|err) ' <log>` shows only the command's own output ([design.md, Log and tail](design.md#log-and-tail)).
+
+The process lines are `gate pid= ppid=`, `spawn pid= ppid= <image>` and `exit pid= code= ran=`, one for each process of the command. Standard error is interleaved in the log where it happened, so there is no `<log>.err` file. The console output carries no stamps and no process lines.
 
 The hint lines, said before the verdict, each ask for an action:
 
