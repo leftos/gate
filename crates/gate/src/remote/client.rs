@@ -192,7 +192,7 @@ const OUTPUTS_PROGRESS: Duration = Duration::from_secs(30);
 /// How long the outputs call after the PC's own cut of the run call asks the box to wait for the run's pack
 /// (`CutWaitMs`): 120 s, the most the box waits ([`gate_wire::CUT_WAIT_CAP_MS`]).
 const CUT_WAIT: Duration = Duration::from_millis(gate_wire::CUT_WAIT_CAP_MS);
-/// How long the PC's check of a builder's work volume may run after a stalled preflight or push: past the box's own
+/// How long the PC's check of a builder's work volume may run after a stalled call: past the box's own
 /// 20 s window, whose stuck check then stays on its write, so the PC ends the call here, while a Ctrl+C still ends it.
 const VOLUME_BOUND: Duration = Duration::from_secs(45);
 
@@ -1900,7 +1900,8 @@ impl Attempt<'_, '_> {
         // kill, a lost connection or a failed call ended the attempt before it, so a box refusal's 75 never syncs back.
         // A command the box's ceiling killed, said so, has its narrowed set brought back when its run call exited 124 of
         // its own, with no sync-back, and stays killed however the call ended; one the PC's own watchdog cut has it
-        // fetched by name after the stop, with no sync-back, and stays killed too. A run call whose connection was lost
+        // fetched by name after the stop, unless a stall's check finds the builder's work volume stuck, with no
+        // sync-back, and stays killed too. A run call whose connection was lost
         // after the command's start, before the box said its own end, has it fetched by name the same way once the
         // loss is ruled a lost connection, and stays lost. The pending marker stays on every end but a passing run
         // whose box packed nothing.
@@ -1966,11 +1967,18 @@ impl Attempt<'_, '_> {
     /// ([`Attempt::pc_cut`]), the command stopped already: the killed run's narrowed set the box packed for the outputs
     /// `nonce` after the cut, fetched by name once the box's run ended and installed ([`outputs::cut_end`], a transfer
     /// that failed said naming the PC's stop), then [`End::Killed`] whatever that gave, through
-    /// [`Attempt::refused_end`] as any other kill. What the cut call said of the outputs is never read. A call cut before
-    /// the box said the command's start marker, during its checkout or its LFS fetch, and a Ctrl+C, fetch nothing and
-    /// say nothing; a stop that failed fetches all the same, as the box's outputs call waits for the run.
+    /// [`Attempt::refused_end`] as any other kill. After a stall, the builder's work volume is checked first
+    /// ([`Attempt::builder_stuck`]): one that is stuck fetches nothing, as the fetch reads that volume. What the cut
+    /// call said of the outputs is never read. A call cut before the box said the command's start marker, during its
+    /// checkout or its LFS fetch, and a Ctrl+C, before the check or during it, fetch nothing and say nothing of the
+    /// outputs; a stop that failed fetches all the same, as the box's outputs call waits for the run.
     fn pc_cut_end(&mut self, location: &Location, nonce: &str, sent: &outputs::Sent<'_>, called: &RunEnd) -> End {
-        if !called.started || self.go_on().is_err() {
+        let checked = if self.pc_cut == Some(Kill::Stalled) {
+            self.builder_stuck()
+        } else {
+            Ok(false)
+        };
+        if !matches!(checked, Ok(false)) || !called.started || self.go_on().is_err() {
             return self.refused_end(End::Killed, called.last_error.as_deref());
         }
         // The box's outputs line of a cut call is never read: the fetch goes by the archive's name alone.
@@ -3424,7 +3432,18 @@ impl Attempt<'_, '_> {
         Err(End::Refused(reason))
     }
 
-    /// One check of the builder's work volume, `gate box volume`, made after a preflight or push stalled: a write the
+    /// Whether one check of the builder's work volume ([`Attempt::volume_judged`]), made after the run call or an outputs
+    /// fetch was cut for a stall, finds its write stuck, which is said so the cut is not read as the command's
+    /// ([`builder_stuck_line`]); a volume that answers and no evidence say nothing. `Err` only for the interrupt.
+    pub(super) fn builder_stuck(&mut self) -> Result<bool, End> {
+        let stuck = self.volume_judged()? == Volume::Stuck;
+        if stuck {
+            self.say(builder_stuck_line(self.call.host()));
+        }
+        Ok(stuck)
+    }
+
+    /// One check of the builder's work volume, `gate box volume`, made after a call to it stalled: a write the
     /// box has said stuck stays on its write past the box's own window, so the call is cut at [`VOLUME_BOUND`], which a
     /// Ctrl+C still ends. Its lines join the attempt's and its problem is noted; the call is never made again. `Err`
     /// only for the interrupt; a failed call says why on the log alone and is no evidence either way.
@@ -6609,6 +6628,12 @@ fn volume_said(called: &Called) -> Volume {
     } else {
         Volume::Unknown
     }
+}
+
+/// The line naming `host` as what a run call or an outputs fetch cut for a stall was stuck on, its work volume not
+/// answering a write.
+fn builder_stuck_line(host: &str) -> String {
+    format!("gate: {host} answers, but its work volume has not answered a write for 20 s: the builder is stuck, not the command")
 }
 
 /// The line saying the call `what`, a preflight or a push, to `host` was cut at `cut`, worded with what the volume

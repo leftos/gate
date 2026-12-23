@@ -4150,7 +4150,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
     The test seam `--test-remote-channel-fault <kind>` ([The remote client's run](#routing)) drives each failure: the PC acts on the box's port line after its dial. It needs `--test-remote-transport` and exists only in a `test-seams` build.
 
-    - A fetch the watchdog stops says its `gate: STALLED: ...` or `gate: TRANSFER TIMED OUT after 1800 s fetching the outputs` line (the ceiling counted from the fetch's own start), then `gate: remote outputs not brought back: the fetch was stopped by the watchdog after <size> in <n> s (<size>/s)`, and the run ends 124.
+    - A fetch the watchdog stops says its `gate: STALLED: ...` or `gate: TRANSFER TIMED OUT after 1800 s fetching the outputs` line (the ceiling counted from the fetch's own start), then `gate: remote outputs not brought back: the fetch was stopped by the watchdog after <size> in <n> s (<size>/s)`, and the run ends 124. A fetch stopped for a stall is then followed by the volume check ([the watchdog](#routing), above), which changes no end.
 
       The size is what the client's raw copy had received when the watchdog cut it, `<n>` the whole seconds since the fetch began (at least 1) and the rate the size over `<n>`, so a slow network (most of the archive arrived) reads apart from a hung builder (nothing did).
     - Any other failed fetch says `gate: remote outputs not brought back: <reason>`: the box's last stderr line (escaped, its first 4 KiB), `the outputs call failed (status <n>)`, `the outputs call sent a line longer than 64 KiB` or `cannot write <path>: <error>`. A passing run becomes 1. The partial archive is removed; a removal that fails says `gate: cannot remove the partial outputs archive <path>: <error>`.
@@ -4324,7 +4324,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A `--stall` under 15 s is raised to 15 for a remote run (the box's heartbeats come every 5 s) and says `gate: --stall <n> raised to 15 for a remote run (heartbeats come every 5 s)`. It looks every quarter of the window, at most once a second.
 
-  A run call killed by the client says `gate: STALLED: no output or remote CPU for <n> s` or `gate: BACKSTOP on <host>: no end after <w> s of wall time (5 x the <n> s ceiling + 60 s, the raised ceiling for a cold run); killed the run call and stopped the command`, stops the command on the builder and ends the run with status 124, with no fallback.
+  A run call killed by the client says `gate: STALLED: no output or remote CPU for <n> s` or `gate: BACKSTOP on <host>: no end after <w> s of wall time (5 x the <n> s ceiling + 60 s, the raised ceiling for a cold run); killed the run call and stopped the command`, stops the command on the builder and ends the run with status 124, with no fallback. A stall is followed by a check of the builder's work volume, described with the preflight's and the push's below.
 
   A command the builder killed ends the run the same way as a client kill, with the verdict `timed-out` or `backstop` the kill tag names, but with no stop call (the box already ended the job) and no sync-back fetch, the outputs pending marker kept; the kill line is the box's own, read from the log. The ssh calls are `preflight, run`, and `outputs` after them only when the box packed the killed run's set and the call exited 124.
 
@@ -4338,7 +4338,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   Only the narrowed set comes back, never the full `outputs`. Whatever the pull gives, the run still ends 124 with the box kill's verdict, the cap record is untouched and the outputs are never marked brought back. Ctrl+C brings nothing back, and a lost connection brings a set back only as A lost connection, below, says.
 
-  After the PC's own cut of a routed run (a stall or the PC backstop), when the box's start marker was seen for that run call, the run asked for a narrowed set and no Ctrl+C was raised, the client makes an `outputs` call after the `stop`, by the archive's name, carrying `CutWaitMs` (120 s) so the box waits for the run's pack, and dials no data channel. A cut before the start marker makes no call.
+  After the PC's own cut of a routed run (a stall or the PC backstop), when the box's start marker was seen for that run call, the run asked for a narrowed set and no Ctrl+C was raised, the client makes an `outputs` call after the `stop`, by the archive's name, carrying `CutWaitMs` (120 s) so the box waits for the run's pack, and dials no data channel. A cut before the start marker makes no `outputs` call, and neither does a stall whose volume check, below, finds the write stuck.
 
   Its lines are `gate: pulling the killed run's outputs from <builder>` (or `test reports`) and `gate: installing the killed run's outputs`, with no count or size, since the client does not know them. A box that packed nothing leaves only the log line `gate: the builder packed none of the killed run's outputs`.
 
@@ -4353,6 +4353,12 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
   - no evidence either way: `gate: remote <host> unreachable: <the call> stalled`, falling back `unreachable`.
 
   A check that cannot be made adds `gate: the check of the builder's work volume was not made: <why>` to the run log alone.
+
+  A run call or an outputs fetch cut for a stall is followed by the same check, after the cut's own lines and, for a run call, after the `stop`; a backstop, transfer ceiling or size cut makes none. The call's own lines go to the log alone.
+
+  A write found stuck says `gate: <host> answers, but its work volume has not answered a write for 20 s: the builder is stuck, not the command`; a volume that answers and no evidence add nothing. The cut's verdict and status stand.
+
+  On a stuck write after the run call, the killed run's outputs are not fetched. A Ctrl+C during that check also fetches nothing, and the run ends 124 with the stalled verdict.
 
   A fetch after the run call cut at its transfer ceiling says `gate: TRANSFER TIMED OUT after 1800 s fetching the outputs` (or `fetching the sync-back`), ends the run with status 124 and journals `transfer-timed-out` after a command that passed; after a command that failed, the line is said and the run keeps the command's status and the verdict `failed`.
 
@@ -5453,7 +5459,7 @@ Built verbs:
 
   A cut run ends as one: 255 for a gone client, or a failure for a stopped passing command. A stopped run makes no back commit and says no `gate: remote sync-back failed` before its pack. A command that never started packs nothing, and neither does a warm-up. The box's own ceiling kill keeps the rules above.
 
-  The PC fetches the set after its own stall or backstop cut and, after a lost connection that heard the command's start and none of the box's own end, the disconnected run's set (Ctrl+C fetches nothing) by a call of the `outputs` verb with `CutWaitMs`, which waits for the pack. The Unix box does the same, with a cut being a gone client alone ([The Unix box](#the-unix-box), `run` and `outputs`).
+  The PC fetches the set after its own stall or backstop cut (after a stall, not when the volume check finds the write stuck) and, after a lost connection that heard the command's start and none of the box's own end, the disconnected run's set (Ctrl+C fetches nothing) by a call of the `outputs` verb with `CutWaitMs`, which waits for the pack. The Unix box does the same, with a cut being a gone client alone ([The Unix box](#the-unix-box), `run` and `outputs`).
 - **`stop`** sets the job's stop event, then terminates the payload's job, taking no lock. It terminates the job again on every 100 ms poll of the job's process ids, until the job is empty or 10 s pass, so a process that joins late is ended; its processes end with 124.
 
   A terminate after the first that fails is not a failure of the stop: it is said once, `gate: remote could not terminate job <name> again: <error>`, after the other lines. An event that cannot be set prints `gate: remote could not signal the stop of job <name>: <error>` on stderr, and the job is terminated all the same. A stopped job prints `gate: remote stopped job <name>` on stdout and exits 0; no such job exits 0 with no output.
@@ -5492,7 +5498,7 @@ Built verbs:
 
   A channel that does not complete says `gate: <why>` (for example `gate: no data channel port is free`) and exits 1; a request without `Channel` says `gate: box payload lacks Channel` and exits 2. The Unix box says `gate: box channel-check is not built on this builder`. The Windows box takes the channel seams of `outputs`. The box usage line does not list the verb yet (GATE-929).
 
-- **`volume`** (`boxside/volume.rs`, `--stdin`) says whether the volume of the builder's work root answers a write. It reads only `Root`. The PC calls it once after a stalled preflight or push, bounded at 45 s ([Routing](#routing), the watchdog), and the box usage line does not list it.
+- **`volume`** (`boxside/volume.rs`, `--stdin`) says whether the volume of the builder's work root answers a write. It reads only `Root`. The PC calls it once after a preflight, push, run call or outputs fetch cut for a stall, bounded at 45 s ([Routing](#routing), the watchdog), and the box usage line does not list it.
 
   A worker thread writes a new file `<Root>\volume-check-<pid>` through to the disk and removes it, and touches nothing else there. A file left by a check that died stays until a check with the same pid replaces it. The verb's own thread never touches the volume and waits up to 20 s for that write.
 
@@ -6869,7 +6875,11 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   `--test-remote-bound-ms <n>` (whole milliseconds above 0) replaces the 30 s bound of the client's `stop` and `boot` calls.
 
-  `--test-remote-interrupt-at <preflight|inputs|lfs|run|outputs|install|sdks|stop|manifest|apply>` makes the client raise the console interrupt itself after that call's first output byte (for `inputs` or `lfs`, the first of either call); `install` raises it before the second file's move, so an install of one file is never interrupted, and `sdks` just before the parity check reads this PC's SDK list with `dotnet --list-sdks`; `manifest` just before it reads the snapshot's `.gate/toolchain.toml`; `apply` once a pair's sync-back has checked every patch and before it applies the first (no output byte is waited for); `stop` raises it at the run call's first byte and again while the stop call runs.
+  `--test-remote-interrupt-at <preflight|inputs|lfs|run|outputs|install|sdks|stop|manifest|apply|after-run|kill-tag|volume>` makes the client raise the console interrupt itself after that call's first output byte (for `inputs` or `lfs`, the first of either call).
+
+  `install` raises it before the second file's move, so an install of one file is never interrupted, and `sdks` just before the parity check reads this PC's SDK list with `dotnet --list-sdks`; `manifest` just before it reads the snapshot's `.gate/toolchain.toml`; `apply` once a pair's sync-back has checked every patch and before it applies the first (no output byte is waited for).
+
+  `stop` raises it at the run call's first byte and again while the stop call runs; `after-run` once the run call has returned; `kill-tag` as the run call hears the box's kill tag; `volume` after the volume check's first output byte.
 
   `--test-remote-backstop-ms <n>` (whole milliseconds above 0) replaces the run call's backstop of 5 x `--timeout` + 60 s for the client, counted from the run call's start, or from the line of `--test-remote-cut-from-line` when that is given.
 
@@ -6907,7 +6917,7 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   `lfs-diff` and `lfs` name the LFS diff and put calls the same way.
 
-  A value outside a seam's calls says `gate: --test-remote-watch-call must be preflight, push, inputs-diff, inputs, lfs-diff, lfs, run, ls-remote, fetch or outputs, got '<v>'`, and `--test-remote-interrupt-at` says `must be preflight, inputs, lfs, run, outputs, install, sdks, stop, manifest or apply`.
+  A value outside a seam's calls says `gate: --test-remote-watch-call must be preflight, push, inputs-diff, inputs, lfs-diff, lfs, run, ls-remote, fetch or outputs, got '<v>'`, and `--test-remote-interrupt-at` says `must be preflight, inputs, lfs, run, outputs, install, sdks, stop, manifest, apply, after-run, kill-tag or volume, got '<v>'`.
 
   The five (with `--test-remote-backstop-ms`) need the transport; `--test-print-request` shows them as `testSeams.remoteBoundMs`, `remoteInterruptAt`, `remoteWatchCall`, `remoteTimeoutMs` and `remoteBackstopMs`, after `remoteRetryPauseMs`.
 

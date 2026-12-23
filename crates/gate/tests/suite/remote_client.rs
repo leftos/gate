@@ -6578,8 +6578,10 @@ fn a_stalled_run_call_is_killed_and_the_command_stopped() {
         extra: &["--test-remote-watch-call", "run", "--test-stall-ms", WATCHED_MS],
         ..Tuned::default()
     };
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran there"]);
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran there"]));
+    let outcome = finish(gate);
 
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     assert!(outcome.stderr.contains(STALLED_LINE), "{outcome:?}");
@@ -6590,8 +6592,8 @@ fn a_stalled_run_call_is_killed_and_the_command_stopped() {
     assert_eq!(verdict(&case), "stalled");
     let made = calls(&steps);
     assert!(
-        made_but_maybe(&made, &["preflight", "git-receive-pack", "run", "stop"], "run"),
-        "a stop, and no sync-back: {made:?}"
+        made_but_maybe(&made, &["preflight", "git-receive-pack", "run", "stop", "volume"], "run"),
+        "a stop, the volume check, and no sync-back: {made:?}"
     );
     assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
 }
@@ -6976,13 +6978,59 @@ fn a_stalled_preflight_falls_back_unreachable_and_runs_here() {
     assert_eq!(fallbacks(&events(&case)), ["unreachable"]);
 }
 
-/// A preflight cut for a stall on a builder whose work volume check is parked until `go` is written, with `extra` added
-/// before the command: the case, the steps, the running gate once the check's stuck event stands, and the go file,
-/// released when it drops so a failing case never leaves the write parked.
-fn stalled_preflight_parked(name: &str, extra: &[&str]) -> (Case, PathBuf, Running, Go) {
-    let case = client_case(name);
-    let event = stuck_event_name(&case.folder().join("builder"));
+/// The line of a run or a fetch cut for a stall on a builder whose work volume check finds its write stuck.
+fn builder_stuck_line() -> String {
+    format!("gate: {HOST} answers, but its work volume has not answered a write for 20 s: the builder is stuck, not the command")
+}
+
+/// How many lines of `outcome`'s standard error are [`builder_stuck_line`].
+fn builder_stuck_lines(outcome: &Outcome) -> usize {
+    let line = builder_stuck_line();
+    outcome.stderr.lines().filter(|said| *said == line).count()
+}
+
+/// Gives `gate` of `case` a builder whose work volume check is parked until the go file is written, its box given the
+/// seams `seams` too: the go file, released when it drops so a failing case never leaves the write parked.
+fn park_the_volume(case: &Case, gate: &mut Command, seams: &str) -> Go {
     let go = Go(case.folder().join("ssh").join("go"));
+    gate.env(VOLUME_STEP_VARIABLE, "ok").env(
+        BOX_SEAMS_VARIABLE,
+        format!("{seams} --test-volume-park {} --test-volume-window-ms 200", shown(go.path())),
+    );
+    go
+}
+
+/// The outcome of `gate`, whose Ctrl+C is raised during its work volume check: the write stays parked until the gate has
+/// ended, so the check cannot end before the interrupt. The stuck event is not waited for, as the interrupt ends the box
+/// that holds it.
+fn interrupted_on_a_wedged_volume(case: &Case, mut gate: Command, seams: &str) -> Outcome {
+    let _go = park_the_volume(case, &mut gate, seams);
+    finish(gate)
+}
+
+/// Starts `gate` of `case` with its volume parked ([`park_the_volume`]): the running gate once the check's stuck event
+/// stands, and the go file.
+fn started_with_a_parked_volume(case: &Case, mut gate: Command, seams: &str) -> (Running, Go) {
+    let event = stuck_event_name(&case.folder().join("builder"));
+    let go = park_the_volume(case, &mut gate, seams);
+    let running = start(gate);
+    running.wait_until("the volume check's stuck event", || {
+        NamedEvent::open_existing(&event).expect("the event can be looked for").is_some()
+    });
+    (running, go)
+}
+
+/// The outcome of `gate` started as [`started_with_a_parked_volume`] says, its parked write let go once it is stuck.
+fn finished_on_a_wedged_volume(case: &Case, gate: Command, seams: &str) -> Outcome {
+    let (running, go) = started_with_a_parked_volume(case, gate, seams);
+    fs::write(go.path(), "").expect("the parked write can be let go");
+    running.finish()
+}
+
+/// A run whose preflight is cut for a stall, with `extra` added before the command: the case, the steps and the gate, not
+/// started.
+fn stalled_preflight_gate(name: &str, extra: &[&str]) -> (Case, PathBuf, Command) {
+    let case = client_case(name);
     let steps = ssh_steps(&case, "ssh", &[&format!("hold {}", never(&case))]);
     let mut watch = vec!["--test-remote-watch-call", "preflight", "--test-stall-ms", WATCHED_MS];
     watch.extend_from_slice(extra);
@@ -6990,15 +7038,15 @@ fn stalled_preflight_parked(name: &str, extra: &[&str]) -> (Case, PathBuf, Runni
         extra: &watch,
         ..Tuned::default()
     };
-    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]);
-    gate.env(VOLUME_STEP_VARIABLE, "ok").env(
-        BOX_SEAMS_VARIABLE,
-        format!("--test-volume-park {} --test-volume-window-ms 200", shown(go.path())),
-    );
-    let running = start(gate);
-    running.wait_until("the volume check's stuck event", || {
-        NamedEvent::open_existing(&event).expect("the event can be looked for").is_some()
-    });
+    let gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]);
+    (case, steps, gate)
+}
+
+/// The run of [`stalled_preflight_gate`] started as [`started_with_a_parked_volume`] says: the case, the steps, the
+/// running gate and the go file.
+fn stalled_preflight_parked(name: &str, extra: &[&str]) -> (Case, PathBuf, Running, Go) {
+    let (case, steps, gate) = stalled_preflight_gate(name, extra);
+    let (running, go) = started_with_a_parked_volume(&case, gate, "");
     (case, steps, running, go)
 }
 
@@ -7016,6 +7064,19 @@ fn a_stalled_preflight_on_a_wedged_volume_falls_back_wedged_and_runs_here() {
     assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
     assert_eq!(calls_without(&steps, "preflight"), ["volume"]);
     assert_eq!(fallbacks(&events(&case)), ["wedged"]);
+}
+
+#[test]
+fn a_ctrl_c_during_a_stalled_preflight_s_volume_check_ends_the_run_with_no_fallback() {
+    let interrupted = ["--test-remote-interrupt-at", "volume"];
+    let (case, steps, gate) = stalled_preflight_gate("client-stalled-preflight-volume-ctrl-c", &interrupted);
+
+    let outcome = interrupted_on_a_wedged_volume(&case, gate, "");
+
+    assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
+    assert!(!outcome.stdout.contains("ran here"), "nothing runs here: {outcome:?}");
+    assert_eq!(calls_without(&steps, "preflight"), ["volume"]);
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "{outcome:?}");
 }
 
 #[test]
@@ -7195,8 +7256,10 @@ fn a_stop_that_does_not_finish_is_given_up() {
         ],
         ..Tuned::default()
     };
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran there"]);
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran there"]));
+    let outcome = finish(gate);
 
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     assert!(
@@ -7205,7 +7268,7 @@ fn a_stop_that_does_not_finish_is_given_up() {
     );
     // The run call and the stop are each killed 300 or 200 ms after they start, either maybe before the stand-in logs it.
     let made = calls(&steps);
-    let logged: Vec<&str> = ["preflight", "run", "stop"]
+    let logged: Vec<&str> = ["preflight", "run", "stop", "volume"]
         .into_iter()
         .filter(|verb| made.iter().any(|call| call == verb))
         .collect();
@@ -8286,13 +8349,9 @@ fn a_refused_killed_or_lost_run_leaves_the_marker() {
         extra: &["--test-remote-watch-call", "run", "--test-stall-ms", WATCHED_MS],
         ..Tuned::default()
     };
-    let outcome = finish(client_gate_tuned(
-        &killed,
-        "out.log",
-        &steps,
-        &tuned,
-        &[r".\tool.exe", "out", "ran there"],
-    ));
+    let mut gate = client_gate_tuned(&killed, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran there"]);
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
+    let outcome = finish(gate);
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     assert!(pending_marker(&killed).exists(), "a killed run leaves the marker: {outcome:?}");
 
@@ -8840,7 +8899,10 @@ fn a_stopped_pull_says_how_much_it_received() {
         ..Tuned::default()
     };
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &WRITE_BUILT));
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &WRITE_BUILT);
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
+
+    let outcome = finish(gate);
 
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     // The cut can come before the stand-in's write or between any two of the raw copy's 64 KiB reads: whatever the bytes
@@ -8984,7 +9046,9 @@ fn low_budget_run_with(case: &Case, steps: &Path, log: &str, more: &[&str], comm
         extra: &extra,
         ..Tuned::default()
     };
-    finish(client_gate_tuned(case, log, steps, &tuned, command))
+    let mut gate = client_gate_tuned(case, log, steps, &tuned, command);
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
+    finish(gate)
 }
 
 /// A run between two fetches past the cap: its calls take `steps`, under the seams `more`, for `command`.
@@ -9425,6 +9489,9 @@ const DUMPED: &str = "dumped";
 /// command is quiet, the box does not find its client gone, and the waiting outputs call says nothing either.
 const SILENT_BOX: &str = "--test-heartbeat-ms 600000";
 
+/// [`SILENT_BOX`] with a window of the work volume's check that no healthy write reaches on a busy machine.
+const SILENT_ANSWERING_BOX: &str = "--test-heartbeat-ms 600000 --test-volume-window-ms 40000";
+
 /// How the command of a run the PC cuts goes on after its dump, and whether it is quiet before it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
@@ -9497,11 +9564,11 @@ fn let_go_and_see_the_box_end(case: &Case) {
 
 /// A [`failure_case`] routed run with the failure output globs `failure`, whose command builds `bin\built.txt`, writes
 /// the dump `dumps\a.dmp` on the real box and goes on as `held` says until the PC cuts its run call as `tuned` says. The
-/// box runs outside the stand-in's job (`away`) with [`SILENT_BOX`]. The PC's stall window and backstop open only once
+/// box runs outside the stand-in's job (`away`), with no seams until the caller gives it [`SILENT_BOX`], and the check of
+/// its work volume takes the step `ok`. The PC's stall window and backstop open only once
 /// it has logged the dump line ([`DUMPED`], `--test-remote-cut-from-line`), so no load cuts the run before it, and its
-/// stop is bound by [`HANG_GUARD_BOUND`] alone. Its case, steps file and outcome, the dump line asserted to be in the
-/// log; a command held until let go is let go when it is not.
-fn pc_cut_after_its_dump(name: &str, failure: &[&str], tuned: &Tuned<'_>, held: Held) -> (Case, PathBuf, Outcome) {
+/// stop is bound by [`HANG_GUARD_BOUND`] alone. Its case, steps file and gate, not started.
+fn pc_cut_gate(name: &str, failure: &[&str], tuned: &Tuned<'_>, held: Held) -> (Case, PathBuf, Command) {
     let case = failure_case(name, &BIN, failure);
     let sleeping = ["sleep".to_owned(), "600000".to_owned()];
     let (after, hold) = match held {
@@ -9523,7 +9590,15 @@ fn pc_cut_after_its_dump(name: &str, failure: &[&str], tuned: &Tuned<'_>, held: 
     extra.extend(HANG_GUARD_BOUND);
     let tuned = Tuned { extra: &extra, ..*tuned };
     let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &command);
-    gate.env(BOX_SEAMS_VARIABLE, SILENT_BOX);
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
+    (case, steps, gate)
+}
+
+/// The run of [`pc_cut_gate`] on a builder whose work volume answers, under [`SILENT_ANSWERING_BOX`]: its case, steps
+/// file and outcome, the dump line asserted to be in the log; a command held until let go is let go when it is not.
+fn pc_cut_after_its_dump(name: &str, failure: &[&str], tuned: &Tuned<'_>, held: Held) -> (Case, PathBuf, Outcome) {
+    let (case, steps, mut gate) = pc_cut_gate(name, failure, tuned, held);
+    gate.env(BOX_SEAMS_VARIABLE, SILENT_ANSWERING_BOX);
     let outcome = finish(gate);
     let dumped = out_log(&case).lines().any(|line| line.trim_end() == DUMPED);
     {
@@ -9563,9 +9638,10 @@ fn a_run_the_pc_stalls_brings_its_failure_set_back_and_stays_stalled() {
     assert_eq!(verdict(&case), "stalled", "{outcome:?}");
     let made = calls(&steps);
     assert!(
-        made.ends_with(&["stop".to_owned(), "outputs".to_owned()]),
-        "a stop, then the fetch: {made:?}"
+        made.ends_with(&["stop", "volume", "outputs"].map(str::to_owned)),
+        "a stop, the volume check, then the fetch: {made:?}"
     );
+    assert_eq!(builder_stuck_lines(&outcome), 0, "the work volume answers: {outcome:?}");
     assert_eq!(worktree_text(&case, r"dumps\a.dmp"), "dump", "the dump is installed: {outcome:?}");
     assert!(
         !case.folder().join("bin").join("built.txt").exists(),
@@ -9579,6 +9655,107 @@ fn a_run_the_pc_stalls_brings_its_failure_set_back_and_stays_stalled() {
         .expect("the pull line is said");
     assert!(!line.contains("file(s)"), "the pull names no count: {line}");
     assert!(pending_marker(&case).exists(), "a cut run leaves the marker: {outcome:?}");
+}
+
+/// Asserts that `outcome` of `case` is a stalled run's on a wedged builder: 124 and the `stalled` verdict, the builder's
+/// line said once, after the STALLED line, nothing pulled and no fallback.
+fn assert_stalled_on_a_wedged_builder(case: &Case, outcome: &Outcome) {
+    assert_eq!(outcome.code, Some(124), "{outcome:?}");
+    assert_eq!(verdict(case), "stalled", "{outcome:?}");
+    assert_eq!(builder_stuck_lines(outcome), 1, "{outcome:?}");
+    let stalled = outcome.stderr.find("gate: STALLED: ");
+    let stuck = outcome.stderr.find(&builder_stuck_line());
+    assert!(stalled.is_some() && stalled < stuck, "the STALLED line, then the builder's: {outcome:?}");
+    assert!(
+        !says_a_line_starting(outcome, "gate: pulling the killed run's"),
+        "nothing is pulled: {outcome:?}"
+    );
+    assert_eq!(fallbacks(&events(case)), Vec::<&str>::new(), "{outcome:?}");
+}
+
+/// The PC stalls a run whose command wrote its dump, and the builder's work volume does not answer the check after the
+/// stop: the builder is named after the STALLED line, and the fetch, which could not answer, is not made.
+#[test]
+fn a_run_the_pc_stalls_on_a_wedged_volume_names_the_builder_and_fetches_nothing() {
+    let tuned = Tuned {
+        extra: &["--test-remote-watch-call", "run", "--test-stall-ms", CUT_STALL_MS],
+        ..Tuned::default()
+    };
+    let (case, steps, gate) = pc_cut_gate("client-pc-stalled-wedged", &["dumps/*.dmp"], &tuned, Held::Sleeping);
+
+    let outcome = finished_on_a_wedged_volume(&case, gate, SILENT_BOX);
+
+    assert_stalled_on_a_wedged_builder(&case, &outcome);
+    assert_eq!(calls(&steps), ["preflight", "run", "stop", "volume"], "no fetch");
+    let_go_and_see_the_box_end(&case);
+}
+
+/// A Ctrl+C during that check ends the run as one at that point always does: nothing is fetched, the builder is not
+/// named, and the run stays stalled.
+#[test]
+fn a_ctrl_c_during_a_stalled_run_s_volume_check_fetches_nothing_and_stays_stalled() {
+    let tuned = Tuned {
+        extra: &[
+            "--test-remote-watch-call",
+            "run",
+            "--test-stall-ms",
+            CUT_STALL_MS,
+            "--test-remote-interrupt-at",
+            "volume",
+        ],
+        ..Tuned::default()
+    };
+    let (case, steps, gate) = pc_cut_gate("client-pc-stalled-volume-ctrl-c", &["dumps/*.dmp"], &tuned, Held::Sleeping);
+
+    let outcome = interrupted_on_a_wedged_volume(&case, gate, SILENT_BOX);
+
+    assert_eq!(outcome.code, Some(124), "{outcome:?}");
+    assert_eq!(verdict(&case), "stalled", "{outcome:?}");
+    assert_eq!(builder_stuck_lines(&outcome), 0, "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run", "stop", "volume"], "no fetch");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "{outcome:?}");
+    let_go_and_see_the_box_end(&case);
+}
+
+/// A run call cut before it said the start marker on a wedged builder names the builder too; it
+/// fetches nothing whatever the check finds.
+#[test]
+fn a_run_the_pc_stalls_before_the_command_starts_on_a_wedged_volume_names_the_builder() {
+    let case = failure_case("client-pc-stalled-unstarted-wedged", &BIN, &["dumps/*.dmp"]);
+    let steps = ssh_steps(&case, "ssh", &["ok", &format!("hold {}", never(&case)), "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-remote-watch-call", "run", "--test-stall-ms", WATCHED_MS],
+        ..Tuned::default()
+    };
+    let gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &FAILING_WITH_A_DUMP);
+
+    let outcome = finished_on_a_wedged_volume(&case, gate, "");
+
+    assert_stalled_on_a_wedged_builder(&case, &outcome);
+    let made = calls(&steps);
+    assert!(
+        made_but_maybe(&made, &["preflight", "run", "stop", "volume"], "run"),
+        "no fetch: {made:?}"
+    );
+}
+
+/// A check of the work volume that fails is no evidence: the fetch is made and the builder is not named.
+#[test]
+fn a_run_the_pc_stalls_whose_volume_check_gives_no_evidence_still_fetches() {
+    let tuned = Tuned {
+        extra: &["--test-remote-watch-call", "run", "--test-stall-ms", CUT_STALL_MS],
+        ..Tuned::default()
+    };
+    let (case, steps, mut gate) = pc_cut_gate("client-pc-stalled-no-evidence", &["dumps/*.dmp"], &tuned, Held::Sleeping);
+    gate.env(BOX_SEAMS_VARIABLE, SILENT_BOX).env(VOLUME_STEP_VARIABLE, "exit 2");
+
+    let outcome = finish(gate);
+
+    assert_eq!(outcome.code, Some(124), "{outcome:?}");
+    assert_eq!(verdict(&case), "stalled", "{outcome:?}");
+    assert_eq!(builder_stuck_lines(&outcome), 0, "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run", "stop", "volume", "outputs"]);
+    assert_eq!(worktree_text(&case, r"dumps\a.dmp"), "dump", "the dump is installed: {outcome:?}");
 }
 
 /// The PC's backstop cuts the run call of a command that wrote its dump: the killed run's narrowed set comes back and
@@ -9650,8 +9827,9 @@ fn a_pc_cut_fetch_the_watchdog_stops_keeps_the_stall_verdict() {
     // The stand-in drops the first fetch, whose retry shares its ceiling: a busy machine may reach that before either
     // fetch is logged, or between the two.
     assert!(
-        made == ["preflight", "run", "stop", "outputs", "outputs"] || made_but_maybe(&made, &["preflight", "run", "stop", "outputs"], "outputs"),
-        "one stop, then nothing but the fetch and its retry: {made:?}"
+        made == ["preflight", "run", "stop", "volume", "outputs", "outputs"]
+            || made_but_maybe(&made, &["preflight", "run", "stop", "volume", "outputs"], "outputs"),
+        "one stop and the stalled run's one volume check, then nothing but the fetch and its retry: {made:?}"
     );
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     assert_eq!(verdict(&case), "stalled", "{outcome:?}");
@@ -9724,8 +9902,8 @@ fn a_pc_cut_fetch_whose_retry_finds_nothing_says_transfer_failed_and_stays_stall
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     let made = calls(&steps);
     assert!(
-        made.ends_with(&["stop".to_owned(), "outputs".to_owned(), "outputs".to_owned()]),
-        "a stop, then the fetch and its retry: {made:?}"
+        made.ends_with(&["stop", "volume", "outputs", "outputs"].map(str::to_owned)),
+        "a stop, the volume check, then the fetch and its retry: {made:?}"
     );
     let start = "gate: TRANSFER FAILED: the PC stopped the command on ";
     assert!(
@@ -9917,15 +10095,17 @@ fn a_pc_cut_before_the_command_starts_pulls_nothing() {
         extra: &["--test-remote-watch-call", "run", "--test-stall-ms", WATCHED_MS],
         ..Tuned::default()
     };
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &FAILING_WITH_A_DUMP);
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &FAILING_WITH_A_DUMP));
+    let outcome = finish(gate);
 
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     assert!(outcome.stderr.contains(STALLED_LINE), "the run call was cut: {outcome:?}");
     let made = calls(&steps);
     assert!(
-        made_but_maybe(&made, &["preflight", "run", "stop"], "run"),
-        "a stop, and no fetch: {made:?}"
+        made_but_maybe(&made, &["preflight", "run", "stop", "volume"], "run"),
+        "a stop, the volume check, and no fetch: {made:?}"
     );
     assert!(
         !says_a_line_starting(&outcome, "gate: pulling the killed run's"),
@@ -10113,7 +10293,10 @@ fn a_failing_run_s_reports_pull_the_watchdog_stops_ends_124() {
         ..Tuned::default()
     };
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &failing_with_a_report()));
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &failing_with_a_report());
+    gate.env(VOLUME_STEP_VARIABLE, "ok");
+
+    let outcome = finish(gate);
 
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     assert!(outcome.stderr.contains(STALLED_LINE), "{outcome:?}");
@@ -10138,16 +10321,70 @@ fn a_fetch_the_watchdog_stops_keeps_124_and_says_so() {
     };
     let command = [r".\tool.exe", "write", r"bin\new.txt", "built"];
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &command));
+    let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &command);
+    gate.env(VOLUME_STEP_VARIABLE, "ok")
+        .env(BOX_SEAMS_VARIABLE, "--test-volume-window-ms 40000");
+
+    let outcome = finish(gate);
 
     assert_eq!(outcome.code, Some(124), "{outcome:?}");
     let stalled = outcome.stderr.find(STALLED_LINE).expect("the STALLED line");
     let stopped = fetch_stopped_at(&outcome.stderr, 100);
     assert!(stalled < stopped, "the kill line comes first: {outcome:?}");
     let made = calls(&steps);
-    assert!(made_but_maybe(&made, &["preflight", "run", "outputs"], "outputs"), "no stop: {made:?}");
+    assert!(
+        made_but_maybe(&made, &["preflight", "run", "outputs", "volume"], "outputs"),
+        "no stop, and one volume check: {made:?}"
+    );
+    assert_eq!(builder_stuck_lines(&outcome), 0, "the work volume answers: {outcome:?}");
     assert_eq!(fetched_archives(&case), Vec::<PathBuf>::new(), "the partial archive is removed");
     assert!(pending_marker(&case).exists(), "{outcome:?}");
+}
+
+/// Runs `command` on `case`, whose outputs call sends a few bytes, then nothing, on a builder whose work volume
+/// check finds its write stuck, and asserts that it ends as such a fetch does on any builder: 124 and `stalled` with its STALLED
+/// line, then the line starting `not_back`, then the builder's line, once; one fetch and one check.
+fn fetch_stopped_on_a_wedged_volume(case: &Case, command: &[&str], not_back: &str) {
+    let steps = ssh_steps(case, "ssh", &["ok", "ok", &format!("bytes-hold 100 {}", never(case))]);
+    let tuned = Tuned {
+        extra: &["--test-remote-watch-call", "outputs", "--test-stall-ms", WATCHED_MS],
+        ..Tuned::default()
+    };
+    let gate = client_gate_tuned(case, "out.log", &steps, &tuned, command);
+
+    let outcome = finished_on_a_wedged_volume(case, gate, "");
+
+    assert_eq!(outcome.code, Some(124), "{outcome:?}");
+    assert_eq!(verdict(case), "stalled", "{outcome:?}");
+    assert_eq!(builder_stuck_lines(&outcome), 1, "{outcome:?}");
+    let stalled = outcome.stderr.find(STALLED_LINE);
+    let stopped = outcome.stderr.find(not_back);
+    let stuck = outcome.stderr.find(&builder_stuck_line());
+    assert!(
+        stalled.is_some() && stalled < stopped && stopped < stuck,
+        "the fetch's own lines, then the builder's: {outcome:?}"
+    );
+    let made = calls(&steps);
+    assert!(
+        made_but_maybe(&made, &["preflight", "run", "outputs", "volume"], "outputs"),
+        "one fetch, then the volume check: {made:?}"
+    );
+    assert!(pending_marker(case).exists(), "{outcome:?}");
+}
+
+#[test]
+fn a_passing_run_s_fetch_stopped_on_a_wedged_volume_names_the_builder_after_its_own_lines() {
+    let case = outputs_case("client-outputs-fetch-wedged", &BIN);
+
+    fetch_stopped_on_a_wedged_volume(&case, &WRITE_BUILT, FETCH_STOPPED_LINE);
+}
+
+#[test]
+fn a_failing_run_s_fetch_stopped_on_a_wedged_volume_names_the_builder_after_its_own_lines() {
+    let case = reports_case("client-outputs-failing-reports-wedged");
+    let not_back = "gate: the failed run's test reports not brought back: the fetch was stopped by the watchdog";
+
+    fetch_stopped_on_a_wedged_volume(&case, &failing_with_a_report(), not_back);
 }
 
 #[test]

@@ -527,8 +527,8 @@ fn the_remote_client_seams_need_a_value_once() {
             &["--test-remote-transport", "local:b", "--test-remote-interrupt-at", "push", "--", "cmd"]
         ))),
         [
-            "gate: --test-remote-interrupt-at must be preflight, inputs, lfs, run, outputs, install, sdks, stop, manifest, apply, after-run or \
-             kill-tag, got 'push'"
+            "gate: --test-remote-interrupt-at must be preflight, inputs, lfs, run, outputs, install, sdks, stop, manifest, apply, after-run, \
+             kill-tag or volume, got 'push'"
         ]
     );
 }

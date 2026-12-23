@@ -869,7 +869,6 @@ fn fetched(attempt: &mut Attempt<'_, '_>, kept: &Kept<'_>, ran: &Ran<'_>, synced
         // `judged` hands back the run's end so far only when the archive was fetched whole, and `called` a cut when it
         // was not: an archive past the fetch cap installs nothing.
         Ok(called) => {
-            let at_the_cap = matches!(called.cut, Some(Cut::ArchiveTooBig(_)));
             let whole = pulled_whole(&called, interrupted);
             match judged(attempt, (&archive, bringing), (&called, exhausted), synced, interrupted) {
                 End::Status(_) if whole => {
@@ -895,16 +894,16 @@ fn fetched(attempt: &mut Attempt<'_, '_>, kept: &Kept<'_>, ran: &Ran<'_>, synced
                     };
                     install::installed(attempt, &fetched)
                 }
-                end => (settled(attempt, bringing, at_the_cap, end), false),
+                end => (settled(attempt, bringing, called.cut, end), false),
             }
         }
         Err(End::Failed(reason)) => {
             let end = unfetched(attempt, (&archive, bringing), &reason, End::Status(1));
-            (settled(attempt, bringing, false, end), false)
+            (settled(attempt, bringing, None, end), false)
         }
         Err(end) => {
             removed(attempt, &archive, PARTIAL);
-            (settled(attempt, bringing, false, end), false)
+            (settled(attempt, bringing, None, end), false)
         }
     }
 }
@@ -1012,13 +1011,21 @@ fn channel_pull_line(called: &Called) -> Option<String> {
     }
 }
 
-/// `end`, that of a fetch of what `bringing` names that did not end whole, the worktree's outputs cap record removed
-/// first ([`uncapped`]) unless the fetch ended `at_the_cap` or by a Ctrl+C, or brought a failed run's test reports, or
-/// is a run's whose outputs the route withheld ([`RemoteCall::outputs_withheld`]), whose pull never bears on the record.
-fn settled(attempt: &mut Attempt<'_, '_>, bringing: Bringing, at_the_cap: bool, end: End) -> End {
+/// `end`, that of a fetch of what `bringing` names that did not end whole, cut for `cut` when the client cut it, the
+/// worktree's outputs cap record removed first ([`uncapped`]) unless the fetch ended at the cap or by a Ctrl+C, or
+/// brought a failed run's test reports, or is a run's whose outputs the route withheld
+/// ([`RemoteCall::outputs_withheld`]), whose pull never bears on the record. After every line of a fetch the watchdog
+/// stopped for a stall, the builder's work volume is checked, and named when it is stuck ([`Attempt::builder_stuck`]):
+/// that changes no end, nor does a Ctrl+C during the check, as the fetch had ended.
+fn settled(attempt: &mut Attempt<'_, '_>, bringing: Bringing, cut: Option<Cut>, end: End) -> End {
     let counts = bringing == Bringing::Outputs && !attempt.call.outputs_withheld;
+    let at_the_cap = matches!(cut, Some(Cut::ArchiveTooBig(_)));
     if counts && !at_the_cap && !matches!(end, End::Interrupted) {
         uncapped(attempt);
+    }
+    if matches!((cut, &end), (Some(Cut::Silent(_)), End::Killed)) {
+        // The stop is the run's end whatever the check gives.
+        let _ = attempt.builder_stuck();
     }
     end
 }

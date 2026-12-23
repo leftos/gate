@@ -129,6 +129,7 @@ pub(crate) const INTERRUPTED_CALLS: &[&str] = &[
     "apply",
     "after-run",
     "kill-tag",
+    "volume",
 ];
 /// The calls `--test-remote-watch-call` may name.
 #[cfg(feature = "test-seams")]
