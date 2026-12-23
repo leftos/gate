@@ -206,15 +206,63 @@ pub fn processes(list: &[u64]) -> io::Result<Vec<ProcessInfo>> {
     Ok(entries.iter().filter_map(process_of).collect())
 }
 
+/// One process's creation time and CPU time, as [`cpu_times`] gives them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessCpu {
+    /// The process id.
+    pub pid: u32,
+    /// The image name, empty for the idle process.
+    pub name: String,
+    /// When it was created, in 100 ns ticks since 1601; zero for the idle and system processes.
+    pub created: i64,
+    /// Its kernel and user time, in 100 ns ticks.
+    pub cpu: u64,
+}
+
+/// The process id, the parent's id and image name of the list's `entry`, decoded as [`processes`] gives them, or `None`
+/// when one of its ids does not fit a pid.
+fn ids_and_name(entry: &Entry<'_>) -> Option<(u32, u32, String)> {
+    let units: Vec<u16> = entry.name.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+    Some((
+        u32::try_from(entry.pid).ok()?,
+        u32::try_from(entry.parent_pid).ok()?,
+        String::from_utf16_lossy(&units),
+    ))
+}
+
 /// The process of the list's `entry`, or `None` when one of its ids does not fit a pid.
 fn process_of(entry: &Entry<'_>) -> Option<ProcessInfo> {
-    let units: Vec<u16> = entry.name.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+    let (pid, parent_pid, name) = ids_and_name(entry)?;
     Some(ProcessInfo {
-        pid: u32::try_from(entry.pid).ok()?,
-        parent_pid: u32::try_from(entry.parent_pid).ok()?,
-        name: String::from_utf16_lossy(&units),
+        pid,
+        parent_pid,
+        name,
         command_line: None,
         created: (entry.create > 0).then(|| filetime_to_timestamp(entry.create)).flatten(),
+    })
+}
+
+/// The creation time and CPU time of every process of the process list `list`, in list order: its pid, image name,
+/// creation time and kernel plus user time in 100 ns ticks. An entry [`processes`] leaves out is left out here too, as
+/// is one whose CPU time does not fit; an entry that cannot be decoded is skipped, as [`walk`] skips it.
+///
+/// # Errors
+///
+/// The error of a list that cannot be walked ([`walk`]).
+pub fn cpu_times(list: &[u64]) -> io::Result<Vec<ProcessCpu>> {
+    let entries = walk(as_bytes(list), |_| true)?;
+    Ok(entries.iter().filter_map(cpu_of).collect())
+}
+
+/// The CPU of the list's `entry`, or `None` when [`processes`] would leave it out or its CPU time does not fit.
+fn cpu_of(entry: &Entry<'_>) -> Option<ProcessCpu> {
+    let (pid, _, name) = ids_and_name(entry)?;
+    let cpu = u64::try_from(entry.kernel).ok()?.checked_add(u64::try_from(entry.user).ok()?)?;
+    Some(ProcessCpu {
+        pid,
+        name,
+        created: entry.create,
+        cpu,
     })
 }
 
@@ -308,8 +356,8 @@ mod tests {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION};
 
     use super::{
-        CREATE_TIME_AT, PID_AT, THREAD_COUNT_AT, THREAD_ID_AT, THREAD_SIZE, THREAD_STATE_AT, THREADS_AT, Thread, as_bytes, is_runnable, process_list,
-        processes, walk,
+        CREATE_TIME_AT, KERNEL_TIME_AT, NAME_AT, NAME_BUFFER_AT, NEXT_AT, PARENT_PID_AT, PID_AT, ProcessCpu, THREAD_COUNT_AT, THREAD_ID_AT,
+        THREAD_SIZE, THREAD_STATE_AT, THREADS_AT, Thread, USER_TIME_AT, as_bytes, cpu_times, is_runnable, process_list, processes, walk,
     };
     use crate::win32::{Win32ProcessTable, open_process, parent_pid_of};
     use crate::{ProcessInfo, filetime_to_timestamp};
@@ -347,6 +395,56 @@ mod tests {
         let state_at = THREADS_AT + THREAD_STATE_AT;
         bytes[state_at..state_at + 4].copy_from_slice(&state.to_le_bytes());
         bytes
+    }
+
+    /// One entry of a synthetic process list.
+    struct Listed {
+        pid: usize,
+        parent_pid: usize,
+        create: i64,
+        kernel: i64,
+        user: i64,
+        name: &'static str,
+    }
+
+    /// A process-list buffer of `entries` linked in order, each built by [`one_entry_list`] with no threads, their image
+    /// names stored after them in the same buffer.
+    fn entry_list(entries: &[Listed]) -> Vec<u64> {
+        let names: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|entry| entry.name.encode_utf16().flat_map(u16::to_le_bytes).collect())
+            .collect();
+        let entry_size = THREADS_AT + THREAD_SIZE;
+        let names_at = entries.len() * entry_size;
+        let total = names_at + names.iter().map(Vec::len).sum::<usize>();
+        let mut bytes = vec![0_u8; total.div_ceil(size_of::<u64>()) * size_of::<u64>()];
+        let mut list = vec![0_u64; bytes.len() / size_of::<u64>()];
+        let base = list.as_ptr().addr();
+        let mut name_at = names_at;
+        for (index, entry) in entries.iter().enumerate() {
+            let at = index * entry_size;
+            let next = if index + 1 == entries.len() { 0 } else { entry_size };
+            bytes[at..at + entry_size].copy_from_slice(&one_entry_list(entry.pid, 0, 0, 0));
+            let next_at = at + NEXT_AT;
+            bytes[next_at..next_at + size_of::<u32>()].copy_from_slice(&u32::try_from(next).expect("an entry fits a u32").to_le_bytes());
+            let parent_at = at + PARENT_PID_AT;
+            bytes[parent_at..parent_at + size_of::<usize>()].copy_from_slice(&entry.parent_pid.to_le_bytes());
+            bytes[at + CREATE_TIME_AT..at + CREATE_TIME_AT + 8].copy_from_slice(&entry.create.to_le_bytes());
+            bytes[at + USER_TIME_AT..at + USER_TIME_AT + 8].copy_from_slice(&entry.user.to_le_bytes());
+            bytes[at + KERNEL_TIME_AT..at + KERNEL_TIME_AT + 8].copy_from_slice(&entry.kernel.to_le_bytes());
+            let name = &names[index];
+            let length = u16::try_from(name.len()).expect("a test name fits a u16");
+            let length_at = at + NAME_AT;
+            bytes[length_at..length_at + size_of::<u16>()].copy_from_slice(&length.to_le_bytes());
+            let buffer_at = at + NAME_BUFFER_AT;
+            bytes[buffer_at..buffer_at + size_of::<usize>()].copy_from_slice(&(base + name_at).to_le_bytes());
+            bytes[name_at..name_at + name.len()].copy_from_slice(name);
+            name_at += name.len();
+        }
+        for (word, chunk) in list.iter_mut().zip(bytes.as_chunks::<{ size_of::<u64>() }>().0) {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        list
     }
 
     #[test]
@@ -534,6 +632,71 @@ mod tests {
                 created: start,
             };
             assert_eq!(listed, [want], "created at {create}, with an empty image name");
+        }
+    }
+
+    #[test]
+    fn the_cpu_times_of_the_list_give_each_entry_s_pid_name_start_and_cpu() {
+        let list = entry_list(&[
+            Listed {
+                pid: 100,
+                parent_pid: 0,
+                create: 133_000_000_000_000_000,
+                kernel: 300,
+                user: 700,
+                name: "first.exe",
+            },
+            Listed {
+                pid: 200,
+                parent_pid: 100,
+                create: 133_000_000_100_000_000,
+                kernel: 1_000_000,
+                user: 2_000_000,
+                name: "second.exe",
+            },
+            Listed {
+                pid: usize::MAX,
+                parent_pid: 0,
+                create: 133_000_000_200_000_000,
+                kernel: 5,
+                user: 5,
+                name: "unlisted.exe",
+            },
+        ]);
+
+        assert_eq!(
+            cpu_times(&list).expect("the list walks"),
+            [
+                ProcessCpu {
+                    pid: 100,
+                    name: "first.exe".to_owned(),
+                    created: 133_000_000_000_000_000,
+                    cpu: 1_000,
+                },
+                ProcessCpu {
+                    pid: 200,
+                    name: "second.exe".to_owned(),
+                    created: 133_000_000_100_000_000,
+                    cpu: 3_000_000,
+                },
+            ],
+            "each entry's pid, name, start and kernel plus user time, with the pid that does not fit left out"
+        );
+        let pids: Vec<u32> = processes(&list).expect("the list walks").iter().map(|process| process.pid).collect();
+        assert_eq!(
+            pids,
+            [100, 200],
+            "the entry whose pid does not fit a pid is left out of the processes as it is of the cpu times"
+        );
+    }
+
+    #[test]
+    fn the_cpu_times_of_a_live_list_hold_this_process_and_the_system_process() {
+        let list = process_list().expect("the process list reads unelevated");
+        let listed = cpu_times(&list).expect("the list walks");
+        let own = std::process::id();
+        for pid in [own, 4] {
+            assert!(listed.iter().any(|process| process.pid == pid), "process {pid} is listed");
         }
     }
 

@@ -4,7 +4,7 @@
 //! other gates under the same state root. Every value that cannot be read becomes a line saying so; nothing here
 //! fails the run.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gate_state::v1::{self, Claim};
-use gate_win32::{AdapterUse, Gpu3dWindow, Interrupt, Job, ProcessTimes, SystemTimes, process_times, system_times};
-use proc_table::{ProcessInfo, Win32ProcessTable};
+use gate_win32::{AdapterUse, Gpu3dWindow, Interrupt, Job, SystemTimes, system_times};
+use proc_table::system_list::{self, ProcessCpu};
 
 use crate::console::Console;
 use crate::slots::{Liveness, epoch_ms, gate_liveness, is_claim_file};
@@ -96,7 +96,8 @@ struct Sample {
     processors: usize,
     /// The machine's busy cores, or why they cannot be read.
     busy: Result<f64, String>,
-    /// Every process whose CPU could be read at both ends of the window, the gate's own tree among them.
+    /// Every process but the idle one in the system's process list at both ends of the window, the gate's own tree
+    /// among them.
     processes: Vec<ProcessLoad>,
     /// The pids of the gate's own tree: the gate and its job's processes.
     own: HashSet<u32>,
@@ -149,25 +150,29 @@ struct Measured {
     problems: Vec<String>,
 }
 
-/// Starts the GPU's query, reads every process's and the system's CPU times, waits `window` or until `interrupt` is
-/// raised, reads them again and then reads the GPU's query, which has until the window plus [`GPU_GRACE`].
+/// Starts the GPU's query, reads the process list and the system's CPU times, waits `window` or until `interrupt` is
+/// raised, reads both again and then reads the GPU's query, which has until the window plus [`GPU_GRACE`].
 fn measure(window: Duration, interrupt: Option<Interrupt>) -> Measured {
     let deadline = Instant::now() + window + GPU_GRACE;
     let gpu = GpuReading::start();
     let mut problems = Vec::new();
-    let before = match Win32ProcessTable.try_snapshot_without_command_lines() {
-        Ok(listed) => first_reads(listed),
-        Err(error) => {
-            problems.push(format!("cannot list the processes: {error}"));
-            Vec::new()
-        }
-    };
+    let before = read_cpu_times();
+    if let Err(error) = &before {
+        problems.push(format!("cannot list the processes: {error}"));
+    }
+    let before_at = Instant::now();
     let system_before = system_times();
-    let clock = Instant::now();
     wait_window(window, interrupt, &mut problems);
     let system_after = system_times();
-    let seconds = clock.elapsed().as_secs_f64();
-    let processes = before.into_iter().filter_map(FirstRead::again).collect();
+    let after = read_cpu_times();
+    if let Err(error) = &after {
+        problems.push(format!("cannot list the processes at the window's end: {error}"));
+    }
+    let seconds = before_at.elapsed().as_secs_f64();
+    let processes = match (before, after) {
+        (Ok(before), Ok(after)) => loads(before, &after, seconds),
+        _ => Vec::new(),
+    };
     Measured {
         seconds,
         busy: busy_share(system_before, system_after),
@@ -175,6 +180,12 @@ fn measure(window: Duration, interrupt: Option<Interrupt>) -> Measured {
         gpu: gpu.and_then(|reading| reading.finish(deadline)),
         problems,
     }
+}
+
+/// Every process's creation time and CPU time now, read from the system's process list.
+fn read_cpu_times() -> io::Result<Vec<ProcessCpu>> {
+    let list = system_list::process_list()?;
+    system_list::cpu_times(&list)
 }
 
 /// Waits `window`, or until `interrupt` is raised; a wait on the interrupt that fails is added to `problems`, and the
@@ -191,39 +202,23 @@ fn wait_window(window: Duration, interrupt: Option<Interrupt>, problems: &mut Ve
     }
 }
 
-/// One process's CPU times at the window's start, and when they were read.
-struct FirstRead {
-    name: String,
-    pid: u32,
-    times: ProcessTimes,
-    at: Instant,
-}
-
-impl FirstRead {
-    /// The process's CPU over the time between its two reads, when it can be read again and is the same process.
-    fn again(self) -> Option<ProcessLoad> {
-        let now = process_times(self.pid).ok().flatten().filter(|now| now.created == self.times.created)?;
-        let seconds = self.at.elapsed().as_secs_f64();
-        Some(ProcessLoad {
-            name: self.name,
-            pid: self.pid,
-            cores: gained_cores(self.times.cpu, now.cpu, seconds),
-        })
-    }
-}
-
-/// The first read of each process of `listed` whose times can be read, the idle process left out.
-fn first_reads(listed: Vec<ProcessInfo>) -> Vec<FirstRead> {
-    listed
+/// The processes of both lists, matched by pid and creation time, the idle process left out, each with the cores it used
+/// over `seconds`.
+fn loads(before: Vec<ProcessCpu>, after: &[ProcessCpu], seconds: f64) -> Vec<ProcessLoad> {
+    let after: HashMap<u32, &ProcessCpu> = after
+        .iter()
+        .filter(|process| process.pid != IDLE_PID)
+        .map(|process| (process.pid, process))
+        .collect();
+    before
         .into_iter()
         .filter(|process| process.pid != IDLE_PID)
         .filter_map(|process| {
-            let times = process_times(process.pid).ok().flatten()?;
-            Some(FirstRead {
+            let now = after.get(&process.pid).filter(|now| now.created == process.created)?;
+            Some(ProcessLoad {
                 name: process.name,
                 pid: process.pid,
-                times,
-                at: Instant::now(),
+                cores: gained_cores(process.cpu, now.cpu, seconds),
             })
         })
         .collect()
@@ -661,6 +656,37 @@ mod tests {
         assert!(last.ends_with('…'), "{last}");
         let shown = format!("gate: load at end: other gate 300 holds heavy 0: {}…", "é".repeat(COMMAND_SHOWN - 1));
         assert_eq!(last, shown, "the cut keeps whole characters");
+    }
+
+    fn cpu(pid: u32, name: &str, created: i64, ticks: u64) -> proc_table::system_list::ProcessCpu {
+        proc_table::system_list::ProcessCpu {
+            pid,
+            name: name.to_owned(),
+            created,
+            cpu: ticks,
+        }
+    }
+
+    #[test]
+    fn loads_match_processes_by_pid_and_start_and_leave_the_rest_out() {
+        let before = vec![
+            cpu(10, "a.exe", 100, 1_000),
+            cpu(20, "old.exe", 100, 0),
+            cpu(30, "gone.exe", 100, 0),
+            cpu(0, "Idle", 0, 0),
+        ];
+        let after = vec![
+            cpu(10, "a.exe", 100, 20_001_000),
+            cpu(20, "new.exe", 200, 50_000_000),
+            cpu(50, "began.exe", 100, 80_000_000),
+            cpu(0, "Idle", 0, 40_000_000),
+        ];
+
+        assert_eq!(
+            loads(before, &after, 2.0),
+            [process("a.exe", 10, 1.0)],
+            "20,000,000 ticks over 2 s is 1.0 core; a changed start, an ended process, one that began and pid 0 are left out"
+        );
     }
 
     #[test]

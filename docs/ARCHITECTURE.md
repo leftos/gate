@@ -585,7 +585,7 @@ It makes no OS calls, builds and tests on any OS, and must never depend on `gate
 
   `machine.rs` is a critical gate's wait for the machine: the critical mutex, the drain past the light gates within the beside allowance, the take of every heavy slot and every light slot but that allowance, the hold once no lend marker is live, its lines, the snapshot its `take` journals and the release. A request asked for `--alone` leaves no light gate beside it (`beside_allowance` over the live tickets, `Ticket::holds_alone`) and says `the machine alone (critical)`.
 
-  `load.rs` is the load snapshot of an `--alone` run: the two 3 s windows of CPU use outside the gate's tree over one span, per process with the unattributed remainder, the GPU's 3D use (read on a thread of its own, capped at the window plus 5 s) and the live gates' claims, every line one line, said to the log only (`log_load`, called from `run.rs` after the holds line and at the run's end, which every end branch reaches, a command that cannot start, a gate that fails and a Ctrl+C included).
+  `load.rs` is the load snapshot of an `--alone` run: the two 3 s windows of CPU use outside the gate's tree over one span, per process with the unattributed remainder (from one read of the system's process list at each end, `system_list::cpu_times`), the GPU's 3D use (read on a thread of its own, capped at the window plus 5 s) and the live gates' claims, every line one line, said to the log only (`log_load`, called from `run.rs` after the holds line and at the run's end, which every end branch reaches, a command that cannot start, a gate that fails and a Ctrl+C included).
 
   A Ctrl+C ends the window at once.
 
