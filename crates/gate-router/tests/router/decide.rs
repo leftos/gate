@@ -4506,6 +4506,66 @@ fn a_desktop_hidden_gate_under_a_local_parent_is_refused() {
 }
 
 #[test]
+fn a_local_hidden_run_stays_here_as_a_plain_local_run_does_and_asks_nothing() {
+    let command = words(&["dotnet", "test"]);
+    let facts = hidden_consented();
+    let local = |slot, parent| Inputs {
+        slot,
+        parent,
+        local: true,
+        ..hidden_run(heavy(&command))
+    };
+    let flagged = Route::Local {
+        reason: Some(LocalReason::LocalFlag),
+    };
+    for slot in [Slot::Heavy, Slot::Light] {
+        assert_eq!(decide(&local(slot, Nested::None), &facts), flagged, "{slot:?} under no parent");
+        for parent in [Nested::Covering, Nested::Lent, Nested::BoxRun] {
+            assert_eq!(decide(&local(slot, parent), &facts), SILENT, "{slot:?} under {parent:?}");
+        }
+    }
+    for slot in [Slot::Critical, Slot::None] {
+        assert_eq!(decide(&local(slot, Nested::None), &facts), SILENT, "{slot:?}");
+    }
+    assert!(facts.asked().is_empty(), "asked {:?}", facts.asked());
+}
+
+#[test]
+fn a_local_hidden_run_under_a_local_parent_says_its_own_flag() {
+    let command = words(&["dotnet", "test"]);
+    let inputs = Inputs {
+        local: true,
+        local_parent: Some("freeze Godot"),
+        ..hidden_run(heavy(&command))
+    };
+    assert_eq!(
+        decide(&inputs, &hidden_consented()),
+        Route::Local {
+            reason: Some(LocalReason::LocalFlag)
+        }
+    );
+}
+
+#[test]
+fn a_local_hidden_run_of_a_git_commit_is_never_a_commit_stage() {
+    let command = words(&["git", "commit", "-m", "x"]);
+    let facts = FakeFacts {
+        commit_stage: true,
+        ..FakeFacts::with_config(commits_config(r#"{"yaat": ["dotnet *"]}"#, ""))
+    };
+    let inputs = Inputs {
+        local: true,
+        ..hidden_run(heavy(&command))
+    };
+    assert_eq!(
+        decide(&inputs, &facts),
+        Route::Local {
+            reason: Some(LocalReason::LocalFlag)
+        }
+    );
+}
+
+#[test]
 fn a_hidden_proof_run_no_routing_pattern_matches_is_refused_as_nothing_routes_it() {
     assert_eq!(
         refused(decide(&hidden_run(heavy(&words(&["npm", "test"]))), &hidden_consented())).line(),

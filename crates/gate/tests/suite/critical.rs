@@ -14,6 +14,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::durations::seed;
+use crate::launch::{HIDDEN_LINE, LOCAL_HIDDEN};
 use crate::nesting::{first_event, marked, test_marker};
 use crate::routing::{
     BUSY_LINE, GIT_HANG_GUARDS, HOST, UNDER_PARENT_LINE, balance_case, declarations_holding, declare_desktop, declare_marking_desktop,
@@ -645,6 +646,33 @@ fn a_heavy_desktop_hidden_run_under_a_light_parent_while_a_critical_request_drai
         json!(true),
         "decided as itself, it routes as a hidden run: {recorded}"
     );
+    assert_passed(&critical.finish());
+    assert_passed(&held.finish());
+}
+
+#[test]
+fn a_heavy_local_desktop_hidden_run_under_a_light_parent_while_a_critical_request_drains_is_lent_before_it_queues() {
+    let case = Case::new("critical-lent-local-hidden");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":4}"#);
+    let go = case.folder().join("go");
+    let go_word = shown(&go);
+    let held = holder(&case, &heavy_words("holder.log", &POLL, &[FAKE_TOOL, "wait", &go_word, "exit", "0"]));
+    let critical = case.start(&critical_words("critical.log", &POLL, &[FAKE_TOOL, "exit", "0"]));
+    critical.wait_for_stderr(WAITING);
+
+    let mut extra = POLL.to_vec();
+    extra.extend(LOCAL_HIDDEN);
+    let marker = test_marker(&case, "light");
+    let hidden = finish(marked(&case, &heavy_words("hidden.log", &extra, &[FAKE_TOOL, "exit", "0"]), &marker));
+    let_go(&go);
+
+    assert_passed(&hidden);
+    assert!(hidden.stderr.contains(&lent(process::id())), "{hidden:?}");
+    assert!(
+        !has_queued(&case, "hidden.log"),
+        "lent before it queued, it journals no queue: {hidden:?}"
+    );
+    assert!(hidden.stderr.contains(HIDDEN_LINE), "{hidden:?}");
     assert_passed(&critical.finish());
     assert_passed(&held.finish());
 }

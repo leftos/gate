@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::io;
 
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, HMODULE};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSConnectQuery, WTSConnected,
     WTSDisconnected, WTSDown, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSIdle, WTSInit, WTSListen, WTSQuerySessionInformationW,
@@ -41,7 +41,7 @@ pub fn input_desktop_name() -> io::Result<String> {
     if desktop.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let name = object_name(desktop);
+    let name = object_name_with(GetUserObjectInformationW, desktop, 64);
     // SAFETY: the handle was opened above, is used by nothing else and is closed once; a failed close loses nothing
     // the name needs.
     unsafe { CloseDesktop(desktop) };
@@ -55,48 +55,67 @@ pub fn input_desktop_name() -> io::Result<String> {
 ///
 /// # Errors
 ///
-/// The system's error when user32 cannot be loaded, either call cannot be found or fails.
+/// The system's error when either call fails; an error naming user32 when it cannot be loaded, or the call it lacks.
 pub fn thread_desktop_name() -> io::Result<String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
     /// `GetThreadDesktop`'s signature.
     type ThreadDesktop = unsafe extern "system" fn(u32) -> HDESK;
 
-    let library = crate::wide("user32.dll");
-    // SAFETY: the name is NUL-terminated and outlives the call; no file handle is passed, as the call requires. The
-    // module is never freed.
-    let module = unsafe { LoadLibraryExW(library.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    if module.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let find = |name: &std::ffi::CStr| {
-        // SAFETY: the module is loaded and never freed, and the name is a NUL-terminated ASCII string.
-        unsafe { GetProcAddress(module, name.as_ptr().cast()) }.ok_or_else(io::Error::last_os_error)
-    };
-    let (thread_desktop, read) = (find(c"GetThreadDesktop")?, find(c"GetUserObjectInformationW")?);
-    // SAFETY: user32 exports both with these signatures, as windows-sys declares them.
-    let (thread_desktop, read) = unsafe {
-        (
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, ThreadDesktop>(thread_desktop),
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, ReadObjectInformation>(read),
-        )
-    };
+    let user32 = User32::load()?;
+    // SAFETY: user32 exports the call with this signature, as windows-sys declares it.
+    let thread_desktop = unsafe { std::mem::transmute::<Found, ThreadDesktop>(user32.find(c"GetThreadDesktop")?) };
     // SAFETY: the call takes no pointers; the thread's desktop is never closed (it needs no close).
     let desktop = unsafe { thread_desktop(GetCurrentThreadId()) };
     if desktop.is_null() {
         return Err(io::Error::last_os_error());
     }
-    object_name_with(read, desktop, 64)
+    user32.object_name(desktop)
+}
+
+/// A call [`User32::find`] found, of a signature its caller gives it.
+pub(crate) type Found = unsafe extern "system" fn() -> isize;
+
+/// user32, loaded when a call of it is first needed, so no call found through it puts user32 in a program's own import
+/// table.
+pub(crate) struct User32(HMODULE);
+
+impl User32 {
+    /// Loads user32 from the system folder; it is never freed, so what [`User32::find`] gives stays callable.
+    pub(crate) fn load() -> io::Result<User32> {
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+
+        let library = crate::wide("user32.dll");
+        // SAFETY: the name is NUL-terminated and outlives the call; no file handle is passed, as the call requires.
+        let module = unsafe { LoadLibraryExW(library.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(error.kind(), format!("cannot load user32.dll: {error}")));
+        }
+        Ok(User32(module))
+    }
+
+    /// The call user32 exports as `name`, or an error naming it.
+    pub(crate) fn find(&self, name: &std::ffi::CStr) -> io::Result<Found> {
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+        // SAFETY: the module is loaded and never freed, and the name is a NUL-terminated ASCII string.
+        unsafe { GetProcAddress(self.0, name.as_ptr().cast()) }.ok_or_else(|| {
+            let error = io::Error::last_os_error();
+            io::Error::new(error.kind(), format!("cannot find {} in user32.dll: {error}", name.to_string_lossy()))
+        })
+    }
+
+    /// The name of the open desktop or window station `object`.
+    pub(crate) fn object_name(&self, object: HANDLE) -> io::Result<String> {
+        // SAFETY: user32 exports the call with this signature, as windows-sys declares it.
+        let read = unsafe { std::mem::transmute::<Found, ReadObjectInformation>(self.find(c"GetUserObjectInformationW")?) };
+        object_name_with(read, object, 64)
+    }
 }
 
 /// `GetUserObjectInformationW`'s signature.
 type ReadObjectInformation = unsafe extern "system" fn(HANDLE, USER_OBJECT_INFORMATION_INDEX, *mut c_void, u32, *mut u32) -> BOOL;
-
-/// The name of the open desktop or window station `object`.
-pub(crate) fn object_name(object: HANDLE) -> io::Result<String> {
-    object_name_with(GetUserObjectInformationW, object, 64)
-}
 
 /// The name of the open desktop or window station `object`, read by `read` into a buffer of `units` UTF-16 units at
 /// first, grown to the size the system asks for while it is too small.

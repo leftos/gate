@@ -182,7 +182,7 @@ pub enum Problem {
         option: String,
         value: String,
     },
-    /// `--desktop hidden` given on a run that can never route, for `why`: `--local`, or a slot other than heavy or
+    /// `--desktop hidden` given without `--local` on a run that can never route, for `why`: a slot other than heavy or
     /// light.
     DesktopCannotRoute {
         why: String,

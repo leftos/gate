@@ -24,7 +24,7 @@ use gate_wire::stamp::{self, Tag};
 use gate_wire::{CEILING_FILE_VARIABLE, build_version};
 
 use gate_args::{
-    Ceiling, ProgramSearch, RunRequest, Slot, Spelling, batch_command_line, batch_refusal, command_line, is_batch_target, resolve_program,
+    Ceiling, ProgramSearch, RunRequest, Slot, Spelling, TestSeams, batch_command_line, batch_refusal, command_line, is_batch_target, resolve_program,
 };
 use gate_inputs::glob::names_tmp;
 use gate_router::warm::{RecordRead, RecordState};
@@ -38,8 +38,8 @@ use gate_state::{
 };
 use gate_watchdog::{Cores, Hint, SlotKind, hint};
 use gate_win32::{
-    AcquireError, Interrupt, Job, JobEvent, Launch, LaunchError, LaunchOutput, NamedMutex, OpenedJob, OwnedMutexGuard, PriorityClass, Running,
-    StoppableProcess, Suspended,
+    AcquireError, HiddenDesktop, Interrupt, Job, JobEvent, Launch, LaunchError, LaunchOutput, NamedMutex, OpenedJob, OwnedMutexGuard, PriorityClass,
+    Running, StoppableProcess, Suspended,
 };
 use jiff::{SignedDuration, Timestamp};
 use proc_table::{ProcessTree, Win32ProcessTable};
@@ -2579,8 +2579,8 @@ impl<'r> Run<'r> {
     /// is not routed ([`Run::on_parent`]) but is decided as a lent gate ([`Nested::Lent`]), so a desktop command says it
     /// runs here ([`gate_router::LocalReason::DesktopUnderParent`]); a covered gate also says a routable one does
     /// ([`gate_router::LocalReason::RoutableUnderParent`]); a run that is never lent ([`never_lent`]), given `--builder`,
-    /// `--os`, `--desktop hidden`, `--lock` or `--godot`, asks for no lend, so it is decided as itself whatever
-    /// a critical request is doing. The route, and what the decision learnt of the gate's place in its worktree. The
+    /// `--os`, `--desktop hidden` without `--local`, `--lock` or `--godot`, asks for no lend, so it is decided as itself
+    /// whatever a critical request is doing. The route, and what the decision learnt of the gate's place in its worktree. The
     /// hash of the warm-up file the route asks the builder's work folder to be warm with is kept for the call. `given`
     /// holds the words as the caller wrote them for a run that dropped its `--no-build` before its route
     /// ([`route::route`]).
@@ -5549,7 +5549,9 @@ impl<'r> Run<'r> {
         }
     }
 
-    /// Starts the command in the gate's job and sees it to its end under `figures`.
+    /// Starts the command in the gate's job and sees it to its end under `figures`; a `--desktop hidden` run's on a
+    /// hidden desktop of its own, or not at all when that cannot be made, never on this gate's desktop. The gate keeps
+    /// the desktop until the command's run is over, so a process the command starts late still finds it.
     fn command(&mut self, plan: Plan, figures: Figures, console: &mut Console) -> Ended {
         let Plan { word, resolved, launch, .. } = plan;
         let launch = match launch {
@@ -5559,13 +5561,13 @@ impl<'r> Run<'r> {
         if self.host.interrupt.is_some_and(Interrupt::is_raised) {
             return self.interrupted_before_start(console);
         }
-        let name = self.root.root.object_name(KernelObject::Job { gate_pid: self.gate.pid });
-        let created = if self.request.test_seams.job_breakaway {
-            Job::create_breakaway(&name)
-        } else {
-            Job::create(&name)
+        let hidden = self.request.desktop_hidden;
+        let desktop = match hidden.then(|| hidden_desktop(&self.request.test_seams)).transpose() {
+            Ok(desktop) => desktop,
+            Err(error) => return self.gate_failed(&format!("cannot create the hidden desktop: {error}"), None, console),
         };
-        let job = match created {
+        let name = self.root.root.object_name(KernelObject::Job { gate_pid: self.gate.pid });
+        let job = match command_job(&name, hidden, self.request.test_seams.job_breakaway) {
             Ok(job) => job,
             Err(error) => return self.gate_failed(&format!("cannot create the job {name}: {error}"), None, console),
         };
@@ -5573,23 +5575,25 @@ impl<'r> Run<'r> {
         // removed once its watch is over, however the run ended.
         let path = watch::ceiling_reading_path(self.log.path());
         let reading = CeilingReading::written(path, figures.ceiling, |line| console.err(line));
-        let ended = self.launched((word.as_str(), resolved.as_deref()), &launch, job, (figures, &reading), console);
+        let on = (&launch, desktop.as_ref());
+        let ended = self.launched((word.as_str(), resolved.as_deref()), on, job, (figures, &reading), console);
         reading.end(|line| console.err(line));
         ended
     }
 
-    /// Starts the command whose first word is `word`, found as `resolved`, by `launch` in `job` and sees it to its end
-    /// under `figures`, its ceiling reading `reading` rewritten at each sample.
+    /// Starts the command whose first word is `word`, found as `resolved`, by `launch` in `job`, on the hidden desktop
+    /// `desktop` when there is one, and sees it to its end under `figures`, its ceiling reading `reading` rewritten at
+    /// each sample.
     fn launched(
         &mut self,
         (word, resolved): (&str, Option<&str>),
-        launch: &Launch,
+        (launch, desktop): (&Launch, Option<&HiddenDesktop>),
         mut job: Job,
         (figures, reading): (Figures, &CeilingReading),
         console: &mut Console,
     ) -> Ended {
         let start = Start::now();
-        let mut suspended = match launch.start_suspended() {
+        let mut suspended = match suspended(launch, desktop, console) {
             Ok(suspended) => suspended,
             Err(LaunchError::CreateProcess { message, .. }) => return self.not_started(word, resolved, &message, console),
             Err(error) => return self.gate_failed(&error.to_string(), None, console),
@@ -6754,10 +6758,43 @@ fn waits_its_ceiling(request: &RunRequest, desktop: bool, staged: bool) -> bool 
 }
 
 /// Whether a run of `request` is never lent its light parent's slot, so it is decided as itself whatever a critical
-/// request is doing: one given `--builder`, `--os` or `--desktop hidden`, or given an option only a builder can
-/// do ([`RunRequest::builder_only`]), none of which a parent's slot here can run.
+/// request is doing: one given `--builder`, `--os` or `--desktop hidden` without `--local`, or given an option only a
+/// builder can do ([`RunRequest::builder_only`]), none of which a parent's slot here can run.
 fn never_lent(request: &RunRequest) -> bool {
-    request.names_builders() || request.desktop_hidden || request.builder_only().is_some()
+    request.names_builders() || (request.desktop_hidden && !request.local) || request.builder_only().is_some()
+}
+
+/// A new hidden desktop for a command that runs here, or the failure the `--test-hidden-desktop-fails` seam asks for.
+fn hidden_desktop(seams: &TestSeams) -> io::Result<HiddenDesktop> {
+    if seams.hidden_desktop_fails {
+        return Err(io::Error::other("--test-hidden-desktop-fails makes the desktop fail (test seam only)"));
+    }
+    HiddenDesktop::create_fresh()
+}
+
+/// The command's job `name`. A `hidden` run's ends all it holds when this gate lets it go, however this gate ends:
+/// nothing in it may live on, unseen, after its gate. A packaged app a descendant of the command starts runs outside the
+/// job, as in any run. Any other run's ends nothing by itself, and allows breakaway only
+/// for the `--test-job-breakaway` seam, `breakaway`.
+fn command_job(name: &str, hidden: bool, breakaway: bool) -> io::Result<Job> {
+    if hidden {
+        Job::create_kill_on_close(name)
+    } else if breakaway {
+        Job::create_breakaway(name)
+    } else {
+        Job::create(name)
+    }
+}
+
+/// The command of `launch`, created suspended on this gate's desktop, or on the hidden `desktop` when there is one,
+/// whose name is said once the command exists.
+fn suspended(launch: &Launch, desktop: Option<&HiddenDesktop>, console: &mut Console) -> Result<Suspended, LaunchError> {
+    let Some(desktop) = desktop else {
+        return launch.start_suspended();
+    };
+    let suspended = launch.start_suspended_on(desktop)?;
+    console.err(&format!("gate: running here on the hidden desktop {}", desktop.name()));
+    Ok(suspended)
 }
 
 /// How long a routed run of `request` waits for its worktree's work folder while another of its runs holds it

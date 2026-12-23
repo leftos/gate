@@ -21,6 +21,7 @@ use jiff::Timestamp;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::launch::{HIDDEN_LINE, LOCAL_HIDDEN, hidden_desktop_named};
 use crate::routing::{HOST, UNDER_PARENT_LINE, declare_desktop, heavy_words_with_limit, repo, routed_case, with_submodule};
 use crate::support::{
     Case, Escapee, FAKE_TOOL, GATE, Outcome, POLL, Running, assert_in_order, critical_words, events, events_of, finish, heavy_words, latest_run_of,
@@ -175,6 +176,24 @@ fn a_gate_under_a_covering_parent_takes_no_slot() {
             &format!("{marker}\n"),
         ],
     );
+}
+
+#[test]
+fn a_covered_local_hidden_gate_runs_its_command_on_a_desktop_of_its_own() {
+    let case = Case::new("a_covered_local_hidden_gate_runs_its_command_on_a_desktop_of_its_own");
+    let named = case.folder().join("desktop-name");
+    let named_word = shown(&named);
+    let mut inner = vec![GATE];
+    inner.extend(run_words("inner.log", &LOCAL_HIDDEN, &[FAKE_TOOL, "desktop-name-to", &named_word]));
+
+    let outer = case.start(&heavy_words("outer.log", &[], &inner));
+    let outer_pid = outer.id();
+    assert_passed(&outer.finish());
+
+    assert_eq!(covered(&case)["parentPid"], Value::from(outer_pid));
+    let name = hidden_desktop_named(&named);
+    let inner_log = log_texts(&case.folder().join("inner.log"));
+    assert!(inner_log.contains(&format!("{HIDDEN_LINE}{name}\n")), "{inner_log}");
 }
 
 #[test]

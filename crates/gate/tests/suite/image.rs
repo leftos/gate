@@ -1,5 +1,6 @@
 //! The built `gate.exe` as a PE image: it imports no VC runtime and loads its static imports from System32 only, so a
-//! DLL planted beside the exe is never loaded in place of a system one.
+//! DLL planted beside the exe is never loaded in place of a system one. Its own import table names no user32 either:
+//! the calls of it the gate makes are found at first use.
 
 use std::mem::offset_of;
 
@@ -73,4 +74,14 @@ fn the_gate_exe_loads_its_static_imports_from_system32_only() {
         flags, SYSTEM32_ONLY,
         "the gate's DependentLoadFlags is {flags:#x}, not LOAD_LIBRARY_SEARCH_SYSTEM32"
     );
+}
+
+#[test]
+fn gate_exe_imports_no_user32() {
+    let data = std::fs::read(GATE).expect("the built gate reads");
+    let image = PeFile64::parse(&*data).expect("the built gate is a 64-bit PE image");
+
+    let dlls = imported_dlls(&image);
+
+    assert!(!dlls.iter().any(|dll| dll == "user32.dll"), "the gate imports {dlls:?}");
 }

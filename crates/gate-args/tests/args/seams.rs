@@ -2656,6 +2656,33 @@ fn the_job_breakaway_seam_parses_with_the_feature() {
     );
 }
 
+#[cfg(feature = "test-seams")]
+#[test]
+fn the_hidden_desktop_seam_is_a_switch_given_once() {
+    use crate::support::run_request;
+
+    assert!(
+        run_request(&refs(&with(&RUN, &["--test-hidden-desktop-fails", "--", "cmd"])))
+            .test_seams
+            .hidden_desktop_fails
+    );
+    assert!(
+        !run_request(&refs(&with(&RUN, &["--", "cmd"]))).test_seams.hidden_desktop_fails,
+        "off unless given"
+    );
+    assert_eq!(
+        problems(&refs(&with(
+            &RUN,
+            &["--test-hidden-desktop-fails", "--test-hidden-desktop-fails", "--", "cmd"]
+        ))),
+        ["gate: --test-hidden-desktop-fails is given twice"]
+    );
+    assert_eq!(
+        problems(&["stop-tree", "--test-hidden-desktop-fails", "1"]),
+        ["gate: unknown option --test-hidden-desktop-fails"]
+    );
+}
+
 #[cfg(not(feature = "test-seams"))]
 #[test]
 fn seam_flags_are_unknown_without_the_feature() {
@@ -2682,6 +2709,10 @@ fn seam_flags_are_unknown_without_the_feature() {
     assert_eq!(
         problems(&refs(&with(&RUN, &["--test-job-breakaway", "--", "cmd"]))),
         ["gate: unknown option --test-job-breakaway"]
+    );
+    assert_eq!(
+        problems(&refs(&with(&RUN, &["--test-hidden-desktop-fails", "--", "cmd"]))),
+        ["gate: unknown option --test-hidden-desktop-fails"]
     );
     assert_eq!(
         problems(&refs(&with(&RUN, &["--test-remote-snapshot", "--", "cmd"]))),

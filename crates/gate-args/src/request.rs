@@ -612,6 +612,9 @@ pub struct TestSeams {
     /// Let a process in the command's job create one outside it (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`), so a case can stand
     /// a process that left the job in for a packaged app the command's descendant starts.
     pub job_breakaway: bool,
+    /// Make the hidden desktop of a `--desktop hidden` run here fail to be created, so a case sees the run end without
+    /// its command.
+    pub hidden_desktop_fails: bool,
     /// Let a routed run whose builder call ended start the background prune sweep (`--test-prune-sweep`), which a
     /// gate built with the `test-seams` feature starts only then, its child given the run's remote transport seams.
     pub prune_sweep: bool,
@@ -663,7 +666,8 @@ pub struct RunRequest {
     /// PC; never given with `builder`.
     pub os: Option<&'static str>,
     /// `--desktop hidden`: the command, which must match a declared desktop pattern its repo is allowed, runs on a
-    /// hidden desktop of the builder's console session, whatever mode its pattern declares.
+    /// hidden desktop of the builder's console session, whatever mode its pattern declares; with `local`, any command
+    /// runs here on a hidden desktop of its own.
     pub desktop_hidden: bool,
     /// `--godot <x.y.z>`: the builder's Godot install the run uses, whatever its command, in place of the versions the
     /// repo pins; a run that names one never runs here.

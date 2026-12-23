@@ -5,12 +5,62 @@ use std::mem::ManuallyDrop;
 
 use proc_table::win32::OwnedHandle;
 use windows_sys::Win32::Foundation::GENERIC_ALL;
-use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, GetProcessWindowStation};
+use windows_sys::Win32::Graphics::Gdi::DEVMODEW;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::StationsAndDesktops::{DESKTOP_CONTROL_FLAGS, HDESK, HWINSTA};
+use windows_sys::core::{BOOL, PCWSTR};
+
+use crate::session::{Found, User32};
+
+/// `GetProcessWindowStation`'s signature.
+type ProcessWindowStation = unsafe extern "system" fn() -> HWINSTA;
+/// `CreateDesktopW`'s signature.
+type CreateDesktop = unsafe extern "system" fn(PCWSTR, PCWSTR, *const DEVMODEW, DESKTOP_CONTROL_FLAGS, u32, *const SECURITY_ATTRIBUTES) -> HDESK;
+/// `CloseDesktop`'s signature.
+type CloseDesktop = unsafe extern "system" fn(HDESK) -> BOOL;
+
+/// `CloseDesktop`, found in `user32`.
+fn close_desktop(user32: &User32) -> io::Result<CloseDesktop> {
+    let found = user32.find(c"CloseDesktop")?;
+    // SAFETY: user32 exports the call with this signature, as windows-sys declares it.
+    Ok(unsafe { std::mem::transmute::<Found, CloseDesktop>(found) })
+}
+
+/// The name of this process's window station.
+fn station_name(user32: &User32) -> io::Result<String> {
+    let found = user32.find(c"GetProcessWindowStation")?;
+    // SAFETY: user32 exports the call with this signature, as windows-sys declares it.
+    let process_station = unsafe { std::mem::transmute::<Found, ProcessWindowStation>(found) };
+    // SAFETY: the call takes no argument; its handle is this process's own and is never closed.
+    let station = unsafe { process_station() };
+    if station.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    user32.object_name(station)
+}
+
+/// A handle to the desktop `name`, created in this process's window station.
+fn create_desktop(user32: &User32, name: &str) -> io::Result<HDESK> {
+    let found = user32.find(c"CreateDesktopW")?;
+    // SAFETY: user32 exports the call with this signature, as windows-sys declares it.
+    let create = unsafe { std::mem::transmute::<Found, CreateDesktop>(found) };
+    let wide = crate::wide(name);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; no device, mode or security attributes are passed: a
+    // desktop of the default display, with the default security and a handle that is not inheritable.
+    let desktop = unsafe { create(wide.as_ptr(), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null()) };
+    if desktop.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(desktop)
+}
 
 /// A desktop this process created in its own window station, closed (`CloseDesktop`) when dropped. Its handle is not
 /// inheritable: a [`crate::DesktopLaunch`] on it, or a [`crate::Launch::start_suspended_on`] it, hands its command a
 /// copy made for the call, so the command holds the desktop from its creation on, and the desktop lives while any handle
 /// to it is open, this one or a command's.
+///
+/// Every user32 call it makes is found when a desktop is created, so it puts no user32 in the import table of a program
+/// that may create one.
 pub struct HiddenDesktop {
     /// The desktop's handle, closed by `CloseDesktop` in [`Drop`], never by the guard's own `CloseHandle`.
     handle: ManuallyDrop<OwnedHandle>,
@@ -18,6 +68,8 @@ pub struct HiddenDesktop {
     name: String,
     /// `<station>\<name>`, as `STARTUPINFO.lpDesktop` names it.
     full_name: String,
+    /// `CloseDesktop`, found before the desktop was created, so its drop cannot fail to find it.
+    close: CloseDesktop,
 }
 
 impl HiddenDesktop {
@@ -28,7 +80,8 @@ impl HiddenDesktop {
     ///
     /// # Errors
     ///
-    /// The system's error when the name cannot be drawn, the station cannot be read or the desktop cannot be created.
+    /// The system's error when the name cannot be drawn, the station cannot be read or the desktop cannot be created, or an
+    /// error naming user32 or the call of it that cannot be found.
     pub fn create_fresh() -> io::Result<HiddenDesktop> {
         HiddenDesktop::create(&format!("gate-{}", crate::pipe::random_hex()?))
     }
@@ -40,32 +93,25 @@ impl HiddenDesktop {
     /// # Errors
     ///
     /// An error of kind [`io::ErrorKind::InvalidInput`] for a name that is empty or holds a NUL or a backslash; else the
-    /// system's error when the station cannot be read or the desktop cannot be created.
+    /// system's error when the station cannot be read or the desktop cannot be created, or an error naming user32 or the
+    /// call of it that cannot be found.
     pub fn create(name: &str) -> io::Result<HiddenDesktop> {
         check_name(name)?;
-        // SAFETY: the call takes no argument; its handle is this process's own and is never closed.
-        let station = unsafe { GetProcessWindowStation() };
-        if station.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let station_name = crate::session::object_name(station)?;
-        let wide = crate::wide(name);
-        // SAFETY: `wide` is NUL-terminated and outlives the call; no device, mode or security attributes are passed: a
-        // desktop of the default display, with the default security and a handle that is not inheritable.
-        let desktop = unsafe { CreateDesktopW(wide.as_ptr(), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null()) };
-        if desktop.is_null() {
-            return Err(io::Error::last_os_error());
-        }
+        let user32 = User32::load()?;
+        let close = close_desktop(&user32)?;
+        let station_name = station_name(&user32)?;
+        let desktop = create_desktop(&user32, name)?;
         // SAFETY: a success is a fresh handle nothing else owns; the guard is never dropped, only closed in `Drop`.
         let Some(handle) = (unsafe { OwnedHandle::new(desktop) }) else {
             // SAFETY: the handle was created above and is closed once, here.
-            unsafe { CloseDesktop(desktop) };
+            unsafe { close(desktop) };
             return Err(io::Error::other("the desktop handle CreateDesktopW returned was refused"));
         };
         Ok(HiddenDesktop {
             handle: ManuallyDrop::new(handle),
             name: name.to_owned(),
             full_name: format!(r"{station_name}\{name}"),
+            close,
         })
     }
 
@@ -92,7 +138,7 @@ impl Drop for HiddenDesktop {
         // SAFETY: the handle is open and closed once, here; the guard is never dropped. `CloseDesktop` fails only for a
         // desktop a thread of this process is on, which no thread joins: a failure leaves a handle the process's end
         // closes, and nothing to report from a drop.
-        unsafe { CloseDesktop(self.handle.raw()) };
+        unsafe { (self.close)(self.handle.raw()) };
     }
 }
 
@@ -103,26 +149,44 @@ impl Drop for HiddenDesktop {
 /// # Errors
 ///
 /// An error of kind [`io::ErrorKind::InvalidInput`] for a name [`HiddenDesktop::create`] refuses; else the system's
-/// error when the desktop cannot be opened for any reason but that none of the name exists.
+/// error when the desktop cannot be opened for any reason but that none of the name exists, or an error naming user32 or
+/// the call of it that cannot be found.
 #[cfg(any(test, feature = "test-seams"))]
 pub fn desktop_exists(name: &str) -> io::Result<bool> {
-    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use windows_sys::Win32::System::StationsAndDesktops::{DESKTOP_READOBJECTS, OpenDesktopW};
-
     check_name(name)?;
+    let user32 = User32::load()?;
+    let close = close_desktop(&user32)?;
+    let Some(desktop) = open_desktop(&user32, name)? else {
+        return Ok(false);
+    };
+    // SAFETY: the handle was opened above, is used by nothing else and is closed once.
+    unsafe { close(desktop) };
+    Ok(true)
+}
+
+/// A handle to the desktop `name` with `DESKTOP_READOBJECTS`, or `None` when this process's window station has none.
+#[cfg(any(test, feature = "test-seams"))]
+fn open_desktop(user32: &User32, name: &str) -> io::Result<Option<HDESK>> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::StationsAndDesktops::DESKTOP_READOBJECTS;
+
+    /// `OpenDesktopW`'s signature.
+    type OpenDesktop = unsafe extern "system" fn(PCWSTR, DESKTOP_CONTROL_FLAGS, BOOL, u32) -> HDESK;
+
+    let found = user32.find(c"OpenDesktopW")?;
+    // SAFETY: user32 exports the call with this signature, as windows-sys declares it.
+    let open = unsafe { std::mem::transmute::<Found, OpenDesktop>(found) };
     let wide = crate::wide(name);
     // SAFETY: `wide` is NUL-terminated and outlives the call; a null result is a failure, read at once.
-    let desktop = unsafe { OpenDesktopW(wide.as_ptr(), 0, 0, DESKTOP_READOBJECTS) };
+    let desktop = unsafe { open(wide.as_ptr(), 0, 0, DESKTOP_READOBJECTS) };
     if desktop.is_null() {
         let error = io::Error::last_os_error();
         return match error.raw_os_error() {
-            Some(code) if code == ERROR_FILE_NOT_FOUND.cast_signed() => Ok(false),
+            Some(code) if code == ERROR_FILE_NOT_FOUND.cast_signed() => Ok(None),
             _ => Err(error),
         };
     }
-    // SAFETY: the handle was opened above, is used by nothing else and is closed once.
-    unsafe { CloseDesktop(desktop) };
-    Ok(true)
+    Ok(Some(desktop))
 }
 
 /// Refuses a desktop name that is empty or holds a NUL, which would cut it short, or a backslash, which names a station.

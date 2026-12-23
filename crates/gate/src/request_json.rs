@@ -47,6 +47,7 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot) -> Stri
         "ownStartFails": seams.own_start_fails,
         "parentJobTrusted": seams.parent_job_trusted,
         "jobBreakaway": seams.job_breakaway,
+        "hiddenDesktopFails": seams.hidden_desktop_fails,
     });
     let (timeout, timeout_auto) = match request.timeout {
         Ceiling::Given(seconds) => (seconds, false),

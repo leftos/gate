@@ -210,6 +210,8 @@ pub(crate) enum SwitchOption {
     #[cfg(feature = "test-seams")]
     JobBreakaway,
     #[cfg(feature = "test-seams")]
+    HiddenDesktopFails,
+    #[cfg(feature = "test-seams")]
     PruneSweep,
     #[cfg(feature = "test-seams")]
     CutoverInterruptAfterList,
@@ -641,6 +643,8 @@ impl RunBuilder {
             #[cfg(feature = "test-seams")]
             SwitchOption::JobBreakaway => self.test_seams.job_breakaway = on,
             #[cfg(feature = "test-seams")]
+            SwitchOption::HiddenDesktopFails => self.test_seams.hidden_desktop_fails = on,
+            #[cfg(feature = "test-seams")]
             SwitchOption::PruneSweep => self.test_seams.prune_sweep = on,
             #[cfg(feature = "test-seams")]
             SwitchOption::CutoverInterruptAfterList => self.cutover_seams.interrupt_after_list = on,
@@ -730,7 +734,8 @@ impl RunBuilder {
     }
 
     /// Refuses `--lock`, `--godot`, a `--builder` pin and `--desktop hidden` on a run that can never route
-    /// ([`Self::never_routes`]).
+    /// ([`Self::never_routes`]); `--desktop hidden` with `--local` is no such run, since it asks for a hidden desktop
+    /// here, whatever its slot.
     fn check_never_routes(&mut self) {
         if let Some(with) = self.kept_here_by() {
             if self.lock.is_some() {
@@ -749,7 +754,7 @@ impl RunBuilder {
                 why: why.clone(),
             });
         }
-        if self.desktop_hidden {
+        if self.desktop_hidden && !self.local {
             self.problems.push(Problem::DesktopCannotRoute { why });
         }
     }

@@ -2031,6 +2031,8 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 - The binding guards against an inherited, copied or leaked marker, not against a same-user process that sets out to forge one (GATE-144 tracks hardening).
 - **A covered gate whose parent gate ends first** (the late take, `crates/gate/src/late.rs`). A gate job has no kill-on-close, so a nested gate the parent's command backgrounded, or one whose parent was killed from Task Manager, would keep running uncounted after the parent's slot is released and taken by another gate; a covered gate therefore takes a slot of its own, or runs under a live stand-in's.
 
+  A `--local --desktop hidden` parent is the exception: its job is kill-on-close, so a nested gate in it ends with the parent and takes no late slot.
+
   A heavy or light covered gate holds a waitable handle on its parent (`WaitableProcess` in `crates/gate-win32/src/tree.rs`, as `burn.rs` uses it), opened as its watch begins and looked at on every step of the watch loop. A `none` or critical gate takes no late slot and watches nothing.
 
   When the parent ends while the command still runs, the gate looks for a stand-in (below); finding none it says `gate: the parent gate <pid> ended; taking a <kind> slot for the rest of this run`, queues a ticket of its own kind with the run's first arrival, and takes a slot as soon as one frees.
@@ -2370,7 +2372,7 @@ All kept, with each knob's default unchanged:
 
   A pass terminates every leftover first, then waits once for all of them, up to 1 s from the first wait; a refused terminate (`TerminateProcess(<pid>) failed …`) is reported only if that process is still running when the wait ends.
 
-  An empty process snapshot ends nothing, and a process whose start or job membership cannot be read is left running. A gate killed hard still leaves its job's processes running, since the job has no kill-on-close. The kill, stall, ceiling and Ctrl+C paths end the whole job, as above.
+  An empty process snapshot ends nothing, and a process whose start or job membership cannot be read is left running. A gate killed hard still leaves its job's processes running, since the job has no kill-on-close, unless its run is a hidden one here (`--local --desktop hidden`). The kill, stall, ceiling and Ctrl+C paths end the whole job, as above.
 - The processes that left the job: a packaged desktop app started by a process of the job without package identity runs in a job of its own, outside the command's ([Command launching](#command-launching)), and so does what it starts. Every kill of a `gate run` command (a stall, the ceiling, the backstop, Ctrl+C and the stopper after a gate failure) also ends them, in `crates/gate/src/escaped.rs`:
 
   - Before the job is terminated, while the process that started them still runs, one snapshot and the job's members read before and after it give the processes that are not members and are descendants of a member, parents first. A descendant counts only when its start is at or after its parent's, so a recycled pid adopts no one. A job with no members takes no snapshot.
@@ -2527,7 +2529,9 @@ A period with no beat due flushes instead, and the box's flush probes stderr for
   The worktree refusal covers only the file launched: a program it starts in turn (a multi-call proxy, a shim) is not judged.
 - **Process creation.** The `gate-win32` layer is the contract the run uses (`Launch` → `Suspended` → `Running`). The command is created suspended with an explicit environment block, assigned to the gate's job `Local\gate-job-<gate pid>`, then resumed (kept, X1, P1). Creation flags are `CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT` plus the priority class, with no new console and no new process group.
 
-  The job has no limits: no breakaway, no kill-on-close. (This is `gate run`; the box's command is created with `CREATE_BREAKAWAY_FROM_JOB` and a restricted non-elevated token, [The box side](#the-box-side).) (A `test-seams` build's `--test-job-breakaway` makes the job allow breakaway, `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, still without kill-on-close: `Job::create_breakaway`.)
+  The job has no limits: no breakaway, and no kill-on-close but for a hidden run here, below. (This is `gate run`; the box's command is created with `CREATE_BREAKAWAY_FROM_JOB` and a restricted non-elevated token, [The box side](#the-box-side).) (A `test-seams` build's `--test-job-breakaway` makes the job allow breakaway, `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, still without kill-on-close: `Job::create_breakaway`.)
+
+  The job of a `--local --desktop hidden` run is kill-on-close (`Job::create_kill_on_close`), so nothing in that job outlives its gate: a gate killed hard takes everything in the job with it, and the nested gate trees a run end spares end with the gate's handle to the job. A packaged app a descendant starts runs outside the job, as in any run. It refuses breakaway even under `--test-job-breakaway`.
 
   It holds the command and what the command's descendants start, except a packaged desktop app started by a non-packaged descendant, which runs in a job of its own with what it starts; a kill ends those too ([Watchdog](#watchdog)). A job name already held is refused. If assigning to the job or resuming fails, the command is terminated with exit code 1 first, and a suspended command dropped without being resumed is terminated with exit code 1.
 
@@ -3186,9 +3190,13 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A later desktop reason refuses it as it does any desktop run.
 
-  It is allowed with `--builder`, is never lent a light parent's slot while a critical request drains, and a later builder whose pattern or consent no longer proves it is skipped (`gate: not trying <alias>: --desktop hidden needs …`), never run without the desktop. The flag is never passed to nested gates.
+  It is allowed with `--builder`, is never lent a light parent's slot while a critical request drains unless it is given `--local`, and a later builder whose pattern or consent no longer proves it is skipped (`gate: not trying <alias>: --desktop hidden needs …`), never run without the desktop. The flag is never passed to nested gates.
 
-  Parsing refuses (exit 2) a value but `hidden`, in any ASCII case (`gate: --desktop takes hidden, got '<value>'`), and a run that can never route, as `--builder` is: `gate: --desktop hidden cannot route this run: --local keeps it here` or `... only a heavy or light run routes, and this one is --slot <none|critical>`.
+  Parsing refuses (exit 2) a value but `hidden`, in any ASCII case (`gate: --desktop takes hidden, got '<value>'`), and a run without `--local` that can never route: `gate: --desktop hidden cannot route this run: only a heavy or light run routes, and this one is --slot <none|critical>`.
+
+  With `--local` it is taken on every slot, `--alone` included, needs no pattern and no consent, and is decided and lent as any `--local` run is: none of the refusals above but the value's applies. Its command runs here, on a hidden desktop the gate makes for it and keeps until the run is over.
+
+  Once the command is created, and before it runs, the gate says on stderr and in the log `gate: running here on the hidden desktop gate-<32 hex>`. A desktop that cannot be made ends the run with status 1 and `gate: the gate failed while running the command: cannot create the hidden desktop: <error>`; the command is never started on the visible desktop instead.
 
   `gate run --lock <name>` holds the builder-wide lock `<name>` while its command runs on its builder: a name is lower-case letters, digits and hyphens, starts with a letter or digit and is at most 63 characters (`gate_args::is_lock_name`, `MOST_LOCK_NAME_CHARS`).
 
@@ -6917,7 +6925,9 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   `--test-parent-job-trusted` (a switch, on `gate run` and in the compatibility layer) skips the binding of the slot marker to the parent's job, so a case can run under a marker that names the test process; `--test-print-request` shows it as `testSeams.parentJobTrusted`, after `ownStartFails`.
 
-  `--test-job-breakaway` (a switch, on `gate run` only) makes the command's job allow a process in it to create one outside it with `CREATE_BREAKAWAY_FROM_JOB`, the job staying not kill-on-close, so a case stands a process that left the job in for a packaged app; `--test-print-request` shows it as `testSeams.jobBreakaway`, after `parentJobTrusted`, the last key.
+  `--test-job-breakaway` (a switch, on `gate run` only) makes the command's job allow a process in it to create one outside it with `CREATE_BREAKAWAY_FROM_JOB`, the job staying not kill-on-close (a hidden run's job here ignores the switch), so a case stands a process that left the job in for a packaged app; `--test-print-request` shows it as `testSeams.jobBreakaway`, after `parentJobTrusted`.
+
+  `--test-hidden-desktop-fails` (a switch, on `gate run` only) makes the hidden desktop of a `--local --desktop hidden` run fail to be made, so a case sees the run end without its command; `--test-print-request` shows it as `testSeams.hiddenDesktopFails`, after `jobBreakaway`, the last key.
 
   `--test-prune-sweep` (a switch, on `gate run`) lets a routed run whose builder call ended start the background prune sweep, which a `test-seams` build starts only then, handing the child the run's `--test-remote-transport` and `--test-remote-ssh` ([`gate prune`](#gate-prune), The triggers).
 
@@ -6925,7 +6935,7 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 - **Spawn and wait helpers.** The suite's `start` launches the gate and returns a `Running` that can wait for a stderr line, say whether the gate is still running, and finish; dropping a `Running` whose program still runs first runs `gate stop-tree` on it, with its `--state-dir` and environment, under a 60 s guard, saying any failure on stderr and never panicking, so a case that panics also ends its gate's command and what that started; then it kills the pid.
 
   `Running::kill` kills the pid alone and leaves the command running, for the abandoned-claim cases. Output readers are joined with a deadline, so a grandchild holding the pipes cannot hang the suite. A run's `Outcome` carries `raw_stdout`, the bytes as the gate wrote them, beside the decoded text.
-- **Holding and killing a gate.** A case holds a run with a real command, `fake-tool wait <go>`, and lets it go by creating `<go>`. A case that kills a gate lets its command go and waits until the command's log is closed (`support::wait_until_closed`), since the job has no kill-on-close. `support::run_words(log, extra, command)` builds the words of a light run.
+- **Holding and killing a gate.** A case holds a run with a real command, `fake-tool wait <go>`, and lets it go by creating `<go>`. A case that kills a gate lets its command go and waits until the command's log is closed (`support::wait_until_closed`), since the job of any but a hidden run has no kill-on-close. `support::run_words(log, extra, command)` builds the words of a light run.
 - **Box payloads name their own job.** `support::box_payload` gives each case's `gate box run` payload a `Job` name and nonces whose unique part is `support::job_unique`: a hash of the suite process's full pid, the suite's start time and the case's number, since the box's 12-hex job nonce ends in the run's number and leaves 8 digits, too few to hold the pid and case number whole.
 
   Two cases, or a process that reuses an earlier one's pid or shares its low 16 bits, never share a job whose stop event an earlier box may still hold.

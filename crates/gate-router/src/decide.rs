@@ -270,8 +270,9 @@ pub struct Inputs<'a> {
     /// with `pin`. `None` for a run any builder may take.
     pub os: Option<BuilderOs>,
     /// `--desktop hidden`: the run must match a declared desktop pattern of any mode that `remote.json` allows its
-    /// repo, and then runs as a hidden run ([`DesktopMode::Hidden`]), else it is refused; `false` for a run whose
-    /// matched pattern gives its mode.
+    /// repo, and then runs as a hidden run ([`DesktopMode::Hidden`]), else it is refused; with [`Inputs::local`] it needs
+    /// no pattern and is never refused, but stays here as any `--local` run does. `false` for a run whose matched pattern
+    /// gives its mode.
     pub desktop_hidden: bool,
     /// The run was given an option only a builder can do, `--lock` or `--godot`, so it runs only on a builder: no speed
     /// check keeps it here.
@@ -1310,10 +1311,12 @@ fn absent_line(names: &[String]) -> Option<String> {
 /// before anything is read; else it is a desktop run of [`DesktopMode::Hidden`] once its command matches a declared
 /// pattern of any mode that the routing file allows its repo, and refused when it matches none or that pattern is not
 /// allowed ([`hidden_refusal`]), or, with the reason it would say, when the decision would keep it here before any
-/// desktop pattern matched ([`PinRefusal::HiddenKeptHere`]).
+/// desktop pattern matched ([`PinRefusal::HiddenKeptHere`]). Given `--local` too, it asks for a hidden desktop here, so
+/// none of these refuse it: it stays here as any `--local` run does.
 #[must_use]
 pub fn decide(inputs: &Inputs<'_>, facts: &dyn Facts) -> Route {
-    if inputs.desktop_hidden && inputs.parent != Nested::None {
+    let must_route = inputs.desktop_hidden && !inputs.local;
+    if must_route && inputs.parent != Nested::None {
         return Route::Refused(PinRefusal::HiddenCovered);
     }
     if let Some(named) = to_named_builders(inputs, facts) {
@@ -1327,7 +1330,7 @@ pub fn decide(inputs: &Inputs<'_>, facts: &dyn Facts) -> Route {
         Ok(Decided::Stage(run)) => Route::Stage(Box::new(run)),
         // A hidden run kept here is one no desktop pattern has matched yet: once one has, it is a desktop run, which is
         // refused instead ([`Unrouted::kept`]).
-        Err(Unrouted::Here(reason)) if inputs.desktop_hidden => Route::Refused(PinRefusal::HiddenKeptHere { reason }),
+        Err(Unrouted::Here(reason)) if must_route => Route::Refused(PinRefusal::HiddenKeptHere { reason }),
         Err(Unrouted::Here(reason)) => Route::Local { reason },
         Err(Unrouted::Refused(refusal)) => Route::Refused(refusal),
     }

@@ -59,6 +59,7 @@ fn print_request_shows_the_new_cli_request() {
         "ownStartFails": false,
         "parentJobTrusted": false,
         "jobBreakaway": false,
+        "hiddenDesktopFails": false,
     });
     let expected = json!({
         "mode": "run",
@@ -212,6 +213,7 @@ fn the_seams_given_are_printed(case: &Case) {
             "8",
             "--test-remote-snapshot",
             "--test-job-breakaway",
+            "--test-hidden-desktop-fails",
         ],
     );
     let request = case.run(&seams).request();
@@ -226,6 +228,7 @@ fn the_seams_given_are_printed(case: &Case) {
     );
     assert_eq!(request["testSeams"]["gitDrainMs"], json!(8));
     assert_eq!(request["testSeams"]["jobBreakaway"], json!(true));
+    assert_eq!(request["testSeams"]["hiddenDesktopFails"], json!(true));
     // The snapshot-only client and the Rust client's transport are refused together, so the transport's seams are
     // printed by a run of their own.
     let mut seams = print_run(&["cmd"]);

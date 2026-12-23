@@ -4,7 +4,7 @@
 //! through a `.cmd` file.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gate_state::{KernelObject, StateRoot};
 use gate_win32::{NamedEvent, StoppableProcess};
@@ -17,6 +17,11 @@ use crate::support::{
 
 /// The exit code a process the gate ends at its run's end is given.
 const STOPPED: u32 = 124;
+
+/// The options of a run that stays here and runs its command on a hidden desktop.
+pub(crate) const LOCAL_HIDDEN: [&str; 5] = ["--local", "--reason", "the suite's hidden run", "--desktop", "hidden"];
+/// The start of the line a run says its command's hidden desktop with, the desktop's name after it.
+pub(crate) const HIDDEN_LINE: &str = "gate: running here on the hidden desktop ";
 
 /// A light pool of one slot.
 const ONE_LIGHT: &str = r#"{"v":1,"light":1}"#;
@@ -883,6 +888,105 @@ fn a_failed_run_prints_only_the_first_40_marker_lines() {
 fn raw_lines(case: &Case) -> Vec<String> {
     let text = fs::read_to_string(log_path(case)).expect("the log was written");
     text.lines().map(str::to_owned).collect()
+}
+
+/// The desktop name `fake-tool desktop-name-to` wrote at `path`, checked to be a hidden desktop's of its own: `gate-` and
+/// 32 hex digits, never the `Default` of the screen.
+pub(crate) fn hidden_desktop_named(path: &Path) -> String {
+    let name = fs::read_to_string(path).expect("the command wrote its desktop's name");
+    let random = name.strip_prefix("gate-").unwrap_or_default();
+    assert!(
+        random.len() == 32 && random.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "the command ran on a hidden desktop of its own, not {name:?}"
+    );
+    name
+}
+
+/// Returns once no desktop `name` is left: a console host of the command may hold it a moment longer than the run.
+fn wait_until_desktop_gone(name: &str) {
+    wait_until(&format!("the desktop {name} going"), || {
+        !gate_win32::desktop_exists(name).expect("the desktop is looked for")
+    });
+}
+
+#[test]
+fn a_local_hidden_run_runs_its_command_on_a_desktop_of_its_own_and_names_it() {
+    let case = Case::new("a_local_hidden_run_runs_its_command_on_a_desktop_of_its_own_and_names_it");
+    let named = case.folder().join("desktop-name");
+
+    let outcome = case.run(&run_words(
+        "out.log",
+        &LOCAL_HIDDEN,
+        &[FAKE_TOOL, "desktop-name-to", &shown(&named), "out", "ran"],
+    ));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let name = hidden_desktop_named(&named);
+    let line = format!("{HIDDEN_LINE}{name}\n");
+    assert!(outcome.stderr.contains(&line), "{outcome:?}");
+    assert_in_order(&log_text(&case), &[&line, "ran\n"]);
+    wait_until_desktop_gone(&name);
+}
+
+#[test]
+fn a_plain_local_run_names_no_hidden_desktop() {
+    let case = Case::new("a_plain_local_run_names_no_hidden_desktop");
+
+    let outcome = case.run(&run_words("out.log", &LOCAL_HIDDEN[..3], &[FAKE_TOOL, "out", "ran"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(!outcome.stderr.contains(HIDDEN_LINE), "{outcome:?}");
+    assert!(!log_text(&case).contains(HIDDEN_LINE), "{outcome:?}");
+}
+
+#[test]
+fn a_hidden_desktop_that_cannot_be_made_fails_the_run_without_starting_its_command() {
+    let case = Case::new("a_hidden_desktop_that_cannot_be_made_fails_the_run_without_starting_its_command");
+    let ran = case.folder().join("ran");
+    let mut extra = LOCAL_HIDDEN.to_vec();
+    extra.push("--test-hidden-desktop-fails");
+
+    let outcome = case.run(&run_words("out.log", &extra, &[FAKE_TOOL, "mark", &shown(&ran)]));
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    let line = "gate: the gate failed while running the command: cannot create the hidden desktop: ";
+    assert!(outcome.stderr.contains(line), "{outcome:?}");
+    assert!(log_text(&case).contains(line), "the log says it too: {outcome:?}");
+    assert!(!outcome.stderr.contains(HIDDEN_LINE), "{outcome:?}");
+    assert!(!ran.exists(), "the command never started: {outcome:?}");
+    assert!(
+        events(&case).iter().any(|event| event["event"] == "release"),
+        "the slot is let go: {outcome:?}"
+    );
+}
+
+/// Nothing in a hidden run's job may outlive its gate, one killed hard included, which ends none of its job itself.
+#[test]
+fn a_killed_gate_leaves_nothing_of_its_hidden_run() {
+    let case = Case::new("a_killed_gate_leaves_nothing_of_its_hidden_run");
+    let go = Go(case.folder().join("go"));
+    let (pid_file, named) = (case.folder().join("command.pid"), case.folder().join("desktop-name"));
+    let texts = [&pid_file, &named, go.path()].map(shown);
+    let command = [FAKE_TOOL, "pid-to", &texts[0], "desktop-name-to", &texts[1], "wait", &texts[2]];
+    let running = case.start(&run_words("out.log", &LOCAL_HIDDEN, &command));
+    running.wait_until("the command naming its desktop", || named.exists());
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .expect("the command's pid is written before its desktop's name")
+        .trim()
+        .parse()
+        .expect("the pid file holds a pid");
+    let process = StoppableProcess::open(pid)
+        .expect("the command is looked for")
+        .expect("it runs: it waits for a go file no one has written");
+
+    let outcome = running.kill();
+    let ended = Escapee::exit_code_once_ended(&process);
+    // The command is let go before any assertion, so a failing case leaves no helper waiting.
+    drop(go);
+
+    assert!(ended.is_some(), "the command ended with its gate: {outcome:?}");
+    wait_until_desktop_gone(&hidden_desktop_named(&named));
+    wait_until_closed(&log_path(&case));
 }
 
 /// The number, counted from 1 over every line of the log the gate's own included, of the first of `lines` whose text
