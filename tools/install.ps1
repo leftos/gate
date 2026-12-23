@@ -9,7 +9,7 @@
     A running gate holds its own executable open, so a rebuild into target\release cannot replace an installed copy,
     and installed gates never run from target\, which build cleaners empty. This script builds gate.exe and
     gate-desktop-helper.exe in one release build through the repo gate, so both name the same build, and refuses a
-    helper built with its test seams. It installs the helper first, then gate.exe, each the same way: it copies the
+    helper, or a gate.exe, built with its test seams. It installs the helper first, then gate.exe, each the same way: it copies the
     built file beside the installed one under a temporary name, moves the installed file aside to
     <name>.<stamp>.<pid>.old, which works while a gate runs it, and renames the temporary copy into place, so the name
     never points at nothing; a file whose installed bytes are the same already is kept as it is. Once the install is
@@ -58,6 +58,9 @@
     Prints the arguments the release build gives cargo, on one line, and ends without building or installing. For
     tests only.
 
+.PARAMETER AllowTestSeams
+    For gate's own test suite, which installs a build with the test seams; no other caller passes it.
+
 .EXAMPLE
     pwsh -NoProfile -File tools/install.ps1
 #>
@@ -68,6 +71,7 @@ param(
     [string]$Source,
     [string]$EnvironmentKey = 'HKCU:\Environment',
     [switch]$PrintBuild,
+    [switch]$AllowTestSeams,
     [switch]$Yes
 )
 
@@ -1173,25 +1177,31 @@ else {
     }
 }
 
-# A helper built with its test seams is never installed. A -WhatIf run that would build checks none: nothing is built in
-# a preview, so whatever target\release holds is not what a real run would install.
+# A helper built with its test seams is never installed, and neither is a gate built with them: the test suite's own
+# build says so by ending its version with +seams. A -WhatIf run that would build checks none: nothing is built in a
+# preview, so whatever target\release holds is not what a real run would install.
 $previewBuild = $WhatIfPreference -and [string]::IsNullOrEmpty($HelperExe)
-if ((-not $previewBuild) -and (Test-Path -LiteralPath $builtHelper)) {
-    try {
-        $seams = Test-HelperSeams -Path $builtHelper
-    }
-    catch {
-        Write-InstallError "install: could not read the desktop helper at '${builtHelper}': $($_.Exception.Message)"
-        exit 1
-    }
-    if ($seams) {
-        Write-InstallError "install: the desktop helper at '$builtHelper' was built with its test seams; build it without features"
-        exit 1
-    }
-}
-
 $newVersion = $null
 if (Test-Path -LiteralPath $built) { $newVersion = Get-GateVersion $built }
+if (-not $previewBuild) {
+    if ((-not $AllowTestSeams) -and ($null -ne $newVersion) -and $newVersion.EndsWith('+seams', [StringComparison]::Ordinal)) {
+        Write-InstallError "install: the gate at '$built' was built with its test seams; build it without features"
+        exit 1
+    }
+    if (Test-Path -LiteralPath $builtHelper) {
+        try {
+            $seams = Test-HelperSeams -Path $builtHelper
+        }
+        catch {
+            Write-InstallError "install: could not read the desktop helper at '${builtHelper}': $($_.Exception.Message)"
+            exit 1
+        }
+        if ($seams) {
+            Write-InstallError "install: the desktop helper at '$builtHelper' was built with its test seams; build it without features"
+            exit 1
+        }
+    }
+}
 
 $lock = $null
 $same = $false

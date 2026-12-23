@@ -6483,6 +6483,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   A helper that cannot be put back says `install: the desktop helper at <dest> could not be put back as it was: <message>` (`; the previous desktop helper is at <aside>` when one was moved aside), `install: another desktop helper was placed at <dest> meanwhile ...` when another process placed one, and `install: the previous desktop helper was put back beside a gate.exe another process placed; they may not match`.
 
   A helper built with its test seams is refused before anything is changed: `install: the desktop helper at '<path>' was built with its test seams; build it without features`.
+
+  So is a gate.exe whose `--version` ends `+seams`, built here or given with `-Exe`: `install: the gate at '<path>' was built with its test seams; build it without features`. `-AllowTestSeams` skips that one check, for gate's own suite, which installs its seams build.
 - The script holds `push.lock` in the install folder, open and unshared, from the confirmed Install step to its end, the same lock `gate push` takes on a builder and on this PC ([`gate push`](#gate-push)). While a push holds it the script stops with `install: another gate push is installing; nothing was changed` and exit 1.
 
   The script needs pwsh 7.3 or later (`#Requires -Version 7.3`), the version `tools/gate.ps1` needs; `install: could not prepare the install: <message>` says its small C# type for the file checks could not be added.

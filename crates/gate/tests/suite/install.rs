@@ -67,22 +67,45 @@ fn pwsh_command(script: &str) -> Command {
 }
 
 /// The install script with `args`, the desktop helper at `helper` (`-HelperExe`), the case's registry key and its own
-/// LOCALAPPDATA.
+/// LOCALAPPDATA, and `-AllowTestSeams`: every case but the one proving a seams gate is refused installs the suite's
+/// own build.
 fn install_command(case: &Case, key: &EnvironmentKey, helper: &Path, args: &[&str]) -> Command {
     let helper_word = shown(helper);
     let words: Vec<&str> = ["-HelperExe", &helper_word].into_iter().chain(args.iter().copied()).collect();
     bare_install_command(case, key, &words)
 }
 
-/// The install script with only `args`, the case's registry key and its own LOCALAPPDATA: no `-HelperExe` unless
-/// `args` name one.
+/// The install script with `args`, the desktop helper at `helper` (`-HelperExe`), the case's registry key and its own
+/// LOCALAPPDATA, and no `-AllowTestSeams`: what the case proving the suite's own gate is refused runs.
+fn install_command_refusing_test_seams(case: &Case, key: &EnvironmentKey, helper: &Path, args: &[&str]) -> Command {
+    let helper_word = shown(helper);
+    let words: Vec<&str> = ["-HelperExe", &helper_word].into_iter().chain(args.iter().copied()).collect();
+    bare_install_command_without_test_seams(case, key, &words)
+}
+
+/// The install script with only `args`, the case's registry key and its own LOCALAPPDATA, and `-AllowTestSeams`: no
+/// `-HelperExe` unless `args` name one.
 fn bare_install_command(case: &Case, key: &EnvironmentKey, args: &[&str]) -> Command {
-    let words: Vec<String> = ["-NoProfile", "-File", &shown(&script()), "-EnvironmentKey", &key.0]
+    bare_install_command_with(case, key, args, true)
+}
+
+/// [`bare_install_command`] with no `-AllowTestSeams` after the script's arguments.
+fn bare_install_command_without_test_seams(case: &Case, key: &EnvironmentKey, args: &[&str]) -> Command {
+    bare_install_command_with(case, key, args, false)
+}
+
+/// The install script with only `args`, the case's registry key and its own LOCALAPPDATA, then `-AllowTestSeams`
+/// when `allow_test_seams`: no `-HelperExe` unless `args` name one.
+fn bare_install_command_with(case: &Case, key: &EnvironmentKey, args: &[&str], allow_test_seams: bool) -> Command {
+    let common: Vec<String> = ["-NoProfile", "-File", &shown(&script()), "-EnvironmentKey", &key.0]
         .into_iter()
         .chain(args.iter().copied())
         .map(str::to_owned)
         .collect();
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let mut words: Vec<&str> = common.iter().map(String::as_str).collect();
+    if allow_test_seams {
+        words.push("-AllowTestSeams");
+    }
     let mut command = Command::new("pwsh");
     case.prepare_without_state_dir(&mut command, &words);
     command
@@ -772,6 +795,29 @@ fn a_helper_built_with_its_seams_is_refused_and_nothing_is_installed() {
 }
 
 #[test]
+fn a_gate_built_with_its_seams_is_refused_and_nothing_is_installed() {
+    let case = Case::new("a_gate_built_with_its_seams_is_refused_and_nothing_is_installed");
+    let key = EnvironmentKey::new("a_gate_built_with_its_seams_is_refused_and_nothing_is_installed");
+    let exe = copy_gate(&case, "gate-a.exe");
+    let helper = default_helper(&case);
+
+    let outcome = finish(install_command_refusing_test_seams(&case, &key, &helper, &["-Exe", &shown(&exe)]));
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_eq!(outcome.stdout, "", "{outcome:?}");
+    assert_eq!(
+        unix(&outcome.stderr),
+        format!(
+            "install: the gate at '{}' was built with its test seams; build it without features\n",
+            shown(&exe)
+        ),
+        "{outcome:?}"
+    );
+    assert!(!install_dir(&case).exists(), "nothing was installed: {outcome:?}");
+    assert_eq!(path_value(&key), None, "the PATH step did not run: {outcome:?}");
+}
+
+#[test]
 fn a_helper_that_cannot_be_placed_leaves_the_previous_pair() {
     let case = Case::new("a_helper_that_cannot_be_placed_leaves_the_previous_pair");
     let key = EnvironmentKey::new("a_helper_that_cannot_be_placed_leaves_the_previous_pair");
@@ -1395,7 +1441,7 @@ fn source_that_is_not_a_git_work_tree_is_refused() {
 /// the tree differs, and the installer must read that status rather than be stopped by it.
 fn install_command_under_native_errors(case: &Case, key: &EnvironmentKey, helper: &Path, args: &[&str]) -> Command {
     let mut line = format!(
-        "$PSNativeCommandUseErrorActionPreference = $true; & '{}' -EnvironmentKey '{}' -HelperExe '{}'",
+        "$PSNativeCommandUseErrorActionPreference = $true; & '{}' -EnvironmentKey '{}' -HelperExe '{}' -AllowTestSeams",
         shown(&script()),
         key.0,
         shown(helper)
