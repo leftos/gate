@@ -1,8 +1,17 @@
 # The default profile is nextest's own, but for its bound on a case: a case still running after 15 periods of 60 s
-# is ended, long before the gate's own ceiling on the run. `--profile timing` adds a junit report of every case's
-# time, written to target\nextest\timing\junit.xml.
+# is ended, long before the gate's own ceiling on the run. The black-box suite runs at most 16 cases at once, on
+# every machine: each case starts gates, git and shells of its own, and one per core on a builder slows the other
+# repos' runs there. `--profile timing` adds a junit report of every case's time, written to
+# target\nextest\timing\junit.xml.
+[test-groups]
+suite = { max-threads = 16 }
+
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 15 }
+
+[[profile.default.overrides]]
+filter = "binary(suite)"
+test-group = "suite"
 
 [profile.timing.junit]
 path = "junit.xml"
