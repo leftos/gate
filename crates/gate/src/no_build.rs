@@ -54,7 +54,7 @@ const CANNOT_RUN_GIT: &str = "cannot run git: ";
 
 /// A nothing-back record found: the builder it names, `None` when it names none that can be read and used as a host,
 /// the configuration, framework and runtime of the build that left it, none when it cannot be read, and the keys of the
-/// projects built here since it was written ([`project_key`]), none when it cannot be read.
+/// projects built here since the last build on a builder ([`project_key`]), none when it cannot be read.
 pub(crate) struct NothingBack {
     pub host: Option<String>,
     pub settings: BuildSettings,
@@ -317,13 +317,46 @@ fn trimmed_to_cap(record: &mut v1::BuiltHereRecord, written: &[String], cap: u64
     Ok(Trim::Over)
 }
 
+/// Readies the records of the worktree whose own work-folder key is `base`, under the state root `state`, for a build on
+/// the builder, whose caller holds the worktree's records lock and makes its run call after: the nothing-back record's
+/// `built` list is emptied ([`empty_built`]), then the built-here record removed ([`clear_built_here`]), as each would name
+/// projects whose newest build is on the builder. The list goes first, so one that cannot be emptied leaves both.
+///
+/// # Errors
+///
+/// The line saying the routed build is not sent, and why: a record that cannot be emptied or removed.
+pub(crate) fn clear_for_routed_build(state: &Path, base: &str) -> Result<(), String> {
+    empty_built(&v1::nothing_back_path(state, base))?;
+    clear_built_here(&v1::built_here_path(state, base))
+}
+
+/// Empties the `built` list of the nothing-back record at `path`, its builder and settings kept, rewriting it whole
+/// ([`v1::write_nothing_back`]). No record, one whose list is empty, and one not of its format are left alone, unwritten.
+///
+/// # Errors
+///
+/// The line saying the routed build is not sent as the record cannot be read or written, and why.
+fn empty_built(path: &Path) -> Result<(), String> {
+    let cannot = |error: io::Error| format!("gate: remote build not sent: cannot empty the nothing-back record's built list: {error}");
+    let Some(bytes) = record_bytes(path).map_err(cannot)? else {
+        return Ok(());
+    };
+    match v1::nothing_back_record(&bytes) {
+        Ok(mut record) if !record.built.is_empty() => {
+            record.built.clear();
+            v1::write_nothing_back(path, &record).map_err(cannot)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Removes the built-here record at `path`; one that is not there is left so.
 ///
 /// # Errors
 ///
 /// The line saying the routed build is not sent as the record cannot be removed, and why: its entries would outlast a
 /// build on the builder.
-pub(crate) fn clear_built_here(path: &Path) -> Result<(), String> {
+fn clear_built_here(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(format!("gate: remote build not sent: cannot remove the built-here record: {error}"))
@@ -341,26 +374,42 @@ fn settings_of(record: &v1::NothingBackRecord) -> BuildSettings {
     }
 }
 
-/// Adds the project key `key` ([`project_key`]) to the `built` list of the nothing-back record at `path` when the
-/// record's build set `settings` ([`BuildSettings::same_as`]), rewriting it whole ([`v1::write_nothing_back`]). A key it
-/// lists already, no record, and a record not of its format, which stands as it is, are left alone.
+/// The nothing-back record at `path` when the project key `key` ([`project_key`]) of a build under `settings` may be added
+/// to its `built` list: the record's build set the same settings ([`BuildSettings::same_as`]) and it does not list the
+/// key. `None` for a key it lists already, no record, and a record not of its format, which stands as it is.
+///
+/// # Errors
+///
+/// The line saying why the record cannot be read.
+fn addable(path: &Path, key: &str, settings: &BuildSettings) -> Result<Option<v1::NothingBackRecord>, String> {
+    let bytes = record_bytes(path).map_err(|error| format!("gate: cannot read {}: {error}", path.display()))?;
+    let record = bytes.and_then(|bytes| v1::nothing_back_record(&bytes).ok());
+    Ok(record.filter(|record| settings_of(record).same_as(settings) && !record.built.iter().any(|built| built == key)))
+}
+
+/// Whether [`add_built`] would add `key` to the record at `path`, its cap aside ([`addable`]): asked for a build whose
+/// project is not added, so a miss is said only when there is one.
+///
+/// # Errors
+///
+/// The line saying why the record cannot be read.
+pub(crate) fn would_add(path: &Path, key: &str, settings: &BuildSettings) -> Result<bool, String> {
+    addable(path, key, settings).map(|record| record.is_some())
+}
+
+/// Adds the project key `key` ([`project_key`]) to the `built` list of the nothing-back record at `path` when the record
+/// may take it ([`addable`]), rewriting it whole ([`v1::write_nothing_back`]); any other record is left alone. The caller
+/// wrote the project's built-here entry and still holds the locks it wrote it under, so no build of the project on a
+/// builder is newer; the next one empties the list ([`clear_for_routed_build`]).
 ///
 /// # Errors
 ///
 /// The line saying why the key was not added: a record that cannot be read or written, or one the key would take past
 /// [`RECORD_CAP`] bytes, which is left as it is.
 pub(crate) fn add_built(path: &Path, key: &str, settings: &BuildSettings) -> Result<(), String> {
-    let bytes = match record_bytes(path) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(()),
-        Err(error) => return Err(format!("gate: cannot read {}: {error}", path.display())),
-    };
-    let Ok(mut record) = v1::nothing_back_record(&bytes) else {
+    let Some(mut record) = addable(path, key, settings)? else {
         return Ok(());
     };
-    if !settings_of(&record).same_as(settings) || record.built.iter().any(|built| built == key) {
-        return Ok(());
-    }
     record.built.push(key.to_owned());
     let cannot_write = |error: io::Error| format!("gate: cannot write {}: {error}", path.display());
     let text = v1::nothing_back_text(&record).map_err(cannot_write)?;
@@ -767,6 +816,7 @@ fn in_english<'a>(folder: &'a Path, args: &'a [&'a str], limit: Duration, set: &
 #[expect(clippy::disallowed_methods, reason = "a test's one mklink takes no spawn lock")]
 mod tests {
     use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -774,9 +824,9 @@ mod tests {
     use gate_state::v1;
 
     use super::{
-        NothingBack, add_built, clear_built_here, drop_reason, entry_stands, first_without_assets, moves_intermediates, moves_output,
-        named_without_assets, parse_worktree, project_key, read_built_here, read_record, record_built_here, record_built_here_capped, solution_keys,
-        solution_projects,
+        NothingBack, add_built, clear_built_here, clear_for_routed_build, drop_reason, entry_stands, first_without_assets, moves_intermediates,
+        moves_output, named_without_assets, parse_worktree, project_key, read_built_here, read_record, record_built_here, record_built_here_capped,
+        solution_keys, solution_projects,
     };
 
     /// A folder of this test process's own named `name`, empty.
@@ -1000,6 +1050,106 @@ mod tests {
         fs::remove_dir_all(&folder).expect("the folder can be removed");
 
         assert!(!left, "every entry goes with the record");
+    }
+
+    /// The records of the work-folder key `app` under the state root `state`, the built-here one written with the entry
+    /// `one`: the nothing-back record's path, not written, and the built-here record's.
+    fn routed_records(state: &Path) -> (PathBuf, PathBuf) {
+        let built_here = v1::built_here_path(state, "app");
+        assert_eq!(record_built_here(&built_here, &["one".to_owned()], &set("Release", "", "")), Ok(None));
+        (v1::nothing_back_path(state, "app"), built_here)
+    }
+
+    #[test]
+    fn a_routed_build_empties_the_built_list_and_keeps_the_record_s_host_and_settings() {
+        let folder = scratch("routed-empties");
+        let (nothing_back, built_here) = routed_records(&folder);
+        let listed = v1::NothingBackRecord {
+            framework: Some("net10.0".to_owned()),
+            runtime: Some("win-x64".to_owned()),
+            built: vec!["one".to_owned(), "two".to_owned()],
+            ..release_record("builder")
+        };
+        v1::write_nothing_back(&nothing_back, &listed).expect("the record can be written");
+
+        let cleared = clear_for_routed_build(&folder, "app");
+        let text = fs::read_to_string(&nothing_back).expect("the record can be read");
+        let left = built_here.exists();
+        fs::remove_dir_all(&folder).expect("the folder can be removed");
+
+        assert_eq!(cleared, Ok(()));
+        assert_eq!(
+            text,
+            r#"{"v":1,"host":"builder","configuration":"Release","framework":"net10.0","runtime":"win-x64"}"#
+        );
+        assert!(!left, "the built-here record goes too");
+    }
+
+    #[test]
+    fn a_routed_build_writes_no_nothing_back_record_when_there_is_none() {
+        let folder = scratch("routed-no-record");
+        let (nothing_back, built_here) = routed_records(&folder);
+
+        let cleared = clear_for_routed_build(&folder, "app");
+        let left = [nothing_back.exists(), built_here.exists()];
+        fs::remove_dir_all(&folder).expect("the folder can be removed");
+
+        assert_eq!(cleared, Ok(()));
+        assert_eq!(left, [false; 2]);
+    }
+
+    /// Each record is held open without delete sharing, so a rewrite, which moves a new file over it, would fail.
+    #[test]
+    fn a_routed_build_leaves_a_record_with_an_empty_list_or_not_of_its_format_unwritten() {
+        let folder = scratch("routed-unwritten");
+        for text in [
+            r#"{"v":1,"host":"builder","configuration":"Release"}"#,
+            r#"{"v":1,"built":["one"]}"#,
+            "not json",
+        ] {
+            let (nothing_back, built_here) = routed_records(&folder);
+            fs::write(&nothing_back, text).expect("the record can be written");
+            let held = held_without_delete(&nothing_back);
+
+            assert_eq!(clear_for_routed_build(&folder, "app"), Ok(()), "{text}");
+            drop(held);
+            assert_eq!(fs::read_to_string(&nothing_back).expect("the record can be read"), text);
+            assert!(!built_here.exists(), "{text}");
+        }
+        fs::remove_dir_all(&folder).expect("the folder can be removed");
+    }
+
+    #[test]
+    fn a_built_list_that_cannot_be_emptied_refuses_the_routed_build_and_leaves_both_records() {
+        let folder = scratch("routed-unwritable");
+        let (nothing_back, built_here) = routed_records(&folder);
+        let text = r#"{"v":1,"host":"builder","built":["one"]}"#;
+        fs::write(&nothing_back, text).expect("the record can be written");
+        let held = held_without_delete(&nothing_back);
+
+        let cleared = clear_for_routed_build(&folder, "app");
+        drop(held);
+        let after = fs::read_to_string(&nothing_back).expect("the record can be read");
+        let left = built_here.exists();
+        fs::remove_dir_all(&folder).expect("the folder can be removed");
+
+        let line = cleared.expect_err("the record cannot be written");
+        assert!(
+            line.starts_with("gate: remote build not sent: cannot empty the nothing-back record's built list: "),
+            "{line}"
+        );
+        assert_eq!(after, text);
+        assert!(left, "the built-here record still stands");
+    }
+
+    /// The file at `path` held open with others let read and write it but not delete it or move a file over it.
+    fn held_without_delete(path: &Path) -> fs::File {
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(path)
+            .expect("the record can be held")
     }
 
     #[test]

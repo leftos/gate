@@ -938,11 +938,12 @@ mod scripted {
             };
             // No script sends the PC's build: a run with a send takes the drop, as the client's does when its send fails,
             // the line kept among the outcome's so a fallback does not say it again. The builder then builds, so the
-            // built-here record goes first, as the client's goes; a clear that fails says why and refuses `inputs`, its
-            // line kept among the outcome's lines as the dropped line is.
+            // built-here record and the nothing-back record's built list go first, as the client's go; a clear that fails
+            // says why and refuses `inputs`, its line kept among the outcome's lines as the dropped line is.
             if let Some(plan) = call.send {
-                let record = gate_state::v1::built_here_path(call.state_dir, call.base_key());
-                let cleared = super::hold_records(call.state, call.base_key()).and_then(|_records| crate::no_build::clear_built_here(&record));
+                let base = call.base_key();
+                let cleared =
+                    super::hold_records(call.state, base).and_then(|_records| crate::no_build::clear_for_routed_build(call.state_dir, base));
                 if let Err(line) = cleared {
                     if let Err(why) = super::say(call.log, &[line.as_str()], io::stderr().lock()) {
                         return RemoteOutcome::not_started(why);

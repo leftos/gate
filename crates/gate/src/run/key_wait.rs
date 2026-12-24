@@ -648,24 +648,8 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Holds the lock of the work-folder key `folder`, the one a routed run of the worktree holds while it writes the
-    /// worktree's nothing-back record ([`Run::take_key`]), waiting for another holder up to the run's key-wait bound,
-    /// which a live drain marker holds off ([`KeyTake::HeldOff`]).
-    ///
-    /// # Errors
-    ///
-    /// Why the lock is not held: it cannot be opened or taken, another run held it for the whole bound, or a Ctrl+C
-    /// ended the wait.
-    pub(super) fn hold_folder_key(&self, folder: &str, console: &mut Console) -> Result<OwnedMutexGuard, String> {
-        self.try_folder_key(folder, KeyTake::HeldOff, console).map_err(|untaken| match untaken {
-            Untaken::Held(bound) => format!("another run of the worktree held the work folder's key for {} ms", bound.as_millis()),
-            Untaken::Interrupted => "Ctrl+C ended the wait for the work folder's key".to_owned(),
-            Untaken::Failed(why) => why,
-        })
-    }
-
     /// Appends one line to the key-waits test seam's file, when it is set, for a take of the work folder's key that
-    /// waits ([`KeyTake::Bounded`], [`KeyTake::HeldOff`]); a file that cannot be written is said.
+    /// waits ([`KeyTake::Bounded`]); a file that cannot be written is said.
     fn count_key_wait(&self, console: &mut Console) {
         let Some(path) = self.request.test_seams.key_waits.as_deref() else {
             return;
@@ -681,9 +665,7 @@ impl Run<'_> {
     }
 
     /// Takes the lock of the work-folder key `folder` in slices, between which a Ctrl+C ends the take, for up to the
-    /// bound `wait` sets ([`KeyTake`]); past a [`KeyTake::HeldOff`] bound, a live drain marker of any builder holds the
-    /// bound off, said once, an entry the marker probe skips noted in the log once through `console`. The key-wait test
-    /// seam sets every bound.
+    /// bound `wait` sets ([`KeyTake`]), which no drain marker holds off. The key-wait test seam sets every bound.
     ///
     /// # Errors
     ///
@@ -693,8 +675,6 @@ impl Run<'_> {
         let unseamed = if wait == KeyTake::Brief { BRIEF_KEY_WAIT } else { KEY_WAIT };
         let bound = self.request.test_seams.key_wait_ms.map_or(unseamed, Duration::from_millis);
         let begun = Instant::now();
-        let mut said = drain::ProbeSaid::default();
-        let mut past_bound_said = false;
         if wait != KeyTake::Brief {
             self.count_key_wait(console);
         }
@@ -721,23 +701,8 @@ impl Run<'_> {
             if self.host.interrupt.is_some_and(Interrupt::is_raised) {
                 return Err(Untaken::Interrupted);
             }
-            if begun.elapsed() < bound {
-                continue;
-            }
-            if wait != KeyTake::HeldOff {
+            if begun.elapsed() >= bound {
                 return Err(Untaken::Held(bound));
-            }
-            // The key is the worktree's on every builder: a live drain marker of any of them holds the bound off.
-            let probed = drain::any_marker_stands(&self.root.path, &mut |path, error| said.skipped(console, path, error));
-            match probed {
-                Ok(true) => say_once(console, &mut past_bound_said, KEY_HELD_OFF_LINE),
-                Ok(false) => return Err(Untaken::Held(bound)),
-                Err(error) => {
-                    return Err(Untaken::Failed(format!(
-                        "another run of the worktree held the work folder's key for {} ms, and the drain markers cannot be probed: {error}",
-                        bound.as_millis()
-                    )));
-                }
             }
         }
     }

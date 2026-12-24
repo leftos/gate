@@ -277,14 +277,14 @@ impl Run<'_> {
     /// released: a dotnet build in place writes the built-here entries of the projects it built
     /// ([`Run::built_here_entry`], [`Run::record_built_here`]); a dotnet build of the whole worktree clears the
     /// nothing-back record ([`Run::clear_nothing_back`]), and a build of one project adds that project to the record's
-    /// `built` list ([`Run::record_change`], [`no_build::add_built`]) under the key lock the built-here write took,
-    /// never waiting for it a second time. A key that cannot be added is said.
+    /// `built` list ([`Run::record_change`], [`Run::add_project`]) when its built-here entry was written, under the locks
+    /// that write took. A project that is not added is said.
     pub(super) fn settle_nothing_back(&self, mut here: HereWords, console: &mut Console) {
         let settings = build_settings(&here.words);
-        let mut taken = None;
-        if let Some((folder, projects)) = self.built_here_entry(&mut here, console) {
-            taken = Some((self.record_built_here(&folder, &projects, &settings, console), folder));
-        }
+        // The locks stay held until the add below, so no routed run empties the list between the entry's write and it.
+        let recorded = self
+            .built_here_entry(&mut here, console)
+            .map(|(folder, projects)| self.record_built_here(&folder, &projects, &settings, console));
         match self.record_change(here, console) {
             Some(RecordChange::Clear {
                 path,
@@ -292,20 +292,37 @@ impl Run<'_> {
                 settings: cleared,
             }) => remove_nothing_back(&self.root.root, (&path, &folder), &cleared, console),
             Some(RecordChange::Add { path, folder, project }) => {
-                // The key lock a routed run writes the record under, so a fresh record it writes meanwhile is kept.
-                let held = match taken {
-                    Some((held, taken_folder)) if taken_folder == folder => held,
-                    _ => self.hold_folder_key(&folder, console),
-                };
-                let added = held
-                    .map_err(|reason| format!("gate: cannot add to {}: {reason}", path.display()))
-                    .and_then(|_held| hold_records(&self.root.root, &folder).and_then(|_records| no_build::add_built(&path, &project, &settings)));
-                if let Err(line) = added {
+                if let Some((_, entry)) = &recorded
+                    && let Err(line) = self.add_project(entry, (&path, &folder), &project, &settings)
+                {
                     console.err(&line);
                 }
             }
             None => {}
         }
+    }
+
+    /// Adds the key `project` of a build here under `settings` to the nothing-back record at `path` of the work-folder key
+    /// `folder` when `entry` says its built-here entry was written ([`no_build::add_built`]). One not written as a routed
+    /// run was in flight adds nothing, which is a miss only for a record that would have taken the key
+    /// ([`no_build::would_add`]); one whose write failed adds nothing, its own line said already.
+    ///
+    /// # Errors
+    ///
+    /// The line saying why the key was not added.
+    fn add_project(&self, entry: &EntryWrite, (path, folder): (&Path, &str), project: &str, settings: &BuildSettings) -> Result<(), String> {
+        let why = match entry {
+            EntryWrite::Failed => return Ok(()),
+            EntryWrite::Written => {
+                return hold_records(&self.root.root, folder).and_then(|_records| no_build::add_built(path, project, settings));
+            }
+            EntryWrite::InFlight(why) => why,
+        };
+        let missed = hold_records(&self.root.root, folder).and_then(|_records| no_build::would_add(path, project, settings))?;
+        if missed {
+            return Err(format!("gate: cannot add to {}: {why}", path.display()));
+        }
+        Ok(())
     }
 
     /// The work-folder key and the built-here entries ([`v1::built_here_path`]) a passing run here of `here`'s words
@@ -336,60 +353,84 @@ impl Run<'_> {
     /// record, without it, saying so in the log. A record trimmed to fit its cap is said in the log; a record that
     /// cannot be written or removed, or a lock that cannot be opened or taken, is said.
     ///
-    /// # Errors
-    ///
-    /// Why the lock is not held, so the caller does not wait for it again.
+    /// Returns the locks it holds, the later work folders' among them when the entries were written, for the caller's own
+    /// writes, and whether the entries were written ([`EntryWrite`]): a lock taken only after the wait writes none, since
+    /// which build is newer, this one or the holder's, is not known.
     fn record_built_here(
         &self,
         folder: &str,
         projects: &[String],
         settings: &BuildSettings,
         console: &mut Console,
-    ) -> Result<OwnedMutexGuard, String> {
-        let path = v1::built_here_path(&self.root.path, folder);
+    ) -> (Vec<OwnedMutexGuard>, EntryWrite) {
         let outputs_from = v1::outputs_from_path(&self.root.path, folder);
         // A routed run in a later work folder of the worktree is as much in flight as one in its own.
         let free = self
             .try_folder_key(folder, KeyTake::Brief, console)
             .map_err(|untaken| (untaken, folder.to_owned()))
             .and_then(|held| self.later_lanes_free(folder).map(|lanes| (held, lanes)));
-        let taken = match free {
-            Ok((held, _lanes)) => {
-                let written = hold_records(&self.root.root, folder).and_then(|_records| no_build::record_built_here(&path, projects, settings));
-                match written {
-                    Ok(Some(left)) => console.note(&format!("gate: built-here record trimmed to {left} entries")),
-                    Ok(None) => {}
-                    Err(line) => console.err(&line),
-                }
-                Ok(held)
+        let mut without_key = None;
+        let (locks, entry) = match free {
+            Ok((held, mut locks)) => {
+                locks.push(held);
+                (locks, self.write_entries(folder, projects, settings, console))
             }
             Err((Untaken::Held(_), held_folder)) => {
                 console.note(&format!("gate: built-here record not written: work folder {held_folder} is held"));
                 console.note(&format!("gate: waiting for the work folder's key to remove {}", outputs_from.display()));
-                self.try_folder_key(folder, KeyTake::Bounded, console).map_err(Untaken::why)
+                match self.try_folder_key(folder, KeyTake::Bounded, console).map_err(Untaken::why) {
+                    Ok(held) => (vec![held], EntryWrite::InFlight(NEWER_UNKNOWN.to_owned())),
+                    Err(why) => {
+                        without_key = Some(why.clone());
+                        (Vec::new(), EntryWrite::InFlight(why))
+                    }
+                }
             }
             Err((untaken, _)) => {
                 let why = untaken.why();
-                console.err(&format!("gate: cannot write {}: {why}", path.display()));
-                Err(why)
+                console.err(&format!(
+                    "gate: cannot write {}: {why}",
+                    v1::built_here_path(&self.root.path, folder).display()
+                ));
+                without_key = Some(why);
+                (Vec::new(), EntryWrite::Failed)
             }
         };
         let removed = remove_record(&outputs_from, console);
-        if removed && let Err(why) = &taken {
+        if removed && let Some(why) = without_key {
             console.note(&format!("gate: removed {} without the work folder's key: {why}", outputs_from.display()));
         }
-        taken
+        (locks, entry)
     }
 
-    /// Removes the built-here record of the routed run `remote`'s work-folder key before its attempt, under the key lock
-    /// the caller holds, when its words as sent build: its command as given is a dotnet build of any target
-    /// ([`dotnet_builds`]), or the route dropped its `--no-build` with no send planned, since the builder may build the
-    /// projects it references too and bring their outputs back ([`no_build::clear_built_here`]). A send that does not
-    /// land and runs the dropped words removes it in the client ([`remote::client`]).
+    /// Writes the entries of [`Run::record_built_here`] under the records lock, the work folders' locks held by the
+    /// caller; a record trimmed to fit its cap is said in the log, one that cannot be written is said.
+    fn write_entries(&self, folder: &str, projects: &[String], settings: &BuildSettings, console: &mut Console) -> EntryWrite {
+        let path = v1::built_here_path(&self.root.path, folder);
+        match hold_records(&self.root.root, folder).and_then(|_records| no_build::record_built_here(&path, projects, settings)) {
+            Ok(trimmed) => {
+                if let Some(left) = trimmed {
+                    console.note(&format!("gate: built-here record trimmed to {left} entries"));
+                }
+                EntryWrite::Written
+            }
+            Err(line) => {
+                console.err(&line);
+                EntryWrite::Failed
+            }
+        }
+    }
+
+    /// Removes the built-here record of the routed run `remote`'s work-folder key and empties the `built` list of its
+    /// nothing-back record before its attempt, under the key lock the caller holds, when its words as sent build: its
+    /// command as given is a dotnet build of any target ([`dotnet_builds`]), or the route dropped its `--no-build` with no
+    /// send planned, since the builder may build the projects it references too and bring their outputs back
+    /// ([`no_build::clear_for_routed_build`]). A send that does not land and runs the dropped words does both in the
+    /// client ([`remote::client`]).
     ///
     /// # Errors
     ///
-    /// The line saying the record cannot be removed, so the attempt is not sent.
+    /// The line saying the list cannot be emptied or the record removed, so the attempt is not sent.
     pub(super) fn clear_built_here(&self, remote: &RemoteRun) -> Result<(), String> {
         let dropped = remote.dropped_no_build && remote.send.is_none();
         if !dropped && !unicode_words(&self.request.command).is_some_and(|words| dotnet_builds(&words)) {
@@ -397,7 +438,7 @@ impl Run<'_> {
         }
         let base = self.base_key(remote);
         let _records = hold_records(&self.root.root, base)?;
-        no_build::clear_built_here(&v1::built_here_path(&self.root.path, base))
+        no_build::clear_for_routed_build(&self.root.path, base)
     }
 
     /// The own work-folder key of the worktree of the routed run `remote`, which names its records: the run's key, or
@@ -482,6 +523,20 @@ impl HereWords {
     }
 }
 
+/// Why a build whose built-here entry was not written, the work folder's key taken only after a wait, adds nothing.
+const NEWER_UNKNOWN: &str = "a routed run was in flight, so which build is newer is not known";
+
+/// Whether a passing build here wrote its built-here entries ([`Run::record_built_here`]).
+enum EntryWrite {
+    /// Written, while no routed run of the worktree was in flight.
+    Written,
+    /// Not written, for a failure whose line was said.
+    Failed,
+    /// Not written, as another run held the worktree's work folder or a later one: why the nothing-back record gets no
+    /// project either.
+    InFlight(String),
+}
+
 /// What a passing run does to its worktree's nothing-back record at the path each holds ([`Run::record_change`]).
 enum RecordChange {
     /// Removes it when it still stands for the build's `settings` ([`remove_if_still_same`]).
@@ -490,7 +545,8 @@ enum RecordChange {
         folder: String,
         settings: BuildSettings,
     },
-    /// Adds the key of the project built to its `built` list, under the lock of the worktree's work-folder key.
+    /// Adds the key of the project built to its `built` list, when its built-here entry was written
+    /// ([`Run::add_project`]).
     Add { path: PathBuf, folder: String, project: String },
 }
 

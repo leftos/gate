@@ -2125,16 +2125,17 @@ impl Attempt<'_, '_> {
     }
 
     /// Says `line`, the dropped line of a send that is not made or did not land, as the builder is about to run the
-    /// words whose `--no-build` the route dropped, which build there: the worktree's built-here record is removed first,
-    /// under the key lock the run holds ([`no_build::clear_built_here`]).
+    /// words whose `--no-build` the route dropped, which build there: the worktree's nothing-back record's `built` list is
+    /// emptied and its built-here record removed first, under the key lock the run holds
+    /// ([`no_build::clear_for_routed_build`]).
     ///
     /// # Errors
     ///
-    /// A record that cannot be removed refuses the route `inputs`, as its entries would outlast the build there: the
-    /// run goes on here, the line saying why said on stderr and kept for its log.
+    /// A record that cannot be emptied or removed refuses the route `inputs`, as its projects would outlast the build
+    /// there: the run goes on here, the line saying why said on stderr and kept for its log.
     fn takes_the_drop(&mut self, line: &'static str) -> Result<(), End> {
         let (state, base) = (self.call.state, self.call.base_key());
-        let cleared = hold_records(state, base).and_then(|_records| no_build::clear_built_here(&v1::built_here_path(self.call.state_dir, base)));
+        let cleared = hold_records(state, base).and_then(|_records| no_build::clear_for_routed_build(self.call.state_dir, base));
         if let Err(cannot) = cleared {
             self.say(cannot);
             return Err(End::Refused(FallbackReason::Inputs));

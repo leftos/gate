@@ -13607,6 +13607,30 @@ fn a_built_here_send_the_box_refuses_at_the_run_removes_the_built_here_record() 
     assert!(!built_here_record(&case).exists(), "the drop built on the builder: {outcome:?}");
 }
 
+/// As above, with a standing nothing-back record that lists the project: the drop empties its built list, and the record
+/// stands with its host and configuration.
+#[test]
+fn a_built_here_send_the_box_refuses_at_the_run_empties_the_nothing_back_record_s_built_list() {
+    let case = built_here_sent_case("client-sent-build-refused-empties");
+    plant_record(&case, r#"{"v":1,"host":"builder","configuration":"Release","built":["."]}"#);
+    let go = Go(case.folder().join("ssh").join("go"));
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", "ok", &format!("hold {}", shown(go.path())), "ok"]);
+    let running = start(dotnet_gate(&case, "out.log", &steps, &SENT_TEST));
+    running.wait_until("the run call", || calls(&steps).len() == 4);
+    fs::remove_file(work_folder(&case).join(SENT_DLL)).expect("the sent file can be removed");
+    drop(go);
+
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "inputs", "inputs", "run", "run"], "one run again");
+    assert_eq!(
+        nothing_back(&case).as_deref(),
+        Some(r#"{"v":1,"host":"builder","configuration":"Release"}"#),
+        "the drop built on the builder: {outcome:?}"
+    );
+}
+
 /// A routed build setting no configuration leaves a nothing-back record of any configuration; a passing local build of
 /// the project in Debug then writes its built-here entry, but not to the record's `built` list, whose settings differ.
 /// The send a routed `-c Debug` test plans from that entry is not stopped by the standing record.

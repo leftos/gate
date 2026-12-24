@@ -3472,6 +3472,9 @@ fn only_a_passing_build_of_the_whole_worktree_clears_the_record() {
 /// The record a routed `dotnet build -c Release` on [`HOST`] that brought nothing back leaves.
 const RELEASE_RECORD: &str = r#"{"v":1,"host":"builder","configuration":"Release"}"#;
 
+/// [`RELEASE_RECORD`] once a passing local build of the project `One` was added to it.
+const RELEASE_RECORD_LISTING_ONE: &str = r#"{"v":1,"host":"builder","configuration":"Release","built":["one"]}"#;
+
 /// Runs a routed `dotnet build -c Release` the scripted client passes, and asserts the record it leaves.
 fn routed_release_build(case: &Case) {
     let steps = shown(&stub(case, &["status 0"]));
@@ -3737,6 +3740,36 @@ fn a_project_build_adds_nothing_while_another_run_holds_the_work_folder_key() {
     assert_eq!(build.code, Some(0), "{build:?}");
     assert!(build.stderr.contains(&format!("gate: cannot add to {}: ", path.display())), "{build:?}");
     assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{build:?}");
+}
+
+/// The key is let go while the build that just ended waits for it: a routed run held it as the build ended, so which
+/// build of the project is newer is not known, and the project is not added.
+#[test]
+fn a_project_build_that_ends_while_a_routed_run_holds_the_key_adds_nothing_once_it_is_free() {
+    let case = project_case("routing-nothing-back-key-freed");
+    let path = record_path(&case).expect("the case has a record");
+    let (_, name) = key_lock(&case);
+    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
+    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
+
+    let build = case.start(&run_words(
+        "build.log",
+        &["--local", LOCAL_REASON[0], LOCAL_REASON[1], "--test-lanes", "1"],
+        &[r".\dotnet.cmd", "build", "One", "-c", "Release"],
+    ));
+    build.wait_until("the wait for the key", || {
+        fs::read_to_string(case.folder().join("build.log")).is_ok_and(|text| text.contains(KEY_WAIT_TO_REMOVE))
+    });
+    drop(held);
+    let build = build.finish();
+
+    assert_eq!(build.code, Some(0), "{build:?}");
+    assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{build:?}");
+    let not_added = format!(
+        "gate: cannot add to {}: a routed run was in flight, so which build is newer is not known",
+        path.display()
+    );
+    assert!(build.stderr.lines().any(|line| line == not_added), "{build:?}");
 }
 
 #[test]
@@ -4102,10 +4135,10 @@ fn a_local_build_without_the_key_and_without_an_outputs_from_record_says_nothing
     assert!(!logged.contains("gate: removed "), "{logged}");
 }
 
-/// One passing build of a project that removes the outputs-from record and adds the project to a standing nothing-back
-/// record waits for the held key once, for both.
+/// One passing build of a project with an outputs-from record to remove and a standing nothing-back record waits for the
+/// held key once, for the removal alone: a routed run held the key as the build ended, so the project is not added.
 #[test]
-fn a_local_build_that_removes_outputs_from_and_adds_to_nothing_back_waits_for_the_held_key_once() {
+fn a_local_build_that_removes_outputs_from_and_adds_nothing_to_nothing_back_waits_for_the_held_key_once() {
     let case = built_here_case("routing-built-here-key-once");
     let outputs_from = planted_outputs_from(&case);
     let record = built_here_path(&case).with_extension("nothing-back");
@@ -4134,11 +4167,7 @@ fn a_local_build_that_removes_outputs_from_and_adds_to_nothing_back_waits_for_th
         Some("wait\n"),
         "the key is waited for once: {logged}"
     );
-    assert_eq!(
-        fs::read_to_string(&record).ok().as_deref(),
-        Some(r#"{"v":1,"host":"builder","built":["one"]}"#),
-        "{build:?}"
-    );
+    assert_eq!(fs::read_to_string(&record).ok().as_deref(), Some(NOTHING_BACK_RECORD), "{build:?}");
     assert!(!outputs_from.exists(), "{build:?}");
     assert!(!logged.contains("without the work folder's key"), "{logged}");
 }
@@ -4163,6 +4192,56 @@ fn a_routed_no_build_run_whose_word_is_dropped_removes_the_built_here_record() {
     assert_eq!(after_other, None, "the builder built: {other:?}");
     assert!(again.stderr.contains(DROPPED_NO_BUILD_LINE), "no send planned: {again:?}");
     assert!(!again.stderr.contains(DROPPED_UNSENT_LINE), "{again:?}");
+}
+
+/// A routed `--no-build` run whose word the route drops builds on the builder, so it empties the standing nothing-back
+/// record's built list: a later `--no-build` run here of a project the list named drops its word.
+#[test]
+fn a_routed_no_build_run_whose_word_is_dropped_empties_the_nothing_back_record_s_built_list() {
+    let case = project_case("routing-nothing-back-dropped-empties");
+    rewrite_record(&case, RELEASE_RECORD_LISTING_ONE);
+
+    let steps = shown(&stub(&case, &["status 0"]));
+    let routed = finish(case.gate(&routed_words(
+        "routed.log",
+        &steps,
+        &[],
+        &[r".\dotnet.cmd", "test", "One", "-c", "Release", "--no-build"],
+    )));
+    let after_routed = nothing_back(&case);
+    let here = finish(case.gate(&run_words(
+        "here.log",
+        &KEPT_HERE,
+        &[r".\dotnet.cmd", "test", "One", "-c", "Release", "--no-build"],
+    )));
+
+    assert_eq!(routed.code, Some(0), "{routed:?}");
+    assert!(routed.stderr.contains(DROPPED_NO_BUILD_LINE), "{routed:?}");
+    assert_eq!(after_routed.as_deref(), Some(RELEASE_RECORD), "the builder built: {routed:?}");
+    assert_eq!(here.code, Some(0), "{here:?}");
+    assert!(here.stderr.contains(NOTHING_BACK_LINE), "{here:?}");
+    assert_eq!(command_lines(&here.stdout), ["test One -c Release"], "{here:?}");
+}
+
+/// A routed build empties the built list before its attempt, so a builder that then refuses it leaves the list empty
+/// when the run here fails and adds nothing.
+#[test]
+fn a_routed_build_that_falls_back_after_the_clear_leaves_the_built_list_empty() {
+    let case = project_case("routing-nothing-back-fallback-empties");
+    rewrite_record(&case, RELEASE_RECORD_LISTING_ONE);
+
+    let steps = shown(&stub(&case, &["refuse busy"]));
+    // The fallback runs fake-tool as `dotnet.exe build`, which fails on the word it does not take: no build is added.
+    let failed = finish(case.gate(&routed_words(
+        "failed.log",
+        &steps,
+        &[],
+        &[r".\dotnet.exe", "build", "One", "-c", "Release"],
+    )));
+
+    assert!(failed.stderr.contains(BUSY_LINE), "{failed:?}");
+    assert_ne!(failed.code, Some(0), "{failed:?}");
+    assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{failed:?}");
 }
 
 /// A routed run that would build on the builder while its built-here record cannot be removed, held open without delete
@@ -7186,8 +7265,8 @@ fn a_key_wait_is_held_off_by_a_marker_of_another_builder() {
     );
 }
 
-/// A finished build's wait for the held key to add to the nothing-back record ends at its bound although a drain
-/// marker stands: the add is missed, said, and the record stands as it was, the conservative direction.
+/// A finished build's wait for the held key ends at its bound although a drain marker stands: its project is not added
+/// to the nothing-back record, which is said, and the record stands as it was, the conservative direction.
 #[test]
 fn a_finished_run_s_wait_to_add_to_nothing_back_ends_at_its_bound_with_a_drain_marker_standing() {
     let case = project_case("routing-nothing-back-key-marker");

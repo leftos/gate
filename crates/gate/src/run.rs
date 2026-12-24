@@ -117,8 +117,6 @@ enum KeyTake {
     Brief,
     /// [`KEY_WAIT`], bounded hard: a live drain marker does not hold it off.
     Bounded,
-    /// [`KEY_WAIT`], which a live drain marker of any builder holds off.
-    HeldOff,
 }
 
 /// Why [`Run::try_folder_key`] did not take the work folder's key.
@@ -127,7 +125,7 @@ enum Untaken {
     Held(Duration),
     /// A Ctrl+C ended the take.
     Interrupted,
-    /// The lock could not be opened or taken, or the drain markers probed: the line's text.
+    /// The lock could not be opened or taken: the line's text.
     Failed(String),
 }
 

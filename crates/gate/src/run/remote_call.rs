@@ -348,8 +348,9 @@ impl<'r> Run<'r> {
     }
 
     /// The attempts of [`Run::routed`], and the reason of the last builder's fallback when a builder's attempt fell back,
-    /// a walk over the later builders a Ctrl+C ended after it included, and `inputs` for a built-here record that cannot
-    /// be removed before an attempt ([`Run::clear_built_here`]); `None` when the run fell back before any attempt for
+    /// a walk over the later builders a Ctrl+C ended after it included, and `inputs` for a built-here record that
+    /// cannot be removed, or a nothing-back record's `built` list that cannot be emptied, before an attempt
+    /// ([`Run::clear_built_here`]); `None` when the run fell back before any attempt for
     /// another reason, its locks not taken ([`Run::take_locks`]), or an attempt ended it.
     pub(super) fn try_builders(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> (Remotely, Option<FallbackReason>) {
         // Nothing is held until an attempt takes a remote slot: a pinned run that ends before then counts no time held,
@@ -370,7 +371,8 @@ impl<'r> Run<'r> {
         let remote = in_lane.as_ref().unwrap_or(remote);
         loop {
             // Before each attempt, whose builder may plan another drop, so a run killed on the builder leaves its
-            // entries cleared. A record that cannot be removed would outlast the build there: the run falls back here.
+            // entries cleared. A record that cannot be removed, or a `built` list that
+            // cannot be emptied, would outlast the build there: the run falls back here.
             let goes = walk.current.as_deref().unwrap_or(remote);
             if let Err(line) = self.clear_built_here(goes) {
                 console.err(&line);
@@ -668,11 +670,11 @@ impl<'r> Run<'r> {
     /// Makes the builder whose slot a take of `listed`'s pools took, `taken` counted from 0 for the builder the walk
     /// was on, the one the `walk` is on and tried, the other listed builders' runs kept built for the walk. A run that
     /// came to another builder, whose route lines its take said ([`Run::take_listed`]), clears the worktree's
-    /// built-here record for it ([`Run::clear_built_here`]).
+    /// built-here record and its nothing-back record's `built` list for it ([`Run::clear_built_here`]).
     ///
     /// # Errors
     ///
-    /// The line saying the record cannot be removed, so the attempt is not sent.
+    /// The line saying which of the two cannot be cleared, so the attempt is not sent.
     fn take_over(&self, first: &RemoteRun, walk: &mut Walk, (mut listed, taken): (Vec<RemoteRun>, usize)) -> Result<(), String> {
         if let Some(index) = taken.checked_sub(1) {
             let run = listed.remove(index);

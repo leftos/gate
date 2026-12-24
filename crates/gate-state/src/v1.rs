@@ -343,7 +343,7 @@ pub fn nothing_back_path(root: &Path, key: &str) -> PathBuf {
 
 /// The body of a nothing-back record ([`nothing_back_path`]) after its `v`: the builder the routed build ran on, the
 /// configuration, framework and runtime its words set, each left out when they set none, and the project folders built
-/// here since it was written, left out when there are none and read as none when absent.
+/// here since the last build on a builder, left out when there are none and read as none when absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NothingBackRecord {
     pub host: String,
