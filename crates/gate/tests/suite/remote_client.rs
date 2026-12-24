@@ -5445,6 +5445,45 @@ fn a_tool_the_builder_serves_goes_remote() {
     assert!(!outcome.stderr.contains("did not probe"), "{outcome:?}");
 }
 
+/// What the builder's own `rustc` answers in a rust pin case.
+const BUILDER_RUSTC: &str = "echo rustc 1.99.1 (abc 2026-10-01)\r\n";
+
+/// A case named `name` whose repo needs rust 1.100 and whose `rust-toolchain.toml` pins `channel`, and the `PATH` of
+/// a builder whose own rust is 1.99.1.
+fn rust_pin_case(name: &str, channel: &str) -> (Case, OsString) {
+    let case = client_case(name);
+    write(&case, MANIFEST, "[tools]\nrust = \"1.100\"\n");
+    write(&case, "rust-toolchain.toml", &format!("[toolchain]\nchannel = \"{channel}\"\n"));
+    let box_path = box_path_with_tools(&case, &listing(&[BUILDER_SDK]), &[("rustc", BUILDER_RUSTC)], &[]);
+    (case, box_path)
+}
+
+/// A rust older than the manifest's minimum serves a repo whose own toolchain file pins one that reaches it, as rustup
+/// installs that one when the command runs.
+#[test]
+fn a_repo_whose_toolchain_file_pins_a_newer_rust_than_the_builder_s_routes() {
+    let (case, box_path) = rust_pin_case("client-rust-pin-newer", "1.100.0");
+
+    a_toolchain_served(&case, &box_path, ANSWERING, None);
+}
+
+/// A `rust-toolchain` counts before the `rust-toolchain.toml` beside it, as rustup prefers it, and may hold the bare
+/// version.
+#[test]
+fn a_repo_whose_rust_toolchain_file_pins_a_newer_rust_routes_before_its_toml_one() {
+    let (case, box_path) = rust_pin_case("client-rust-pin-legacy", "1.98.1");
+    write(&case, "rust-toolchain", "1.100.0\n");
+
+    a_toolchain_served(&case, &box_path, ANSWERING, None);
+}
+
+#[test]
+fn a_repo_whose_toolchain_file_pins_an_older_rust_than_it_needs_runs_here() {
+    let (case, box_path) = rust_pin_case("client-rust-pin-older", "1.98.1");
+
+    a_toolchain_refusal(&case, &box_path, &[mismatch_of(&case, "rust 1.100.0 or later", "1.99.1")], None);
+}
+
 /// A tool the builder found but whose version it could not read is not checked against its minimum: it is skipped with
 /// its line, and the run goes remote.
 #[test]

@@ -444,6 +444,8 @@ Outside a git worktree it prints `check: not in a git repository` on stderr and 
 
 Any of those three `.gate` files that the worktree lacks is read from the repo's declarations folder when `remote.json` names one ([remote.json](#remotejson), Declarations folder).
 
+For a manifest that gives `rust` a minimum, the root's `rust-toolchain` or `rust-toolchain.toml` is read too, for the version it pins ([Toolchain manifest](#routing)), as `global.json` is: a link refused and 64 KiB the most. One that cannot be read pins nothing and is no problem of the check.
+
 The `.gate` files are read as routing reads `.gate/siblings.toml`: a `.gate` folder or file that is a link or junction, or a file over 64 KiB, is refused. `global.json` is read the same way, a link refused and 64 KiB the most.
 
 A file that cannot be read whole (not one that reads with problems) fails the check: the summary says it and the exit is 1, however the items came out.
@@ -484,6 +486,7 @@ The tool lines, for each tool of the manifest, probed as the box probes the tool
 
   With `GATE_UNREAL_ROOT` unset on this PC it is `netfx-sdk not checked here: GATE_UNREAL_ROOT is not set, so the Unreal builds that need it are not checked here`, which counts as neither missing nor skipped. Test-seams builds accept the hidden `--test-netfx-key <path>`, a key under `HKEY_CURRENT_USER` read in place of the registry's own list;
 - `<tool> <found> ok (needs <min> or later)`, `<min>` written as `major.minor.patch`, when the found version is the minimum or later, and `<tool> <found> too old (needs <min> or later)` when it is below it;
+- `rust <found> ok (the repo's toolchain file pins <pin>; needs <min> or later)` when the found `rust` is below the minimum and the repo's toolchain file pins a version that reaches it ([Toolchain manifest](#routing)); it counts as ok. When the pin falls short too, the `too old` line and its hint name the found version;
 - `<tool> missing (needs <min> or later)`, or `(needs it present)` for a tool declared with `""`;
 - `<tool> <found> ok` for a tool declared present at any version, and `<tool> ok (version not readable)` for a present one whose version the probe could not read;
 - `<tool> skipped: found, version not readable (needs <min> or later)` when a minimum is declared and the tool answered with no version;
@@ -3630,6 +3633,14 @@ A command that names none of those, whose first positional word is a folder that
     A repo pinning nothing sends no `godot` need and is judged as before, except for a command whose first word is a Godot console word (below), which sends a `godot` need with no versions so the builder lists its installs (`gate: remote tool godot <versions>` shows in its output). Every other command of an unpinned repo sends what it always sent.
 
     The builder answers each tool with a `gate: remote tool <name> <version|present|missing|skipped: <why>>` line. A tool it found missing, or older than the minimum, is a need, and the route is refused as under Parity: one `gate: remote toolchain mismatch: <repo> needs <name> <min> or later; <host> has <version|none>` line per need (`<name>` alone when the manifest sets no minimum), then the parity fallback line, and the run goes local.
+
+    A builder's `rust` below the minimum is no need when the repo's own toolchain file pins a version that reaches it, since rustup installs the pinned one when the command runs. Such a run routes and says no line for it.
+
+    The pin is `[toolchain] channel` in the repo root's `rust-toolchain`, else in its `rust-toolchain.toml`; a `rust-toolchain` may also be a bare version line. Only a plain `major[.minor[.patch]]` is a pin: `stable`, a nightly, a channel naming a host and a `path` toolchain give none and say nothing. Nested toolchain files, `cargo +<toolchain>` and `RUSTUP_TOOLCHAIN` are not read.
+
+    The file is read only when the manifest gives `rust` a minimum, and the pin counts only when it is above the builder's version. A builder whose `rust` is missing, not probed or of no readable version is judged as without it. A pin that falls short of the minimum leaves the mismatch line naming the builder's own version.
+
+    A routed run reads the file from the snapshot, by its exact name in the tree listing; [`gate check`](#gate-check) reads it from the worktree on disk. A `rust-toolchain` that is a folder, a link or unreadable gives no pin, and the `rust-toolchain.toml` is not tried. A sibling's toolchain file is not read.
 
     `godot` is judged as an exact pin, not a minimum. The builder's answer is the list `gate: remote tool godot <v1>,<v2>,...` of its installed versions, split on `,`. A pin is met when one installed version equals it on the parts the pin gives (`4.7.2` exactly, `4.7` any `4.7.x`, `4` any `4.x.y`), a prerelease install reading as its release; a four-part SDK version reads as its first three parts.
 

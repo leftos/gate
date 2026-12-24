@@ -20,7 +20,7 @@ use crate::boxside::probe;
 use crate::check::report::{self, Checked, Found, Problem, Sdk, Sibling, Tool, Warmup};
 use crate::console::Console;
 use crate::environment::Variables;
-use crate::remote::toolchain::{self, Manifest, Pin, Reported, ToolNeed};
+use crate::remote::toolchain::{self, Manifest, Pin, Reported, ToolNeed, Version};
 use crate::remote::{git, local_sdk_listing, outside_worktree, parity, siblings};
 use crate::resolve::{self, Environment};
 use crate::route::{self, Origin, PLACE_ARGS, read_place};
@@ -99,6 +99,9 @@ pub(super) struct Declared {
     /// The exact Blender versions the manifest requires, as [`toolchain::blender_required`] reads them: empty for any
     /// version, `None` when it names no blender.
     pub blender: Option<Vec<Pin>>,
+    /// The rust version the repo's own toolchain file pins, read when the manifest names rust with a minimum
+    /// ([`read_rust_pin`]).
+    pub rust_pin: Option<Version>,
     pub pin: Option<parity::Pin>,
     pub problems: Vec<Problem>,
     /// Whether the manifest is there but cannot be read whole.
@@ -184,8 +187,9 @@ impl Declarations {
     }
 }
 
-/// What the manifest and the `global.json` of the worktree `root` declare ([`read_manifest`], [`read_pin`]), the
-/// manifest read through `declarations`.
+/// What the manifest, the `global.json` and, for a manifest naming rust with a minimum, the rust toolchain file of the
+/// worktree `root` declare ([`read_manifest`], [`read_pin`], [`read_rust_pin`]), the manifest read through
+/// `declarations`.
 pub(super) fn declared(root: &Path, declarations: &mut Declarations) -> Declared {
     let mut problems: Vec<Problem> = declarations
         .routing_problem
@@ -218,6 +222,7 @@ pub(super) fn declared(root: &Path, declarations: &mut Declarations) -> Declared
     let godot = toolchain::godot_required(Some(&read), &[]);
     let unreal = toolchain::unreal_required(Some(&read));
     let blender = toolchain::blender_required(Some(&read));
+    let rust_pin = toolchain::wants_rust_pin(&manifest).then(|| read_rust_pin(root)).flatten();
     let (pin, pin_problem) = read_pin(root);
     let pin_unreadable = pin_problem.is_some();
     if let Some(text) = pin_problem {
@@ -232,6 +237,7 @@ pub(super) fn declared(root: &Path, declarations: &mut Declarations) -> Declared
         godot,
         unreal,
         blender,
+        rust_pin,
         pin,
         problems,
         toolchain_unreadable,
@@ -301,7 +307,7 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
     // The SDK list is read while the tools are probed, so the check waits for the longer of the two bounds.
     let (tools, sdk) = thread::scope(|scope| {
         let sdk = scope.spawn(|| sdk_of(declared.pin.as_ref(), || sdk_list(root, sdk_limit, windows.drain)));
-        let tools = probed(needs, windows, root, netfx_key);
+        let tools = probed(needs, windows, root, netfx_key, declared.rust_pin);
         let sdk = sdk
             .join()
             .unwrap_or_else(|panic| Some(Sdk::Skipped(format!("cannot read this PC's SDK list: {}", probe::panic_reason(&*panic)))));
@@ -593,8 +599,9 @@ fn read_manifest(root: &Path, declarations: &mut Declarations) -> Result<Option<
 /// `GATE_UNREAL_ROOT` is not checked here, as nothing says where its engines are, and a netfx-sdk beside it is not
 /// checked either, as the Unreal builds that need it are the ones not checked. A blender on a PC whose environment names
 /// no `GATE_BLENDER_ROOT` is not checked here either. A netfx-sdk is read from this PC's own list of .NET Framework
-/// SDKs, or from the key `netfx_key` names when a test seam gives one.
-fn probed(needs: Vec<ToolNeed>, windows: probe::Windows, root: &Path, netfx_key: Option<&str>) -> Vec<Tool> {
+/// SDKs, or from the key `netfx_key` names when a test seam gives one. A rust below `rust_pin`, the version the repo's own
+/// toolchain file pins, carries that pin ([`toolchain::with_rust_pin`]).
+fn probed(needs: Vec<ToolNeed>, windows: probe::Windows, root: &Path, netfx_key: Option<&str>, rust_pin: Option<Version>) -> Vec<Tool> {
     if needs.is_empty() {
         return Vec::new();
     }
@@ -612,8 +619,8 @@ fn probed(needs: Vec<ToolNeed>, windows: probe::Windows, root: &Path, netfx_key:
         .zip(needs)
         .map(|((_, probed), need)| Tool {
             not_checked: not_checked(&need.name, roots),
+            reported: toolchain::with_rust_pin(Reported::from(&probed), rust_pin.filter(|_| need.name == toolchain::RUST)),
             need,
-            reported: Reported::from(&probed),
         })
         .collect()
 }
@@ -642,6 +649,18 @@ fn not_checked(name: &str, roots: Unrooted) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// The rust version the toolchain file of the worktree `root` pins ([`toolchain::rust_channel`]): its `rust-toolchain`'s,
+/// else its `rust-toolchain.toml`'s, each read as [`read_pin`] reads its file. `None` when neither is there, and when
+/// the one that counts cannot be read or pins no plain version, neither of which is a problem.
+fn read_rust_pin(root: &Path) -> Option<Version> {
+    for (name, legacy) in [(toolchain::RUST_TOOLCHAIN, true), (toolchain::RUST_TOOLCHAIN_TOML, false)] {
+        if let Some(bytes) = route::read_unfollowed(&root.join(name)).ok()? {
+            return toolchain::rust_channel(&bytes, legacy);
+        }
+    }
+    None
 }
 
 /// The SDK pin of `<root>\global.json`, read without following a link and up to 64 KiB
@@ -875,7 +894,7 @@ mod tests {
 
     use gate_router::SiblingFolder;
 
-    use super::{Declarations, Declared, place_call, read_manifest, read_pin, read_siblings, read_siblings_file, sdk_of, sibling};
+    use super::{Declarations, Declared, declared, place_call, read_manifest, read_pin, read_siblings, read_siblings_file, sdk_of, sibling};
     use crate::check::report::{Found, Sdk, Sibling};
     use crate::remote::git;
     use crate::remote::parity::{Pin, pin_of};
@@ -965,6 +984,7 @@ mod tests {
             godot: None,
             unreal: None,
             blender: None,
+            rust_pin: None,
             pin: None,
             problems: Vec::new(),
             toolchain_unreadable: true,
@@ -975,6 +995,35 @@ mod tests {
             declared.unreadable(true, true),
             [".gate/toolchain.toml", ".gate/siblings.toml", ".gate/warmup.toml", "global.json"]
         );
+    }
+
+    /// The rust pin is the root's `rust-toolchain`, whatever the `rust-toolchain.toml` beside it pins, else that one's; it
+    /// is read only for a manifest naming rust with a minimum, and a file that cannot be read pins nothing and is no
+    /// problem.
+    #[test]
+    fn the_rust_pin_is_the_rust_toolchain_file_s_before_the_toml_one_s() {
+        let root = Folder::new("rust-pin");
+        let manifest = root.path().join(".gate").join("toolchain.toml");
+        let legacy = root.path().join("rust-toolchain");
+        write(&manifest, "[tools]\nrust = \"1.100\"\n");
+        write(&legacy, "1.101.0\n");
+        write(&root.path().join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.100.0\"\n");
+        let rust_pin = || {
+            let declared = declared(root.path(), &mut no_declarations());
+            assert!(declared.problems.is_empty(), "a toolchain file is never a problem");
+            declared.rust_pin
+        };
+        assert_eq!(rust_pin(), Version::parse("1.101.0"), "both files");
+
+        fs::remove_file(&legacy).expect("the rust-toolchain can be removed");
+        assert_eq!(rust_pin(), Version::parse("1.100.0"), "the rust-toolchain.toml alone");
+
+        fs::create_dir(&legacy).expect("a rust-toolchain folder can be made");
+        assert_eq!(rust_pin(), None, "a rust-toolchain that is no file");
+        fs::remove_dir(&legacy).expect("the rust-toolchain folder can be removed");
+
+        write(&manifest, "[tools]\nrust = \"\"\n");
+        assert_eq!(rust_pin(), None, "a manifest with no rust minimum");
     }
 
     #[test]

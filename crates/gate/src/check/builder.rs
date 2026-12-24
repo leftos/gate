@@ -638,7 +638,10 @@ impl Answer<'_> {
             .iter()
             .map(|need| Tool {
                 need: need.clone(),
-                reported: Self::found(&reported, &need.name),
+                reported: toolchain::with_rust_pin(
+                    Self::found(&reported, &need.name),
+                    declared.rust_pin.filter(|_| need.name == toolchain::RUST),
+                ),
                 not_checked: None,
             })
             .collect();
@@ -759,6 +762,7 @@ mod tests {
             godot: None,
             unreal: None,
             blender: None,
+            rust_pin: None,
             pin: pin.map(|version| pin_of(Some(&format!(r#"{{"sdk": {{"version": "{version}"}}}}"#)))),
             problems: Vec::new(),
             toolchain_unreadable: false,
@@ -997,6 +1001,37 @@ mod tests {
             ]
         );
         assert_eq!(said(AT, &quiet).status, 1);
+    }
+
+    /// A builder's rust below the minimum is ok when the repo's own toolchain file pins one that reaches it, and too old
+    /// at its own version when that pin falls short too.
+    #[test]
+    fn a_builder_s_older_rust_is_ok_when_the_repo_s_toolchain_file_pins_one_that_serves() {
+        let answer = lines(&["gate: remote tool rust 1.99.1"]);
+        let pinning = |pin: &str| {
+            let mut pinning = declared(vec![need("rust", "1.100")], None);
+            pinning.rust_pin = Version::parse(pin);
+            checked(pinning, &["rust"], &answer, None)
+        };
+        let served = said(AT, &pinning("1.100.0"));
+        assert!(
+            served.lines.contains(&Line::Out(
+                "check: builder-1: rust 1.99.1 ok (the repo's toolchain file pins 1.100.0; needs 1.100.0 or later)".to_owned()
+            )),
+            "{:?}",
+            served.lines
+        );
+        assert_eq!(served.status, 0);
+
+        let short = said(AT, &pinning("1.99.2"));
+        assert!(
+            short
+                .lines
+                .contains(&Line::Out("check: builder-1: rust 1.99.1 too old (needs 1.100.0 or later)".to_owned())),
+            "{:?}",
+            short.lines
+        );
+        assert_eq!(short.status, 1);
     }
 
     /// A builder's unreal is judged against the manifest's exact pin, as a routed run judges it: a later engine is

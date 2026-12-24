@@ -414,6 +414,28 @@ fn check_below_the_minimum_says_too_old() {
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
 }
 
+/// A rust below the minimum is ok when the repo's own toolchain file pins one that reaches it, as rustup installs that
+/// one when a command runs.
+#[test]
+fn check_a_rust_below_the_minimum_the_repo_s_toolchain_file_pins_higher_is_ok() {
+    let case = repo_case("check_rust_pin");
+    write(&case, ".gate/toolchain.toml", "[tools]\nrust = \"1.100\"\n");
+    write(&case, "rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.0\"\n");
+    let stub = stubs(&case, &[("rustc", "@echo rustc 1.99.1 (abc 2026-10-01)\r\n")]);
+
+    let outcome = check(&case, &[stub], &[]);
+
+    assert_eq!(
+        lines(&outcome.stdout)[1..],
+        [
+            "check: here: rust 1.99.1 ok (the repo's toolchain file pins 1.100.0; needs 1.100.0 or later)",
+            "check: here: nothing missing",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+}
+
 #[test]
 fn check_reads_an_uncommitted_manifest() {
     let case = repo_case("check_uncommitted_manifest");

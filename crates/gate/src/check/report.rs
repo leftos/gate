@@ -618,8 +618,12 @@ fn tool_item(at: At<'_>, exact: Option<&[Pin]>, tool: &Tool) -> Item {
     }
     let reported = &tool.reported;
     match (standing(min, reported), reported) {
+        (Standing::Met, Reported::Pinned { found, pin }) if min.is_some() => Item::new(
+            format!("{name} {} ok (the repo's toolchain file pins {pin}; {needs})", escaped(found)),
+            Kind::Ok,
+        ),
         (Standing::Met, Reported::Version(found)) if min.is_some() => Item::new(format!("{name} {} ok ({needs})", escaped(found)), Kind::Ok),
-        (Standing::Met, Reported::Version(found)) => Item::new(format!("{name} {} ok", escaped(found)), Kind::Ok),
+        (Standing::Met, Reported::Version(found) | Reported::Pinned { found, .. }) => Item::new(format!("{name} {} ok", escaped(found)), Kind::Ok),
         (Standing::Met, _) => Item::new(format!("{name} ok (version not readable)"), Kind::Ok),
         (Standing::TooOld(found), _) => Item::hinted(format!("{name} {} too old ({needs})", escaped(&found)), Kind::TooOld, hint(Kind::TooOld)),
         (Standing::NotReadable, _) => Item::new(format!("{name} skipped: found, version not readable ({needs})"), Kind::Skipped),
@@ -635,7 +639,7 @@ fn pinned_item(name: &str, pins: &[Pin], reported: &Reported, hint: &impl Fn(Kin
     let needs = format!("needs {} exactly", pins_text(pins));
     match pinned(pins, reported) {
         Pinned::Met => match reported {
-            Reported::Version(found) => Item::new(format!("{name} {} ok ({needs})", escaped(found)), Kind::Ok),
+            Reported::Version(found) | Reported::Pinned { found, .. } => Item::new(format!("{name} {} ok ({needs})", escaped(found)), Kind::Ok),
             _ => Item::new(format!("{name} ok (version not readable)"), Kind::Ok),
         },
         Pinned::Lacks(what) => Item::hinted(

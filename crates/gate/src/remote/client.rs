@@ -68,7 +68,7 @@ use super::snapshot::{self, Bounded, Place, Snapshot};
 use super::syncback;
 #[cfg(feature = "test-seams")]
 use super::tamper;
-use super::toolchain::{self, GodotChoice, Manifest, NoChosenGodot, Pin, Reported};
+use super::toolchain::{self, GodotChoice, Manifest, NoChosenGodot, Pin, Reported, Version};
 #[cfg(feature = "test-seams")]
 use super::transport::Local;
 use super::transport::ssh::Ssh;
@@ -832,6 +832,8 @@ struct Tree {
     godot_pins: Vec<Pin>,
     /// One line per project file whose pin could not be read, in the same order.
     godot_skips: Vec<String>,
+    /// The rust version the main repository's own toolchain file pins ([`Attempt::rust_pin`]); `None` for a sibling's.
+    rust_pin: Option<Version>,
     /// The main repository's blobs the LFS listing reads, from the same listing; none for a sibling's.
     small: Small,
     /// The `/`-separated paths of the main repository's `.gitattributes` files, at any depth, from the same listing;
@@ -2680,6 +2682,7 @@ impl Attempt<'_, '_> {
             manifest_file: None,
             godot_pins: Vec::new(),
             godot_skips: Vec::new(),
+            rust_pin: None,
             small: Small::default(),
             attributes: Vec::new(),
         }))
@@ -2870,6 +2873,7 @@ impl Attempt<'_, '_> {
             None if gate_is_no_folder(&entries) => (None, None),
             None => self.declared_manifest(),
         };
+        let rust_pin = self.rust_pin(&git, &entries, manifest.as_ref())?;
         // A version `--godot` names replaces the project files' pins, so none is read and no file is said left unread.
         let (godot_pins, godot_skips) = if self.call.godot.is_some() {
             (Vec::new(), Vec::new())
@@ -2884,6 +2888,7 @@ impl Attempt<'_, '_> {
             manifest_file,
             godot_pins,
             godot_skips,
+            rust_pin,
             small: small_blobs_of(&entries),
             attributes: entries
                 .iter()
@@ -2958,6 +2963,32 @@ impl Attempt<'_, '_> {
         };
         self.go_on()?;
         Ok(Some(read))
+    }
+
+    /// The rust version the snapshot's own toolchain file among `entries` pins ([`toolchain::rust_channel`]), read by its
+    /// object id: the root's `rust-toolchain`, else its `rust-toolchain.toml`, as rustup prefers them. `None` when
+    /// `manifest` names no rust with a minimum, and for a file that is not there, is no regular file, is past the git
+    /// output cap or pins no plain version. Any other git failure ends the run.
+    fn rust_pin(&mut self, git: &Git, entries: &[Entry], manifest: Option<&Result<Manifest, String>>) -> Result<Option<Version>, End> {
+        if !manifest.is_some_and(|read| read.as_ref().is_ok_and(toolchain::wants_rust_pin)) {
+            return Ok(None);
+        }
+        let named = |name: &str| entries.iter().find(|entry| entry.path == name);
+        let (entry, legacy) = match named(toolchain::RUST_TOOLCHAIN) {
+            Some(entry) => (Some(entry), true),
+            None => (named(toolchain::RUST_TOOLCHAIN_TOML), false),
+        };
+        let Some(entry) = entry.filter(|entry| regular(entry).is_ok()) else {
+            return Ok(None);
+        };
+        self.go_on()?;
+        let pin = match self.git_bytes(git, &["cat-file", "blob", &entry.oid]) {
+            Ok(bytes) => toolchain::rust_channel(&bytes, legacy),
+            Err(GitError::OverCap(_)) => None,
+            Err(error) => return Err(git_end(error)),
+        };
+        self.go_on()?;
+        Ok(pin)
     }
 
     /// The repo's copy of its manifest in the declarations folder this PC's routing file names, read for a snapshot
@@ -3152,7 +3183,8 @@ impl Attempt<'_, '_> {
     /// the `prepared` preflight said of them, each manifest problem, tool
     /// not checked and project file left unread said; with `lfs`, a snapshot holding LFS pointers or a repository whose
     /// tracked attributes name the LFS filter ([`Attempt::lfs_filtered`]), git-lfs at 3.1.3 or later, or the manifest's
-    /// own minimum when higher, too ([`toolchain::judge_with_git_lfs`]).
+    /// own minimum when higher, too ([`toolchain::judge_with_git_lfs`]). A rust the repo's own toolchain file pins above
+    /// the builder's is weighed at that pin ([`toolchain::with_rust_pin`]).
     fn tool_needs(&mut self, tree: Option<&Tree>, prepared: &Prepared, godot: Option<&[Pin]>, lfs: bool) -> Vec<parity::Need> {
         let host = self.call.host();
         let Some(tree) = tree else {
@@ -3161,7 +3193,11 @@ impl Attempt<'_, '_> {
         let file = tree.manifest_file.as_deref().unwrap_or(toolchain::MANIFEST_SAID);
         let manifest = tree.manifest.as_ref().map(|read| (read, file));
         let judge = if lfs { toolchain::judge_with_git_lfs } else { toolchain::judge };
-        let judged = judge(manifest, godot, &prepared.sent, &prepared.tools, host);
+        let mut tools = prepared.tools.clone();
+        if let Some((_, rust)) = tools.iter_mut().find(|(name, _)| name == toolchain::RUST) {
+            *rust = toolchain::with_rust_pin(rust.clone(), tree.rust_pin);
+        }
+        let judged = judge(manifest, godot, &prepared.sent, &tools, host);
         for line in judged.skips {
             self.say(line);
         }

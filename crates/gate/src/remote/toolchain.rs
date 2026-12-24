@@ -52,6 +52,15 @@ const BLENDER: &str = "blender";
 /// The SDK a Godot .NET project names, its letter case aside as package ids are.
 const GODOT_SDK: &str = "Godot.NET.Sdk";
 
+/// The tool whose version a repo's own toolchain file may pin above the builder's, as its key spells it.
+pub(crate) const RUST: &str = "rust";
+
+/// The toolchain file at a repo's root rustup reads first, whose text may be a bare channel (the legacy form).
+pub(crate) const RUST_TOOLCHAIN: &str = "rust-toolchain";
+
+/// The toolchain file at a repo's root rustup reads when there is no [`RUST_TOOLCHAIN`], always TOML.
+pub(crate) const RUST_TOOLCHAIN_TOML: &str = "rust-toolchain.toml";
+
 /// The markup that holds no element, by the text that opens and closes it: a comment, a CDATA section, a processing
 /// instruction (the XML declaration among them) and a declaration such as a DOCTYPE.
 const NOT_ELEMENTS: [(&str, &str); 4] = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>"), ("<!", ">")];
@@ -242,6 +251,9 @@ pub(crate) enum Reported {
     Missing,
     /// Not probed, for this reason.
     Skipped(String),
+    /// Found, at the version `found` spells, below the version `pin` the repo's own toolchain file has rustup install
+    /// for the run ([`with_rust_pin`]).
+    Pinned { found: String, pin: Version },
 }
 
 impl From<&Probed> for Reported {
@@ -270,18 +282,54 @@ pub(crate) enum Standing {
     Skipped(String),
 }
 
-/// How a tool whose minimum is `min` (`None` for any version) stands against `reported`, what its probe found.
+/// How a tool whose minimum is `min` (`None` for any version) stands against `reported`, what its probe found; one the
+/// repo's own toolchain file pins higher is weighed at that pin, and is too old at the version found.
 pub(crate) fn standing(min: Option<Version>, reported: &Reported) -> Standing {
     match (reported, min) {
         (Reported::Skipped(why), _) => Standing::Skipped(why.clone()),
         (Reported::Missing, _) => Standing::Missing,
-        (Reported::Present | Reported::Version(_), None) => Standing::Met,
+        (Reported::Present | Reported::Version(_) | Reported::Pinned { .. }, None) => Standing::Met,
         (Reported::Present, Some(_)) => Standing::NotReadable,
-        (Reported::Version(found), Some(min)) => match meets(min, found) {
-            Some(true) => Standing::Met,
-            Some(false) => Standing::TooOld(found.clone()),
-            None => Standing::NotReadable,
-        },
+        (Reported::Version(found), Some(min)) => version_standing(min, found),
+        (Reported::Pinned { pin, .. }, Some(min)) if *pin >= min => Standing::Met,
+        (Reported::Pinned { found, .. }, Some(_)) => Standing::TooOld(found.clone()),
+    }
+}
+
+/// How a tool found at the version `found` spells stands against the minimum `min` ([`meets`]).
+fn version_standing(min: Version, found: &str) -> Standing {
+    match meets(min, found) {
+        Some(true) => Standing::Met,
+        Some(false) => Standing::TooOld(found.to_owned()),
+        None => Standing::NotReadable,
+    }
+}
+
+/// The rust version a repo's toolchain file holding `bytes` pins: its `[toolchain] channel` when that is a plain
+/// version ([`Version::parse`]), or, for a file that is not TOML and may have the `legacy` form, as one named
+/// `rust-toolchain` may, its whole trimmed text. `None` for any other channel, such as `stable`, a nightly or one
+/// naming a host, for a file naming none, and for one that is not UTF-8 or does not parse.
+pub(crate) fn rust_channel(bytes: &[u8], legacy: bool) -> Option<Version> {
+    let text = without_bom(std::str::from_utf8(bytes).ok()?);
+    match text.parse::<Table>() {
+        Ok(table) => Version::parse(table.get("toolchain")?.get("channel")?.as_str()?),
+        Err(_) if legacy => Version::parse(text.trim()),
+        Err(_) => None,
+    }
+}
+
+/// Whether `manifest` names rust with a minimum, the only case the pin of the repo's toolchain file is read for.
+pub(crate) fn wants_rust_pin(manifest: &Manifest) -> bool {
+    manifest.tools.iter().any(|tool| tool.name == RUST && tool.min.is_some())
+}
+
+/// What the probe of rust `reported`, given the version `pin` the repo's toolchain file pins ([`rust_channel`]):
+/// [`Reported::Pinned`] when the version found is below the pin, else `reported` unchanged. A rust that is missing,
+/// not probed or of no readable version stays as it is, as rustup may not be there to install the pin.
+pub(crate) fn with_rust_pin(reported: Reported, pin: Option<Version>) -> Reported {
+    match (reported, pin) {
+        (Reported::Version(found), Some(pin)) if meets(pin, &found) == Some(false) => Reported::Pinned { found, pin },
+        (reported, _) => reported,
     }
 }
 
@@ -313,7 +361,7 @@ pub(crate) fn pinned(pins: &[Pin], reported: &Reported) -> Pinned {
         Reported::Skipped(why) => Pinned::Lacks(format!("not probed ({why})")),
         Reported::Present if pins.is_empty() => Pinned::Met,
         Reported::Present => Pinned::Lacks("present".to_owned()),
-        Reported::Version(list) => {
+        Reported::Version(list) | Reported::Pinned { found: list, .. } => {
             let found: Vec<Version> = list.split(',').map(str::trim).filter_map(Version::parse).collect();
             if pins.iter().all(|pin| found.iter().any(|found| pin.met_by(*found))) {
                 Pinned::Met
@@ -1231,8 +1279,8 @@ mod tests {
         Exact, GodotChoice, Judged, MANIFEST_SAID, Manifest, NoChosenGodot, Pin, Pinned, Reported, Standing, ToolNeed, Version, add_git_lfs,
         blender_choice, blender_required, dotnet_tools, engine_env, godot_choice, godot_not_listed_line, godot_pins_read, godot_required,
         godot_sdk_pins, is_sent, judge, judge_with_git_lfs, meets, named_godot_line, named_or_required, needs_of, newest_godot, no_chosen_godot,
-        no_godot_install_line, no_pin_godot_warning, pinned, read, read_bytes, reported, reported_as, routed_needs, several_godot_line, skip_line,
-        standing, unreadable_godot_pins_line, unreadable_line, unreal_choice, with_git_lfs,
+        no_godot_install_line, no_pin_godot_warning, pinned, read, read_bytes, reported, reported_as, routed_needs, rust_channel, several_godot_line,
+        skip_line, standing, unreadable_godot_pins_line, unreadable_line, unreal_choice, wants_rust_pin, with_git_lfs, with_rust_pin,
     };
     use crate::remote::git::FAILURE_BYTES;
     use crate::remote::parity::{Need, NeedKind};
@@ -2092,6 +2140,135 @@ mod tests {
             standing(min, &Reported::Skipped("no answer in 10 s".to_owned())),
             Standing::Skipped("no answer in 10 s".to_owned())
         );
+    }
+
+    /// How a rust the builder reported as `reported` stands against the minimum `min` in a repo whose
+    /// `rust-toolchain.toml` names the channel `channel`.
+    fn rust_standing(min: &str, reported: Reported, channel: &str) -> Standing {
+        let pin = rust_channel(format!("[toolchain]\nchannel = \"{channel}\"\n").as_bytes(), false);
+        standing(Version::parse(min), &with_rust_pin(reported, pin))
+    }
+
+    /// The rust version `text`, as a builder reports it.
+    fn rust_at(text: &str) -> Reported {
+        Reported::Version(text.to_owned())
+    }
+
+    #[test]
+    fn a_rust_pin_that_reaches_the_minimum_serves_it() {
+        assert_eq!(rust_standing("1.100", rust_at("1.99.1"), "1.100.0"), Standing::Met);
+    }
+
+    #[test]
+    fn a_rust_pin_with_no_patch_serves_the_minimum_as_its_patch_0() {
+        assert_eq!(rust_standing("1.100", rust_at("1.99.1"), "1.100"), Standing::Met);
+        assert_eq!(
+            with_rust_pin(rust_at("1.99.1"), Version::parse("1.100")),
+            Reported::Pinned {
+                found: "1.99.1".to_owned(),
+                pin: version(1, 100, 0),
+            }
+        );
+    }
+
+    #[test]
+    fn a_rust_pin_below_the_minimum_leaves_the_builder_s_own_too_old() {
+        assert_eq!(
+            rust_standing("1.101", rust_at("1.99.1"), "1.100.0"),
+            Standing::TooOld("1.99.1".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_rust_pin_below_the_builder_s_own_leaves_it_too_old() {
+        assert_eq!(rust_standing("1.100", rust_at("1.99.1"), "1.98.1"), Standing::TooOld("1.99.1".to_owned()));
+    }
+
+    #[test]
+    fn a_rust_pin_below_a_builder_s_own_that_serves_changes_nothing() {
+        assert_eq!(rust_standing("1.95", rust_at("1.99.1"), "1.89.0"), Standing::Met);
+        assert_eq!(
+            with_rust_pin(rust_at("1.99.1"), Version::parse("1.89.0")),
+            rust_at("1.99.1"),
+            "its line is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_rust_channel_that_is_no_plain_version_leaves_the_builder_s_own_too_old() {
+        for channel in ["stable", "nightly-2026-12-01", "1.100.0-x86_64-pc-windows-msvc"] {
+            assert_eq!(
+                rust_standing("1.100", rust_at("1.99.1"), channel),
+                Standing::TooOld("1.99.1".to_owned()),
+                "{channel}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rust_pin_does_not_serve_a_builder_with_no_rust() {
+        assert_eq!(rust_standing("1.100", Reported::Missing, "1.100.0"), Standing::Missing);
+    }
+
+    #[test]
+    fn a_rust_pin_leaves_a_rust_not_probed_skipped() {
+        let skipped = Reported::Skipped("no answer in 10 s".to_owned());
+        assert_eq!(
+            rust_standing("1.100", skipped, "1.100.0"),
+            Standing::Skipped("no answer in 10 s".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_rust_pin_leaves_a_rust_with_no_version_not_readable() {
+        assert_eq!(rust_standing("1.100", Reported::Present, "1.100.0"), Standing::NotReadable);
+        assert_eq!(rust_standing("1.100", rust_at("v1.99"), "1.100.0"), Standing::NotReadable);
+    }
+
+    #[test]
+    fn a_pinned_rust_with_no_minimum_is_met() {
+        assert_eq!(
+            standing(None, &with_rust_pin(rust_at("1.99.1"), Version::parse("1.100.0"))),
+            Standing::Met
+        );
+    }
+
+    #[test]
+    fn a_toolchain_file_pins_the_plain_version_its_channel_names() {
+        let channel = |channel: &str| rust_channel(format!("[toolchain]\nchannel = \"{channel}\"\n").as_bytes(), false);
+        assert_eq!(channel("1.100.0"), Some(version(1, 100, 0)));
+        assert_eq!(channel("1.100"), Some(version(1, 100, 0)));
+        for other in ["stable", "nightly-2026-12-01", "1.100.0-x86_64-pc-windows-msvc"] {
+            assert_eq!(channel(other), None, "{other}");
+        }
+        assert_eq!(rust_channel(b"[toolchain]\npath = \"x\"\n", false), None, "a path and no channel");
+        assert_eq!(rust_channel(b"[toolchain]\nchannel = \"1.100.0\"\n# \xff\n", false), None, "not UTF-8");
+        assert_eq!(rust_channel(b"[toolchain\nchannel = \"1.100.0\"\n", false), None, "not TOML");
+        assert_eq!(
+            rust_channel("\u{feff}[toolchain]\nchannel = \"1.100.0\"\n".as_bytes(), false),
+            Some(version(1, 100, 0)),
+            "a leading byte order mark"
+        );
+    }
+
+    #[test]
+    fn only_a_rust_toolchain_file_is_read_in_the_legacy_form() {
+        let pin = Some(version(1, 100, 0));
+        assert_eq!(rust_channel(b"1.100.0\n", true), pin, "the legacy form");
+        assert_eq!(rust_channel(b"1.100.0\n", false), None, "a rust-toolchain.toml has no legacy form");
+        assert_eq!(
+            rust_channel(b"[toolchain]\nchannel = \"1.100.0\"\n", true),
+            pin,
+            "a rust-toolchain in TOML form"
+        );
+    }
+
+    #[test]
+    fn only_a_manifest_naming_rust_with_a_minimum_wants_the_rust_pin() {
+        let wants = |text: &str| wants_rust_pin(&read(text).expect("the manifest reads"));
+        assert!(wants("[tools]\nnode = \"24\"\nrust = \"1.100\"\n"));
+        assert!(!wants("[tools]\nrust = \"\"\n"), "any version");
+        assert!(!wants("[tools]\nnode = \"24\"\n"), "no rust");
     }
 
     #[test]

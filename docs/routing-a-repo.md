@@ -75,6 +75,8 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 ## Adding a repo
 
 1. Read the repo's own gate commands (its CLAUDE.md, nextup profile, justfile or package scripts) and the tools each needs: toolchains and their pins (`.gate/toolchain.toml`, `rust-toolchain.toml`, `global.json`), shells and utilities, package managers.
+
+   In `.gate/toolchain.toml`, a `rust` minimum is met by a builder's older Rust when the root's `rust-toolchain` or `rust-toolchain.toml` pins a plain version that reaches it, since rustup installs that one when the command runs. A channel such as `stable` or a nightly does not count ([design.md, Toolchain manifest](design.md#routing)).
 2. Set the builder up ([Builder setup](#builder-setup)). A session installs what a routed repo needs, at the repo's pinned version, and changes the builder's configuration (PATH, ACLs, environment) directly over ssh.
 
    A change to the builder's toolchains, tools, work root or git config is also made in `tools/builder/install-toolchains.ps1` in the same item, so a new builder gets the same setup. A change to the machine's provisioning goes to claude-config as a repo inbox note with what changed and the exact commands. Run `gate check --builder <alias>` from the repo (the builder's `remote.json` host).
