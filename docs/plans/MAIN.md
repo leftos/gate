@@ -20,9 +20,7 @@
 ## Local gate
 
 - [!] GATE-1037 List a stalled run's open handles in its stall capture
-- [ ] GATE-1267 Split the two run.rs files into modules by responsibility
-  - [/] GATE-1319 Split the box side's boxside/run.rs into modules by responsibility
-  - [/] GATE-1321 Split the PC side's run.rs into modules by responsibility
+- [ ] GATE-1323 Re-read docs/design/gate-durations.md against the commits on the files it names
 
 ## Remote
 
@@ -31,10 +29,6 @@
 - [ ] GATE-885 Close GATE-873's remaining launch-window and path-read gaps
 - [ ] GATE-879 Release a builder slot a passing preflight took when the PC falls back on its own judgement
 - [ ] GATE-792 Read a work folder's idleness from its stamped lock alone in the Windows box prune
-- [ ] GATE-672 Harden what the Unix box's command inherits: PATH entries, descriptors, umask, signals, PWD
-- [ ] GATE-663 Keep the Unix box's preflight from racing a run's git lock sweep on the same key
-- [ ] GATE-971 Support pwsh as the builder's sshd default shell
-  - [/] GATE-1322 Install ssh-shell on the Windows builder and make it sshd's shell
 - [ ] GATE-614 Lock the Unix box's work root down: held open, ACLs, the folders above it, a pinned root
   - [ ] GATE-775 Judge the Unix box's login PATH folders and the folder xcode-select names
   - [ ] GATE-776 Walk the folders above the Unix box's work root to /
@@ -54,7 +48,6 @@
 - [ ] GATE-618 Turn off auto gc in the box's shared bare repositories
 - [ ] GATE-1095 Log a routed run's checkout lines on the box's clock
 - [ ] GATE-428 Report a desktop task whose instance already ended as started with no process, not unknown
-- [/] GATE-623 Decide how a routed Unreal package in Test runs once race-anywhere has a source-built 5.8
 - [ ] GATE-273 Read a dotnet tools manifest at the repo root as a toolchain pin
 - [ ] GATE-109 Remote: carry every verb of a routed run over one ssh connection (gate box serve)
 - [ ] GATE-1102 Bound an archive's list at the writer and by its item count
@@ -373,8 +366,8 @@
 - [ ] GATE-1260 Carry -s as --source in the pre-restore for verbs where it means the source
 - [ ] GATE-1262 Give lanes to routed runs that bring outputs back
 - [ ] GATE-1263 Remove a nothing-back record only when it is the one the clear decided on
-- [ ] GATE-1301 Have the box's heartbeats touch the work volume, so a wedge in a checkout or pack goes silent (sub-issue of GATE-1293)
 - [ ] GATE-1315 Cap the suite's threads on the builder so other repos' runs keep their speed (sub-issue of GATE-1293)
+- [ ] GATE-1324 Let the Unix box's preflight clear a stale git lock file, so one killed git step does not send a worktree's runs home
 
 ## Cutover sweep
 
@@ -545,4 +538,3 @@
 
 - [desktop-session.md](desktop-session.md) — GATE-385, GATE-561
 - [remote-inputs.md](remote-inputs.md) — GATE-334, GATE-335, GATE-337
-- [split-run-rs.md](split-run-rs.md) — GATE-1267, GATE-1319, GATE-1321
