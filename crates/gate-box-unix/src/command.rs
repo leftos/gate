@@ -961,6 +961,7 @@ fn with_folder(words: &[String], folder: &Path) -> Vec<String> {
 fn command_of(launch: &Launch<'_>, program: &str, rest: &[String], ceiling: Option<&str>) -> Command {
     let run = format!("gate-box-{}", launch.nonce);
     let along = Along {
+        folder: launch.place,
         path: launch.login_path,
         tmp: launch.tmp,
         nuget_scratch: launch.nuget_scratch,
@@ -984,22 +985,35 @@ fn command_of(launch: &Launch<'_>, program: &str, rest: &[String], ceiling: Opti
     command
 }
 
-/// Puts `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` back to their default action and clears the signal mask, in the
-/// child before its exec: an ignored signal stays ignored across `exec`, so a command whose ssh session ignored
-/// `SIGTERM` would wait out every ending's grace; std resets only `SIGPIPE` and keeps the parent's mask. Then sets the
-/// umask to 022 in place of the box's private 077, so a build or test makes the files it would on the PC.
+/// The number of the last signal [`signals_defaulted`] resets, Linux's last; macOS has fewer.
+const LAST_SIGNAL: i32 = 64;
+
+/// Sets the umask to 022 in place of the box's private 077, so a build or test makes the files it would on the PC, then
+/// puts the signals back ([`signals_defaulted`]), in the child before its exec.
 pub(crate) fn signals_reset() -> io::Result<()> {
     // SAFETY: `umask` only sets the process's mask and returns the old one; it is async-signal-safe.
     unsafe {
         libc::umask(0o022);
     }
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+    signals_defaulted()
+}
+
+/// Puts every signal back to its default action and clears the signal mask, in a child of the box before its exec: an
+/// ignored signal stays ignored across `exec`, so a program whose ssh session ignored `SIGTERM` would wait out every
+/// ending's grace; std resets only `SIGPIPE`. The umask is left as it is, so git's private steps keep the box's. Calls
+/// only `sigaction`, `sigemptyset` and `sigprocmask`, which are async-signal-safe, and allocates nothing.
+pub(crate) fn signals_defaulted() -> io::Result<()> {
+    for signal in 1..=LAST_SIGNAL {
         // SAFETY: an all-zero `sigaction` is a valid value: no flags and an empty mask; its handler is set below.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = libc::SIG_DFL;
         // SAFETY: `action` lives across the call, which only reads it; no old action is asked for.
         if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } != 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // `KILL` and `STOP`, which are always at their default, and a number the system has no signal for.
+            if error.raw_os_error() != Some(libc::EINVAL) {
+                return Err(error);
+            }
         }
     }
     // SAFETY: an all-zero `sigset_t` is a valid value, emptied by `sigemptyset` below.
@@ -2052,6 +2066,45 @@ mod tests {
         let status = case.run(&["/bin/sh", "-c", "kill -TERM $$; exit 0"], &[], None, &output);
         assert_eq!(status, 143, "the command took TERM with its default action");
         assert!(case.record().exists(), "a signalled command keeps its record");
+    }
+
+    /// Set in the child of [`a_command_under_a_box_that_ignores_usr1_sees_it_at_its_default`] that runs the case, so
+    /// only that child ignores `SIGUSR1`.
+    const IGNORED_USR1: &str = "GATE_BOX_TEST_COMMAND_IGNORES_USR1";
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the spawn lock is the Windows gate's; this re-runs this test's own binary"
+    )]
+    fn a_command_under_a_box_that_ignores_usr1_sees_it_at_its_default() {
+        if std::env::var_os(IGNORED_USR1).is_none() {
+            let exe = std::env::current_exe().expect("the test binary's path is readable");
+            let run = Command::new(exe)
+                .args([
+                    "--exact",
+                    "command::tests::a_command_under_a_box_that_ignores_usr1_sees_it_at_its_default",
+                ])
+                .env(IGNORED_USR1, "1")
+                .output()
+                .expect("the test's own binary runs");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "the child case did not run once and pass: {stdout}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+        let case = Case::new("usr1-ignored");
+        let output = recording();
+        // SAFETY: setting a disposition touches no memory; this process runs only this case, its parent having re-run
+        // the binary for it.
+        unsafe {
+            libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+        }
+        let status = case.run(&["/bin/sh", "-c", "kill -USR1 $$; exit 0"], &[], None, &output);
+        assert_eq!(i32::from(status), 128 + libc::SIGUSR1, "the command took USR1 with its default action");
     }
 
     #[test]

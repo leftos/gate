@@ -352,7 +352,7 @@ fn tool_restore(along: Along<'_>) -> Restoring<'_> {
     }
 }
 
-/// The `dotnet` of `restoring` run in `place`: its words, found along `along.path`, its `TMPDIR` `along.tmp` and its
+/// The `dotnet` of `restoring` run in `place`, its `PWD`: its words, found along `along.path`, its `TMPDIR` `along.tmp` and its
 /// [`NUGET_SCRATCH_VARIABLE`] `along.nuget_scratch` when given, each of `along.blender_names` removed from the
 /// environment it inherits, then `restoring.env` set, then the build-server settings of `restoring.run` when there is one,
 /// each first removing every inherited or given name that
@@ -365,6 +365,7 @@ fn restore_command(place: &Path, restoring: &Restoring<'_>) -> Command {
     if let Some(tmp) = along.tmp {
         command.env("TMPDIR", tmp);
     }
+    command.env("PWD", place);
     if let Some(scratch) = along.nuget_scratch {
         command.env(NUGET_SCRATCH_VARIABLE, scratch);
     }

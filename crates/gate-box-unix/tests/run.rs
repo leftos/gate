@@ -962,6 +962,16 @@ mod unix {
 
     /// [`ran_in`], the variables `env` set in the box's own environment.
     fn ran_in_env(seams: &[&str], request: &str, reading: Reading, beaten: &Path, shell: Option<&Path>, env: &[(&str, &str)]) -> Ended {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gate-box"));
+        if let Some(shell) = shell {
+            command.env("SHELL", shell);
+        }
+        command.envs(env.iter().copied());
+        ran_as(command, seams, request, reading, beaten)
+    }
+
+    /// [`ran`], the box started as `command`, which names its program and what it inherits.
+    fn ran_as(mut command: Command, seams: &[&str], request: &str, reading: Reading, beaten: &Path) -> Ended {
         let mut words = vec!["box", "--test-heartbeat-ms", "50"];
         // A case that gives its own sample period has it in place of the 50 ms one, as the box refuses a seam twice.
         if !seams.contains(&"--test-box-sample-ms") {
@@ -969,11 +979,6 @@ mod unix {
         }
         words.extend(seams);
         words.extend(["run", "--stdin"]);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gate-box"));
-        if let Some(shell) = shell {
-            command.env("SHELL", shell);
-        }
-        command.envs(env.iter().copied());
         let mut child: Child = command
             .args(&words)
             .stdin(Stdio::piped())
@@ -3970,6 +3975,26 @@ mod unix {
         );
         assert!(!files.contains("/drain/"), "the command holds no file of the drain open: {files:?}");
         assert_eq!(drain_names(&root, "sessions"), ["s1"], "the holder is removed at the run's end");
+    }
+
+    #[test]
+    fn a_descriptor_the_box_was_started_with_is_not_inherited_by_the_routed_command() {
+        let case = Case::new("descriptor-cloexec");
+        let commit = case.snapshot();
+        let request = case.request(&commit, &json!({"Command": ["/bin/sh", "-c", "test ! -e /dev/fd/9"]}));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gate-box"));
+        // SAFETY: the closure runs in the child between fork and exec and calls only `dup2`, which is
+        // async-signal-safe; it allocates nothing and takes no lock.
+        unsafe {
+            command.pre_exec(|| match libc::dup2(0, 9) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+
+        let ended = ran_as(command, &[], &request, Reading::All, &case.base.join("beaten"));
+
+        assert_eq!(ended.status, Some(0), "the command has no descriptor 9: {:?}", ended.err);
     }
 
     #[test]

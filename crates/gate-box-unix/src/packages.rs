@@ -836,7 +836,7 @@ mod restore {
     }
 
     /// Runs `manager`'s install in `folder`, named `place` in the main tree, found along `along.path`, with
-    /// `CI=true`, its `TMPDIR` `along.tmp` and its [`NUGET_SCRATCH_VARIABLE`] `along.nuget_scratch` when given, each
+    /// `CI=true`, its `PWD` `folder`, its `TMPDIR` `along.tmp` and its [`NUGET_SCRATCH_VARIABLE`] `along.nuget_scratch` when given, each
     /// of `along.blender_names` removed from the environment it inherits, as the leader of a process group of its own
     /// recorded in `<work>.packages.pgid` under the job `<job>-packages`, which `box stop` reads; both its streams forwarded
     /// through `output`, no deadline, and a client gone ending its group. An install that exited or was ended by a
@@ -852,6 +852,7 @@ mod restore {
         if let Some(tmp) = restore.along.tmp {
             command.env("TMPDIR", tmp);
         }
+        command.env("PWD", folder);
         if let Some(scratch) = restore.along.nuget_scratch {
             command.env(NUGET_SCRATCH_VARIABLE, scratch);
         }
@@ -1118,7 +1119,9 @@ mod restore {
                 let own_path = self.shim_path();
                 // Git's own PATH is the test's; only the install's is the case's.
                 let git = run_git(&request, &lock, Some(&own_path), &output);
+                let place = self.work().join(subfolder);
                 let along = Along {
+                    folder: &place,
                     path: Some(path),
                     tmp: None,
                     nuget_scratch: None,
@@ -1127,7 +1130,6 @@ mod restore {
                     blender_names: &[],
                     ceiling: None,
                 };
-                let place = self.work().join(subfolder);
                 let status = match update(&request, &place, &lock, along, &git, &output) {
                     Ok(()) => 0,
                     Err(Unready::Refused) => REFUSED_STATUS,

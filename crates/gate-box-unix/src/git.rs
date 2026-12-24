@@ -712,6 +712,11 @@ impl<'a, S: LineSink + 'static> RunGit<'a, S> {
         }
         let mut command = self.git.command(&self.args(args));
         command.env(NO_SYSTEM_ATTRIBUTES, "1").envs(env.iter().copied());
+        // SAFETY: the closure runs in the child between fork and exec and only resets signal dispositions and the mask
+        // with async-signal-safe calls; it allocates nothing and takes no lock.
+        unsafe {
+            command.pre_exec(crate::command::signals_defaulted);
+        }
         if mode.shared {
             // SAFETY: the closure runs in the child between fork and exec and only calls `umask`, which is
             // async-signal-safe; it allocates nothing and takes no lock.
@@ -893,6 +898,7 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::thread;
@@ -1347,6 +1353,50 @@ mod tests {
             let ran = git.forwarded("x", &words(&fits), GitClass::Short).expect("exactly the cap fits");
             assert_eq!(ran.stdout.len(), GIT_OUTPUT_CAP);
         });
+    }
+
+    /// Set in the child of [`a_git_step_under_a_box_that_ignores_usr1_sees_it_at_its_default`] that runs the case, so
+    /// only that child ignores `SIGUSR1`.
+    const IGNORED_USR1: &str = "GATE_BOX_TEST_GIT_IGNORES_USR1";
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the spawn lock is the Windows gate's; this re-runs this test's own binary"
+    )]
+    fn a_git_step_under_a_box_that_ignores_usr1_sees_it_at_its_default() {
+        if std::env::var_os(IGNORED_USR1).is_none() {
+            let exe = std::env::current_exe().expect("the test binary's path is readable");
+            let run = Command::new(exe)
+                .args(["--exact", "git::tests::a_git_step_under_a_box_that_ignores_usr1_sees_it_at_its_default"])
+                .env(IGNORED_USR1, "1")
+                .output()
+                .expect("the test's own binary runs");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "the child case did not run once and pass: {stdout}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+        let case = Case::new("usr1-ignored");
+        let output = recording();
+        // SAFETY: setting a disposition touches no memory; this process runs only this case, its parent having re-run
+        // the binary for it.
+        unsafe {
+            libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+        }
+        // Says the status of a shell that sends itself USR1: 0 where the signal is ignored.
+        let script = alias("sh -c 'kill -USR1 $$'; echo $?");
+        let by_default = format!("{}\n", 128 + libc::SIGUSR1);
+        case.with_git(&output, |git| {
+            let ran = git.quiet("x", &words(&script), GitClass::Short).expect("the alias runs");
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), by_default, "a run's step");
+        });
+        let parent = case.parent();
+        let ran = Git::of(case.root(), &parent).run("x", &words(&script)).expect("the alias runs");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), by_default, "a preflight's step");
     }
 
     #[test]

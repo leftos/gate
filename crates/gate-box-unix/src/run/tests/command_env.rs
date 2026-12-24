@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::console::{Output, RecordingSink, Stream};
 use crate::files::{Locked, effective_uid, take_lock};
 use crate::git::test_program::{self, real_git};
-use crate::lines::{Login, login_path_line};
+use crate::lines::{Login, absolute_login, login_path_line};
 use crate::probe::tests::fake_godot;
 use crate::run::readying::{login_read, prepare};
 use crate::run::temp::{temp_made, test_template};
@@ -60,9 +60,8 @@ fn a_snapshot_grep_that_fails_says_the_lfs_listing_failed() {
 }
 
 /// A login shell whose `GATE_GODOT_ROOT` is set but whose `PATH` holds no absolute folder.
-#[expect(clippy::unnecessary_wraps, reason = "a run reads its login PATH through a `LoginShell`, which may fail")]
 fn relative_login() -> Result<Login, String> {
-    Ok(Login {
+    absolute_login(Login {
         path: "bin:".to_owned(),
         godot_root: Some("/Users/b/godot".to_owned()),
         blender_root: Some("/Users/b/blender".to_owned()),
@@ -87,7 +86,7 @@ fn a_login_shell_that_cannot_be_read_keeps_the_box_s_path_and_gives_no_godot_roo
         ]
     );
     let both = || {
-        Ok(Login {
+        absolute_login(Login {
             path: "/usr/bin::bin".to_owned(),
             godot_root: Some("/Users/b/godot".to_owned()),
             blender_root: Some("/Users/b/blender".to_owned()),
@@ -229,6 +228,17 @@ fn a_godot_word_whose_version_has_no_install_fails_127_never_using_the_path() {
     let (status, out, err) = godot_run(&case, &words, &json!({ "GodotVersion": "4.7.2" }));
     assert_eq!(status, 127, "no Godot root is Godot missing: {err:?}");
     assert!(out.is_empty() && err.contains(&unstarted), "{out:?} {err:?}");
+}
+
+#[test]
+fn a_run_in_a_subfolder_gives_its_command_that_folder_as_its_pwd() {
+    let case = Case::new("pwd-subfolder");
+    let commit = case.snapshot(&[("sub/a.txt", "a\n")]);
+    let keys = json!({ "Command": ["/usr/bin/printenv", "PWD"], "Identity": identity(), "Subfolder": "sub" });
+    let (status, said) = whole_run(&case.json(&commit, &keys));
+    assert_eq!(status, 0, "{said:?}");
+    let out: Vec<&String> = said.iter().filter(|(stream, _)| *stream == Stream::Out).map(|(_, line)| line).collect();
+    assert_eq!(out, [&format!("{}/sub", case.work())], "{said:?}");
 }
 
 #[test]

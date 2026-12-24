@@ -29,7 +29,7 @@ use crate::files;
 use crate::git::test_program::{self, real_git};
 use crate::heartbeat::{self, Periods};
 use crate::lfs::NotCheckedOut;
-use crate::lines::{Godot, Login, command_status, job_record_text};
+use crate::lines::{Godot, Login, absolute_login, command_status, job_record_text};
 use crate::outputs::OUTPUTS_BUDGET;
 use crate::outputs::tests::read_archive;
 use crate::pid_info::start_of;
@@ -855,9 +855,8 @@ thread_local! {
 }
 
 /// The login shell's `PATH` this thread's case set ([`Case::dotnet_shim`]).
-#[expect(clippy::unnecessary_wraps, reason = "a run reads its login PATH through a `LoginShell`, which may fail")]
 fn shim_login() -> Result<Login, String> {
-    Ok(Login {
+    absolute_login(Login {
         path: SHIM_PATH.with(|path| path.borrow().clone()),
         godot_root: None,
         blender_root: None,

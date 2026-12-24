@@ -6297,7 +6297,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   `/opt/homebrew/bin` stays on that `PATH` ahead of the system folders, so the Mac's admin account, which owns Homebrew, is trusted: a process running as it can replace a tool a routed run finds there. The rejected alternative is moving Homebrew behind the system folders or dropping folders another account can write.
 
-  The git steps of `run` keep it in their environment, so a git-lfs filter is found along it, and the command is found along it; the preflight's git steps do not (they run the ssh `PATH`, with git itself found by its absolute path, below). Empty and relative entries of the login `PATH` are dropped.
+  The git steps of `run` keep it in their environment, so a git-lfs filter is found along it, and the command is found along it; the preflight's git steps do not (they run the ssh `PATH`, with git itself found by its absolute path, below). Empty and relative entries of the login `PATH` are dropped where it is read, so the preflight's probes and the run get the same `PATH`.
 
   When it cannot be read the box keeps the ssh `PATH` and says `gate: remote path: could not read the login shell's PATH: <why>; using the ssh PATH` on stderr; a `PATH` with no absolute folder left is such a failure, with `<why>` `said a PATH with no absolute folder`. Each program runs in a process group of its own, which a deadline kills with `SIGKILL`; a git step's ending is under "The run's git steps" below.
 
@@ -6412,9 +6412,15 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 - **The command.** The routed command starts from the payload's word list, exec'd directly with no shell, the program found along the login `PATH`, with stdin null and both streams forwarded line by line. The order is the start marker `gate-remote-started: <nonce>` on stderr, bare, as the Windows box says it, a client-gone probe, `<Work>.command` written, a second probe, the spawn; a client gone at a probe starts nothing and gives 255.
 
     A run the stop marker already names says the refused command's line (`stop`, above) with no start marker, and writes nothing; one marked later says it after the marker and leaves no `.command` record. A marker that cannot be read before the command says `gate: remote cannot read the stop signal of job <job>: <error>; starting the command`, and the command starts.
-  - **Environment.** The box's own, then `PATH` set to the login shell's, then `NUGET_SCRATCH` (below), then the payload's `Env`, then `GODOT_PATH` (Godot, below), then the build-server settings (every case variant of each name removed first; the list is `build_server_settings` in `gate-wire`, which the Windows gate maps over unchanged), then `GATE_BOX_JOB=<job>`, then `GATE_CEILING_FILE=<Work>.ceiling` for a run with a `Timeout` (removed, an inherited value included, for one without).
+  - **Environment.** The box's own, then `PATH` set to the login shell's, then `PWD` set to the folder the command starts in, then `NUGET_SCRATCH` (below), then the payload's `Env`, then `GODOT_PATH` (Godot, below), then the build-server settings (every case variant of each name removed first), then `GATE_BOX_JOB=<job>`, then `GATE_CEILING_FILE=<Work>.ceiling` for a run with a `Timeout` (removed, an inherited value included, for one without).
 
-    In the child before the exec, `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` are back to default and the signal mask is cleared.
+    The build-server list is `build_server_settings` in `gate-wire`, which the Windows gate maps over unchanged.
+
+    A caller's `PWD` in `Env` wins for the command and the framework override's restore; the tool restore and the package restore always get the folder they start in as their `PWD`.
+
+    The command, the cross build, the tool and package restores, a hold's command, the git steps, the login shell and the probes each start with every signal at its default and an empty signal mask, reset in the child before the exec; this leaves the git steps' umask as it is.
+
+    At its start the box marks every descriptor from 3 to 1023 that it was started with close-on-exec, so no child is handed one.
 
     `TMPDIR` is the run's temp folder unless the payload's `Env` sets it (exact name, case-sensitive), in which case the caller's value is used as given and no folder is made.
 

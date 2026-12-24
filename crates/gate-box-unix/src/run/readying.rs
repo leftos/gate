@@ -223,34 +223,15 @@ pub(super) fn prepared<'p, S: LineSink + 'static>(
     }
 }
 
-/// The login shell's `PATH`, `GATE_GODOT_ROOT` and `GATE_BLENDER_ROOT` read from `login`, the `PATH`'s empty and
-/// relative folders left out; `None`, with the box's own `PATH` kept, no Godot or Blender root and [`login_path_line`]
-/// said, when it cannot be read or its `PATH` holds no absolute folder.
+/// The login shell's `PATH`, `GATE_GODOT_ROOT` and `GATE_BLENDER_ROOT` read from `login`; `None`, with the box's own
+/// `PATH` kept, no Godot or Blender root and [`login_path_line`] said, when it cannot be read.
 pub(super) fn login_read<S: LineSink>(output: &Output<S>, login: LoginShell) -> Option<Login> {
     login_result(output, login).ok()
 }
 
 /// [`login_read`], `Err` with why the login shell could not be read in place of `None`.
 fn login_result<S: LineSink>(output: &Output<S>, login: LoginShell) -> Result<Login, String> {
-    let read = login().and_then(
-        |Login {
-             path,
-             godot_root,
-             blender_root,
-         }| {
-            let folders: Vec<&str> = path.split(':').filter(|folder| folder.starts_with('/')).collect();
-            if folders.is_empty() {
-                Err("said a PATH with no absolute folder".to_owned())
-            } else {
-                Ok(Login {
-                    path: folders.join(":"),
-                    godot_root,
-                    blender_root,
-                })
-            }
-        },
-    );
-    read.inspect_err(|why| {
+    login().inspect_err(|why| {
         // A note: the run goes on, and a client gone finds out at the next line.
         let _ = output.say(Stream::Err, GAT, &login_path_line(why));
     })
@@ -396,7 +377,7 @@ fn locked<S: LineSink + 'static>(
         return Err(Unready::Ended(said(output, &[&not_inside(request.subfolder)], USAGE_STATUS)));
     }
     let (nuget_scratch, mut temp) = folders_for(request, output).inspect_err(|_| lfs_let_go(&mut lfs, output))?;
-    let along = restore_along(request, login_path.as_deref(), &nuget_scratch, temp.as_ref());
+    let along = restore_along(request, &place, login_path.as_deref(), &nuget_scratch, temp.as_ref());
     venvs_cleared(request, &git, output);
     let locks = tools::Locks {
         work: lock,
@@ -427,11 +408,19 @@ fn locked<S: LineSink + 'static>(
     })
 }
 
-/// What the restores of `request` ([`locked`]) are found along: the login shell's `PATH` `login_path` and the run's
-/// temp folder `temp` as their `TMPDIR`, when there are, and the builder's `NuGet` scratch folder `scratch`, with no
-/// Godot, no ceiling and no Blender, as each restore removes every blender name from what it inherits.
-fn restore_along<'a>(request: &'a Request<'_>, login_path: Option<&'a str>, scratch: &'a str, temp: Option<&'a RunTemp>) -> Along<'a> {
+/// What the restores of `request` ([`locked`]), whose command starts in `place`, are found along: the login shell's
+/// `PATH` `login_path` and the run's temp folder `temp` as their `TMPDIR`, when there are, and the builder's `NuGet`
+/// scratch folder `scratch`, with no Godot, no ceiling and no Blender, as each restore removes every blender name from
+/// what it inherits.
+fn restore_along<'a>(
+    request: &'a Request<'_>,
+    place: &'a Path,
+    login_path: Option<&'a str>,
+    scratch: &'a str,
+    temp: Option<&'a RunTemp>,
+) -> Along<'a> {
     Along {
+        folder: place,
         path: login_path,
         tmp: temp.map(RunTemp::tmpdir),
         nuget_scratch: Some(scratch),

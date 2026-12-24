@@ -90,6 +90,23 @@ pub fn marked_login(stdout: &[u8], marker: &str) -> Result<Login, String> {
     })
 }
 
+/// `login` with the empty and relative folders of its `PATH` left out: what the box runs does not start in the folder the
+/// profile's writer had in mind, so such a folder would name another one.
+///
+/// # Errors
+///
+/// That its `PATH` holds no absolute folder.
+pub fn absolute_login(login: Login) -> Result<Login, String> {
+    let folders: Vec<&str> = login.path.split(':').filter(|folder| folder.starts_with('/')).collect();
+    if folders.is_empty() {
+        return Err("said a PATH with no absolute folder".to_owned());
+    }
+    Ok(Login {
+        path: folders.join(":"),
+        ..login
+    })
+}
+
 /// The note said when the login shell's `PATH` cannot be read, for `why`.
 #[must_use]
 pub fn login_path_line(why: &str) -> String {
@@ -630,6 +647,8 @@ pub enum Godot<'a> {
 /// What the box sets over its own environment for a run's command and its tool restore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Along<'a> {
+    /// The folder the run's command starts in, its `PWD`; a restore's `PWD` is the folder it is itself started in.
+    pub folder: &'a Path,
     /// The login shell's `PATH`, `None` to keep the box's own.
     pub path: Option<&'a str>,
     /// The run's own temp folder with a trailing `/`, the `TMPDIR`; `None` to keep the box's own.
@@ -653,7 +672,8 @@ pub struct Along<'a> {
 }
 
 /// The command's environment: `start` (the box's own), its `PATH` the login shell's `along.path`, its `TMPDIR` the
-/// run's folder `along.tmp` and its [`NUGET_SCRATCH_VARIABLE`] `along.nuget_scratch` when there are, each of
+/// run's folder `along.tmp` and its [`NUGET_SCRATCH_VARIABLE`] `along.nuget_scratch` when there are, its `PWD` the
+/// folder it starts in, `along.folder`, each of
 /// `along.blender_names` removed when `along.blender` is `None`, the payload's `Env` pairs `caller` set over that,
 /// each replacing its name; [`GODOT_PATH`] then set to the program of
 /// `along.godot`'s install over any value it holds, or removed for a run whose chosen version has none; each of
@@ -678,6 +698,7 @@ pub fn command_environment(
     if let Some(tmp) = along.tmp {
         set_variable(&mut environment, "TMPDIR", tmp, false);
     }
+    set_variable(&mut environment, "PWD", along.folder, false);
     if let Some(scratch) = along.nuget_scratch {
         set_variable(&mut environment, NUGET_SCRATCH_VARIABLE, scratch, false);
     }
@@ -710,9 +731,9 @@ pub fn command_environment(
 
 /// Sets `name` to `value` in `environment`, last: every value it holds for that name removed first, and with
 /// `any_case` every value for a name that differs from it only in ASCII case.
-fn set_variable(environment: &mut Vec<(OsString, OsString)>, name: &str, value: &str, any_case: bool) {
+fn set_variable(environment: &mut Vec<(OsString, OsString)>, name: &str, value: &(impl AsRef<OsStr> + ?Sized), any_case: bool) {
     environment.retain(|(set, _)| !same_name(set, name, any_case));
-    environment.push((OsString::from(name), OsString::from(value)));
+    environment.push((OsString::from(name), value.as_ref().to_owned()));
 }
 
 /// Removes every value `environment` holds for `name` or for a name that differs from it only in ASCII case.
@@ -733,6 +754,7 @@ fn same_name(set: &OsStr, name: &str, any_case: bool) -> bool {
 mod tests {
     use std::ffi::{OsStr, OsString};
     use std::io;
+    use std::path::Path;
     use std::time::Duration;
 
     use super::{
@@ -848,6 +870,7 @@ mod tests {
     /// What a case's command runs along: the login `PATH` `path` and no folder of the box's own for `TMPDIR`.
     fn along_path(path: Option<&str>) -> Along<'_> {
         Along {
+            folder: Path::new("/root/work/k"),
             path,
             tmp: None,
             nuget_scratch: None,
@@ -944,6 +967,7 @@ mod tests {
             ("MY_VAR".to_owned(), "v".to_owned()),
         ];
         let along = Along {
+            folder: Path::new("/root/work/k"),
             path: Some("/login/bin:/usr/bin"),
             tmp: Some("/tmp/gate.abcdefgh/"),
             nuget_scratch: None,
@@ -985,6 +1009,7 @@ mod tests {
             (OsString::from("TMPDIR"), OsString::from("/second/")),
         ];
         let along = Along {
+            folder: Path::new("/root/work/k"),
             path: None,
             tmp: Some("/tmp/gate.abcdefgh/"),
             nuget_scratch: None,
@@ -1008,6 +1033,7 @@ mod tests {
         let start = vec![(OsString::from("TMPDIR"), OsString::from("/var/folders/xy/long/T/"))];
         let caller = [("TMPDIR".to_owned(), "/theirs/".to_owned())];
         let along = Along {
+            folder: Path::new("/root/work/k"),
             path: None,
             tmp: Some("/tmp/gate.abcdefgh/"),
             nuget_scratch: None,
@@ -1018,6 +1044,20 @@ mod tests {
         };
         let environment = command_environment(start, along, &caller, "r", "j");
         assert_eq!(values_of(&environment, "TMPDIR"), [("TMPDIR", "/theirs/")]);
+    }
+
+    #[test]
+    fn the_command_environment_s_pwd_is_the_command_s_folder_and_a_caller_s_pwd_wins_over_it() {
+        let start = vec![(OsString::from("PWD"), OsString::from("/Users/b"))];
+        let along = Along {
+            folder: Path::new("/root/work/k/sub"),
+            ..along_path(None)
+        };
+        let environment = command_environment(start.clone(), along, &[], "r", "j");
+        assert_eq!(values_of(&environment, "PWD"), [("PWD", "/root/work/k/sub")], "over the box's own");
+        let caller = [("PWD".to_owned(), "/theirs".to_owned())];
+        let environment = command_environment(start, along, &caller, "r", "j");
+        assert_eq!(values_of(&environment, "PWD"), [("PWD", "/theirs")], "the caller's over the folder");
     }
 
     #[test]

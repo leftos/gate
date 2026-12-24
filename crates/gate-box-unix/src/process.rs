@@ -302,12 +302,18 @@ pub struct Watch<'a> {
 
 /// Runs `command` in a process group of its own, standard input null, its standard output kept up to `cap` bytes and
 /// the end of its standard error, until `deadline`: past it the whole group is killed (`SIGKILL`). What the program
-/// left in its group once it exited is killed too, before the program is reaped.
+/// left in its group once it exited is killed too, before the program is reaped. It starts with every signal at its
+/// default ([`crate::command::signals_defaulted`]) and the box's own umask.
 ///
 /// # Errors
 ///
 /// [`NotRan`]: it could not start, it ran past the deadline, it wrote more than `cap`, or its exit could not be read.
-pub fn run_bounded(command: Command, cap: usize, deadline: Instant) -> Result<Ran, NotRan> {
+pub fn run_bounded(mut command: Command, cap: usize, deadline: Instant) -> Result<Ran, NotRan> {
+    // SAFETY: the closure runs in the child between fork and exec and only resets signal dispositions and the mask with
+    // async-signal-safe calls; it allocates nothing and takes no lock.
+    unsafe {
+        command.pre_exec(crate::command::signals_defaulted);
+    }
     run_watched(
         command,
         &Watch {
@@ -1143,12 +1149,14 @@ pub fn login_shell() -> Result<Login, String> {
 /// in the bounded runner within [`LOGIN_PATH_LIMIT`]; only that record is taken ([`crate::lines::marked_login`]), so
 /// anything the login profile prints around it is left out. The command is two programs by absolute path with
 /// single-quoted words, which every login shell (sh, zsh, bash, fish, tcsh) parses alike, and it expands no variable,
-/// so a profile's `set -u` cannot fail it; only an exported `GATE_GODOT_ROOT` or `GATE_BLENDER_ROOT` is read.
+/// so a profile's `set -u` cannot fail it; only an exported `GATE_GODOT_ROOT` or `GATE_BLENDER_ROOT` is read. The
+/// `PATH`'s empty and relative folders are left out ([`crate::lines::absolute_login`]).
 ///
 /// # Errors
 ///
 /// Why it cannot be used, for [`crate::lines::login_path_line`]: the shell did not start, failed, ran past the limit,
-/// or wrote more than [`LOGIN_PATH_CAP`], no marked `PATH`, an empty one, or text that is not UTF-8.
+/// or wrote more than [`LOGIN_PATH_CAP`], no marked `PATH`, an empty one, one with no absolute folder, or text that is
+/// not UTF-8.
 pub fn login_shell_of(shell: &std::ffi::OsStr) -> Result<Login, String> {
     let shown = shell.to_string_lossy().into_owned();
     let mut command = Command::new(shell);
@@ -1166,7 +1174,8 @@ pub fn login_shell_of(shell: &std::ffi::OsStr) -> Result<Login, String> {
     if !ran.status.success() {
         return Err(format!("{shown} -l exited with {}", status_text(ran.status)));
     }
-    crate::lines::marked_login(&ran.stdout, &marker).map_err(|why| format!("{shown} -l {why}"))
+    let login = crate::lines::marked_login(&ran.stdout, &marker).map_err(|why| format!("{shown} -l {why}"))?;
+    crate::lines::absolute_login(login)
 }
 
 /// `command` given `path` as its `PATH`, which it is also found along; `None` leaves the box's own.
@@ -2121,6 +2130,25 @@ mod tests {
             }),
             "no root is Godot missing"
         );
+    }
+
+    #[test]
+    fn the_login_path_s_empty_and_relative_folders_are_left_out() {
+        let login = login_after("relative", "PATH=:bin:/usr/bin::/bin\nunset GATE_GODOT_ROOT GATE_BLENDER_ROOT");
+        assert_eq!(
+            login,
+            Ok(Login {
+                path: "/usr/bin:/bin".to_owned(),
+                godot_root: None,
+                blender_root: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_login_path_with_no_absolute_folder_gives_no_login() {
+        let login = login_after("no-absolute", "PATH=bin:.");
+        assert_eq!(login, Err("said a PATH with no absolute folder".to_owned()));
     }
 
     #[test]

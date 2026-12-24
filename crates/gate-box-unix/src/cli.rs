@@ -77,8 +77,30 @@ pub fn main(args: Vec<OsString>) -> std::process::ExitCode {
     unsafe {
         libc::umask(private);
     }
+    inherited_descriptors_kept_from_children();
     let mut console = crate::console::Console::stdio();
     std::process::ExitCode::from(answer(action(args), &mut console))
+}
+
+/// The descriptor below which [`inherited_descriptors_kept_from_children`] looks.
+#[cfg(unix)]
+const DESCRIPTORS_END: libc::c_int = 1024;
+
+/// Marks every descriptor from 3 up that whatever started the box left open close-on-exec, so no child of the box is
+/// handed one; none is closed. A number that is not open is passed over.
+#[cfg(unix)]
+fn inherited_descriptors_kept_from_children() {
+    for descriptor in 3..DESCRIPTORS_END {
+        // SAFETY: `F_GETFD` only reads the descriptor's flags; a number that is not open gives -1.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+        if flags != -1 {
+            // SAFETY: `F_SETFD` only sets the flags of a descriptor just seen open; no thread of the box runs yet to
+            // close it.
+            unsafe {
+                libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }
 
 /// Answers `action` through `console`, reading a verb's request from stdin, but `prune`'s and `hold`'s, which read
