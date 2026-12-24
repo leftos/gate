@@ -2111,12 +2111,12 @@ impl Attempt<'_, '_> {
     /// # Errors
     ///
     /// A record that cannot be removed refuses the route `inputs`, as its entries would outlast the build there: the
-    /// run goes on here, the line saying why kept for its log.
+    /// run goes on here, the line saying why said on stderr and kept for its log.
     fn takes_the_drop(&mut self, line: &'static str) -> Result<(), End> {
         let (state, base) = (self.call.state, self.call.base_key());
         let cleared = hold_records(state, base).and_then(|_records| no_build::clear_built_here(&v1::built_here_path(self.call.state_dir, base)));
         if let Err(cannot) = cleared {
-            self.logged_kept(cannot);
+            self.say(cannot);
             return Err(End::Refused(FallbackReason::Inputs));
         }
         self.say(line.to_owned());

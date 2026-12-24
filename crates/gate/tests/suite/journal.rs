@@ -471,6 +471,24 @@ fn a_refused_call_that_falls_back_journals_the_path_of_its_call() {
     assert_eq!(released["path"], "derp:fra", "{released:#?}");
 }
 
+/// A routed run whose client could not start falls back here without reading Tailscale's path: its release line has no
+/// path though the status file names the builder's peer.
+#[test]
+fn a_run_whose_client_could_not_start_reads_no_path() {
+    let case = routed_case("journal-tailscale-not-started");
+    fs::write(case.tailscale_status(), builder_relayed()).expect("the status file can be written");
+    let steps = shown(&stub(&case, &["fail-start no pwsh"]));
+
+    let outcome = finish(case.gate(&routed_words("not-started.log", &steps, &[], &[r".\tool.exe", "out", "ran here"])));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let released = release(&case);
+    assert!(released.get("remote").is_none(), "the run ran here: {released:#?}");
+    assert!(released.get("path").is_none(), "{released:#?}");
+    let log = log_texts(&case.folder().join("not-started.log"));
+    assert!(!log.contains("tailscale path"), "{log}");
+}
+
 /// A path read still running when the release line is written is never waited on past its own wait: the line has no
 /// path, the log says so, the run's result is unchanged, and the gate exits with the read's thread still asleep.
 #[test]
@@ -517,8 +535,8 @@ impl Drop for EndedAtDrop {
 }
 
 /// A gate that reaches its exit while its path read holds its launch guard between creating `tailscale` suspended and
-/// putting it in its job exits with its run's status and leaves no `tailscale` behind: its exit waits out the hold, and
-/// the program then ends with the job the gate's end closes.
+/// putting it in its job exits with its run's status and leaves no `tailscale` behind: the read is always in its hold
+/// when the gate ends, its exit waits the hold out, and the program then ends with the job the gate's end closes.
 #[test]
 fn a_gate_that_ends_while_its_path_read_is_starting_leaves_no_tailscale_behind() {
     let case = routed_case("journal-tailscale-ending");
@@ -538,6 +556,8 @@ fn a_gate_that_ends_while_its_path_read_is_starting_leaves_no_tailscale_behind()
     let outcome = finish(command);
 
     assert_eq!(outcome.code, Some(0), "the gate exited with its run's status: {outcome:?}");
+    let log = log_texts(&case.folder().join("ending.log"));
+    assert!(!log.contains("its held start was never reached"), "{log}");
     wait_until("no tailscale stand-in is left running", || running_at(&stand_in).is_empty());
 }
 

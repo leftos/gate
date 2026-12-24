@@ -1080,7 +1080,7 @@ The lines of a run that starts its command:
 - An `--alone` run whose dotnet `--no-build` would be dropped, refused with exit 2 before it takes a slot, on stderr only, nothing journaled and an earlier `<log>` and `<log>.err` left untouched: `gate: refused: --no-build cannot stand: <reason>; an --alone run measures the command as given, so build first (a passing local build of the project clears the record) and run it again` ([Routing](#routing)).
 - A passing local build that would add a project to the nothing-back record when the record would pass 4096 bytes, on stderr: `gate: cannot add to <path>: the record is full`, the record left as it was ([Routing](#routing)).
 - A passing local build that writes the built-here record, in the log: `gate: built-here record trimmed to <n> entries`, `gate: built-here record not written: entry over <cap> bytes`, `gate: built-here record not written: work folder <key> is held`, `gate: waiting for the work folder's key to remove <path>` and `gate: removed <path> without the work folder's key: <why>`, with `gate: cannot write <path>: <error>` on stderr when the record or the lock fails ([Routing](#routing)).
-- A routed run whose built-here record cannot be removed before an attempt, on stderr and in the log: `gate: remote build not sent: cannot remove the built-here record: <why>`, then the `inputs` fallback line ([Routing](#routing)).
+- A routed run whose built-here record cannot be removed before an attempt or before a planned send's dropped words, on stderr and in the log: `gate: remote build not sent: cannot remove the built-here record: <why>`, then the `inputs` fallback line ([Routing](#routing)).
 - A passing local build that would add a project to the nothing-back record and cannot take the worktree's work-folder key, on stderr: `gate: cannot add to <path>: another run of the worktree held the work folder's key for <n> ms` (`held for <n> ms` when the build's built-here write already waited for the key), `gate: cannot add to <path>: Ctrl+C ended the wait for the work folder's key`, or `gate: cannot add to <path>: cannot open the mutex <name>: <error>` / `cannot take the mutex <name>: <error>`; the record is left as it was ([Routing](#routing)).
 - A routed run whose decision scored two or more builders, on stderr and in the log, says first, before its route lines, `gate: balanced to <alias>: <figures> (<alias> <figures>; …)`: the pick first, then every other scored builder in score order. `<figures>` is `about <span>` (the builder's expected finish, in the expected-time line's units) or `no history` when no scored builder had a duration, then `, <n> free` or `, full`, then `, spared` when the builder was passed over to spare its last slots ([Routing](#routing), Which builder), then `, cold` when the worktree record does not list the builder.
 
@@ -1705,9 +1705,9 @@ Fields beyond J1's:
 
   A secret in a shape no rule knows is written as it is, and the process reports its command line itself and can rewrite it, so `cmd` says what the process claims to run, never proof of it.
 - `release`: `cold`, `true` after `verdict` and before the remote tag's `remote`, `host` and `key`, on the release of a cold routed run ([Cold run](GLOSSARY.md)) only. No other release has the field, and a run that fell back never writes it.
-- `release`: `path`, after `cold`, Tailscale's path from this PC to the builder of a routed run's call: `direct`, `derp:<region>`, `peer-relay` or `none` ([Tailscale path](GLOSSARY.md)). A reader treats it as optional: it is left out when the path is unknown (no Tailscale, no matching peer, a read that failed) and on a run that made no builder call.
+- `release`: `path`, after `cold`, Tailscale's path from this PC to the builder of a routed run's call: `direct`, `derp:<region>`, `peer-relay` or `none` ([Tailscale path](GLOSSARY.md)). A reader treats it as optional: it is left out when the path is unknown (no Tailscale, no matching peer, a read that failed) on a run that made no builder call, and on one whose builder call fell back `client`.
 
-  It is read on a thread of its own once the builder call returned, a refused call that falls back to a run here included (its local `release` line journals `path`); a call a Ctrl+C ended starts no read.
+  It is read on a thread of its own once the builder call returned, a refused call that falls back to a run here included (its local `release` line journals `path`); a call a Ctrl+C ended starts no read, nor does one that falls back `client`.
 
   The release line takes it only if the read has finished, never waiting for it; one not finished says `gate: tailscale path not read in time for the release line` in the log and leaves the field out. The log alone also says `gate: tailscale path not read: <why>` for a read that failed and `gate: tailscale path read failed` for one whose thread ended without an answer.
 - `release`: the run's routing facts, after `path` and before `commit`, `remote`, `host`, `key` and `abandoned`, in this order, each left out when the run has none of it (a release with none of them is as it was without the fields): `notRouted`, the token the run's `queue` line says; `reason`, the `--reason` text its `queue` says; `fellBack`, an array with one reason (`full`, `busy` and the others a `fallback` line carries) per `fallback` line the run journalled, in journal order; `balanced`, the builders the run's decision scored when it scored two or more, an array of `{"builder": <alias>, "expectedSeconds": <score to one decimal, null for every entry when no scored builder had a duration>, "free": <free slots>, "cold": <bool>, "spared": true}` (`spared` written only when true, for the builder passed over to spare its last slots), the pick first and then in score order, the spared builder first among the later ones; and `parentPid`, the pid its `take` names, which for a covered gate that took a slot late is the `parentPid` of its late `take`; `sentWords`, the string its `queue` line says; `stage`, on a commit's release only ([Commit run](#critical-drain-and-nesting)); and `lowDisk`, written last.
@@ -2999,7 +2999,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   The same take removes `remote\<key>.outputs-from`, as the PC's outputs are no longer what a builder last sent. A key still held after the retry writes no entry and says `gate: built-here record not written: work folder <key> is held`; the build then says `gate: waiting for the work folder's key to remove <path>` and takes the key once more, bounded hard at the key-wait bound (90 s), which no builder drain marker holds off, to remove the outputs-from record.
 
-  When that take fails too, the outputs-from record is removed without the key, saying `gate: removed <path> without the work folder's key: <why>`.
+  When that take fails too, the outputs-from record is removed without the key, saying `gate: removed <path> without the work folder's key: <why>` when there was one to remove.
 
   A build that also adds to the nothing-back record uses the key taken here and never waits for it twice; when it never got it, the add says `gate: cannot add to <record>: held for <ms> ms` (or the failure's text) and leaves the nothing-back record standing, the conservative direction. A write that fails otherwise says `gate: cannot write <path>: <error>`.
 
@@ -3007,7 +3007,9 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A planned send that falls back to the dropped words clears it too: when the nothing-back veto stops the send, when the send does not land, and when the box refuses the run for the sent build and the rerun drops the word. The scripted client clears it when it takes the drop for a planned send.
 
-  A record that cannot be removed refuses the attempt before anything is sent: the run says `gate: remote build not sent: cannot remove the built-here record: <why>`, then the `inputs` fallback line, and goes on here, the journal recording `inputs`. Two costs are accepted: the bounded removal of the outputs-from record may delete a correct one, which costs the next routed run a full send, and the clear before each attempt also runs for an attempt that falls back before anything builds.
+  A record that cannot be removed refuses the attempt, before anything is sent when it is the clear that precedes an attempt: the run says `gate: remote build not sent: cannot remove the built-here record: <why>` on stderr and in the log, then the `inputs` fallback line, and goes on here, the journal recording `inputs`.
+
+  Two costs are accepted: the bounded removal of the outputs-from record may delete a correct one, which costs the next routed run a full send, and the clear before each attempt also runs for an attempt that falls back before anything builds.
 
   Each routed run pushes a new snapshot commit, and the .NET SDK stamps the source revision into every assembly's informational version, so without a pinned revision a routed build recompiled every project on every run.
 
@@ -3512,7 +3514,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
     Before the run call it says once, on stderr and in the log (a run that falls back here or goes on to the next builder after the raise keeps it out of its log), `gate: remote cold: this worktree's work folder on the builder is new or was cleared; the ceiling is raised from <a> s to <b> s; a .gate/warmup.toml lets gate warm prewarm the next new worktree`. For a repo with warm-up consent and a warm-up file the note ends `; prewarm the next new worktree with gate warm` instead.
 
-    A routed run starts reading Tailscale's path to the builder once its call returned, as `gate check --builder` reads it, and journals it on its `release` line ([Journal](#journal)); a read that cannot start says `gate: tailscale path not read: <why>` and never changes the run's outcome.
+    A routed run starts reading Tailscale's path to the builder once its call returned (not after one that fell back `client` or that a Ctrl+C ended), as `gate check --builder` reads it, and journals it on its `release` line ([Journal](#journal)); a read that cannot start says `gate: tailscale path not read: <why>` and never changes the run's outcome.
 
     The run's end waits out a read caught between creating its program and putting it in its kill-on-close job; a read whose launch comes after the gate began ending creates nothing (`cannot run <program>: the gate is ending`).
 
@@ -7007,7 +7009,9 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   `--test-tailscale-status <file>` (on `run`, `warm` and `check --builder`; a test-seams build also reads `GATE_TEST_TAILSCALE_STATUS`) names the file the Tailscale path is read from in place of running `tailscale status --json`, a file that does not exist standing for a PC without Tailscale.
 
-  On `run`, `--test-tailscale-delay-ms <n>` makes the read sleep before it reads, and `--test-tailscale-wait-ms <n>` makes the release line wait up to that long for it, in place of not waiting at all. `--test-tailscale-hold-start-ms <n>` holds the read's launch guard for n ms between creating its program and putting it in its job.
+  On `run`, `--test-tailscale-delay-ms <n>` makes the read sleep before it reads, and `--test-tailscale-wait-ms <n>` makes the release line wait up to that long for it, in place of not waiting at all.
+
+  `--test-tailscale-hold-start-ms <n>` holds the read's launch guard for n ms between creating its program and putting it in its job, and the read's start returns only once a call of the read is in that hold; a read whose thread ends before reaching one notes `gate: tailscale path not read: its held start was never reached`.
 
   `--test-remote-log-cap-bytes <n>` (a whole number of bytes above 0, default 256 MiB) lowers the log cap, the most bytes of one call's output the client writes to the gate's log.
 

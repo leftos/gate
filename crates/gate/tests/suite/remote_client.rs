@@ -13161,6 +13161,35 @@ fn a_built_here_send_the_box_fails_takes_the_drop_saying_the_build_could_not_be_
     assert!(!built_here_record(&case).exists(), "the dropped words built on the builder: {outcome:?}");
 }
 
+/// A send that does not land while its built-here record cannot be removed says why on stderr once, falls back here
+/// `inputs`, and runs here.
+#[test]
+fn a_send_whose_built_here_record_cannot_be_removed_says_why_on_stderr_and_runs_here() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    let case = built_here_sent_case("client-sent-build-clear-fails");
+    let open = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .open(built_here_record(&case))
+        .expect("the record can be held");
+    let steps = ssh_steps(&case, "ssh", &["ok", "say-exit 1 gate: remote inputs diff failed: not today", "ok"]);
+
+    let outcome = finish(dotnet_gate(&case, "out.log", &steps, &SENT_TEST));
+    drop(open);
+
+    let cannot = "gate: remote build not sent: cannot remove the built-here record: ";
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stderr.lines().filter(|line| line.starts_with(cannot)).count(), 1, "{outcome:?}");
+    assert!(
+        outcome.stdout.lines().any(|line| line == "--no-build"),
+        "the run ran here and kept the word: {outcome:?}"
+    );
+    assert_eq!(fallbacks(&events(&case)), ["inputs"], "{outcome:?}");
+    assert!(built_here_record(&case).exists(), "the record stays: {outcome:?}");
+}
+
 /// The path of a case worktree's built-here record in its state root.
 fn built_here_record(case: &Case) -> PathBuf {
     let key = work_folder_key(&git(case, &["rev-parse", "--show-toplevel"]));

@@ -6,7 +6,7 @@
 //! of its own ([`PendingPath`]) so the read never holds the run's slot or its result.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -160,15 +160,24 @@ pub(crate) struct ReadOf {
 }
 
 /// A path read running on a thread of its own, never joined: the process may end while it runs, and a path it finds
-/// once nothing takes it is dropped. Its calls start their programs under a [`LaunchGuard`] it shares with the read.
-pub(crate) struct PendingPath(mpsc::Receiver<Found>, Arc<LaunchGuard>);
+/// once nothing takes it is dropped. Its calls start their programs under the [`LaunchGuard`] the read's thread holds,
+/// which this handle closes on drop while that thread still holds it.
+pub(crate) struct PendingPath(mpsc::Receiver<Found>, Weak<LaunchGuard>);
 
 impl PendingPath {
-    /// Starts the read `read` on a thread of its own; else why the thread could not be started.
+    /// Starts the read `read` on a thread of its own; else why the thread could not be started. When the read's calls
+    /// hold their launch guard between the create and the resume, it returns only once a call of the read is in its hold,
+    /// and fails when the read's thread ends before reaching one.
     pub(crate) fn start(read: ReadOf) -> Result<PendingPath, String> {
         let (sender, receiver) = mpsc::channel();
-        let guard = Arc::new(LaunchGuard::new(read.hold_start));
-        let shared = Arc::clone(&guard);
+        let (guard, reached) = match read.hold_start {
+            Some(sleep) => {
+                let (started, reached) = mpsc::channel();
+                (Arc::new(LaunchGuard::signalling(sleep, started)), Some(reached))
+            }
+            None => (Arc::new(LaunchGuard::new(None)), None),
+        };
+        let shared = Arc::downgrade(&guard);
         thread::Builder::new()
             .name("tailscale-path".to_owned())
             .spawn(move || {
@@ -178,13 +187,16 @@ impl PendingPath {
                 let reads = Reads {
                     worktree: Path::new(&read.worktree),
                     interrupt: read.interrupt,
-                    launch_guard: Some(&shared),
+                    launch_guard: Some(&guard),
                 };
                 // A release line already written without the path took nothing, and its receiver is gone.
                 let _untaken = sender.send(path_to(&read.alias, read.status_flag.as_deref(), reads));
             })
             .map_err(|error| format!("cannot start its thread: {error}"))?;
-        Ok(PendingPath(receiver, guard))
+        if let Some(reached) = reached {
+            reached.recv().map_err(|_| "its held start was never reached".to_owned())?;
+        }
+        Ok(PendingPath(receiver, shared))
     }
 
     /// What the read found if it has finished, waiting up to `wait` for it when given and else not at all; a read whose
@@ -207,9 +219,12 @@ impl PendingPath {
 
 impl Drop for PendingPath {
     /// Closes the read's launch guard, so the process never ends between a call's creating its program suspended and
-    /// putting it in its kill-on-close job: a call in that window is waited out, and a later one starts nothing.
+    /// putting it in its kill-on-close job: a call in that window is waited out, and a later one starts nothing. A read
+    /// whose thread already ended holds no guard to close.
     fn drop(&mut self) {
-        self.1.close();
+        if let Some(guard) = self.1.upgrade() {
+            guard.close();
+        }
     }
 }
 
@@ -626,7 +641,8 @@ mod tests {
     fn a_read_whose_thread_ended_without_an_answer_is_taken_as_ended_at_once() {
         let (sender, receiver) = mpsc::channel::<Found>();
         drop(sender);
-        let pending = PendingPath(receiver, Arc::new(LaunchGuard::new(None)));
+        let guard = Arc::new(LaunchGuard::new(None));
+        let pending = PendingPath(receiver, Arc::downgrade(&guard));
         assert_eq!(pending.taken(None), Taken::Ended);
         assert_eq!(pending.taken(Some(Duration::from_secs(600))), Taken::Ended);
     }

@@ -298,10 +298,11 @@ impl Run<'_> {
     }
 
     /// Tailscale's path to the builder the routed run's call went to, as its `release` line says it: taken only when
-    /// its read has finished, never waited on (but for `--test-tailscale-wait-ms`); `None` when unknown and for a run
-    /// that made no builder call. The log alone notes `gate: tailscale path not read: <why>` for a read that failed,
-    /// timed out or was interrupted, `gate: tailscale path not read in time for the release line` for one not finished,
-    /// and `gate: tailscale path read failed` for one whose thread ended without an answer ([`tailscale::Taken::note`]).
+    /// its read has finished, never waited on (but for `--test-tailscale-wait-ms`); `None` when unknown and for a
+    /// `client` fallback, most of which made no builder call. The log alone notes `gate: tailscale path not read: <why>`
+    /// for a read that failed, timed out or was interrupted, `gate: tailscale path not read in time for the release line`
+    /// for one not finished, and `gate: tailscale path read failed` for one whose thread ended without an answer
+    /// ([`tailscale::Taken::note`]).
     fn tailscale_path(&mut self, console: &mut Console) -> Option<String> {
         let pending = self.tailscale_read.take()?;
         let wait = self.request.test_seams.tailscale_wait_ms.map(Duration::from_millis);

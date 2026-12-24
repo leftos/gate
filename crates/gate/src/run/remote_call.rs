@@ -375,7 +375,7 @@ impl<'r> Run<'r> {
             if let Err(line) = self.clear_built_here(goes) {
                 console.err(&line);
                 let reason = FallbackReason::Inputs;
-                return (self.fell_back(goes, reason, &RemoteOutcome::not_started(line), console), Some(reason));
+                return (self.fell_back(goes, reason, &RemoteOutcome::refused(reason, line), console), Some(reason));
             }
             let refusal = match self.attempt_once_more(remote, &mut walk, hold, console) {
                 Attempt::Done(remotely) => return (remotely, None),
@@ -647,7 +647,11 @@ impl<'r> Run<'r> {
             Taking::HeldBack { .. } => unreachable!("only a local light wait is held back to route"),
         };
         if let Err(line) = self.take_over(first, walk, (listed, taken)) {
-            return Attempt::refused(FallbackReason::Inputs, RemoteOutcome::not_started(line), hold.taken.take());
+            return Attempt::refused(
+                FallbackReason::Inputs,
+                RemoteOutcome::refused(FallbackReason::Inputs, line),
+                hold.taken.take(),
+            );
         }
         let run = walk.current.as_deref().unwrap_or(first);
         // A Ctrl+C that came once the remote slot was held, before the client was called, ends the run as an
@@ -856,12 +860,12 @@ impl<'r> Run<'r> {
         if self.staging.is_some() && (outcome.command_started || outcome.fallback().is_none()) {
             return Attempt::staged(outcome, hold);
         }
+        let fallback = outcome.fallback();
         // The path is read for every builder call that returned, a refused one that falls back here included, but for
-        // one a Ctrl+C ended.
-        if !interrupted {
+        // one a Ctrl+C ended and for a `client` fallback, most of which made no builder call.
+        if !interrupted && fallback != Some(FallbackReason::Client) {
             self.tailscale_read = self.start_tailscale_read(remote, console);
         }
-        let fallback = outcome.fallback();
         // A Ctrl+C during the call wins over a refusal: the command never runs here.
         if let Some(reason) = fallback.filter(|_| interrupted) {
             // A `layout` refusal says the builder holds no usable work folder, whatever ended the run.

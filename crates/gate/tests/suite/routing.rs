@@ -4076,6 +4076,32 @@ fn a_local_build_s_wait_for_a_held_key_ends_at_its_bound_with_a_drain_marker_sta
     assert!(!outputs_from.exists(), "{build:?}");
 }
 
+/// A local build whose work folder's key is held and with no outputs-from record to remove says nothing was removed.
+#[test]
+fn a_local_build_without_the_key_and_without_an_outputs_from_record_says_nothing_removed() {
+    let case = built_here_case("routing-built-here-key-bound-nothing");
+    let (key, name) = key_lock(&case);
+    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
+    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
+
+    let build = finish(case.gate(&run_words(
+        "build.log",
+        &["--local", LOCAL_REASON[0], LOCAL_REASON[1], "--test-key-wait-ms", "300"],
+        &[r".\dotnet.cmd", "build", r"One\One.csproj"],
+    )));
+    drop(held);
+
+    let logged = log_text(&case, "build.log");
+    assert_eq!(build.code, Some(0), "{build:?}");
+    assert!(
+        logged
+            .lines()
+            .any(|said| said.ends_with(&format!("gate: built-here record not written: work folder {key} is held"))),
+        "{logged}"
+    );
+    assert!(!logged.contains("gate: removed "), "{logged}");
+}
+
 /// One passing build of a project that removes the outputs-from record and adds the project to a standing nothing-back
 /// record waits for the held key once, for both.
 #[test]

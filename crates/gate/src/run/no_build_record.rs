@@ -360,8 +360,8 @@ impl Run<'_> {
                 Err(why)
             }
         };
-        remove_record(&outputs_from, console);
-        if let Err(why) = &taken {
+        let removed = remove_record(&outputs_from, console);
+        if removed && let Err(why) = &taken {
             console.note(&format!("gate: removed {} without the work folder's key: {why}", outputs_from.display()));
         }
         taken
@@ -522,7 +522,9 @@ pub(super) fn remove_nothing_back(state: &StateRoot, (path, folder): (&Path, &st
 /// cannot be read is said and kept.
 pub(super) fn remove_if_still_same(path: &Path, settings: &BuildSettings, console: &mut Console) {
     match no_build::read_record(path) {
-        Ok(Some(record)) if record.settings.same_as(settings) => remove_record(path, console),
+        Ok(Some(record)) if record.settings.same_as(settings) => {
+            remove_record(path, console);
+        }
         Ok(_) => {}
         Err(error) => console.err(&format!("gate: cannot read {}: {error}", path.display())),
     }
@@ -579,13 +581,16 @@ fn kept_configuration(standing: Option<&NothingBack>, settings: &BuildSettings) 
     }
 }
 
-/// Removes the nothing-back record at `path`; one that cannot be removed is said, one already gone is not.
-fn remove_record(path: &Path, console: &mut Console) {
+/// Removes the nothing-back record at `path`, whether it removed a file; one that cannot be removed is said, one already
+/// gone is not.
+fn remove_record(path: &Path, console: &mut Console) -> bool {
     match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
             console.err(&format!("gate: cannot remove {}: {error}", path.display()));
+            false
         }
-        _ => {}
     }
 }
 

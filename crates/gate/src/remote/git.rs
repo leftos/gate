@@ -338,14 +338,22 @@ pub(crate) struct ProgramCall<'a> {
 /// process takes ([`LaunchGuard::close`]). Under the test seams it can hold that window open a while.
 pub(crate) struct LaunchGuard {
     closing: Mutex<bool>,
-    hold: Option<Duration>,
+    hold: Option<Hold>,
 }
 
-/// A [`LaunchGuard`] held open by a call that may start its program, and how long it sleeps between the create and the
+/// What a call of a [`LaunchGuard`] does between creating its program suspended and resuming it in its job: sleep
+/// `sleep`, after saying on `reached` that the hold is reached when the guard carries a signaler.
+#[derive(Clone)]
+struct Hold {
+    sleep: Duration,
+    reached: Option<mpsc::Sender<()>>,
+}
+
+/// A [`LaunchGuard`] held open by a call that may start its program, and the hold it sleeps between the create and the
 /// assignment.
 struct Opening<'a> {
     _held: MutexGuard<'a, bool>,
-    hold: Option<Duration>,
+    hold: Option<Hold>,
 }
 
 impl LaunchGuard {
@@ -353,7 +361,19 @@ impl LaunchGuard {
     pub(crate) fn new(hold: Option<Duration>) -> LaunchGuard {
         LaunchGuard {
             closing: Mutex::new(false),
-            hold,
+            hold: hold.map(|sleep| Hold { sleep, reached: None }),
+        }
+    }
+
+    /// A guard not yet closed whose calls sleep `sleep` between creating their program and putting it in its job, the
+    /// first to reach that hold saying so on `reached` before it sleeps.
+    pub(crate) fn signalling(sleep: Duration, reached: mpsc::Sender<()>) -> LaunchGuard {
+        LaunchGuard {
+            closing: Mutex::new(false),
+            hold: Some(Hold {
+                sleep,
+                reached: Some(reached),
+            }),
         }
     }
 
@@ -371,7 +391,7 @@ impl LaunchGuard {
         }
         Ok(Opening {
             _held: held,
-            hold: self.hold,
+            hold: self.hold.clone(),
         })
     }
 
@@ -663,8 +683,12 @@ where
     let launch = spawn.launch.as_ref().map_err(|error| cannot_run(error))?;
     let opening = call.launch_guard.map(|guard| guard.open(name)).transpose()?;
     let (suspended, out_pipe, err_pipe, in_pipe) = launched(launch, &job, call.stdin.is_some()).map_err(|error| cannot_run(&error))?;
-    if let Some(hold) = opening.as_ref().and_then(|opening| opening.hold) {
-        thread::sleep(hold);
+    if let Some(hold) = opening.as_ref().and_then(|opening| opening.hold.as_ref()) {
+        if let Some(reached) = &hold.reached {
+            // The starter has seen the hold, or stopped waiting for it: its receiver is gone then.
+            let _sent = reached.send(());
+        }
+        thread::sleep(hold.sleep);
     }
     let running = suspended.assign_and_resume(&job).map_err(|error| cannot_run(&error))?;
     drop(opening);
@@ -940,8 +964,8 @@ pub(crate) struct Call<'a> {
     /// What git reads on its standard input, written whole and then closed so git reaches its end; with none, its
     /// standard input is `NUL`.
     pub stdin: Option<&'a [u8]>,
-    /// The guard held from before git is created suspended until it is resumed in its job, for a call whose caller may
-    /// let the process end while it runs; `None` for every call whose caller waits for it.
+    /// The guard held from before the program is created suspended until it is resumed in its job, for a call whose
+    /// caller may let the process end while it runs; `None` for every call whose caller waits for it.
     pub launch_guard: Option<&'a LaunchGuard>,
 }
 

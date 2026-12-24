@@ -441,14 +441,19 @@ impl RemoteOutcome {
         }
     }
 
-    /// A client that could not start, for `why`.
-    pub(crate) fn not_started(why: String) -> RemoteOutcome {
+    /// A client's refusal of `reason`, for `why`: the run falls back here.
+    pub(crate) fn refused(reason: FallbackReason, why: String) -> RemoteOutcome {
         RemoteOutcome {
             status: REFUSED,
-            reason: Some(FallbackReason::Client),
+            reason: Some(reason),
             detail: Some(why),
             ..RemoteOutcome::default()
         }
+    }
+
+    /// A client that could not start, for `why`.
+    pub(crate) fn not_started(why: String) -> RemoteOutcome {
+        RemoteOutcome::refused(FallbackReason::Client, why)
     }
 }
 
@@ -932,12 +937,20 @@ mod scripted {
             };
             // No script sends the PC's build: a run with a send takes the drop, as the client's does when its send fails,
             // the line kept among the outcome's so a fallback does not say it again. The builder then builds, so the
-            // built-here record goes first, as the client's goes.
+            // built-here record goes first, as the client's goes; a clear that fails says why and refuses `inputs`, its
+            // line kept among the outcome's lines as the dropped line is.
             if let Some(plan) = call.send {
                 let record = gate_state::v1::built_here_path(call.state_dir, call.base_key());
                 let cleared = super::hold_records(call.state, call.base_key()).and_then(|_records| crate::no_build::clear_built_here(&record));
                 if let Err(line) = cleared {
-                    return RemoteOutcome::not_started(line);
+                    if let Err(why) = super::say(call.log, &[line.as_str()], io::stderr().lock()) {
+                        return RemoteOutcome::not_started(why);
+                    }
+                    let refused = RemoteOutcome::refused(FallbackReason::Inputs, line.clone());
+                    return RemoteOutcome {
+                        lines: vec![line],
+                        ..refused
+                    };
                 }
                 if let Err(why) = super::say(call.log, &[plan.dropped_line()], io::stderr().lock()) {
                     return RemoteOutcome::not_started(why);
@@ -1228,13 +1241,20 @@ mod scripted {
     }
 
     #[cfg(test)]
+    #[expect(
+        clippy::expect_used,
+        reason = "a test that cannot make its temporary folder or load its steps must fail loudly"
+    )]
     mod tests {
+        use std::fs;
         use std::path::PathBuf;
 
+        use gate_router::SendPlan;
         use gate_state::FallbackReason;
+        use gate_state::StateRoot;
         use gate_state::v1::WarmFailure;
 
-        use super::{Step, parse, steps_for};
+        use super::{FolderId, RemoteCall, RemoteClient, ScriptedClient, Step, Warmth, parse, steps_for};
 
         /// The steps the file `text` runs for a call to `host`.
         fn run_for(text: &str, host: &str) -> Result<Vec<Step>, String> {
@@ -1333,6 +1353,83 @@ mod scripted {
                 parse("\nrecord\n"),
                 Err("line 2: unknown step, or a step without its value: 'record'".to_owned())
             );
+        }
+
+        /// A scripted run whose send's built-here record cannot be removed refuses `inputs`, saying why on stderr and in
+        /// the log and keeping the line among the outcome's lines, not as a client that could not start.
+        #[test]
+        fn a_scripted_run_whose_built_here_record_cannot_be_removed_refuses_inputs() {
+            let folder = crate::test_support::temp_dir().join(format!("gate-scripted-clear-fails-{}", std::process::id()));
+            if folder.exists() {
+                fs::remove_dir_all(&folder).expect("a folder left by an earlier run can be removed");
+            }
+            let state_dir = folder.join("state");
+            let key = "app-1a2b3c4d";
+            let held = state_dir.join("remote").join(format!("{key}.built-here"));
+            fs::create_dir_all(&held).expect("the record can be made a folder");
+            let shown = state_dir.to_string_lossy().into_owned();
+            let state = StateRoot::new(&shown, None);
+            let root = folder.to_string_lossy().into_owned();
+            let log = folder.join("out.log");
+            let steps = folder.join("steps.txt");
+            fs::write(&steps, "status 0\n").expect("the step file can be written");
+            let plan = SendPlan {
+                words: Vec::new(),
+                bin: "bin/Release".to_owned(),
+                built_here: false,
+                project_key: String::new(),
+            };
+            let mut client = ScriptedClient::load(&steps).expect("the client loads");
+            let call = RemoteCall {
+                commit_stage: false,
+                cross_build: None,
+                builder: &crate::test_support::HOST,
+                key,
+                lane: None,
+                session: "0123456789abcdef0123456789abcdef",
+                root: &root,
+                root_id: FolderId { volume: 0, file: [0; 16] },
+                leaf: "app",
+                siblings: Vec::new(),
+                repo: "app",
+                subfolder: "",
+                words: &[],
+                outputs: &[],
+                outputs_withheld: false,
+                bins_withheld: false,
+                pre_restore: None,
+                failure_outputs: &[],
+                dropped_no_build: false,
+                send: Some(&plan),
+                desktop: None,
+                inputs: &[],
+                user_tools: &[],
+                log: &log,
+                timeout: 3600,
+                usual: None,
+                stall: 0,
+                tail: 0,
+                no_markers: false,
+                bring_tracked: &[],
+                lock: None,
+                godot: None,
+                env: &[],
+                interrupt: None,
+                state: &state,
+                state_dir: &state_dir,
+                spare_folders: &[],
+                warmth: Warmth::Unasked,
+            };
+
+            let outcome = client.run(&call);
+
+            let said = "gate: remote build not sent: cannot remove the built-here record: ";
+            assert_eq!(outcome.fallback(), Some(FallbackReason::Inputs), "{outcome:?}");
+            assert!(outcome.detail.as_deref().is_some_and(|why| why.starts_with(said)), "{outcome:?}");
+            assert!(outcome.lines.iter().any(|line| line.starts_with(said)), "{outcome:?}");
+            let logged = fs::read_to_string(&log).expect("the log can be read");
+            assert!(logged.contains(said), "{logged}");
+            fs::remove_dir_all(&folder).expect("the test's folder can be removed");
         }
     }
 }
