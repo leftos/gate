@@ -328,12 +328,11 @@ fn fetched_back(
         if let Some(stopped) = stopped {
             return Ok(Some((refused(status, Fixes::None), stopped)));
         }
-        let fetched = line(attempt, worktree, &["rev-parse", "FETCH_HEAD"], &[])?;
-        if fetched == back.commit && made_from(attempt, worktree, &back)? {
-            act(attempt, Some(&back))
-        } else {
-            attempt.say(ignored_line(&fetched, worktree.snapshot()));
+        if let Some(ignored) = stale(attempt, worktree, &back)? {
+            attempt.say(ignored);
             act(attempt, None)
+        } else {
+            act(attempt, Some(&back))
         }
     });
     if let Some(line) = quarantine.removed(KILL_WAIT, || {}) {
@@ -452,11 +451,12 @@ fn stage_unchanged(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, statu
 /// `HEAD` and index must still be the snapshot's; and the patch must apply to a copy of the index and the worktree.
 /// Only then is it applied ([`stage_apply`]). Every refusal keeps the commit at the run's `-back` ref.
 fn stage_receive(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, status: i64) -> Result<StageEnd, End> {
-    let refusal = stage_refusal(attempt, worktree, back, status).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
-    if let Some(said) = refusal {
-        return Ok(stage_refused_end(attempt, worktree, back, said, status));
-    }
-    let (names, patch) = written_patch(attempt, worktree, back).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
+    let changes = match stage_refusal(attempt, worktree, back, status).map_err(|failed| kept_after(attempt, worktree, back, failed))? {
+        Verdict::Refused(said) => return Ok(stage_refused_end(attempt, worktree, back, said, status)),
+        Verdict::Allowed(changes) => changes,
+    };
+    let names = changed_names(&changes);
+    let patch = written_patch(attempt, worktree, back, None).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
     if names.is_empty() {
         remove(&patch)?;
         return stage_unchanged(attempt, worktree, status);
@@ -479,14 +479,12 @@ fn stage_receive(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &
 }
 
 /// Why the back commit `back` of hooks that ended `status` may not be applied: what [`never_written`] refuses, and,
-/// for hooks that passed, a path it adds, named with how many more it adds; `None` when it may be.
-fn stage_refusal(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, status: i64) -> Result<Option<String>, End> {
-    if let Some(said) = never_written(attempt, worktree, back)? {
-        return Ok(Some(said));
-    }
-    if status != 0 {
-        return Ok(None);
-    }
+/// for hooks that passed, a path it adds, named with how many more it adds; the paths it changes when it may be.
+fn stage_refusal(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, status: i64) -> Result<Verdict<Vec<BackChange>>, End> {
+    let changes = match never_written(attempt, worktree, back)? {
+        Verdict::Allowed(changes) if status == 0 => changes,
+        decided => return Ok(decided),
+    };
     let args = [
         "diff-tree",
         "-r",
@@ -499,13 +497,13 @@ fn stage_refusal(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &
     let listed = git_call(attempt, worktree, &args, &back.quarantine.env())?;
     let added: Vec<&str> = listed.split('\0').filter(|name| !name.is_empty()).collect();
     let Some(first) = added.first() else {
-        return Ok(None);
+        return Ok(Verdict::Allowed(changes));
     };
     let more = match added.len() - 1 {
         0 => String::new(),
         more => format!(" and {more} more"),
     };
-    Ok(Some(format!(
+    Ok(Verdict::Refused(format!(
         "gate: commit refused: the hooks on {} added {}{more}; the fixes are kept at {}",
         attempt.call.host(),
         escaped(first),
@@ -818,17 +816,19 @@ enum Held {
 }
 
 /// A pair's repository whose back commit was fetched: its worktree, the commit, its quarantine, how far it got, whether
-/// it may be applied, and, once written, the names its patch changes and the patch.
+/// it may be applied, the paths it changes once its listing passed, and the patch once written.
 struct Fetched<'t> {
     worktree: Worktree<'t>,
     commit: String,
     quarantine: Quarantine,
     held: Held,
     ready: bool,
-    names: Vec<String>,
+    changes: Vec<BackChange>,
     patch: Option<PathBuf>,
-    /// The paths of the worktree that differ from its snapshot, at its last check.
+    /// The paths of the worktree that differ from its snapshot, at its check.
     local: usize,
+    /// The worktree's git folder, once its check read it.
+    folder: Option<PathBuf>,
 }
 
 impl Fetched<'_> {
@@ -842,11 +842,12 @@ impl Fetched<'_> {
 /// only when it names the pair's repositories in order; else nothing is applied anywhere, the line saying so said, and
 /// a passing run ends 1. The box's `failed` line, its failure said already, and a line naming no back commit apply
 /// nothing and end the run as `status`.
-/// In the first phase, in pair order, each repository with a back commit is fetched, checked as a single one is, and
-/// its objects moved in; every repository refused or ignored is said, and then any refusal applies nothing, keeps every
-/// back commit, and ends a passing run as 1. Otherwise every worktree is checked again, every patch is written and
-/// checked, and only then, the interrupt looked at once, each is applied in pair order. The locks of the worktrees with
-/// a back commit ([`worktree_lock::held`]) are held throughout, and each quarantine and any patch left goes at the end.
+/// In the first phase, in pair order, each repository with a back commit is fetched, the commit checked as a single
+/// one's is, and its objects moved in. Then the worktree of each that passed is compared with its snapshot, once. Every
+/// repository refused or ignored is said by the check that refused it, and any refusal applies nothing, keeps every back
+/// commit, and ends a passing run as 1. Otherwise every patch is written and checked, and only then, the interrupt
+/// looked at once, each is applied in pair order. The locks of the worktrees with a back commit
+/// ([`worktree_lock::held`]) are held throughout, and each quarantine and any patch left goes at the end.
 /// Its step's start line is said before the first named repository's work and its end line after the last, whatever
 /// happened; a line naming no repository says neither.
 fn pair(attempt: &mut Attempt<'_, '_>, targets: &[Target<'_>], back_commits: Option<&[BackCommit]>, status: i64) -> Result<Synced, End> {
@@ -907,20 +908,13 @@ fn named_commits<'c>(targets: &[Target<'_>], named: &'c [BackCommit]) -> Option<
     same.then(|| named.iter().map(|(_, commit)| commit.as_deref()).collect())
 }
 
-/// The two phases of a pair's sync-back for the repositories `backed`, each fetched one pushed onto `fetched`: a step
-/// that fails or is interrupted keeps every back commit taken so far ([`kept_all_after`]).
+/// The phases of a pair's sync-back for the repositories `backed`, each fetched one pushed onto `fetched`: the first
+/// ([`first_phases`]), the one comparison of each worktree that got past it, a refused sibling's beside it included
+/// ([`unchanged_since`]), and, when neither refused any, the writes. A step that fails or is interrupted keeps every back
+/// commit taken so far ([`kept_all_after`]).
 fn pair_phases<'t>(attempt: &mut Attempt<'_, '_>, backed: &[Repo<'t, '_>], fetched: &mut Vec<Fetched<'t>>, status: i64) -> Result<Synced, End> {
-    let mut ready = true;
-    for repo in backed {
-        match first_phase(attempt, repo, fetched, status) {
-            Ok(fine) => ready &= fine,
-            Err(failed) => return Err(kept_all_after(attempt, fetched, failed)),
-        }
-    }
-    if !ready {
-        return refused_pair(attempt, fetched, status);
-    }
-    match unchanged_since(attempt, fetched) {
+    let allowed = first_phases(attempt, backed, fetched, status).and_then(|ready| Ok(unchanged_since(attempt, fetched)? && ready));
+    match allowed {
         Ok(true) => {}
         Ok(false) => return refused_pair(attempt, fetched, status),
         Err(failed) => return Err(kept_all_after(attempt, fetched, failed)),
@@ -934,9 +928,42 @@ fn pair_phases<'t>(attempt: &mut Attempt<'_, '_>, backed: &[Repo<'t, '_>], fetch
     }
 }
 
-/// The first phase for one repository `repo` of a pair: whether its back commit may be applied. One the builder does
-/// not advertise as the line's commit is ignored; else it is fetched into a quarantine of its own, named for its place
-/// in the pair, and pushed onto `fetched` however its checks end.
+/// The first phase of each repository of `backed` in pair order ([`first_phase`]): whether every one passed it. When one
+/// fails, the ones before it are still compared with their snapshots ([`compared_beside_failure`]) before the failure
+/// ends the run; an interrupt compares nothing more.
+fn first_phases<'t>(attempt: &mut Attempt<'_, '_>, backed: &[Repo<'t, '_>], fetched: &mut Vec<Fetched<'t>>, status: i64) -> Result<bool, End> {
+    let mut ready = true;
+    for repo in backed {
+        match first_phase(attempt, repo, fetched, status) {
+            Ok(fine) => ready &= fine,
+            Err(failed) => {
+                if !matches!(failed, End::Interrupted) {
+                    compared_beside_failure(attempt, fetched)?;
+                }
+                return Err(failed);
+            }
+        }
+    }
+    Ok(ready)
+}
+
+/// Compares each repository of `fetched` that passed its first phase with its snapshot when another's first phase
+/// failed, which ends the run whatever is found here: a refusal says its line, and so does a comparison that itself
+/// fails, naming the repository. Only an interrupt is this function's own end.
+fn compared_beside_failure(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> Result<(), End> {
+    for repo in fetched.iter_mut().filter(|repo| repo.ready) {
+        match compared(attempt, repo) {
+            Ok(_) => {}
+            Err(End::Failed(why)) => attempt.say(repo.worktree.said(format!("{NOT_APPLIED}{why}"))),
+            Err(ended) => return Err(ended),
+        }
+    }
+    Ok(())
+}
+
+/// The first phase for one repository `repo` of a pair: whether its back commit may be applied as far as the commit
+/// itself says, its worktree not compared yet. One the builder does not advertise as the line's commit is ignored; else
+/// it is fetched into a quarantine of its own, named for its place in the pair, and pushed onto `fetched` however its checks end.
 fn first_phase<'t>(attempt: &mut Attempt<'_, '_>, repo: &Repo<'t, '_>, fetched: &mut Vec<Fetched<'t>>, status: i64) -> Result<bool, End> {
     let target = repo.target;
     let profile = attempt.profile();
@@ -969,18 +996,20 @@ fn first_phase<'t>(attempt: &mut Attempt<'_, '_>, repo: &Repo<'t, '_>, fetched: 
         quarantine,
         held: Held::Fetched,
         ready: false,
-        names: Vec::new(),
+        changes: Vec::new(),
         patch: None,
         local: 0,
+        folder: None,
     };
     let judged = judged(attempt, &mut repo, &remote, status);
     fetched.push(repo);
     judged
 }
 
-/// Whether the back commit `repo` holds may be applied: fetched, taken, not refused, and its objects moved in. A fetch
-/// that was stopped, a commit that is not the named one or not made from the snapshot, a refusal, and objects that
-/// cannot be moved in each say their line, the refusals naming the repository.
+/// Whether the back commit `repo` holds may be applied, its worktree not looked at: fetched, taken, touching nothing a
+/// sync-back never writes ([`never_written`]), and its objects moved in. A fetch that was stopped, a commit that is not
+/// the named one or not made from the snapshot, a refusal, and objects that cannot be moved in each say their line, the
+/// refusals naming the repository.
 fn judged(attempt: &mut Attempt<'_, '_>, repo: &mut Fetched<'_>, remote: &Remote<'_>, status: i64) -> Result<bool, End> {
     if fetch(attempt, &repo.worktree, remote, &repo.quarantine, status)?.is_some() {
         return Ok(false);
@@ -989,13 +1018,18 @@ fn judged(attempt: &mut Attempt<'_, '_>, repo: &mut Fetched<'_>, remote: &Remote
         commit: &repo.commit,
         quarantine: &repo.quarantine,
     };
-    let head = line(attempt, &repo.worktree, &["rev-parse", "FETCH_HEAD"], &[])?;
-    if head != repo.commit || !made_from(attempt, &repo.worktree, &back)? {
-        attempt.say(repo.worktree.said(ignored_line(&head, repo.worktree.snapshot())));
+    if let Some(ignored) = stale(attempt, &repo.worktree, &back)? {
+        attempt.say(repo.worktree.said(ignored));
         return Ok(false);
     }
     repo.held = Held::Taken;
-    let refused = refusal(attempt, &repo.worktree, &back)?;
+    let refused = match never_written(attempt, &repo.worktree, &back)? {
+        Verdict::Refused(said) => Some(said),
+        Verdict::Allowed(changes) => {
+            repo.changes = changes;
+            None
+        }
+    };
     let name = repo.worktree.target.name;
     if let Err(unmoved) = repo.quarantine.moved_in(repo.quarantine.wait, || {}) {
         repo.held = Held::Lost;
@@ -1003,7 +1037,7 @@ fn judged(attempt: &mut Attempt<'_, '_>, repo: &mut Fetched<'_>, remote: &Remote
         return Ok(false);
     }
     repo.held = Held::Moved;
-    if let Some(said) = refused.said {
+    if let Some(said) = refused {
         attempt.say(in_repo(&said, name));
         return Ok(false);
     }
@@ -1025,29 +1059,35 @@ fn unadvertised_line(back: &str) -> String {
     format!("{NOT_APPLIED}the builder does not have the commit it named ({})", short(back))
 }
 
-/// Whether every worktree of `fetched` may still take its back commit, checked again after every fetch and just
-/// before any write, each repository's other changed paths recorded for its log line; each that may not is refused,
-/// said as in the first phase.
+/// Whether every worktree of `fetched` whose repository passed the first phase may take its back commit: the pair's one
+/// comparison of each ([`compared`]), made after every fetch and before any write. One the first phase refused is not
+/// compared.
 fn unchanged_since(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> Result<bool, End> {
     let mut unchanged = true;
-    for repo in fetched.iter_mut() {
-        let back = Back {
-            commit: &repo.commit,
-            quarantine: &repo.quarantine,
-        };
-        let checked = changed(attempt, &repo.worktree, &back)?;
-        repo.local = checked.local;
-        if let Some(said) = checked.refused {
-            let line = repo.worktree.said(said);
-            attempt.say(line);
-            repo.ready = false;
-            unchanged = false;
-        }
+    for repo in fetched.iter_mut().filter(|repo| repo.ready) {
+        unchanged &= compared(attempt, repo)?;
     }
     Ok(unchanged)
 }
 
-/// How a pair whose first phase refused or ignored a back commit ends: every taken back commit kept, the repositories
+/// Whether the worktree of `repo` may take its back commit, compared with its snapshot now, its other changed paths
+/// recorded for its log line; one that may not is refused, its line naming the repository.
+fn compared(attempt: &mut Attempt<'_, '_>, repo: &mut Fetched<'_>) -> Result<bool, End> {
+    let back = Back {
+        commit: &repo.commit,
+        quarantine: &repo.quarantine,
+    };
+    let checked = changed(attempt, &repo.worktree, &back, &repo.changes)?;
+    repo.local = checked.local;
+    repo.folder = Some(checked.folder);
+    if let Some(said) = checked.refused {
+        attempt.say(repo.worktree.said(said));
+        repo.ready = false;
+    }
+    Ok(repo.ready)
+}
+
+/// How a pair one of whose back commits was refused or ignored ends: every taken back commit kept, the repositories
 /// that could have been applied said, and a passing run as 1. A keep that fails is the run's failure.
 fn refused_pair(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>], status: i64) -> Result<Synced, End> {
     keep_all(attempt, fetched).map_err(End::Failed)?;
@@ -1074,8 +1114,7 @@ fn applied_pair(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> R
             commit: &repo.commit,
             quarantine: &repo.quarantine,
         };
-        let (names, patch) = written_patch(attempt, &repo.worktree, &back)?;
-        repo.names = names;
+        let patch = written_patch(attempt, &repo.worktree, &back, repo.folder.as_deref())?;
         let patch = repo.patch.insert(patch);
         apply_checked(attempt, &repo.worktree, patch)?;
     }
@@ -1101,7 +1140,7 @@ fn applied_pair(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> R
 /// that applied beside any.
 fn pair_said(attempt: &mut Attempt<'_, '_>, fetched: &[Fetched<'_>]) {
     for repo in fetched {
-        attempt.say(pair_synced_line(&repo.names, repo.name()));
+        attempt.say(pair_synced_line(&changed_names(&repo.changes), repo.name()));
         if let Some(line) = other_changes_line(&repo.worktree, repo.local) {
             attempt.logged(&line);
         }
@@ -1200,9 +1239,8 @@ fn pair_synced_line(names: &[String], name: &str) -> String {
 /// The back commit the fetch brought, applied or kept when it is the one the builder advertised, `back`, and was made
 /// from the worktree's snapshot; else it is ignored, and the run ends as `status`.
 fn taken(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, status: i64) -> Result<End, End> {
-    let fetched = line(attempt, worktree, &["rev-parse", "FETCH_HEAD"], &[])?;
-    if fetched != back.commit || !made_from(attempt, worktree, back)? {
-        attempt.say(ignored_line(&fetched, worktree.snapshot()));
+    if let Some(ignored) = stale(attempt, worktree, back)? {
+        attempt.say(ignored);
         return Ok(End::Status(status));
     }
     receive(attempt, worktree, back, status)
@@ -1798,16 +1836,25 @@ fn checked(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, network: &Net
     Ok(called)
 }
 
-/// Whether `back` was made from the worktree's snapshot, as its `rev-list --parents` line says, read through its
-/// quarantine.
-fn made_from(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<bool, End> {
-    let parents = line(
-        attempt,
-        worktree,
-        &["rev-list", "--parents", "-n", "1", back.commit],
-        &back.quarantine.env(),
-    )?;
-    Ok(from_snapshot(&parents, worktree.snapshot()))
+/// The line said for the commit the fetch brought when it is not the one the builder advertised, `back`, or was not
+/// made from the worktree's snapshot; `None` when it is and was. One `rev-list --parents` line of `FETCH_HEAD`, read
+/// through the quarantine, holds both answers; `--` keeps a worktree file named `FETCH_HEAD` from making it ambiguous.
+/// Only when that call fails is `FETCH_HEAD` itself asked for, so one that cannot be read fails the run as its own.
+fn stale(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Option<String>, End> {
+    let asked = ["rev-list", "--parents", "-n", "1", "FETCH_HEAD", "--"];
+    let parents = match line(attempt, worktree, &asked, &back.quarantine.env()) {
+        Err(End::Failed(why)) => {
+            let fetched = line(attempt, worktree, &["rev-parse", "FETCH_HEAD"], &[])?;
+            if fetched == back.commit {
+                return Err(End::Failed(why));
+            }
+            fetched
+        }
+        read => read?,
+    };
+    let fetched = parents.split(' ').next().unwrap_or_default();
+    let ours = fetched == back.commit && from_snapshot(&parents, worktree.snapshot());
+    Ok((!ours).then(|| ignored_line(fetched, worktree.snapshot())))
 }
 
 /// Applies the back commit `back`, or keeps it when it touches what a sync-back never writes, its files would write
@@ -1817,11 +1864,11 @@ fn made_from(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>
 /// be removed then fails the run with nothing kept. Its fetched objects are moved into the store before it is kept or
 /// applied; when they cannot be, nothing is kept or applied, the line says where they are kept, and a passing run is 1.
 fn receive(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, status: i64) -> Result<End, End> {
-    let refused = refusal(attempt, worktree, back).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
-    if let Some(said) = refused.said {
-        return refused_end(attempt, worktree, back, said, status);
-    }
-    let (names, patch) = written_patch(attempt, worktree, back).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
+    let applicable = match refusal(attempt, worktree, back).map_err(|failed| kept_after(attempt, worktree, back, failed))? {
+        Verdict::Refused(said) => return refused_end(attempt, worktree, back, said, status),
+        Verdict::Allowed(applicable) => applicable,
+    };
+    let patch = written_patch(attempt, worktree, back, Some(&applicable.folder)).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
     if let Err(unmoved) = back.quarantine.moved_in(back.quarantine.wait, || {}) {
         attempt.say(unmoved_line(&unmoved));
         remove(&patch)?;
@@ -1829,8 +1876,8 @@ fn receive(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'
     }
     applied(attempt, worktree, &patch).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
     remove(&patch)?;
-    attempt.say(synced_line(&names));
-    if let Some(line) = other_changes_line(worktree, refused.local) {
+    attempt.say(synced_line(&changed_names(&applicable.changes)));
+    if let Some(line) = other_changes_line(worktree, applicable.local) {
         attempt.logged(&line);
     }
     Ok(End::Status(status))
@@ -1849,38 +1896,51 @@ fn refused_end(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Ba
     Ok(End::Status(not_passing(status)))
 }
 
-/// Why `back` is kept rather than applied, and how many paths of the worktree differ from its snapshot: the line
-/// said for a back commit that touches what a sync-back never writes, for one that writes, or deletes, a path through
-/// a checkout filter or `ident`, for one whose files would write more than the apply cap into the worktree, for one
-/// whose changes meet the worktree's own, or for one whose written path has a folder, file or link in the way here;
-/// `None` for the line when it may be applied.
-struct Refusal {
-    said: Option<String>,
-    local: usize,
+/// What a check of a back commit decided.
+enum Verdict<T> {
+    /// It is kept rather than applied: the line said for it.
+    Refused(String),
+    /// It passed the check, and what the check read of it.
+    Allowed(T),
 }
 
-/// Why `back` is kept rather than applied, and how many paths of the worktree differ from its snapshot at the
-/// check; the changes apply beside those paths when the line is `None`.
-fn refusal(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Refusal, End> {
-    if let Some(said) = never_written(attempt, worktree, back)? {
-        return Ok(Refusal { said: Some(said), local: 0 });
-    }
-    let checked = changed(attempt, worktree, back)?;
-    Ok(Refusal {
-        said: checked.refused,
-        local: checked.local,
+/// A back commit that may be applied: the paths it changes, and how many paths of the worktree differ from its
+/// snapshot, beside which the changes apply, and the worktree's git folder.
+struct Applicable {
+    changes: Vec<BackChange>,
+    local: usize,
+    folder: PathBuf,
+}
+
+/// Whether `back` may be applied, or the line said when it is kept: for a back commit that touches what a sync-back
+/// never writes, for one that writes, or deletes, a path through a checkout filter or `ident`, for one whose files
+/// would write more than the apply cap into the worktree, for one whose changes meet the worktree's own, or for one
+/// whose written path has a folder, file or link in the way here.
+fn refusal(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Verdict<Applicable>, End> {
+    let changes = match never_written(attempt, worktree, back)? {
+        Verdict::Refused(said) => return Ok(Verdict::Refused(said)),
+        Verdict::Allowed(changes) => changes,
+    };
+    let checked = changed(attempt, worktree, back, &changes)?;
+    Ok(match checked.refused {
+        Some(said) => Verdict::Refused(said),
+        None => Verdict::Allowed(Applicable {
+            changes,
+            local: checked.local,
+            folder: checked.folder,
+        }),
     })
 }
 
 /// The line said for a back commit `back` that touches what a sync-back never writes, that writes, or deletes, a path
-/// through a checkout filter or `ident`, or whose files would write more than the apply cap into the worktree; `None`
-/// when it does none of these.
-fn never_written(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Option<String>, End> {
+/// through a checkout filter or `ident`, or whose files would write more than the apply cap into the worktree; the
+/// paths it changes, from the one listing read here, when it does none of these.
+fn never_written(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Verdict<Vec<BackChange>>, End> {
     let snapshot = worktree.snapshot();
     let set = back.quarantine.env();
     let listing = git_call(attempt, worktree, &["diff-tree", "-r", "-z", "--raw", snapshot, back.commit], &set)?;
     if let Some(path) = forbidden(&listing) {
-        return Ok(Some(touched_line(&path, snapshot, back.commit)));
+        return Ok(Verdict::Refused(touched_line(&path, snapshot, back.commit)));
     }
     let paths = listed_paths(&listing);
     let attributes = attributes(attempt, worktree, &paths)?;
@@ -1890,12 +1950,15 @@ fn never_written(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back
         git_call(attempt, worktree, &["config", "-z", "--list"], &[])?
     };
     if let Some((path, attribute)) = filtered(&paths, &attributes, names_odd_driver(&config)) {
-        return Ok(Some(filtered_line(path, &attribute, snapshot, back.commit)));
+        return Ok(Verdict::Refused(filtered_line(path, &attribute, snapshot, back.commit)));
     }
     let written = written_blobs(&listing);
     let weights = weights(&written, &attributes, LineEnds::of(&config));
     let size = written_size(attempt, worktree, &written, &weights, &set)?;
-    Ok(written_line(size, attempt.apply_cap, snapshot, back.commit))
+    Ok(match written_line(size, attempt.apply_cap, snapshot, back.commit) {
+        Some(said) => Verdict::Refused(said),
+        None => Verdict::Allowed(back_changes(&listing)),
+    })
 }
 
 /// The bytes the files `written` write into the worktree total, each path counted: the sizes of their blobs, asked of
@@ -2192,10 +2255,12 @@ fn converts_to_crlf(given: &Attributes, ends: LineEnds) -> bool {
 }
 
 /// One entry of a `diff-tree -r -z --raw` listing: the mode and the blob id it gives its path, each empty when its
-/// header lacks them, and the path it names, or a rename's or a copy's source and destination.
+/// header lacks them, whether it deletes the path, and the path it names, or a rename's or a copy's source and
+/// destination.
 struct Entry<'a> {
     new_mode: &'a str,
     new_id: &'a str,
+    deleted: bool,
     paths: Vec<&'a str>,
 }
 
@@ -2218,6 +2283,7 @@ fn entries(listing: &str) -> Vec<Entry<'_>> {
         entries.push(Entry {
             new_mode: words.get(1).copied().unwrap_or_default(),
             new_id: words.get(3).copied().unwrap_or_default(),
+            deleted: words.get(4) == Some(&"D"),
             paths: fields.by_ref().take(count).collect(),
         });
     }
@@ -2386,42 +2452,38 @@ fn is_gitattributes(path: &str) -> bool {
     path.rsplit('/').next().is_some_and(|name| ordinal_upper(name) == ".GITATTRIBUTES")
 }
 
-/// The paths of the worktree that differ from its snapshot, and the line refusing the back commit's changes when
-/// one is there.
+/// The paths of the worktree that differ from its snapshot, its git folder, and the line refusing the back commit's
+/// changes when one is there.
 struct Changed {
     local: usize,
+    folder: PathBuf,
     refused: Option<String>,
 }
 
 /// Checks the worktree against its snapshot and against the back commit `back`: the paths that differ are compared
 /// with the back commit's own paths by [`overlap`]; when they meet none, every path the back commit writes must
 /// have a free way in the worktree ([`way_blocked`]). The tree `git add -A` would write for the worktree now is the
-/// snapshot's tree at once, with no local path listing; the back commit is listed once with its statuses.
-fn changed(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Changed, End> {
-    let now = snapshot::worktree(worktree.root(), attempt.git, attempt.call.interrupt).map_err(escaped_end)?;
+/// snapshot's tree at once, with no local path listing; the back commit's paths, `changes`, are the ones
+/// [`never_written`] listed.
+fn changed(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, changes: &[BackChange]) -> Result<Changed, End> {
+    let (now, folder) = snapshot::worktree_and_folder(worktree.root(), attempt.git, attempt.call.interrupt).map_err(escaped_end)?;
     let then = line(attempt, worktree, &["rev-parse", &format!("{}^{{tree}}", worktree.snapshot())], &[])?;
-    let changes = back_changes(attempt, worktree, back)?;
     let local = if now == then {
         Vec::new()
     } else {
         local_names(attempt, worktree, &then, &now)?
     };
-    let remote: Vec<String> = changes.iter().map(|change| change.path.clone()).collect();
-    if let Some(found) = overlap(&remote, &local) {
-        return Ok(Changed {
-            local: local.len(),
-            refused: Some(not_applied_line(worktree.snapshot(), back.commit, &found)),
-        });
-    }
-    if let Some(path) = way_blocked(worktree.root(), &changes).map_err(|why| End::Failed(escaped(&why)))? {
-        return Ok(Changed {
-            local: local.len(),
-            refused: Some(in_the_way_line(&path, worktree.snapshot(), back.commit)),
-        });
-    }
+    let refused = if let Some(found) = overlap(&changed_names(changes), &local) {
+        Some(not_applied_line(worktree.snapshot(), back.commit, &found))
+    } else {
+        way_blocked(worktree.root(), changes)
+            .map_err(|why| End::Failed(escaped(&why)))?
+            .map(|path| in_the_way_line(&path, worktree.snapshot(), back.commit))
+    };
     Ok(Changed {
         local: local.len(),
-        refused: None,
+        folder,
+        refused,
     })
 }
 
@@ -2578,13 +2640,12 @@ fn keep(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &str) -> Resul
     worktree.git.output(&call).map(drop).map_err(|error| escaped(&String::from(error)))
 }
 
-/// Writes the back commit's changes as a patch into the git folder, read through its quarantine: the names of the
-/// files it changes, and the patch, which the caller applies and removes. A patch that could not be written is removed
-/// here, and the diff's failure is the one the run ends with.
-fn written_patch(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<(Vec<String>, PathBuf), End> {
+/// Writes the back commit's changes as a patch into the git folder, read through its quarantine: the patch, which the
+/// caller applies and removes. `folder` is the git folder where a check already read it. A patch that could not be
+/// written is removed here, and the diff's failure is the one the run ends with.
+fn written_patch(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, folder: Option<&Path>) -> Result<PathBuf, End> {
     let set = back.quarantine.env();
-    let names: Vec<String> = back_changes(attempt, worktree, back)?.into_iter().map(|change| change.path).collect();
-    let patch = patch_file(attempt, worktree)?;
+    let patch = patch_file(attempt, worktree, folder)?;
     let output = format!("--output={}", patch.display());
     let diff = [
         "diff-tree",
@@ -2601,7 +2662,7 @@ fn written_patch(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back
         drop(remove(&patch));
         return Err(failed);
     }
-    Ok((names, patch))
+    Ok(patch)
 }
 
 /// Applies the patch `patch` to the worktree. A patch that did not apply is removed here, and the apply's failure is
@@ -2623,27 +2684,24 @@ struct BackChange {
     deleted: bool,
 }
 
-/// The paths the back commit `back` changes, against the worktree's snapshot, each with whether it is deleted, as
-/// git's plumbing lists them, no renaming looked for.
-fn back_changes(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Vec<BackChange>, End> {
-    let args = ["diff-tree", "-r", "-z", "--name-status", "--no-renames", worktree.snapshot(), back.commit];
-    let listed = git_call(attempt, worktree, &args, &back.quarantine.env())?;
-    Ok(parse_changes(&listed))
+/// The paths a back commit's `diff-tree -r -z --raw` `listing` names, in its order, each with whether it is deleted:
+/// the plumbing looks for no renaming unless asked to, so each entry names one path.
+fn back_changes(listing: &str) -> Vec<BackChange> {
+    entries(listing)
+        .into_iter()
+        .flat_map(|entry| {
+            let deleted = entry.deleted;
+            entry.paths.into_iter().map(move |path| BackChange {
+                path: path.to_owned(),
+                deleted,
+            })
+        })
+        .collect()
 }
 
-/// The status and path pairs in what `git diff-tree -z --name-status` wrote as `listed`, one [`BackChange`] each.
-fn parse_changes(listed: &str) -> Vec<BackChange> {
-    let mut fields = listed.split('\0').filter(|field| !field.is_empty());
-    let mut changes = Vec::new();
-    while let Some(status) = fields.next() {
-        if let Some(path) = fields.next() {
-            changes.push(BackChange {
-                path: path.to_owned(),
-                deleted: status == "D",
-            });
-        }
-    }
-    changes
+/// The paths of `changes`, in their order: what the synced line names and the worktree's own changes are held against.
+fn changed_names(changes: &[BackChange]) -> Vec<String> {
+    changes.iter().map(|change| change.path.clone()).collect()
 }
 
 /// The names in the NUL-separated list `listed`, as `git diff-tree -z --name-only` writes them.
@@ -2652,11 +2710,13 @@ fn split_names(listed: &str) -> Vec<String> {
 }
 
 /// A new, empty file in the git folder for this run's patch, named for the process and a nonce so no other process
-/// can name it beforehand; one already there fails the run.
-fn patch_file(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>) -> Result<PathBuf, End> {
+/// can name it beforehand; one already there fails the run. The git folder is `folder`, else asked of git.
+fn patch_file(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, folder: Option<&Path>) -> Result<PathBuf, End> {
     let name = format!("{PATCH}{}-{}{PATCH_SUFFIX}", std::process::id(), payload::job_nonce());
-    let printed = line(attempt, worktree, &["rev-parse", "--git-path", &name], &[])?;
-    let path = worktree.root().join(printed);
+    let path = match folder {
+        Some(folder) => folder.join(&name),
+        None => worktree.root().join(line(attempt, worktree, &["rev-parse", "--git-path", &name], &[])?),
+    };
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -5025,6 +5085,230 @@ mod tests {
         case.remove();
     }
 
+    /// A pair whose repository at `refused` has a back commit the first phase refuses, and whose other one holds a local
+    /// edit its back commit meets: both refusals are said, the first phase's first, and nothing is written.
+    fn both_refusals_said(name: &str, refused: usize) {
+        let overlapped = 1 - refused;
+        let case = PairCase::new(name);
+        let touching = case.plant(refused, &[(".gitmodules", "x\n")]);
+        let meeting = case.plant(overlapped, &[("a.txt", "box\n"), ("c.txt", "c\n")]);
+        put(&case.root(overlapped).join("a.txt"), "local\n");
+        let mut commits = [Some(touching.as_str()); 2];
+        commits[overlapped] = Some(&meeting);
+
+        let ended = case.synced(Some(&line_of(commits)));
+
+        assert!(
+            matches!(&ended, Ok(Synced { end: End::Status(1), reason: Some(reason) }) if *reason == super::PAIR_NOT_APPLIED),
+            "{ended:?}"
+        );
+        assert!(!case.root(refused).join(".gitmodules").exists(), "nothing is written to the refused repo");
+        let local = std::fs::read_to_string(case.root(overlapped).join("a.txt")).expect("a.txt is there");
+        assert_eq!(local, "local\n", "the local edit stands");
+        assert!(!case.root(overlapped).join("c.txt").exists(), "nor is anything written beside it");
+        let overlap = format!(
+            "gate: remote changes not applied: {}: the worktree changed during the run: a.txt; see git diff {} {}",
+            PAIR[overlapped],
+            &case.snapshots[overlapped].commit[..8],
+            &meeting[..8]
+        );
+        assert_eq!(without_sync_back(&case), [touched_in(&case, refused, &touching), overlap]);
+        assert_eq!(case.kept(refused), Some(touching), "the refused back commit is kept");
+        assert_eq!(case.kept(overlapped), Some(meeting), "and the overlapping one");
+        case.remove();
+    }
+
+    #[test]
+    fn a_pair_says_an_overlap_in_lib_beside_app_s_first_phase_refusal() {
+        both_refusals_said("app-refused-lib-met", 0);
+    }
+
+    #[test]
+    fn a_pair_says_an_overlap_in_app_beside_lib_s_first_phase_refusal() {
+        both_refusals_said("lib-refused-app-met", 1);
+    }
+
+    /// Makes `git add -A` fail in app's worktree: a new file there goes through a required clean filter that fails.
+    fn comparison_broken(case: &PairCase) {
+        for (key, value) in [("filter.slow.clean", "false"), ("filter.slow.required", "true")] {
+            asked(case.root(0), &[], &["config", key, value]).expect("the filter is configured");
+        }
+        put(&case.root(0).join(".git/info/attributes"), "*.slow filter=slow\n");
+        put(&case.root(0).join("held.slow"), "held\n");
+    }
+
+    /// Whether neither repository of `case` holds the file its back commit adds, app's `b.txt` and lib's `c.txt`.
+    fn nothing_written(case: &PairCase) -> bool {
+        !case.root(0).join("b.txt").exists() && !case.root(1).join("c.txt").exists()
+    }
+
+    /// lib's fetch fails, so the run ends with its reason, and app's own failed comparison is not lost beside it.
+    #[test]
+    fn a_failed_comparison_is_said_when_the_sibling_s_transfer_fails() {
+        let case = PairCase::new("compare-and-transfer");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        comparison_broken(&case);
+
+        let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &from_call(&case, 4, "exit 1"), |_| {});
+
+        assert_ended_by_lib_s_fetch(&case, &ended);
+        let said = without_retries(&case);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("gate: remote changes not applied: app: git ")
+                && said[0].contains(" add -A ")
+                && said[0].contains("held.slow: clean filter 'slow' failed"),
+            "app's failure is said, naming it: {said:?}"
+        );
+        assert!(nothing_written(&case), "nothing is written");
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), None), "app's back commit is kept");
+        case.remove();
+    }
+
+    /// What `case` said between its start and end lines, less the lines of a transfer that is tried again.
+    fn without_retries(case: &PairCase) -> Vec<String> {
+        let mut said = without_sync_back(case);
+        said.retain(|line| !line.starts_with("gate: bringing the results back from builder failed ("));
+        said
+    }
+
+    /// Fails unless `ended` is the failure of the fetch in lib's worktree, app's back commit kept.
+    fn assert_ended_by_lib_s_fetch(case: &PairCase, ended: &Result<Synced, End>) {
+        assert!(
+            matches!(ended, Err(End::Failed(why) | End::TransferFailed(why))
+                if why.contains(" fetch ") && why.contains(&escaped(&case.roots[1])) && why.ends_with(KEPT_PAIR)),
+            "the end is lib's fetch: {ended:?}"
+        );
+    }
+
+    #[test]
+    fn an_overlap_is_said_when_the_sibling_s_transfer_fails() {
+        let case = PairCase::new("overlap-and-transfer");
+        let app = case.plant(0, &[("a.txt", "box\n"), ("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        put(&case.root(0).join("a.txt"), "local\n");
+
+        let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &from_call(&case, 4, "exit 1"), |_| {});
+
+        assert_ended_by_lib_s_fetch(&case, &ended);
+        let refused = format!(
+            "gate: remote changes not applied: app: the worktree changed during the run: a.txt; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_retries(&case), [refused]);
+        assert_eq!(text_of(&case, "a.txt"), "local\n", "the local edit stands");
+        assert!(nothing_written(&case), "nothing is written");
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), None), "app's back commit is kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_failed_comparison_fails_the_pair_and_keeps_both_back_commits() {
+        let case = PairCase::new("compare-fails");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        comparison_broken(&case);
+
+        let ended = case.synced(Some(&line_of([Some(&app), Some(&lib)])));
+
+        assert!(
+            matches!(&ended, Err(End::Failed(why))
+                if why.contains(" add -A ") && why.contains("clean filter 'slow' failed") && why.ends_with(KEPT_PAIR)),
+            "{ended:?}"
+        );
+        assert_eq!(without_sync_back(&case), Vec::<String>::new(), "the run's own end says it");
+        assert!(nothing_written(&case), "nothing is written");
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), Some(lib)), "both back commits are kept");
+        case.remove();
+    }
+
+    /// The commit a scratch clone's `HEAD` holds once `path` is written and committed there, pushed to `reference` of
+    /// the bare repository at `at`: made from whatever the clone [`PairCase::plant`] left stands on.
+    fn planted_on(case: &PairCase, at: usize, path: &str, reference: &str) -> String {
+        let scratch = case.folder.join(format!("scratch-{}", PAIR[at]));
+        put(&scratch.join(path), "more\n");
+        asked(&scratch, &[], &["add", "-A", "-f"]).expect("the file is added");
+        asked(&scratch, &[], &[&COMMITTER[..], &["commit", "--quiet", "-m", "more"]].concat()).expect("the commit is made");
+        let bare = case.folder.join("builder").join(format!("{}.git", PAIR[at]));
+        asked(&scratch, &[], &["push", "--quiet", &bare.to_string_lossy(), &format!("HEAD:{reference}")]).expect("the commit is pushed");
+        asked(&scratch, &[], &["rev-parse", "HEAD"]).expect("HEAD is read").trim_end().to_owned()
+    }
+
+    /// What `case` says when lib's fetched commit `stale` is ignored and app could have been applied.
+    fn ignored_in_lib(case: &PairCase, stale: &str) -> [String; 2] {
+        [
+            format!(
+                "gate: ignored stale remote changes {}: lib: not made from snapshot {}",
+                &stale[..8],
+                &case.snapshots[1].commit[..8]
+            ),
+            "gate: remote changes not applied to app either: a sync-back of a pair is all or nothing".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn a_stale_back_commit_of_another_parent_applies_nothing_in_a_pair() {
+        let case = PairCase::new("stale-parent");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        case.plant(1, &[("c.txt", "c\n")]);
+        let stale = planted_on(&case, 1, "e.txt", &format!("refs/gate-back/{KEY}"));
+
+        let ended = case.synced(Some(&line_of([Some(&app), Some(&stale)])));
+
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(1), .. })), "{ended:?}");
+        assert_eq!(without_sync_back(&case), ignored_in_lib(&case, &stale));
+        assert!(nothing_written(&case) && !case.root(1).join("e.txt").exists(), "nothing is written");
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), None), "only app's is kept");
+        case.remove();
+    }
+
+    /// lib's ref moves between its `ls-remote` and its fetch to another commit, itself made from this run's snapshot:
+    /// only that it is not the one the box named tells them apart.
+    #[test]
+    fn a_moved_ref_s_commit_of_the_same_snapshot_applies_nothing_in_a_pair() {
+        let case = PairCase::new("stale-moved");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        let scratch = case.folder.join("scratch-lib");
+        asked(&scratch, &[], &["reset", "--quiet", "--hard", &case.snapshots[1].commit]).expect("the clone goes back to the snapshot");
+        let moved = planted_on(&case, 1, "e.txt", "refs/heads/moved");
+        let bare = case.folder.join("builder").join("lib.git").to_string_lossy().replace('\\', "/");
+        let through = from_call(&case, 4, &format!("git --git-dir='{bare}' update-ref refs/gate-back/{KEY} {moved}"));
+
+        let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &through, |_| {});
+
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(1), .. })), "{ended:?}");
+        assert_eq!(without_sync_back(&case), ignored_in_lib(&case, &moved));
+        assert!(nothing_written(&case) && !case.root(1).join("e.txt").exists(), "nothing is written");
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), None), "only app's is kept");
+        case.remove();
+    }
+
+    /// A stage ignores such a commit and ends as one whose hooks changed nothing.
+    #[test]
+    fn a_stale_back_commit_of_another_parent_is_ignored_by_a_stage() {
+        let case = stage_case("stale-stage", &[]);
+        case.plant(0, &[("a.txt", "fixed\n")]);
+        let stale = planted_on(&case, 0, "a.txt", &format!("refs/gate-back/{KEY}"));
+
+        let (ended, staged) = staged_through(&case, &case.local(), 0);
+
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(0), .. })), "{ended:?}");
+        assert_eq!(staged, Some(Staged::Clean));
+        let ignored = format!(
+            "gate: ignored stale remote changes {}: not made from snapshot {}",
+            &stale[..8],
+            &case.snapshots[0].commit[..8]
+        );
+        assert_eq!(without_sync_back(&case), [ignored]);
+        assert_eq!(text_of(&case, "a.txt"), "a\n", "nothing is written");
+        assert_eq!(staged_names(&case), "", "nothing is staged");
+        assert_eq!(case.kept(0), None, "nothing is kept");
+        case.remove();
+    }
+
     #[test]
     fn a_pair_applies_a_disjoint_edit_in_each_repo() {
         let case = PairCase::new("pair-disjoint");
@@ -5336,7 +5620,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_folder_appearing_after_the_first_check_is_refused_before_any_write() {
+    fn a_pair_folder_appearing_after_its_repo_s_fetch_is_refused_before_any_write() {
         let case = PairCase::new("pair-way-recheck");
         let app = case.plant(0, &[("gen", "gen\n")]);
         let lib = case.plant(1, &[("c.txt", "c\n")]);
@@ -5710,7 +5994,7 @@ mod tests {
     /// The upload-pack the builder runs changes app's `a.txt` from its third call on, lib's `ls-remote`: after app was
     /// fetched and checked, before any write.
     #[test]
-    fn a_worktree_changed_after_its_first_check_is_refused_before_any_write() {
+    fn a_worktree_changed_after_its_own_fetch_is_refused_before_any_write() {
         let case = PairCase::new("rechecked");
         let app = case.plant(0, &[("b.txt", "b\n")]);
         let lib = case.plant(1, &[("c.txt", "c\n")]);
@@ -6335,8 +6619,14 @@ mod tests {
     /// The local transport whose upload-pack runs the shell words `then` from its second call on, the fetch's: after the
     /// stage asked for its back commit, before anything is written.
     fn on_fetch(case: &PairCase, then: &str) -> Through {
+        from_call(case, 2, then)
+    }
+
+    /// The local transport whose upload-pack runs the shell words `then` from its call `nth` on: a pair makes two for
+    /// each repository, its `ls-remote`'s and then its fetch's, so lib's fetch is the fourth.
+    fn from_call(case: &PairCase, nth: u32, then: &str) -> Through {
         let count = case.folder.join("calls").to_string_lossy().replace('\\', "/");
-        let pack = format!("f() {{ echo x >> '{count}'; if [ $(wc -l < '{count}') -ge 2 ]; then {then}; fi; git-upload-pack \"$@\"; }}; f");
+        let pack = format!("f() {{ echo x >> '{count}'; if [ $(wc -l < '{count}') -ge {nth} ]; then {then}; fi; git-upload-pack \"$@\"; }}; f");
         Through {
             local: case.local(),
             pack: Some(pack),

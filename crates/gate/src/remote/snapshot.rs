@@ -200,11 +200,23 @@ pub(crate) fn save(root: &Path, bound: &[(&str, &OsStr)], reference: &SnapshotRe
 }
 
 /// The tree of the worktree at `root` as `git add -A` and `git write-tree` write it through a copy of its index: what
-/// the sync-back compares against the snapshot's tree, and no commit. git is ended at `bounds`' limit or by the console
-/// `interrupt`.
-pub(super) fn worktree(root: &Path, bounds: GitBounds, interrupt: Option<Interrupt>) -> Result<String, GitError> {
+/// the sync-back compares against the snapshot's tree, and no commit. With it, the worktree's own git folder, where that
+/// copy was, which in a linked worktree is that worktree's own: where `git rev-parse --git-path` puts a file of the
+/// gate's. git is ended at `bounds`' limit or by the console `interrupt`.
+pub(super) fn worktree_and_folder(root: &Path, bounds: GitBounds, interrupt: Option<Interrupt>) -> Result<(String, PathBuf), GitError> {
     let git = Git::find(root).map_err(GitError::Failed)?;
-    worktree_tree(&Calls::new(&git, root, &[], bounds, interrupt)).map(|(tree, _)| tree)
+    let (tree, paths) = worktree_tree(&Calls::new(&git, root, &[], bounds, interrupt))?;
+    let folder = paths
+        .copy
+        .parent()
+        .ok_or_else(|| GitError::Failed(format!("the index copy {} is in no folder", paths.copy.display())))?;
+    Ok((tree, folder.to_path_buf()))
+}
+
+/// The tree alone of [`worktree_and_folder`].
+#[cfg(test)]
+fn worktree(root: &Path, bounds: GitBounds, interrupt: Option<Interrupt>) -> Result<String, GitError> {
+    worktree_and_folder(root, bounds, interrupt).map(|(tree, _)| tree)
 }
 
 /// A copy of a worktree's index in its git folder, which git is pointed at with `GIT_INDEX_FILE` to check a patch

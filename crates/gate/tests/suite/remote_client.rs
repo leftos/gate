@@ -1368,6 +1368,117 @@ fn a_simple_routed_run_starts_at_most_its_counted_git_processes() {
     );
 }
 
+/// The git subcommand of a traced process's `argv`: its first word after git's own that is no option of git itself, nor
+/// the value of one that takes its value as a word of its own; empty when it has none.
+fn git_verb(argv: &str) -> String {
+    let words: Vec<String> = serde_json::from_str(argv).expect("a traced argv is a list of words");
+    let mut words = words.into_iter().skip(1);
+    while let Some(word) = words.next() {
+        if ["-c", "-C", "--git-dir", "--work-tree"].contains(&word.as_str()) {
+            words.next();
+        } else if !word.starts_with('-') {
+            return word;
+        }
+    }
+    String::new()
+}
+
+/// The most git processes a run with a sync-back starts, on the PC and the box together, children of git counted: in
+/// all, and for each verb the sync-back's own calls use.
+struct SyncBackStarts {
+    total: usize,
+    verbs: [(&'static str, usize); 6],
+}
+
+/// Those of a pair whose two repositories each changed one file.
+const PAIR_SYNC_BACK_STARTS: SyncBackStarts = SyncBackStarts {
+    total: 119,
+    verbs: [
+        ("rev-parse", 15),
+        ("add", 6),
+        ("write-tree", 6),
+        ("diff-tree", 4),
+        ("rev-list", 10),
+        ("apply", 4),
+    ],
+};
+
+/// Those of a single repository that changed one file.
+const SINGLE_SYNC_BACK_STARTS: SyncBackStarts = SyncBackStarts {
+    total: 57,
+    verbs: [
+        ("rev-parse", 7),
+        ("add", 3),
+        ("write-tree", 3),
+        ("diff-tree", 2),
+        ("rev-list", 5),
+        ("apply", 1),
+    ],
+};
+
+/// Fails when the git processes traced into `traces` are more than `most` in all or for one of its verbs, naming every
+/// count and every process.
+fn assert_git_starts_within(traces: &Path, most: &SyncBackStarts) {
+    let starts = git_starts(traces);
+    let counted: Vec<(&str, usize)> = most
+        .verbs
+        .iter()
+        .map(|(verb, _)| (*verb, starts.iter().filter(|argv| git_verb(argv) == *verb).count()))
+        .collect();
+    let within = counted.iter().zip(&most.verbs).all(|((_, count), (_, ceiling))| count <= ceiling);
+    assert!(
+        starts.len() <= most.total && within,
+        "{} git processes of at most {}, {counted:?} of at most {:?}:\n{}",
+        starts.len(),
+        most.total,
+        most.verbs,
+        starts.join("\n")
+    );
+}
+
+/// A single repository's run whose one changed file comes back, its git processes counted as the simple pass's are: a
+/// sync-back that asks git twice for one answer shows here.
+#[test]
+fn a_sync_back_starts_at_most_its_counted_git_processes() {
+    let case = client_case("client-git-back");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let traces = case.folder().join(".tmp").join("git-trace2");
+    fs::create_dir_all(&traces).expect("the trace folder can be made");
+    let mut gate = client_gate(&case, "out.log", &steps, &[r".\tool.exe", "mark", "made-on-box.txt"]);
+    gate.env("GIT_TRACE2_EVENT", &traces);
+
+    let outcome = finish(gate);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(case.folder().join("made-on-box.txt").exists(), "the change came back: {outcome:?}");
+    assert_git_starts_within(&traces, &SINGLE_SYNC_BACK_STARTS);
+}
+
+/// A pair's run whose two repositories each bring one changed file back, its git processes counted the same way.
+#[test]
+fn a_pair_sync_back_starts_at_most_its_counted_git_processes() {
+    let (case, _, name, sibling) = pair_case("cl-git-pair-back", &[], sibling_repository);
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let traces = case.folder().join(".tmp").join("git-trace2");
+    fs::create_dir_all(&traces).expect("the trace folder can be made");
+    let on_sibling = format!(r"..\{name}\made-on-sibling.txt");
+    let command = [r".\tool.exe", "mark", "made-on-box.txt", "mark", &on_sibling];
+    let mut gate = client_gate(&case, "out.log", &steps, &command);
+    gate.env("GIT_TRACE2_EVENT", &traces);
+
+    let outcome = finish(gate);
+    let synced = sibling.join("made-on-sibling.txt").exists();
+    fs::remove_dir_all(&sibling).expect("the sibling can be removed");
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(
+        case.folder().join("made-on-box.txt").exists(),
+        "the main repository's change came back: {outcome:?}"
+    );
+    assert!(synced, "the sibling's change came back: {outcome:?}");
+    assert_git_starts_within(&traces, &PAIR_SYNC_BACK_STARTS);
+}
+
 /// The command makes a file the sync-back brings and one the outputs fetch brings, so each transfer is named.
 #[test]
 fn a_routed_pass_splits_its_time() {

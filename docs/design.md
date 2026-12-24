@@ -4001,7 +4001,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The fetch writes into a quarantine, a new folder `<git common dir>\objects\incoming-gate-<pid>-<start ms>-<nonce>` (this gate's pid, its start in Unix epoch milliseconds and a nonce), with `GIT_OBJECT_DIRECTORY` the quarantine and `GIT_ALTERNATE_OBJECT_DIRECTORIES` the real store (C-quoted when its path holds `;` or starts with `"`), so nothing reaches the real store before the back commit is kept or applied.
 
-    The fetch and the calls that read its objects (`rev-list --parents`, the `diff-tree` calls, `cat-file --batch-check`) run with that environment; `rev-parse FETCH_HEAD`, the snapshot calls, the `diff-tree` of the worktree's own changes, `update-ref` and `git apply` run without it.
+    The fetch and the calls that read its objects (`rev-list --parents`, the `diff-tree` calls, `cat-file --batch-check`) run with that environment; `rev-parse FETCH_HEAD` (made only when the `rev-list` fails), the snapshot calls, the `diff-tree` of the worktree's own changes, `update-ref` and `git apply` run without it.
 
     A folder that cannot be made says `gate: the remote run failed: cannot make <folder>: <error>`, and a start of this gate that cannot be read (`--test-own-start-fails` makes it fail) `gate: the remote run failed: cannot read this gate's start: <error>`.
 
@@ -4011,6 +4011,8 @@ A command that names none of those, whose first positional word is a folder that
 
     Their output stays out of the run's log. No back ref on the builder means the command changed nothing, and the run ends with the command's status and no line. A Ctrl+C during either call ends the run as an interrupt.
     - A back commit whose only parent is not this run's snapshot, or a fetched commit that is not the one `ls-remote` advertised for exactly that ref, says `gate: ignored stale remote changes <back 8 hex>: not made from snapshot <snapshot 8 hex>`, applies nothing and leaves the status.
+
+      One `git rev-list --parents -n 1 FETCH_HEAD --` answers both which commit was fetched and what it was made from. `git rev-parse FETCH_HEAD` runs only when that call fails: when it names the advertised commit, or itself fails, the run fails.
     - A back commit that touches a path with a component starting with `.git` (letter case aside: `.gitignore`, `.gitattributes`, `.gitmodules`, `.git`, `.github`) or named `.lfsconfig` (at any depth), or makes a symbolic link (mode 120000) or a submodule (160000), is never applied, since the builder is trusted less than this machine: such a change could widen what the next snapshot uploads or plant what runs here.
 
       The names are matched as Windows opens them: `\` counts as a separator, `name:stream` as `name`, trailing dots and spaces are dropped, and the 8.3-shaped aliases (`GIT~1`, `GITATT~1`, `GITHUB~1`, `LFSCON~1`) count as the names they shorten.
@@ -4035,7 +4037,7 @@ A command that names none of those, whose first positional word is a folder that
     - A size answer that is not one size per blob id fails the run with `gate: the remote run failed: git cat-file --batch-check=%(objectsize) failed in <root>: it answered '<line>' for <id>` (or `it answered <n> line(s) for <m> object(s)`), keeps the back commit and ends with `; the changes are kept: see git diff <snapshot 8 hex> <back 8 hex>`.
 
       When git succeeded but its fed input did not get through, the failure reads `cannot feed git its input: <error>` (or `... it did not end within <n> s of git's exit`).
-    - A worktree whose tree (what `git add -A` and `git write-tree` write through a copy of the index, `snapshot::worktree`) is the snapshot's has no changed path to compare. When it differs, the paths that differ are compared with the paths the back commit changes, both listed by `git diff-tree` with no rename detection.
+    - A worktree whose tree (what `git add -A` and `git write-tree` write through a copy of the index, `snapshot::worktree_and_folder`) is the snapshot's has no changed path to compare. When it differs, the paths that differ are compared with the paths the back commit changes, neither with rename detection: the local ones are listed by `git diff-tree`, and the back commit's come from the `diff-tree -r -z --raw` listing the `.git*` check reads.
 
       The back commit is refused only when one of its paths meets one that changed here (the two are equal without regard to letter case, or one is a folder above the other), or when a `.gitattributes` file at any depth changed here. Files git ignores never count in this comparison.
 
@@ -4050,7 +4052,9 @@ A command that names none of those, whose first positional word is a folder that
       A back commit refused by either check is kept at the local `refs/gate-remote/<key>-back`, a passing run becomes status 1, and a failing run keeps its status.
     - Otherwise the diff from the snapshot to the back commit is written by `git diff-tree -p --binary --full-index -r` (plumbing, so no diff setting or `GIT_EXTERNAL_DIFF` shapes it) to `<git dir>/gate-remote-<pid>-<nonce>.patch`, a file the gate creates new, applied with `git -c core.protectNTFS=true apply --whitespace=nowarn -- <patch>`, and the patch is removed whether or not it applied.
 
-      The run says `gate: synced back <n> file(s): <names joined by ", ">`, names from `git diff-tree -r -z --name-status --no-renames` with control characters escaped; the client says it only when the patch lists a file, so a back commit that changes no file ends without it.
+      `<git dir>` is the worktree's own git folder, which the comparison already read; a commit stage asks `git rev-parse --git-path`.
+
+      The run says `gate: synced back <n> file(s): <names joined by ", ">`, names from the same `--raw` listing with control characters escaped; the client says it only when the patch lists a file, so a back commit that changes no file ends without it.
 
       When other paths changed here during the run, the log alone also gets `gate: <n> other file(s) changed here during the run; the remote changes touch none of them`, `<n>` counting those paths. The changes are applied beside them, the run keeps its status and its outputs come back.
     - A git failure here ends the run with status 1 and `gate: the remote run failed: ...`, with no fallback, except a failure as a connection fails, which is retried as below.
@@ -4105,10 +4109,14 @@ A command that names none of those, whose first positional word is a folder that
       The box says `gate: remote back commits: failed` instead of the commits on every pair exit past its refusal checks that did not push every back commit: a failed lock, stop event, back ref clear, layout step, checkout, subfolder check or tools restore, a command killed by the ceiling, a failed commit or push, and a failed wait for the command only once its job has ended and its output drained.
 
       A busy, layout or tools refusal says no back commits line. `failed` and a line of only `none` apply nothing and leave the run's status.
-    - In a pair, each repo with a back commit is fetched into a quarantine of its own in its own object store and checked as above, with the repo's name right after the first colon of each refusal (`gate: remote changes not applied: <repo>: <why>`). A back commit the builder does not advertise as the line's says `gate: remote changes not applied: <repo>: the builder does not have the commit it named (<back 8 hex>)`.
+    - In a pair, each repo with a back commit is fetched into a quarantine of its own in its own object store, its commit checked as above (the worktree comparison apart) and its objects moved in, in pair order. Then the worktree of each repo that passed is compared with its snapshot by the same rule, once, after every fetch and before any write, so a repo refused for its commit is said before one refused for a local edit.
+
+      Each refusal has the repo's name right after its first colon (`gate: remote changes not applied: <repo>: <why>`). A back commit the builder does not advertise as the line's says `gate: remote changes not applied: <repo>: the builder does not have the commit it named (<back 8 hex>)`.
 
       Any refusal, ignored commit or failed move applies nothing in any repo and keeps every back commit it took at its worktree's `refs/gate-remote/<key>-back`; a repo that could have been applied is named in `gate: remote changes not applied to <repos> either: a sync-back of a pair is all or nothing`, and a passing run becomes 1.
-    - Otherwise the PC checks each worktree again by the same rule (it does so after every fetch and just before it writes), writes every repo's patch and checks it with `git apply --check` (a failure says `git apply --check failed in <repo> (<why>); nothing was applied` and fails the run), looks at the interrupt once (`--test-remote-interrupt-at apply` raises it there), and applies the patches in pair order.
+
+      When one repo's fetch, or another step before the comparison, fails outright, the repos already fetched that passed are still compared and their refusals said, and the run ends with that first failure. A comparison that itself fails there says `gate: remote changes not applied: <repo>: <why>`. An interrupt compares nothing more.
+    - Otherwise the PC writes every repo's patch and checks it with `git apply --check` (a failure says `git apply --check failed in <repo> (<why>); nothing was applied` and fails the run), looks at the interrupt once (`--test-remote-interrupt-at apply` raises it there), and applies the patches in pair order.
 
       It says `gate: synced back <n> file(s) in <repo>: <names>` for each, and in the log alone `gate: <n> other file(s) changed here during the run in <repo>; the remote changes touch none of them` for one with other changed paths.
     - An apply that fails after the first fails the run with `git apply failed in <repo> (<why>); applied: <repos or none>; not applied: <repos>`. Any step that fails or is interrupted keeps every taken back commit and ends `; the changes are kept: see git diff in each repo at refs/gate-remote/<key>-back` (an interrupt says it as the single repository's does).
