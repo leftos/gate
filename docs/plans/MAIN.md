@@ -7,7 +7,6 @@
 - [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
 - [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
 - [ ] GATE-1293 Find why the Windows builder's work volume wedges, and say a wedged builder is not unreachable — Urgent · Remote
-- [ ] GATE-1329 Find why the sibling's deleted LFS object was sent in a_pair_whose_sibling_object_is_missing_falls_back_lfs_naming_the_sibling — Urgent · Remote
 - [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
 - [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
@@ -44,7 +43,7 @@
 - [ ] GATE-618 Turn off auto gc in the box's shared bare repositories
 - [ ] GATE-1095 Log a routed run's checkout lines on the box's clock
 - [ ] GATE-428 Report a desktop task whose instance already ended as started with no process, not unknown
-- [ ] GATE-273 Read a dotnet tools manifest at the repo root as a toolchain pin
+- [ ] GATE-273 Hash both dotnet tools manifests of a folder on the boxes, and delete the unread manifest parser
 - [ ] GATE-109 Remote: carry every verb of a routed run over one ssh connection (gate box serve)
 - [ ] GATE-1102 Bound an archive's list at the writer and by its item count
 - [ ] GATE-27 Remote: remember a builder's failures per host (short backoff, loss counter)
@@ -110,10 +109,8 @@
 - [ ] GATE-1265 Refine the key wait past its bound: exact grace, one survey, lane holders
 - [ ] GATE-336 Refuse a routed input that grew between the walk and the pack
 - [ ] GATE-337 Report busy, layout and unreachable for the routed inputs calls
-- [ ] GATE-339 Ask git for a routed run's worktree once, not twice
 - [ ] GATE-341 Pin a pair's sync-back git calls to the places the run checked
 - [ ] GATE-342 Give the box's inputs verb a heartbeat the client watches
-- [ ] GATE-1277 Decide how towercab-3d's building-type data builds run on a builder
 - [ ] GATE-343 Heal every wrong cached input hash at once
 - [ ] GATE-344 Leave git-tracked folders out of a routed build's stale line
 - [ ] GATE-345 Bound a routed pair's sibling walks for the stale line
@@ -149,7 +146,6 @@
 - [ ] GATE-460 Judge the --cd tree lookup by final paths, not spellings
 - [ ] GATE-462 Pin the in-box gate's wiring with tests that fail on revert
 - [ ] GATE-464 End a routed WSL command's VM processes when the box kills its run
-- [ ] GATE-465 Route a run's --env value that names a path inside the worktree to the builder's work folder
 - [ ] GATE-467 Count a nested gate started under a packaged pwsh as its parent's progress
 - [ ] GATE-489 Refuse or document a routed run whose unreadable toolchain manifest may hold an Unreal pin
 - [ ] GATE-495 Judge the declarations folder's volume from its opened handle, not its drive letter
@@ -259,12 +255,10 @@
 - [ ] GATE-850 Let the Unix box take the failure-cap test seam and test its caps
 - [ ] GATE-851 Measure and cut the failure globs' manifest cost on passing runs
 - [ ] GATE-852 Count only carried bytes toward the failure outputs' 1 GiB total
-- [ ] GATE-854 Measure yaat's routed commit-hook build against a local one
 - [ ] GATE-855 Keep a passing failure-only routed run's status when its outputs line is missing
 - [ ] GATE-858 Share one transport choice, builder list and box call across gate drain, check and prune
 - [ ] GATE-862 Remove a pruned key's files under a builder that left remote.json
 - [ ] GATE-863 Pin --use-current-runtime in builds_in_place and widen the cross plan's known dotnet switches
-- [ ] GATE-866 Restore here for a folder target that holds one project, so --no-build after a routed build keeps the word
 - [ ] GATE-870 Harden the detached prune sweep's tests and edges (GATE-689 brief 3 review)
 - [ ] GATE-872 Summarise the gone worktrees a push's prune sweep marks instead of one line each
 - [ ] GATE-880 Settle the box hold verb's drain barrier and fix its smaller review findings
@@ -299,8 +293,6 @@
 - [ ] GATE-949 Tidy the several-pool wait's edges: a retried run's room check, early not-trying notes, one drain-marker note per builder, a non-list alsoPools
 - [ ] GATE-950 Bound git_ran's post-exit reader and feed joins on the Windows box with the forwarders' drain, saying GIT_LEFTOVER
 - [ ] GATE-951 Say the tailscale-path-not-read line only when the read is truly late, not after every routed run
-- [ ] GATE-953 Cut the pair sync-back's chain of about 45 serial git calls on the builder
-- [ ] GATE-955 Read the durations store once per routing decision, not twice for a light run
 - [ ] GATE-964 Keep a PC-changed output's path from tripping the failure-marker scan on a passing routed run
 - [ ] GATE-965 Clear or replace stale refs/remotes/origin refs in a builder work repo
 - [ ] GATE-966 Set refs/remotes/origin/HEAD in a builder work repo when the PC sends a base
@@ -308,7 +300,6 @@
 - [ ] GATE-968 Delete a key's refs in one git call per bare on the Unix box's keyed prune
 - [ ] GATE-970 Pin a routed run's origin default branch to the base its own push sent
 - [ ] GATE-981 Name nested repos, git -C commits and light commits correctly in the local-run census
-- [ ] GATE-983 Restore a routed dotnet build's project here when it is named by its folder
 - [ ] GATE-984 Bring back less than every bin after a routed yaat test-all
 - [ ] GATE-992 Keep the desktop holder record in one box-wide place, not each payload's work root
 - [ ] GATE-993 Clear a refused desktop holder stage, and never name a killed holder from its stale record
@@ -360,8 +351,8 @@
 - [ ] GATE-1262 Give lanes to routed runs that bring outputs back
 - [ ] GATE-1263 Remove a nothing-back record only when it is the one the clear decided on
 - [/] GATE-1315 Cap the suite's threads on the builder so other repos' runs keep their speed (sub-issue of GATE-1293)
-- [ ] GATE-1327 Tell a box git step that exits 255 apart from a lost ssh connection
-- [ ] GATE-1328 Keep a nothing-back record's built list from outliving a newer build on the builder
+- [ ] GATE-1330 Keep a whole-solution build here from clearing a nothing-back record a routed run just wrote
+- [ ] GATE-1331 Ask the other .NET repos to keep the commit sha out of their assemblies
 
 ## Cutover sweep
 
