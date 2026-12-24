@@ -311,7 +311,7 @@ step_rust() {
         sh "$fetched" -y --no-modify-path --default-toolchain stable --profile minimal -c clippy -c rustfmt
     fi
     for tc in stable 1.98.1 1.96.1 1.89.0; do
-        "$cargo_home/bin/rustup" toolchain install "$tc" --profile minimal -c clippy -c rustfmt
+        "$cargo_home/bin/rustup" toolchain install "$tc" --no-self-update --profile minimal -c clippy -c rustfmt
     done
 }
 

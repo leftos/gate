@@ -382,8 +382,9 @@ Invoke-Step 'Rust (stable, 1.98.1, 1.96.1, 1.89.0)' {
     $f = Get-File 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
     Invoke-Installer $f @('-y', '--default-toolchain', 'stable', '--profile', 'minimal', '-c', 'clippy', '-c', 'rustfmt')
     $rustup = Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe'
-    foreach ($tc in '1.98.1', '1.96.1', '1.89.0') {
-        & $rustup toolchain install $tc --profile minimal -c clippy -c rustfmt
+    foreach ($tc in 'stable', '1.98.1', '1.96.1', '1.89.0') {
+        # A self-update between two calls replaces rustup.exe under the next one, which then fails.
+        & $rustup toolchain install $tc --no-self-update --profile minimal -c clippy -c rustfmt
         if ($LASTEXITCODE) { throw "rustup toolchain install $tc exited $LASTEXITCODE" }
     }
     & $rustup target add x86_64-unknown-linux-gnu
