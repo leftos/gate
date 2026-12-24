@@ -202,6 +202,8 @@ Holding a case's `out.log` open with delete sharing keeps its text past the case
 
 An exited process's image cannot be read even while a handle keeps it, so a process line read after the exit says `?`.
 
+A case that commits an LFS file and later removes its object sets the file's last write back before the commit (`settled_lfs_file` in `remote_lfs.rs`). git compares by content a file no older than the index, so a file written in the index's own second is cleaned again by the gate's `git add -A`, which stores the object the case removed. `--stress-count 30` on one such case, read against the log's process lines, shows a set-up fault of this kind in minutes, with no load (GATE-1329).
+
 A suite guard clocked from a call's start times the whole run, which a loaded full suite stretches: a hang guard is clocked from the event it guards, or is the suite's `HANG_GUARD`.
 
 A gated command run in a worktree from elsewhere takes an absolute `-Log`: the launcher reads a relative one against the caller's folder before `-Cd` (design.md P5), so it lands in the main checkout's `.tmp`, where two agents' logs of one name overwrite each other. Every brief that names `-Cd` names its logs by absolute path under that worktree.

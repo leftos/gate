@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -70,12 +71,24 @@ fn two_builder_routed(case: &Case) {
     crate::support::write_remote_json(case, &routing.to_string());
 }
 
+/// Sets the last write of the LFS file at `path` an hour back, before git adds it: git compares by content a file no
+/// older than the index, so the gate's own `git add -A` would clean the file and put an object a case removed back.
+fn settled_lfs_file(path: &Path) {
+    let hour = Duration::from_hours(1);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - hour))
+        .expect("the LFS file's last write can be set");
+}
+
 /// Has git-lfs keep the case's `*.bin` files, its filter set in the repository alone, and commits `a.bin` holding
 /// [`CONTENT`], so the repository's LFS store holds its object.
 fn with_lfs_file(case: &Case) {
     git(case, &["lfs", "install", "--local", "--skip-repo"]);
     write(case, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
     write(case, "a.bin", CONTENT);
+    settled_lfs_file(&case.folder().join("a.bin"));
     git(case, &["add", "-A"]);
     git(case, &["commit", "--quiet", "-m", "lfs"]);
 }
@@ -86,6 +99,35 @@ fn lfs_case(name: &str) -> Case {
     with_lfs_file(&case);
     routed(&case);
     case
+}
+
+/// How long after the LFS file `file` in `repo` its index was last written; zero when the index is older.
+fn index_after(repo: &Path, file: &str) -> Duration {
+    let at = |path: PathBuf| {
+        fs::metadata(path)
+            .expect("the file has a last write")
+            .modified()
+            .expect("a last write can be read")
+    };
+    let index = at(repo.join(".git").join("index"));
+    index.duration_since(at(repo.join(file))).unwrap_or_default()
+}
+
+/// Both of a pair's repositories keep their LFS files older than their index: git compares by content a file no older
+/// than the index when it adds again, so these files must stay settled for a case's removed object to stay removed.
+#[test]
+fn the_cases_lfs_files_are_older_than_their_index() {
+    let (case, _, _, sibling) = pair_case("client-lfs-settled", &[], sibling_with_lfs_file);
+    with_lfs_file(&case);
+    let main = index_after(&case.folder(), "a.bin");
+    let beside = index_after(&sibling, "b.bin");
+    fs::remove_dir_all(&sibling).expect("the sibling can be removed");
+
+    assert!(main >= Duration::from_secs(60), "the case's index was written {main:?} after a.bin");
+    assert!(
+        beside >= Duration::from_secs(60),
+        "the sibling's index was written {beside:?} after b.bin"
+    );
 }
 
 /// The lower-case hex SHA-256 of `bytes`.
@@ -262,6 +304,7 @@ fn an_object_the_pc_lacks_falls_back_lfs_naming_git_lfs_fetch() {
 
     let outcome = finish(client_gate(&case, "out.log", &steps, &PRINT));
 
+    assert!(!pc_object(&case).exists(), "the gate's snapshot put the object back");
     assert_eq!(calls(&steps), ["preflight", "lfs"], "the diff alone");
     assert_fell_back(&case, &outcome, "out.log", "is missing; run `git lfs fetch` and route again");
     assert!(not_sent(&case, "out.log").contains("a.bin"), "the line names the path");
@@ -350,6 +393,7 @@ fn sibling_with_lfs_file(case: &Case, sibling: &Path) {
     git(case, &["-C", &at, "lfs", "install", "--local", "--skip-repo"]);
     fs::write(sibling.join(".gitattributes"), "*.bin filter=lfs diff=lfs merge=lfs -text\n").expect("the sibling's attributes can be written");
     fs::write(sibling.join("b.bin"), SIBLING_CONTENT).expect("the sibling's LFS file can be written");
+    settled_lfs_file(&sibling.join("b.bin"));
     git(case, &["-C", &at, "add", "-A"]);
     git(case, &["-C", &at, "commit", "--quiet", "-m", "lfs"]);
 }
@@ -527,6 +571,10 @@ fn a_pair_whose_sibling_object_is_missing_falls_back_lfs_naming_the_sibling() {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
 
     let outcome = finish(client_gate(&case, "out.log", &steps, &words));
+    assert!(
+        !object_in(&sibling.join(".git"), SIBLING_CONTENT).exists(),
+        "the gate's snapshot put the object back"
+    );
     fs::remove_dir_all(&sibling).expect("the sibling can be removed");
 
     assert_eq!(
