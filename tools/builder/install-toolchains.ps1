@@ -546,15 +546,40 @@ $sccacheServerScript = Join-Path $scriptFiles 'sccache-server.ps1'
 $sccacheUserVariables = 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CLIENT_SIDE'
 function Get-SccacheServerTask { return Get-ScheduledTask -TaskPath $sccacheTaskPath -TaskName $sccacheTaskName -ErrorAction SilentlyContinue }
 function Get-SccacheProcess([string]$Exe) { return @(Get-Process sccache -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }) }
+# The most one-second polls a server is given to start or to end: a hang guard, not an expected time. On a busy machine a
+# server that starts normally can take half a minute to appear.
+$sccacheServerPolls = 300
+# The processes of $Exe that listen on sccache's default server port.
+function Get-SccacheListener([string]$Exe) {
+    $owners = @(Get-NetTCPConnection -LocalPort 4226 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $_.OwningProcess })
+    return @(Get-SccacheProcess $Exe | Where-Object { $owners -contains $_.Id })
+}
+# The bytes the server's log holds, 0 when there is none.
+function Get-SccacheLogLength([string]$Log) { if (Test-Path -LiteralPath $Log) { return (Get-Item -LiteralPath $Log).Length } return 0 }
+# Waits until a server of $Exe listens and returns its pids. Throws when the task leaves Running after it was seen there,
+# when the wrapper logs a server's exit ($Log past $LogLength), and when no server listens by the last poll.
+function Wait-SccacheServer([string]$Exe, [string]$Log, [long]$LogLength) {
+    $ran = $false
+    for ($poll = 1; $poll -le $sccacheServerPolls; $poll++) {
+        $ids = @(Get-SccacheListener $Exe | ForEach-Object { $_.Id })
+        if ($ids) { return $ids }
+        $task = Get-SccacheServerTask
+        if ($task.State -eq 'Running') { $ran = $true }
+        elseif ($ran) { throw "task $sccacheTaskPath$sccacheTaskName went from Running to $($task.State) before its server listened; see $Log" }
+        if ((Get-SccacheLogLength $Log) -gt $LogLength) { throw "the sccache server exited before it listened; see $Log" }
+        Start-Sleep -Seconds 1
+    }
+    throw "hung: no $Exe server listened within $sccacheServerPolls polls of starting task $sccacheTaskPath$sccacheTaskName; see $Log"
+}
 # Stops the server task and every server of $Exe, so the exe can be replaced and the task's server can take the port.
 function Stop-SccacheServer([string]$Exe) {
     if (Get-SccacheServerTask) { Stop-ScheduledTask -TaskPath $sccacheTaskPath -TaskName $sccacheTaskName }
     if (-not (Test-Path $Exe)) { return }
     # It exits non-zero when no server runs; cmd keeps its stderr out of this session's error stream.
     & cmd.exe /c "`"$Exe`" --stop-server >nul 2>&1"
-    for ($try = 1; $try -le 10 -and (Get-SccacheProcess $Exe); $try++) { Start-Sleep -Seconds 1 }
+    for ($poll = 1; $poll -le $sccacheServerPolls -and (Get-SccacheProcess $Exe); $poll++) { Start-Sleep -Seconds 1 }
     $left = Get-SccacheProcess $Exe
-    if ($left) { throw "sccache pid $(($left.Id) -join ',') still running 10 s after --stop-server; end it and rerun -Only sccache" }
+    if ($left) { throw "sccache pid $(($left.Id) -join ',') still running $sccacheServerPolls polls after --stop-server; end it and rerun -Only sccache" }
 }
 # Registers and starts the task that keeps sccache's server running in the foreground for as long as the box is up.
 function Start-SccacheServerTask([string]$Exe, [string]$Log) {
@@ -587,15 +612,9 @@ function Start-SccacheServerTask([string]$Exe, [string]$Log) {
         -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskPath $sccacheTaskPath -TaskName $sccacheTaskName -Action $action -Trigger $triggers -Principal $principal `
         -Settings $settings -Force | Out-Null
+    $logLength = Get-SccacheLogLength $Log
     Start-ScheduledTask -TaskPath $sccacheTaskPath -TaskName $sccacheTaskName
-    Start-Sleep -Seconds 3
-    $task = Get-SccacheServerTask
-    if ($task.State -ne 'Running') {
-        $result = ($task | Get-ScheduledTaskInfo).LastTaskResult
-        throw "task $sccacheTaskPath$sccacheTaskName is $($task.State) after Start-ScheduledTask (last result $result)"
-    }
-    $ids = @(Get-SccacheProcess $Exe | ForEach-Object { $_.Id }) -join ','
-    if (-not $ids) { throw "task $sccacheTaskPath$sccacheTaskName is running but no $Exe process is; see $Log" }
+    $ids = @(Wait-SccacheServer $Exe $Log $logLength) -join ','
     Write-InstallLog "task $sccacheTaskPath$sccacheTaskName running: $sccacheServerScript as $User (S4U, Limited); sccache pid $ids"
 }
 Invoke-Step 'sccache 0.23.0' {

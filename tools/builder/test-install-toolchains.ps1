@@ -403,6 +403,23 @@ function Invoke-DotnetSdkInstall {
 # Runs the Smart App Control step's block against stubs: Get-Item answers a fake CI policy key whose GetValue returns
 # $State, or $null when -NoKey; Set-ItemProperty records its arguments and throws, so a branch that would change the
 # setting stops before CiTool runs; Write-InstallLog records. Returns the log, the recorded sets and the thrown message.
+# Runs Wait-SccacheServer over a server that listens at poll $ListensAt (0: never) and a task whose state at each poll is
+# $StateAt's answer, with a log that grows at poll $ExitsAt (0: never). Returns the pids, or 'threw: ' and the message.
+function Invoke-SccacheWait {
+    param([int]$ListensAt, [scriptblock]$StateAt = { 'Running' }, [int]$ExitsAt)
+    . ([scriptblock]::Create((Get-InstallerFunctionText 'Wait-SccacheServer')))
+    $sccacheServerPolls = 300
+    $sccacheTaskPath = '\build-box\'
+    $sccacheTaskName = 'sccache-server'
+    $clock = @{ Poll = 1 }
+    function Start-Sleep { $clock.Poll++ }
+    function Get-SccacheListener { if ($ListensAt -and $clock.Poll -ge $ListensAt) { [pscustomobject]@{ Id = 42 } } }
+    function Get-SccacheServerTask { [pscustomobject]@{ State = (& $StateAt $clock.Poll) } }
+    function Get-SccacheLogLength { if ($ExitsAt -and $clock.Poll -ge $ExitsAt) { 200 } else { 100 } }
+    try { return "$(Wait-SccacheServer 'C:\x\sccache.exe' 'C:\x\server.log' 100)" }
+    catch { return "threw: $($_.Exception.Message)" }
+}
+
 function Invoke-SmartAppControlStep {
     param($State, [switch]$NoKey)
     $block = Get-StepBlock 'Smart App Control off'
@@ -1860,6 +1877,22 @@ try {
             if ($message -notlike '*sets build.incremental twice; line 3: "incremental" = false*') { return "threw: $message" }
             return ''
         }
+    }
+
+    Test-Case 'Wait-SccacheServer waits for a server that is slow to listen, its task queued first' {
+        $got = Invoke-SccacheWait -ListensAt 28 -StateAt { param($poll) if ($poll -lt 5) { 'Queued' } else { 'Running' } }
+        if ($got -ne '42') { return "got: $got" }
+        return ''
+    }
+
+    Test-Case 'Wait-SccacheServer throws when the task leaves Running, when a server exits and when none ever listens' {
+        $got = Invoke-SccacheWait -StateAt { param($poll) if ($poll -lt 3) { 'Running' } else { 'Ready' } }
+        if ($got -notlike 'threw: *went from Running to Ready*') { return "task ended: $got" }
+        $got = Invoke-SccacheWait -ExitsAt 4 -ListensAt 9
+        if ($got -notlike 'threw: the sccache server exited before it listened*') { return "server exited: $got" }
+        $got = Invoke-SccacheWait
+        if ($got -notlike 'threw: hung: *') { return "never listened: $got" }
+        return ''
     }
 
     Test-Case 'the sccache step merges the cargo config and its log line names both keys' {
