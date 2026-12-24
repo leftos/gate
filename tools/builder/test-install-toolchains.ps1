@@ -1863,8 +1863,8 @@ try {
     }
 
     Test-Case 'the sccache step merges the cargo config and its log line names both keys' {
-        $block = Get-StepBlock 'sccache 0.18.0'
-        if (-not $block) { return 'install-toolchains.ps1 has no sccache 0.18.0 step' }
+        $block = Get-StepBlock 'sccache 0.21.0'
+        if (-not $block) { return 'install-toolchains.ps1 has no sccache 0.21.0 step' }
         $text = $block.Extent.Text
         if (-not $text.Contains('Merge-CargoBuildConfig $lines $exe')) { return 'the step does not call Merge-CargoBuildConfig' }
         if (-not $text.Contains('[build] rustc-wrapper -> $exe, incremental = false"')) { return 'the log line does not name both keys' }

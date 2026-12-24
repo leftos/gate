@@ -597,7 +597,7 @@ function Start-SccacheServerTask([string]$Exe, [string]$Log) {
     if (-not $ids) { throw "task $sccacheTaskPath$sccacheTaskName is running but no $Exe process is; see $Log" }
     Write-InstallLog "task $sccacheTaskPath$sccacheTaskName running: $sccacheServerScript as $User (S4U, Limited); sccache pid $ids"
 }
-Invoke-Step 'sccache 0.18.0' {
+Invoke-Step 'sccache 0.21.0' {
     # The task runs as the builder user, who cannot write C:\build-box, so its log sits in that user's own profile; -User
     # is the running account, so this LOCALAPPDATA is its. Set here, an unset LOCALAPPDATA fails only this step, and
     # first, so a refused path fails before the server is stopped or cargo is pointed at sccache.
@@ -611,15 +611,15 @@ Invoke-Step 'sccache 0.18.0' {
     # the gate is idle.
     Stop-SccacheServer $exe
     $have = if (Test-Path $exe) { (& $exe --version 2>&1) -join ' ' } else { '' }
-    if ($have -eq 'sccache 0.18.0') {
-        Write-InstallLog 'sccache 0.18.0 already installed'
+    if ($have -eq 'sccache 0.21.0') {
+        Write-InstallLog 'sccache 0.21.0 already installed'
     }
     else {
-        # From https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-x86_64-pc-windows-msvc.zip.sha256
-        $sha = '8965C74D5E8A225244F741E18AD2F3F504F48228DC1BAC948FC22761A348363D'
-        $f = Get-File 'https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-x86_64-pc-windows-msvc.zip'
+        # From https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-pc-windows-msvc.zip.sha256
+        $sha = '1A2B19E68170CE500784A9D252C2A63EECA37FE5649BCCB6A6BC681072241A34'
+        $f = Get-File 'https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-pc-windows-msvc.zip'
         $got = (Get-FileHash -Path $f -Algorithm SHA256).Hash
-        if ($got -ne $sha) { throw "sccache-v0.18.0-x86_64-pc-windows-msvc.zip SHA-256 is $got, expected $sha" }
+        if ($got -ne $sha) { throw "sccache-v0.21.0-x86_64-pc-windows-msvc.zip SHA-256 is $got, expected $sha" }
         $tmp = Join-Path $dl 'sccache-extract'
         Expand-Archive -Path $f -DestinationPath $tmp -Force
         $found = Get-ChildItem $tmp -Recurse -Filter sccache.exe | Select-Object -First 1
@@ -636,7 +636,7 @@ Invoke-Step 'sccache 0.18.0' {
     Write-InstallLog "$cargoConfig [build] rustc-wrapper -> $exe, incremental = false"
     New-Item -ItemType Directory -Force $sccacheDir | Out-Null
     # sccache reads %APPDATA%\Mozilla\sccache\config\config on Windows when SCCACHE_CONF is unset
-    # (https://github.com/mozilla/sccache/blob/v0.18.0/docs/Configuration.md). The cap is -SccacheCapBytes; its default
+    # (https://github.com/mozilla/sccache/blob/v0.21.0/docs/Configuration.md). The cap is -SccacheCapBytes; its default
     # is about a quarter of the cache drive's free space when it was set.
     $sccacheConfig = Join-Path $env:APPDATA 'Mozilla\sccache\config\config'
     New-Item -ItemType Directory -Force (Split-Path $sccacheConfig) | Out-Null
@@ -645,7 +645,7 @@ Invoke-Step 'sccache 0.18.0' {
     Write-InstallLog "$sccacheConfig -> dir $sccacheDir, size $SccacheCapBytes bytes"
     # "By default, sccache will fail your build if it fails to successfully communicate with its associated server. To have
     # sccache instead gracefully failover to the local compiler without stopping, set the environment variable
-    # SCCACHE_IGNORE_SERVER_IO_ERROR=1." (https://github.com/mozilla/sccache/blob/v0.18.0/README.md)
+    # SCCACHE_IGNORE_SERVER_IO_ERROR=1." (https://github.com/mozilla/sccache/blob/v0.21.0/README.md)
     # "SCCACHE_CLIENT_SIDE set to 1 to run the compile in the client process and use the daemon only as a gateway to the
     # cache storage" (docs/Configuration.md): rustc and a repo's proc macros then run inside the gate run's job and token.
     foreach ($name in $sccacheUserVariables) {
