@@ -6453,7 +6453,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
     A process vanishes only when its read says it no longer exists; one whose read fails another way (a setuid program the box's user cannot read for a while) keeps its last figure until it reads again.
 
     What it cannot see: an orphan's CPU after its last read (all of it when never read); a child whose parent ended since its last read and which launchd then reaped, which is dropped; a zombie first seen with no parent known, also dropped; and a member never readable, which drops to its parent. Past the 4 096-process listing cap a child can be folded and later counted again in a parent admitted after it.
-  - **Ceiling and backstop.** The box's watch runs `gate-watchdog`'s clocks on the machine's CPU load, read from `host_statistics(HOST_CPU_LOAD_INFO)` once per sample and kept as 64-bit totals of the counters' wrapping differences, so a wrap of the 32-bit counters never reads as a busy sample.
+  - **Ceiling and backstop.** The box's watch runs `gate-watchdog`'s clocks on the machine's CPU load, read from `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` once per sample, summed over the processors and kept as 64-bit totals of the counters' wrapping differences, so a wrap of the 32-bit counters never reads as a busy sample. `host_statistics` would not do: it answers from a cache for the rest of a second once a few calls were made in it, by any process, and two equal reads would look like an idle machine.
 
     The cores are `available_parallelism`, unweighted. The ceiling and the heartbeat share one CPU source: the pump's group CPU when the run has a pump, else the ceiling's own reading of the command group. The first read is at the watch's start.
 

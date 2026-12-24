@@ -40,10 +40,10 @@ pub fn mach_to_ticks(mach: u64, numer: u32, denom: u32) -> u64 {
     u64::try_from(nanos / NANOS_PER_TICK).unwrap_or(u64::MAX)
 }
 
-/// The machine's CPU load as running totals, for the box's ceiling: the kernel's `HOST_CPU_LOAD_INFO` counters (user,
-/// system, idle and nice ticks, summed over the processors, at 1/hz) are 32 bits wide and wrap, so each read adds its
-/// wrapping difference from the read before to a 64-bit total. A difference over half the counter's range is a counter
-/// that fell, not one that wrapped, and adds nothing. Only the totals' differences mean anything; the first read gives
+/// The machine's CPU load as running totals, for the box's ceiling: the kernel's CPU-load counters (user, system, idle
+/// and nice ticks, summed over the processors, at 1/hz) are 32 bits wide and wrap, so each read adds its wrapping
+/// difference from the read before to a 64-bit total. A difference over half the counter's range is a counter that
+/// fell, not one that wrapped, and adds nothing. Only the totals' differences mean anything; the first read gives
 /// zeros.
 #[derive(Debug, Default)]
 pub struct LoadTotals {
@@ -72,8 +72,25 @@ impl LoadTotals {
     }
 }
 
-/// The kernel's CPU-load counters of the whole machine, `host_statistics(HOST_CPU_LOAD_INFO)`: user, system, idle and
-/// nice ticks summed over the processors.
+/// Sums each processor's user, system, idle and nice counters, four per processor in the slice, with wrapping
+/// addition: the kernel's counters are 32 bits wide and wrap, and an `integer_t` is read bit for bit as a `u32`.
+#[cfg(any(target_os = "macos", test))]
+fn sum_processor_ticks(counters: &[i32]) -> [u32; 4] {
+    let mut sums = [0_u32; 4];
+    let (processors, _) = counters.as_chunks::<4>();
+    for processor in processors {
+        for (sum, counter) in sums.iter_mut().zip(processor) {
+            *sum = sum.wrapping_add(u32::from_ne_bytes(counter.to_ne_bytes()));
+        }
+    }
+    sums
+}
+
+/// The kernel's CPU-load counters of the whole machine: user, system, idle and nice ticks summed over the processors.
+///
+/// The counters come from `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` rather than `host_statistics`:
+/// `host_statistics` answers from a cache for the rest of a second once a few calls were made in it, by any process,
+/// and two equal reads would look like an idle machine to the ceiling.
 ///
 /// # Errors
 ///
@@ -82,21 +99,42 @@ impl LoadTotals {
 pub fn host_cpu_load() -> Result<[u32; 4], String> {
     static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
     let host = *HOST.get_or_init(host_port);
-    let mut info = libc::host_cpu_load_info { cpu_ticks: [0; 4] };
-    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
-    // SAFETY: `info` is one `host_cpu_load_info`, `count` integers long, and both live across the call, which writes no
-    // more than `count` integers into `info` and the count it wrote into `count`.
-    let read = unsafe { libc::host_statistics(host, libc::HOST_CPU_LOAD_INFO, (&raw mut info).cast(), &raw mut count) };
+    let mut processors: libc::natural_t = 0;
+    let mut info: libc::processor_info_array_t = std::ptr::null_mut();
+    let mut count: libc::mach_msg_type_number_t = 0;
+    // SAFETY: `host` is the host port, and `processors`, `info` and `count` live across the call, which writes the
+    // processor count into `processors`, a kernel-allocated array of `count` counters into `info`, and `count` into
+    // `count`.
+    let read = unsafe { libc::host_processor_info(host, libc::PROCESSOR_CPU_LOAD_INFO, &raw mut processors, &raw mut info, &raw mut count) };
     if read != libc::KERN_SUCCESS {
         return Err(format!("cannot read the machine's CPU load: kern_return {read}"));
     }
-    if count != libc::HOST_CPU_LOAD_INFO_COUNT {
-        return Err(format!(
-            "the machine's CPU load read {count} counters, not {}",
-            libc::HOST_CPU_LOAD_INFO_COUNT
-        ));
+    let states = u64::from(libc::CPU_STATE_MAX.unsigned_abs());
+    let valid = count != 0 && u64::from(count) == u64::from(processors) * states;
+    let ticks = if valid {
+        // SAFETY: a successful `host_processor_info` allocated `count` integers at `info`, which this process owns and
+        // frees below; `count` is not zero.
+        let counters = unsafe { std::slice::from_raw_parts(info, count as usize) };
+        Some(sum_processor_ticks(counters))
+    } else {
+        None
+    };
+    // SAFETY: the same successful call allocated the array at `info`, `count` integers long, and it is freed once here
+    // on the calling task.
+    let freed = unsafe {
+        libc::vm_deallocate(
+            task_port(),
+            info.addr(),
+            (count as usize).saturating_mul(std::mem::size_of::<libc::integer_t>()),
+        )
+    };
+    if freed != libc::KERN_SUCCESS {
+        return Err(format!("cannot free the machine's CPU load counters: kern_return {freed}"));
     }
-    Ok(info.cpu_ticks)
+    match ticks {
+        Some(ticks) => Ok(ticks),
+        None => Err(format!("the machine's CPU load read {count} counters for {processors} processors")),
+    }
 }
 
 /// The host port, asked for once: each `mach_host_self` adds a reference to it, which this process keeps.
@@ -108,6 +146,17 @@ pub fn host_cpu_load() -> Result<[u32; 4], String> {
 fn host_port() -> libc::mach_port_t {
     // SAFETY: `mach_host_self` takes nothing and gives the unprivileged host port's name.
     unsafe { libc::mach_host_self() }
+}
+
+/// The current task's port, which owns the CPU-load counters the kernel allocates.
+#[cfg(target_os = "macos")]
+#[expect(
+    deprecated,
+    reason = "libc's mach_task_self points at the mach2 crate; this one call needs no new dependency"
+)]
+fn task_port() -> libc::mach_port_t {
+    // SAFETY: `mach_task_self` takes nothing and gives the calling task's port name.
+    unsafe { libc::mach_task_self() }
 }
 
 /// The machine's CPU load is read only on macOS: elsewhere every read fails, which fails the ceiling's sampler.
@@ -509,16 +558,14 @@ mod mac {
             Ok(())
         }
 
-        #[test]
-        fn two_reads_of_the_machine_s_load_count_every_core_s_ticks_between_them() {
-            // Each core's ticks between the two reads are at least the time between them and at most the time around
-            // them, at 100 a second, give or take the tick each read can cut on each core; a loaded machine only widens
-            // the outer time.
+        /// Two reads 100 ms apart, asserting the ticks counted between them lie within the time bracketed around them;
+        /// `number` names the bracket in a failure.
+        fn bracket(number: usize) {
             let mut totals = LoadTotals::default();
             let around = Instant::now();
             let first = totals.add(host_cpu_load().expect("the machine's load is read"));
             let between = Instant::now();
-            thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(100));
             let inner = between.elapsed().as_secs_f64();
             let second = totals.add(host_cpu_load().expect("the machine's load is read again"));
             let outer = around.elapsed().as_secs_f64();
@@ -528,12 +575,27 @@ mod mac {
             #[expect(clippy::cast_precision_loss, reason = "a core count and a tick count are far below 2^52")]
             let (cores_f, counted) = (cores as f64, total as f64);
             let (least, most) = (cores_f * (inner * 100.0 - 2.0), cores_f * (outer * 100.0 + 2.0));
-            assert!(idle <= total, "idle {idle} of {total} ticks");
+            assert!(idle <= total, "bracket {number}: idle {idle} of {total} ticks");
             assert!(
                 (least..=most).contains(&counted),
-                "{counted} ticks on {cores} cores at 100 a second, {inner:.3} s between the reads and {outer:.3} s \
-                 around them: {least:.0} to {most:.0} expected"
+                "bracket {number}: {counted} ticks on {cores} cores at 100 a second, {inner:.3} s between the reads and \
+                 {outer:.3} s around them: {least:.0} to {most:.0} expected"
             );
+        }
+
+        #[test]
+        fn two_reads_of_the_machine_s_load_count_every_core_s_ticks_between_them() {
+            // Read first past any cached answer: a kernel answer cached for the rest of the second after a few calls
+            // (by any process in the second) would repeat the read before and make a bracket count nothing.
+            for _ in 0..12 {
+                host_cpu_load().expect("the machine's load is read");
+            }
+            // Each core's ticks between the two reads are at least the time between them and at most the time around
+            // them, at 100 a second, give or take the tick each read can cut on each core; a loaded machine only widens
+            // the outer time.
+            for number in 1..=10 {
+                bracket(number);
+            }
         }
 
         #[test]
@@ -684,7 +746,18 @@ mod mac {
 mod tests {
     use gate_watchdog::SystemTimes;
 
-    use super::{LoadTotals, ProcRead, Tally, UNKNOWN_PARENT, mach_to_ticks};
+    use super::{LoadTotals, ProcRead, Tally, UNKNOWN_PARENT, mach_to_ticks, sum_processor_ticks};
+
+    #[test]
+    fn processor_ticks_sum_over_processors_wrapping_and_reading_negative_counters_as_u32() {
+        let counters = [-1, i32::MIN, 5, 0, 2, 0, 7, 3];
+        assert_eq!(
+            sum_processor_ticks(&counters),
+            [1, 2_147_483_648, 12, 3],
+            "two processors' counters sum in kernel order with wrapping, -1 + 2 passing u32::MAX, and i32::MIN read \
+             as a u32 above i32::MAX"
+        );
+    }
 
     #[test]
     fn load_totals_count_each_counter_s_difference_across_a_u32_wrap() {
