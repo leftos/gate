@@ -2412,8 +2412,9 @@ fn check_builder_finds_a_not_routed_macos_entry() {
     assert_eq!(lines, "mac-9 /Users/t/gate-remote/bin/gate-box box preflight --stdin\n");
 }
 
-/// The first check readies the work folder a routed run of the repo would, and says the bare repository it created; a
-/// second creates nothing and says nothing of it. The builder root holds only what a routed run's preflight makes.
+/// The first check makes the bare repository a routed run of the repo would, and says so; a second makes nothing and
+/// says nothing of it. The builder root holds only what a routed run's preflight makes, and no work folder of the run's
+/// key, which the run lays out itself.
 #[test]
 fn check_builder_says_the_folders_its_preflight_created() {
     let case = builder_case("check_builder_created");
@@ -2459,8 +2460,8 @@ fn check_builder_says_the_folders_its_preflight_created() {
     );
     assert_eq!(
         entries(&builder_root(&case).join("work")),
-        [key(&case), format!("{}.lock", key(&case))],
-        "the work folder of the run's key and its lock alone"
+        Vec::<String>::new(),
+        "neither the work folder of the run's key nor its lock"
     );
 }
 
