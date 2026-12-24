@@ -756,7 +756,7 @@ impl Kept<'_> {
 ///
 /// When the location's pair names another number of siblings than the call carries: the location is built from the
 /// call's siblings, so that is a bug, and a sibling paired with no root would keep its box path unseen.
-fn box_trees<'a>(location: &Location, call: &RemoteCall<'a>) -> (String, Vec<(String, &'a str)>) {
+pub(super) fn box_trees<'a>(location: &Location, call: &RemoteCall<'a>) -> (String, Vec<(String, &'a str)>) {
     let names: Vec<&str> = location.pair.iter().flat_map(|pair| pair.siblings.iter().map(String::as_str)).collect();
     assert_eq!(
         names.len(),

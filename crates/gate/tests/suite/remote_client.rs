@@ -1095,6 +1095,86 @@ fn a_routed_run_sends_its_env_pairs() {
     assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "no fallback");
 }
 
+/// A routed run's `--env` value naming a path in the worktree reaches the builder's command as that file's path in the
+/// builder's work folder, its line naming the variable only, while a value outside the worktree goes as given.
+#[test]
+fn a_routed_run_sends_an_env_path_in_the_worktree_as_its_place_in_the_work_folder() {
+    let case = client_case("client-env-path");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let inside = format!("ZZ_GATE_ENV_PATH={}\\.tmp\\r.json", case.folder().display());
+    let tuned = Tuned {
+        extra: &["--env", inside.as_str(), "--env", r"ZZ_GATE_ENV_OUTSIDE=C:\elsewhere\r.json"],
+        ..Tuned::default()
+    };
+
+    let outcome = finish(client_gate_tuned(
+        &case,
+        "out.log",
+        &steps,
+        &tuned,
+        &[r".\tool.exe", "env", "ZZ_GATE_ENV_PATH", "env", "ZZ_GATE_ENV_OUTSIDE"],
+    ));
+    let value = format!(r"{}\.tmp\r.json", case.folder().display());
+    let expected = work_folder(&case).join(r".tmp\r.json").display().to_string();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"]);
+    assert!(
+        outcome.stdout.lines().any(|line| line == expected.as_str()),
+        "the command sees the work folder's path {expected}: {outcome:?}"
+    );
+    assert!(
+        outcome.stdout.lines().any(|line| line == r"C:\elsewhere\r.json"),
+        "the value outside the worktree goes as given: {outcome:?}"
+    );
+    let said = "gate: remote: --env ZZ_GATE_ENV_PATH named a path in the worktree and was sent as its place in the builder's work folder";
+    let lines = outcome.stderr.lines().filter(|line| *line == said).count();
+    assert_eq!(lines, 1, "the line is said once: {outcome:?}");
+    assert!(
+        !outcome.stderr.lines().any(|line| line.starts_with("gate: ") && line.contains(&value)),
+        "no line names the value: {outcome:?}"
+    );
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "no fallback");
+}
+
+/// A pair routed run's `--env` values naming paths in the main worktree and in a sibling's tree reach the builder's
+/// command as their places in the pair's trees in the builder's work folder: the main tree in `{work}\{leaf}`, the
+/// sibling's beside it.
+#[test]
+fn a_pair_run_sends_env_paths_in_the_main_tree_and_the_sibling_as_their_places_in_the_work_folder() {
+    let (case, leaf, name, sibling) = pair_case("pair-env-path", &[], sibling_repository);
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let sibling_value = format!("ZZ_GATE_ENV_PATH={}\\lib.txt", sibling.display());
+    let main_value = format!("ZZ_GATE_ENV_MAIN={}\\main.txt", case.folder().display());
+    let tuned = Tuned {
+        extra: &["--env", sibling_value.as_str(), "--env", main_value.as_str()],
+        ..Tuned::default()
+    };
+
+    let outcome = finish(client_gate_tuned(
+        &case,
+        "out.log",
+        &steps,
+        &tuned,
+        &[r".\tool.exe", "env", "ZZ_GATE_ENV_PATH", "env", "ZZ_GATE_ENV_MAIN"],
+    ));
+    let expected_sibling = work_folder(&case).join(&name).join("lib.txt").display().to_string();
+    let expected_main = work_folder(&case).join(&leaf).join("main.txt").display().to_string();
+    fs::remove_dir_all(&sibling).expect("the sibling can be removed");
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"]);
+    assert!(
+        outcome.stdout.lines().any(|line| line == expected_sibling.as_str()),
+        "the command sees the sibling's place {expected_sibling}: {outcome:?}"
+    );
+    assert!(
+        outcome.stdout.lines().any(|line| line == expected_main.as_str()),
+        "the command sees the main tree's place {expected_main}: {outcome:?}"
+    );
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "no fallback");
+}
+
 /// The box's command sees the worktree's HEAD as `SourceRevisionId`, not the snapshot commit the box checks out.
 #[test]
 fn a_routed_command_sees_the_worktree_head_as_its_source_revision() {
@@ -13120,6 +13200,55 @@ fn a_run_the_box_refuses_for_its_sent_build_runs_again_with_the_drop() {
         "with --no-build dropped: {outcome:?}"
     );
     assert!(nothing_back(&case).is_some(), "the drop built on the builder: {outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "never a local run");
+}
+
+/// A run made again after the box refuses its sent build sends an `--env` path in the worktree as its place in the work
+/// folder on the run again, its line said once.
+#[test]
+fn a_run_the_box_refuses_for_its_sent_build_runs_again_with_an_env_path_translated_once() {
+    let case = sent_build_case("client-sent-build-env-path", None);
+    let go = Go(case.folder().join("ssh").join("go"));
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", "ok", &format!("hold {}", shown(go.path())), "ok"]);
+    let path = format!("ZZ_GATE_ENV_PATH={}\\.tmp\\r.json", case.folder().display());
+    let extra = [PC_SDKS_ANSWERING[0], PC_SDKS_ANSWERING[1], "--env", path.as_str()];
+    let tuned = Tuned {
+        extra: &extra,
+        ..Tuned::default()
+    };
+    let command = [
+        r".\dotnet.exe",
+        "test",
+        "env",
+        "ZZ_GATE_ENV_PATH",
+        "argv",
+        "App.csproj",
+        "-c",
+        "Release",
+        "--no-build",
+    ];
+    let running = start(client_gate_tuned(&case, "out.log", &steps, &tuned, &command));
+    running.wait_until("the run call", || calls(&steps).len() == 4);
+    fs::remove_file(work_folder(&case).join(SENT_DLL)).expect("the sent file can be removed");
+    drop(go);
+
+    let outcome = running.finish();
+    let expected = work_folder(&case).join(r".tmp\r.json").display().to_string();
+    let said = "gate: remote: --env ZZ_GATE_ENV_PATH named a path in the worktree and was sent as its place in the builder's work folder";
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "inputs", "inputs", "run", "run"], "one run again");
+    assert!(outcome.stderr.contains(DROPPED_NO_BUILD_LINE), "{outcome:?}");
+    assert!(
+        outcome.stdout.lines().any(|line| line == expected.as_str()),
+        "the command sees the work folder's path {expected}: {outcome:?}"
+    );
+    assert!(
+        outcome.stdout.lines().any(|line| line == "-c"),
+        "the run again ran the command: {outcome:?}"
+    );
+    let lines = outcome.stderr.lines().filter(|line| *line == said).count();
+    assert_eq!(lines, 1, "the line is said once: {outcome:?}");
     assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "never a local run");
 }
 

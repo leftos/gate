@@ -27,7 +27,11 @@ A repo with no launcher yet gets one by copying `tools/gate.ps1` from gate's rep
 
 A routed run does not carry the caller's environment. `--env NAME=value` sets a variable for the command whether it routes or not, and a bare `--env NAME` forwards the caller's value, the form for a secret.
 
-The gate passes a value through as it receives it, so quote it as the calling shell needs: in Bash, an unquoted backslash is an escape the shell removes before the gate sees it (`--env X=C:\Windows\x.exe` arrives as `C:Windowsx.exe`), so write `--env 'X=C:\Windows\x.exe'` or use forward slashes.
+The gate reads a value as the calling shell delivers it, so quote it as the calling shell needs: in Bash, an unquoted backslash is an escape the shell removes before the gate sees it (`--env X=C:\Windows\x.exe` arrives as `C:Windowsx.exe`), so write `--env 'X=C:\Windows\x.exe'` or use forward slashes.
+
+A routed run sends a value that is one whole drive-absolute path inside the worktree, or a pair's sibling, as that file's path in the builder's work folder, and says which variables it moved. A list with `;`, a relative path or a path outside the worktree goes as given.
+
+A gitignored folder such as `.tmp` may not exist in the builder's copy, so the command creates it before writing there, and a file it writes there comes back only through one of the repo's outputs globs.
 
 Start a windowed program nobody is meant to look at with `--desktop hidden`, so it neither covers the owner's work nor takes the focus. A command that needs input or the foreground does not work there.
 

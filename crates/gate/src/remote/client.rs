@@ -54,6 +54,7 @@ use gate_wire::{
 
 use super::channel;
 use super::drain::{self, Drain, DrainLine};
+use super::env_paths;
 use super::git::{self, Git, GitBounds, GitError, NO_CURRENT_FOLDER, last_update};
 use super::held::{Held, sibling_who};
 use super::inputs;
@@ -1815,6 +1816,24 @@ impl Attempt<'_, '_> {
         }
     }
 
+    /// The `--env` pairs the run call sends: [`env_paths::translated`] moves each value naming a path in one of the
+    /// builder's work folder trees to its place there, and the variables whose value moved are said once, naming none of
+    /// their values.
+    fn run_env(&mut self, location: &Location) -> Vec<(String, String)> {
+        let (main, siblings) = outputs::box_trees(location, self.call);
+        let mut trees: Vec<(String, &str)> = Vec::with_capacity(1 + siblings.len());
+        trees.push((main, self.call.root));
+        trees.extend(siblings);
+        let (env, translated) = env_paths::translated_env(self.call.env, &trees, location.form);
+        if !translated.is_empty() {
+            self.say(format!(
+                "gate: remote: --env {} named a path in the worktree and was sent as its place in the builder's work folder",
+                translated.join(", ")
+            ));
+        }
+        env
+    }
+
     /// The phases in order; `Err` for an end before the run call.
     fn phases(&mut self) -> Result<End, End> {
         #[cfg(feature = "test-seams")]
@@ -1860,6 +1879,7 @@ impl Attempt<'_, '_> {
             (true, None) => return Err(End::Failed("a commit stage needs the commit of the PC's HEAD".to_owned())),
         };
         let (lfs_digest, sibling_lfs_digests) = lfs_digests(&lfs);
+        let env = self.run_env(&location);
         // After the preflight, whose installs the Godot and Unreal Engine versions are chosen from, and after the send,
         // whose landing keeps `--no-build`.
         let run = RunCall {
@@ -1877,7 +1897,7 @@ impl Attempt<'_, '_> {
             lfs_digest,
             sibling_lfs_digests: &sibling_lfs_digests,
             sent_digest: sent_digest.as_deref(),
-            env: self.call.env,
+            env: &env,
             godot_version: chosen.godot.as_deref(),
             unreal_version: chosen.unreal.as_deref(),
             blender_version: chosen.blender.as_deref(),

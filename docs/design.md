@@ -113,13 +113,15 @@ It is how a caller in a main checkout gates a command that names another worktre
 
 #### Command environment
 
-`--env NAME=value` sets `NAME` in the command's environment over the gate's own; the written value is on the gate's command line. `--env NAME` is the bare form: the value is `NAME`'s in the gate's own environment, so a secret stays off the command line. It is repeatable and means the same on a local run and a routed one. The compatibility layer reads it as `-Env`, in the same two forms, and `-Env` is the other new option it takes.
+`--env NAME=value` sets `NAME` in the command's environment over the gate's own; the written value is on the gate's command line. `--env NAME` is the bare form: the value is `NAME`'s in the gate's own environment, so a secret stays off the command line. It is repeatable and sets the same variables on a local run and a routed one; a routed run moves a value naming a path in the worktree, as below.
+
+The compatibility layer reads it as `-Env`, in the same two forms, and `-Env` is the other new option it takes.
 
 A name is one or more printable ASCII characters, U+0021 to U+007E, `=` excepted. ASCII only keeps the ASCII-case check of the refused names below equal to Windows' own comparison of names, so a name that is not ASCII can never pass that check and then be read as one the gate protects. A value may hold anything but NUL (CR and LF included) and may be empty.
 
 The gate refuses a name it sets itself (the build-server settings, `UseSharedCompilation`, `GATE_SLOT_HELD`, `GATE_COMMIT_SLOT`, `GATE_LOCAL_PARENT`, `GATE_HANDED_OVER`, `GATE_STATE_DIR`, the box's `GATE_BOX_JOB` and `GATE_BOX_EXE` and the rest listed under [Command launching](#command-launching) and [The box side](#the-box-side)), any `GATE_` name, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG` and the machine paths the box keeps (`GODOT_PATH` and `UE_ROOT` among them, which a routed run sets itself).
 
-The refusal is the same on both sides so one `--env` means the same on the PC and on a builder.
+The refusal is the same on both sides so one `--env` is accepted or refused alike on the PC and on a builder.
 
 It also refuses a name given twice in any ASCII case, and more than 64 names or 32 KiB of names and values together. The gate's own settings are applied after the caller's pairs, so no pair undoes one.
 
@@ -130,6 +132,16 @@ Refusals are exit 2 on stderr before any slot. `{n}` is the word's 1-based place
 - `gate: --env gives {name} a value holding NUL`, `gate: --env names {name} twice` and `gate: --env is over its cap of 64 names or 32 KiB`.
 
 A routed run sends the pairs as the payload's `Env` ([The box side](#the-box-side)), in the payload on the ssh call's stdin and nowhere else: no output line, the journal or ops-tower state shows a value. A warm-up sends none. A routed run also sends the gate's own `SourceRevisionId` pair after them ([Routing](#routing)).
+
+A routed run sends a value that is one whole drive-absolute path inside the main worktree, or a pair's sibling, as the same file's path in the builder's work folder, every `/` and `\` after the root written in the builder's separator (`remote/env_paths.rs`). It holds for `--env NAME=value` and for a forwarded `--env NAME`.
+
+The path is an ASCII drive letter, `:` and a separator, with no `:` `*` `?` `"` `<` `>` `|` `;` or control character after them. It equals a root or continues it after a separator, ignoring ASCII case and with `/` equal to `\`; the longest root wins.
+
+Every other value goes as given: a `;` list, a wildcard, a quoted text, a URL, a relative or device path, a path whose `..` segments climb above the root at any point, and a path outside the worktree, which never keeps the run here. A local run, a fallback here and the journal keep the value as given.
+
+The translation copies no file: a gitignored folder such as `.tmp` may not exist in the builder's copy, and a file the command writes in an ignored place comes back only through an outputs glob. Pairs that pass the 32 KiB cap only once translated are refused by the box with its usage error.
+
+Each attempt that moved a value says so once, on stderr and in the log, naming variables and never values: `gate: remote: --env {names} named a path in the worktree and was sent as its place in the builder's work folder`.
 
 A command tells that it runs routed by `GATE_BOX_JOB`: both boxes set it on every routed command, the Windows box as `Local\` or `Global\gate-remote-<key>-<12 hex>` and the Unix box as `gate-remote-<key>-<12 hex>` ([The box side](#the-box-side)), and a local run's command never has it, since a gate outside a box job removes it from its command's environment ([Critical drain and nesting](#critical-drain-and-nesting)).
 
@@ -1219,6 +1231,7 @@ The lines of a run that starts its command:
   `about` is the mean wall time over the estimate's window (the last 30 passing runs or those within 14 days, whichever holds fewer), `usual` the median of the 5 newest, and every figure is rounded and floored at 1 s (or 1 min).
 
   An estimate from the family key ends `<runs> runs of similar commands)`. A key with fewer than 5 passing runs, a `--slot none` run, and a run a parent's slot covers or lends say nothing, other than a routed gate that runs beside the commit run whose slot covers it ([design/gate-durations.md](design/gate-durations.md), Estimate).
+- A routed run that sends a `--env` value as its place in the builder's work folder, on stderr and in the log, once per attempt before the run call: `gate: remote: --env {names} named a path in the worktree and was sent as its place in the builder's work folder` ([Command environment](#command-environment)).
 - The checkout lines of a routed run, on stderr and in the log, said from the box's checkout lines ([Routing](#routing), the run call): `gate: checking out on {builder}` before the builder's checkout and `gate: checked out on {builder} in {s.s} s` after it succeeds. A builder too old to say its lines gives none. They are prose.
 - The ceiling lines, on stderr and in the log, right after the expected-time line (at each take, a lent take included): `gate: ceiling 42 min (3x this command's p99 of 14 min, above the given 15 min)` only when history raised an auto ceiling above its floor, then `gate: the ceiling 10 min is below this command's load-adjusted p90 of 14 min` when the resolved ceiling, given or auto, is below the estimate's adjusted p90.
 
@@ -4996,7 +5009,7 @@ Built verbs:
 
   `Identity` may hold only `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` and `GIT_COMMITTER_DATE`.
 
-  `Env` is the variables for the command, the PC's `--env` pairs ([Command environment](#command-environment)) and the gate's `SourceRevisionId` pair after them, sent only when there is one: an object of texts of at most 64 names and 32 KiB of names and values together, the cap read from the parsed object before any pair is checked. A name is one or more printable ASCII characters (U+0021 to U+007E) but `=`; a value may hold anything but NUL.
+  `Env` is the variables for the command, the PC's `--env` pairs, a value naming a path in the worktree translated ([Command environment](#command-environment)), and the gate's `SourceRevisionId` pair after them, sent only when there is one: an object of texts of at most 64 names and 32 KiB of names and values together, the cap read from the parsed object before any pair is checked. A name is one or more printable ASCII characters (U+0021 to U+007E) but `=`; a value may hold anything but NUL.
 
   It refuses a name the gate sets (`GATE_SLOT_HELD`, `GATE_COMMIT_SLOT`, `GATE_LOCAL_PARENT`, `GATE_HANDED_OVER`, `GATE_STATE_DIR`, `SharedCompilationId`, `MSBUILDNODEHANDSHAKESALT`, `MSBUILDUSESERVER`, `DOTNET_CLI_USE_MSBUILD_SERVER`, `UseSharedCompilation`, `MSBUILDDISABLENODEREUSE`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, and .NET's Event Log logging settings in any spelling: the `__` and `:` forms, a `DOTNET_` or `ASPNETCORE_` prefix, the provider's full type name).
 
