@@ -1,15 +1,18 @@
 //! The client's sync-back: after a run call that ended with the command's own status, the changes the command left on
-//! the builder are fetched from `refs/gate-back/<key>` and applied to the worktree when it still matches the snapshot.
+//! the builder are fetched from `refs/gate-back/<key>` and applied to the worktree when the worktree's own changes
+//! meet none of the remote ones and every path the remote ones write has a free way here.
 //! The builder is trusted less than this PC. A fetched commit that is not the one the builder advertised, or that was
 //! not made from this snapshot, is ignored. One that touches a `.git*` path or a `.lfsconfig` or makes a link or a
 //! submodule, one that writes or deletes a path the worktree's attributes give a checkout filter or `ident`, one whose
 //! files would write more than the apply cap into the worktree (a file the checkout converts to CRLF counted twice, one
-//! with a `working-tree-encoding` four times, and one with both eight), or one the worktree changed under during the
-//! run, is kept at
-//! `refs/gate-remote/<key>-back` and fails a run that had passed; one that a step before its apply could not
-//! take further, as it failed or was interrupted, is kept there too, and the line that ends the run says where to see
-//! its changes. A fetch whose job writes more than the fetch cap is stopped and fails a run that had passed, the
-//! changes left on the builder and nothing applied.
+//! with a `working-tree-encoding` four times, and one with both eight), one whose changes meet a path the worktree
+//! changed here during the run, or meet a `.gitattributes` file it changed, or one whose written path has a folder,
+//! file or link in the way here that the commit does not replace, is kept at `refs/gate-remote/<key>-back` and fails a run that
+//! had passed; one whose changes meet none of the worktree's own and whose ways are free is applied and leaves the
+//! worktree's own changes in place, the log alone counting the other files it changed; one that a step before its apply
+//! could not take further, as it failed or was interrupted, is kept there too, and the line that ends the run says
+//! where to see its changes. A fetch whose job writes more than the fetch cap is stopped and fails a run that had
+//! passed, the changes left on the builder and nothing applied.
 //! The fetch writes its objects into a quarantine folder of its own inside the repository's object store, which git
 //! reads beside the store; they are moved into the store only when the back commit is kept or applied, and the folder
 //! is removed at the sync-back's end, unless a move that failed keeps it. The quarantines gates that ended left are
@@ -24,16 +27,18 @@
 //! said here has its control characters escaped.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use gate_inputs::lfs::{ATTRIBUTES, SLICE_CAP, attribute_values, slices_asking};
 use gate_router::{FolderId, escaped, repo_name};
-use gate_wire::{BACK_COMMITS_FAILED, BACK_COMMITS_PREFIX};
+use gate_wire::{BACK_COMMITS_FAILED, BACK_COMMITS_PREFIX, ordinal_upper};
 
 use super::RemoteCall;
 use super::client::{Attempt, Called, End, Watch};
@@ -145,7 +150,7 @@ fn not_applied(status: i64) -> Synced {
 }
 
 /// How a sync-back ended: the run's end, and, for a pair whose changes were not applied, why, which the outputs step
-/// says in place of a worktree that changed during the run.
+/// says in place of the remote changes not applied.
 #[derive(Debug)]
 pub(super) struct Synced {
     pub(super) end: End,
@@ -822,6 +827,8 @@ struct Fetched<'t> {
     ready: bool,
     names: Vec<String>,
     patch: Option<PathBuf>,
+    /// The paths of the worktree that differ from its snapshot, at its last check.
+    local: usize,
 }
 
 impl Fetched<'_> {
@@ -964,6 +971,7 @@ fn first_phase<'t>(attempt: &mut Attempt<'_, '_>, repo: &Repo<'t, '_>, fetched: 
         ready: false,
         names: Vec::new(),
         patch: None,
+        local: 0,
     };
     let judged = judged(attempt, &mut repo, &remote, status);
     fetched.push(repo);
@@ -995,7 +1003,7 @@ fn judged(attempt: &mut Attempt<'_, '_>, repo: &mut Fetched<'_>, remote: &Remote
         return Ok(false);
     }
     repo.held = Held::Moved;
-    if let Some(said) = refused {
+    if let Some(said) = refused.said {
         attempt.say(in_repo(&said, name));
         return Ok(false);
     }
@@ -1017,13 +1025,20 @@ fn unadvertised_line(back: &str) -> String {
     format!("{NOT_APPLIED}the builder does not have the commit it named ({})", short(back))
 }
 
-/// Whether every worktree of `fetched` still matches its snapshot, checked again after every fetch and just before
-/// any write; each that changed is refused, said as in the first phase.
+/// Whether every worktree of `fetched` may still take its back commit, checked again after every fetch and just
+/// before any write, each repository's other changed paths recorded for its log line; each that may not is refused,
+/// said as in the first phase.
 fn unchanged_since(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> Result<bool, End> {
     let mut unchanged = true;
     for repo in fetched.iter_mut() {
-        if changed(attempt, &repo.worktree)? {
-            let line = repo.worktree.said(not_applied_line(repo.worktree.snapshot(), &repo.commit));
+        let back = Back {
+            commit: &repo.commit,
+            quarantine: &repo.quarantine,
+        };
+        let checked = changed(attempt, &repo.worktree, &back)?;
+        repo.local = checked.local;
+        if let Some(said) = checked.refused {
+            let line = repo.worktree.said(said);
             attempt.say(line);
             repo.ready = false;
             unchanged = false;
@@ -1073,15 +1088,24 @@ fn applied_pair(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> R
             applied(attempt, &repo.worktree, patch).map_err(|failed| write_failed(failed, fetched, at))?;
         }
     }
-    for repo in fetched.iter() {
-        attempt.say(pair_synced_line(&repo.names, repo.name()));
-    }
+    pair_said(attempt, fetched);
     for repo in fetched.iter_mut() {
         if let Some(patch) = repo.patch.take() {
             removed_or_said(attempt, &patch);
         }
     }
     Ok(())
+}
+
+/// Says each repository's synced line, and the log-only line counting the other files changed here for a repository
+/// that applied beside any.
+fn pair_said(attempt: &mut Attempt<'_, '_>, fetched: &[Fetched<'_>]) {
+    for repo in fetched {
+        attempt.say(pair_synced_line(&repo.names, repo.name()));
+        if let Some(line) = other_changes_line(&repo.worktree, repo.local) {
+            attempt.logged(&line);
+        }
+    }
 }
 
 /// Checks that the patch `patch` applies to the worktree, as [`applied`] would apply it, writing nothing; a failure
@@ -1787,13 +1811,14 @@ fn made_from(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>
 }
 
 /// Applies the back commit `back`, or keeps it when it touches what a sync-back never writes, its files would write
-/// more than the apply cap into the worktree, or the worktree no longer matches the snapshot. A step that fails or is
+/// more than the apply cap into the worktree, the worktree's own changes meet the back commit's, or a written path has
+/// a folder, file or link in the way here. A step that fails or is
 /// interrupted before the patch applied keeps it as well, so its changes are not lost; a patch that applied but cannot
 /// be removed then fails the run with nothing kept. Its fetched objects are moved into the store before it is kept or
 /// applied; when they cannot be, nothing is kept or applied, the line says where they are kept, and a passing run is 1.
 fn receive(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, status: i64) -> Result<End, End> {
     let refused = refusal(attempt, worktree, back).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
-    if let Some(said) = refused {
+    if let Some(said) = refused.said {
         return refused_end(attempt, worktree, back, said, status);
     }
     let (names, patch) = written_patch(attempt, worktree, back).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
@@ -1805,6 +1830,9 @@ fn receive(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'
     applied(attempt, worktree, &patch).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
     remove(&patch)?;
     attempt.say(synced_line(&names));
+    if let Some(line) = other_changes_line(worktree, refused.local) {
+        attempt.logged(&line);
+    }
     Ok(End::Status(status))
 }
 
@@ -1821,15 +1849,27 @@ fn refused_end(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Ba
     Ok(End::Status(not_passing(status)))
 }
 
-/// Why `back` is kept rather than applied: the line said for a back commit that touches what a sync-back never writes,
-/// for one that writes, or deletes, a path through a checkout filter or `ident`, for one whose files would write more
-/// than the apply cap into the worktree, or for one the worktree changed under during the run; `None` when it may be
-/// applied.
-fn refusal(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Option<String>, End> {
+/// Why `back` is kept rather than applied, and how many paths of the worktree differ from its snapshot: the line
+/// said for a back commit that touches what a sync-back never writes, for one that writes, or deletes, a path through
+/// a checkout filter or `ident`, for one whose files would write more than the apply cap into the worktree, for one
+/// whose changes meet the worktree's own, or for one whose written path has a folder, file or link in the way here;
+/// `None` for the line when it may be applied.
+struct Refusal {
+    said: Option<String>,
+    local: usize,
+}
+
+/// Why `back` is kept rather than applied, and how many paths of the worktree differ from its snapshot at the
+/// check; the changes apply beside those paths when the line is `None`.
+fn refusal(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Refusal, End> {
     if let Some(said) = never_written(attempt, worktree, back)? {
-        return Ok(Some(said));
+        return Ok(Refusal { said: Some(said), local: 0 });
     }
-    Ok(changed(attempt, worktree)?.then(|| not_applied_line(worktree.snapshot(), back.commit)))
+    let checked = changed(attempt, worktree, back)?;
+    Ok(Refusal {
+        said: checked.refused,
+        local: checked.local,
+    })
 }
 
 /// The line said for a back commit `back` that touches what a sync-back never writes, that writes, or deletes, a path
@@ -2279,12 +2319,255 @@ fn see_diff(snapshot: &str, back: &str) -> String {
     format!("see git diff {} {}", short(snapshot), short(back))
 }
 
-/// Whether the worktree no longer matches the snapshot: the tree `git add -A` would write for it now is not the
-/// snapshot's own.
-fn changed(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>) -> Result<bool, End> {
+/// The first path a refusal names and how many more there are: the paths of the remote changes that meet the
+/// worktree's own, or when none does the changed `.gitattributes` files, in their own order.
+#[derive(Debug, PartialEq, Eq)]
+struct Overlap {
+    first: String,
+    more: usize,
+}
+
+/// The paths of `remote` that meet a path of `local` — equal without regard to letter case, or one a folder above
+/// the other, also without regard to case — in `remote`'s order; when none does, the `.gitattributes` files of
+/// `local`, in `local`'s order. A path's folder is only a prefix up to a `/`.
+fn overlap(remote: &[String], local: &[String]) -> Option<Overlap> {
+    let mut found = meeting(remote, local);
+    if found.is_empty() {
+        found.extend(local.iter().filter(|path| is_gitattributes(path)).map(String::as_str));
+    }
+    let first = found.first()?;
+    Some(Overlap {
+        first: (*first).to_owned(),
+        more: found.len() - 1,
+    })
+}
+
+/// The paths of `remote` that meet a path of `local`: equal, or one a folder above the other, without regard to
+/// letter case, in `remote`'s order.
+fn meeting<'a>(remote: &'a [String], local: &'a [String]) -> Vec<&'a str> {
+    let folded_remote: Vec<String> = remote.iter().map(|path| ordinal_upper(path)).collect();
+    let folded_local: Vec<String> = local.iter().map(|path| ordinal_upper(path)).collect();
+    let locals: HashSet<&str> = folded_local.iter().map(String::as_str).collect();
+    let remotes: HashSet<&str> = folded_remote.iter().map(String::as_str).collect();
+    let mut met: HashSet<&str> = HashSet::new();
+    for folded in &folded_remote {
+        let path = folded.as_str();
+        if meets_local(path, &locals) {
+            met.insert(path);
+        }
+    }
+    for folded in &folded_local {
+        for folder in ancestors(folded) {
+            if remotes.contains(folder) {
+                met.insert(folder);
+            }
+        }
+    }
+    folded_remote
+        .iter()
+        .zip(remote)
+        .filter(|(folded, _)| met.contains(folded.as_str()))
+        .map(|(_, path)| path.as_str())
+        .collect()
+}
+
+/// Whether `path` is in `locals` or lies in a folder `locals` names.
+fn meets_local(path: &str, locals: &HashSet<&str>) -> bool {
+    locals.contains(path) || ancestors(path).any(|folder| locals.contains(folder))
+}
+
+/// The folders `path` lies in, as `/`-separated prefixes: `a/b/c.txt` gives `a` and `a/b`.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(at, _)| &path[..at])
+}
+
+/// Whether `path` names a `.gitattributes` file, at any depth and in any letter case.
+fn is_gitattributes(path: &str) -> bool {
+    path.rsplit('/').next().is_some_and(|name| ordinal_upper(name) == ".GITATTRIBUTES")
+}
+
+/// The paths of the worktree that differ from its snapshot, and the line refusing the back commit's changes when
+/// one is there.
+struct Changed {
+    local: usize,
+    refused: Option<String>,
+}
+
+/// Checks the worktree against its snapshot and against the back commit `back`: the paths that differ are compared
+/// with the back commit's own paths by [`overlap`]; when they meet none, every path the back commit writes must
+/// have a free way in the worktree ([`way_blocked`]). The tree `git add -A` would write for the worktree now is the
+/// snapshot's tree at once, with no local path listing; the back commit is listed once with its statuses.
+fn changed(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Changed, End> {
     let now = snapshot::worktree(worktree.root(), attempt.git, attempt.call.interrupt).map_err(escaped_end)?;
     let then = line(attempt, worktree, &["rev-parse", &format!("{}^{{tree}}", worktree.snapshot())], &[])?;
-    Ok(now != then)
+    let changes = back_changes(attempt, worktree, back)?;
+    let local = if now == then {
+        Vec::new()
+    } else {
+        local_names(attempt, worktree, &then, &now)?
+    };
+    let remote: Vec<String> = changes.iter().map(|change| change.path.clone()).collect();
+    if let Some(found) = overlap(&remote, &local) {
+        return Ok(Changed {
+            local: local.len(),
+            refused: Some(not_applied_line(worktree.snapshot(), back.commit, &found)),
+        });
+    }
+    if let Some(path) = way_blocked(worktree.root(), &changes).map_err(|why| End::Failed(escaped(&why)))? {
+        return Ok(Changed {
+            local: local.len(),
+            refused: Some(in_the_way_line(&path, worktree.snapshot(), back.commit)),
+        });
+    }
+    Ok(Changed {
+        local: local.len(),
+        refused: None,
+    })
+}
+
+/// The attribute Windows sets on a symbolic link or junction (a reparse point).
+const REPARSE_POINT: u32 = 0x400;
+
+/// What looking at a path in the worktree found, as itself: a folder, a file, a link or junction that resolves to a
+/// folder, a link or junction that resolves to a file or nothing, or nothing.
+#[derive(Clone, Copy)]
+enum OnDisk {
+    Missing,
+    Folder,
+    File,
+    LinkFolder,
+    LinkOther,
+}
+
+/// Whether `kind` is a missing-name error, as Windows reports a missing path or a path whose folder is a file.
+fn missing_name(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+/// Looks at `relative` in `root` as itself, following no link: a plain folder or file, a link or junction with what it
+/// resolves to (a folder, or a file or nothing), or missing.
+fn look(root: &Path, relative: &str) -> Result<OnDisk, String> {
+    let path = root.join(relative);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if missing_name(error.kind()) => return Ok(OnDisk::Missing),
+        Err(error) => return Err(format!("cannot look at {}: {error}", path.display())),
+    };
+    if metadata.file_attributes() & REPARSE_POINT == 0 {
+        return Ok(if metadata.is_dir() { OnDisk::Folder } else { OnDisk::File });
+    }
+    match std::fs::metadata(&path) {
+        Ok(followed) if followed.is_dir() => Ok(OnDisk::LinkFolder),
+        Ok(_) => Ok(OnDisk::LinkOther),
+        Err(error) if missing_name(error.kind()) => Ok(OnDisk::LinkOther),
+        Err(error) => Err(format!("cannot look at {}: {error}", path.display())),
+    }
+}
+
+/// [`look`] for `relative`, keeping each name looked at once in `seen`, folded as the overlap rule folds names.
+fn looked(root: &Path, relative: &str, seen: &mut HashMap<String, OnDisk>) -> Result<OnDisk, String> {
+    let key = ordinal_upper(relative);
+    if let Some(&state) = seen.get(&key) {
+        return Ok(state);
+    }
+    let state = look(root, relative)?;
+    seen.insert(key, state);
+    Ok(state)
+}
+
+/// Whether every entry beneath the folder `relative` in `root` is a file the back commit deletes, and there is at
+/// least one: an empty folder or any other entry is something else beneath it.
+fn folder_holds_only(root: &Path, relative: &str, deleted: &HashSet<String>) -> Result<bool, String> {
+    let listing = root.join(relative).display().to_string();
+    let entries = std::fs::read_dir(root.join(relative)).map_err(|error| format!("cannot list {listing}: {error}"))?;
+    let mut count = 0_usize;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot list {listing}: {error}"))?;
+        count += 1;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child = format!("{relative}/{name}");
+        match look(root, &child)? {
+            OnDisk::Missing => {}
+            OnDisk::Folder => {
+                if !folder_holds_only(root, &child, deleted)? {
+                    return Ok(false);
+                }
+            }
+            OnDisk::File | OnDisk::LinkFolder | OnDisk::LinkOther => {
+                if !deleted.contains(&ordinal_upper(&child)) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(count > 0)
+}
+
+/// The first written path of `changes` whose way in the worktree `root` is blocked, and the folder or file in the
+/// way, relative to the worktree and `/`-separated; `None` when every written path has a free way.
+fn way_blocked(root: &Path, changes: &[BackChange]) -> Result<Option<String>, String> {
+    let deleted: HashSet<String> = changes
+        .iter()
+        .filter(|change| change.deleted)
+        .map(|change| ordinal_upper(&change.path))
+        .collect();
+    let mut deleted_folders: HashSet<String> = HashSet::new();
+    for path in &deleted {
+        deleted_folders.extend(ancestors(path).map(str::to_owned));
+    }
+    let mut seen: HashMap<String, OnDisk> = HashMap::new();
+    for change in changes.iter().filter(|change| !change.deleted) {
+        if let Some(blocker) = blocked_change(root, &change.path, &deleted, &deleted_folders, &mut seen)? {
+            return Ok(Some(blocker));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the ancestor `folder` blocks a written path: a missing name, a plain folder or a link resolving to a
+/// folder passes; a plain file passes only when the back commit deletes it; a link resolving to a file or nothing
+/// blocks.
+fn ancestor_blocks(root: &Path, folder: &str, deleted: &HashSet<String>, seen: &mut HashMap<String, OnDisk>) -> Result<bool, String> {
+    let folded = ordinal_upper(folder);
+    Ok(match looked(root, folder, seen)? {
+        OnDisk::Missing | OnDisk::Folder | OnDisk::LinkFolder => false,
+        OnDisk::File => !deleted.contains(&folded),
+        OnDisk::LinkOther => true,
+    })
+}
+
+/// The blocker of the way for the written path `path`, if any: a folder or file above it that is not a folder and
+/// that the back commit does not delete, or the path itself as a folder the back commit does not replace with a
+/// file whose deleted files are all beneath it, or as a link or junction it does not delete.
+fn blocked_change(
+    root: &Path,
+    path: &str,
+    deleted: &HashSet<String>,
+    deleted_folders: &HashSet<String>,
+    seen: &mut HashMap<String, OnDisk>,
+) -> Result<Option<String>, String> {
+    for folder in ancestors(path) {
+        if ancestor_blocks(root, folder, deleted, seen)? {
+            return Ok(Some(folder.to_owned()));
+        }
+    }
+    let folded = ordinal_upper(path);
+    match looked(root, path, seen)? {
+        OnDisk::Folder => {
+            let replaceable = deleted_folders.contains(&folded) && folder_holds_only(root, path, deleted)?;
+            Ok((!replaceable).then(|| path.to_owned()))
+        }
+        OnDisk::LinkFolder | OnDisk::LinkOther => Ok((!deleted.contains(&folded)).then(|| path.to_owned())),
+        OnDisk::Missing | OnDisk::File => Ok(None),
+    }
+}
+
+/// The paths the worktree's tree `now` differs in from the snapshot's tree `then`, as git's plumbing lists them, no
+/// renaming looked for.
+fn local_names(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, then: &str, now: &str) -> Result<Vec<String>, End> {
+    let args = ["diff-tree", "-r", "-z", "--no-renames", "--name-only", then, now];
+    let listed = git_call(attempt, worktree, &args, &[])?;
+    Ok(split_names(&listed))
 }
 
 /// Keeps `back` at the worktree's `refs/gate-remote/<key>-back`, for the changes a run could not apply; else why not,
@@ -2300,7 +2583,7 @@ fn keep(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &str) -> Resul
 /// here, and the diff's failure is the one the run ends with.
 fn written_patch(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<(Vec<String>, PathBuf), End> {
     let set = back.quarantine.env();
-    let names = names(attempt, worktree, back)?;
+    let names: Vec<String> = back_changes(attempt, worktree, back)?.into_iter().map(|change| change.path).collect();
     let patch = patch_file(attempt, worktree)?;
     let output = format!("--output={}", patch.display());
     let diff = [
@@ -2334,12 +2617,38 @@ fn applied(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, patch: &Path) -> 
     })
 }
 
-/// The names of the files the back commit `back` changes, against the worktree's snapshot, as git's plumbing lists
-/// them.
-fn names(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Vec<String>, End> {
-    let args = ["diff-tree", "-r", "-z", "--name-only", worktree.snapshot(), back.commit];
+/// One path the back commit changes, against the worktree's snapshot, and whether the commit deletes it.
+struct BackChange {
+    path: String,
+    deleted: bool,
+}
+
+/// The paths the back commit `back` changes, against the worktree's snapshot, each with whether it is deleted, as
+/// git's plumbing lists them, no renaming looked for.
+fn back_changes(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Vec<BackChange>, End> {
+    let args = ["diff-tree", "-r", "-z", "--name-status", "--no-renames", worktree.snapshot(), back.commit];
     let listed = git_call(attempt, worktree, &args, &back.quarantine.env())?;
-    Ok(listed.split('\0').filter(|name| !name.is_empty()).map(str::to_owned).collect())
+    Ok(parse_changes(&listed))
+}
+
+/// The status and path pairs in what `git diff-tree -z --name-status` wrote as `listed`, one [`BackChange`] each.
+fn parse_changes(listed: &str) -> Vec<BackChange> {
+    let mut fields = listed.split('\0').filter(|field| !field.is_empty());
+    let mut changes = Vec::new();
+    while let Some(status) = fields.next() {
+        if let Some(path) = fields.next() {
+            changes.push(BackChange {
+                path: path.to_owned(),
+                deleted: status == "D",
+            });
+        }
+    }
+    changes
+}
+
+/// The names in the NUL-separated list `listed`, as `git diff-tree -z --name-only` writes them.
+fn split_names(listed: &str) -> Vec<String> {
+    listed.split('\0').filter(|name| !name.is_empty()).map(str::to_owned).collect()
 }
 
 /// A new, empty file in the git folder for this run's patch, named for the process and a nonce so no other process
@@ -2460,12 +2769,41 @@ pub(super) fn ignored_line(back: &str, snapshot: &str) -> String {
     )
 }
 
-/// The line said for a back commit the worktree changed under, named so the changes can be read with `git diff`.
-pub(super) fn not_applied_line(snapshot: &str, back: &str) -> String {
+/// The line said for a back commit the worktree changed under at `overlap`'s first path, naming it and how many more
+/// there are, so the changes can be read with `git diff`.
+fn not_applied_line(snapshot: &str, back: &str, overlap: &Overlap) -> String {
+    let more = match overlap.more {
+        0 => String::new(),
+        count => format!(" and {count} more"),
+    };
     format!(
-        "gate: remote changes not applied: the worktree changed during the run; {}",
+        "gate: remote changes not applied: the worktree changed during the run: {}{more}; {}",
+        escaped(&overlap.first),
         see_diff(snapshot, back)
     )
+}
+
+/// The line said for a written path whose way in the worktree is held by `path`, a folder or file there the back
+/// commit does not replace.
+fn in_the_way_line(path: &str, snapshot: &str, back: &str) -> String {
+    format!(
+        "gate: remote changes not applied: {} is in the way here; {}",
+        escaped(path),
+        see_diff(snapshot, back)
+    )
+}
+
+/// The log-only line said for an applied back commit beside `local` other paths that changed here during the run,
+/// naming a pair's repository as [`in_repo`] escapes it; `None` when none did.
+fn other_changes_line(worktree: &Worktree<'_>, local: usize) -> Option<String> {
+    (local > 0).then(|| {
+        let repo = if worktree.pair {
+            format!(" in {}", escaped(worktree.target.name))
+        } else {
+            String::new()
+        };
+        format!("gate: {local} other file(s) changed here during the run{repo}; the remote changes touch none of them")
+    })
 }
 
 /// The line said for a back commit that touches `path`, which a sync-back never writes.
@@ -2735,11 +3073,11 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES};
 
     use super::{
-        ATTRIBUTES, Attributes, AutoCrlf, Back, BackCommit, FETCH_WORDS, Fixes, LineEnds, Quarantine, Remote, Staged, Synced, Target, Worktree,
-        advertised, after_keep, alternates, attribute_slices, auto_crlf, converts_to_crlf, entries, fetch, filtered, forbidden, from_snapshot,
-        has_back, ignored_line, incoming_name, incoming_owner, listed_paths, move_plan, names_odd_driver, not_applied_line, pair_unchanged_line,
-        read_attributes, receive, refused_end, see_diff, swept, sync_back, sync_back_ended_line, synced_line, syncing_line, total, touched_line,
-        tree_removed, unchanged_line, unmoved_line, weight, written_blobs, written_line,
+        ATTRIBUTES, Attributes, AutoCrlf, Back, BackCommit, FETCH_WORDS, Fixes, LineEnds, Overlap, Quarantine, Remote, Staged, Synced, Target,
+        Worktree, advertised, after_keep, alternates, attribute_slices, auto_crlf, converts_to_crlf, entries, fetch, filtered, forbidden,
+        from_snapshot, has_back, ignored_line, in_the_way_line, incoming_name, incoming_owner, listed_paths, move_plan, names_odd_driver,
+        not_applied_line, overlap, pair_unchanged_line, read_attributes, receive, refused_end, see_diff, swept, sync_back, sync_back_ended_line,
+        synced_line, syncing_line, total, touched_line, tree_removed, unchanged_line, unmoved_line, weight, written_blobs, written_line,
     };
     use crate::commit::forward::Checked;
     use crate::remote::RemoteCall;
@@ -2952,6 +3290,18 @@ mod tests {
     fn put(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().expect("a file has a folder")).expect("the file's folder can be made");
         std::fs::write(path, text).expect("the file can be written");
+    }
+
+    /// Makes `link` a junction to `target`.
+    #[expect(clippy::disallowed_methods, reason = "a test's one mklink takes no spawn lock")]
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("cmd.exe runs");
+        assert!(made.status.success(), "a junction needs no privilege: {made:?}");
     }
 
     /// The file `path` opened without delete sharing, as a scanner or a live git holds it, which refuses its move.
@@ -3475,6 +3825,154 @@ mod tests {
         );
     }
 
+    /// The paths `names` as the lists [`overlap`] compares.
+    fn paths(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// The [`Overlap`] naming `first` with `more` beside it.
+    fn named(first: &str, more: usize) -> Overlap {
+        Overlap {
+            first: first.to_owned(),
+            more,
+        }
+    }
+
+    #[test]
+    fn a_change_the_worktree_did_not_touch_is_applied() {
+        assert_eq!(overlap(&paths(&["a.txt"]), &[]), None, "a clean worktree meets nothing");
+    }
+
+    #[test]
+    fn a_change_the_worktree_changed_is_refused() {
+        assert_eq!(overlap(&paths(&["a.txt"]), &paths(&["a.txt"])), Some(named("a.txt", 0)));
+    }
+
+    #[test]
+    fn a_folder_compared_without_regard_to_case_is_refused() {
+        assert_eq!(overlap(&paths(&["Dir/A.txt"]), &paths(&["dir/a.txt"])), Some(named("Dir/A.txt", 0)));
+    }
+
+    #[test]
+    fn a_local_file_where_the_remote_adds_a_folder_is_refused() {
+        assert_eq!(overlap(&paths(&["dir"]), &paths(&["dir/x.txt"])), Some(named("dir", 0)));
+        assert_eq!(
+            overlap(&paths(&["dir"]), &paths(&["dir/x.txt", "dir/y.txt"])),
+            Some(named("dir", 0)),
+            "one remote path meeting two local ones is named once"
+        );
+    }
+
+    #[test]
+    fn a_remote_file_where_the_worktree_has_a_folder_is_refused() {
+        assert_eq!(overlap(&paths(&["dir/x.txt"]), &paths(&["dir"])), Some(named("dir/x.txt", 0)));
+        assert_eq!(
+            overlap(&paths(&["dir/x.txt", "dir/y.txt"]), &paths(&["dir"])),
+            Some(named("dir/x.txt", 1)),
+            "each remote path meeting the local one is counted"
+        );
+    }
+
+    #[test]
+    fn a_shared_name_prefix_is_no_overlap() {
+        assert_eq!(
+            overlap(&paths(&["dir/x.txt"]), &paths(&["dir2/y.txt", "dir.txt"])),
+            None,
+            "a prefix is a folder only across a separator"
+        );
+    }
+
+    #[test]
+    fn a_remote_delete_meeting_a_local_edit_is_refused() {
+        let case = PairCase::new("remote-delete-local-edit");
+        let app = case.plant_changes(0, &[], &["a.txt"]);
+        put(&case.root(0).join("a.txt"), "edited\n");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("a.txt")).expect("a.txt is there"),
+            "edited\n",
+            "the worktree's own edit stands"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: the worktree changed during the run: a.txt; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_local_delete_meeting_a_remote_change_is_refused() {
+        let case = PairCase::new("local-delete-remote-edit");
+        let app = case.plant(0, &[("a.txt", "box\n")]);
+        std::fs::remove_file(case.root(0).join("a.txt")).expect("a.txt is removed");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert!(!case.root(0).join("a.txt").exists(), "the worktree's own deletion stands");
+        let refused = format!(
+            "gate: remote changes not applied: the worktree changed during the run: a.txt; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_changed_gitattributes_file_at_any_depth_or_case_is_refused() {
+        assert_eq!(overlap(&paths(&["a.txt"]), &paths(&[".gitattributes"])), Some(named(".gitattributes", 0)));
+        assert_eq!(
+            overlap(&paths(&["a.txt"]), &paths(&["sub/.GitAttributes"])),
+            Some(named("sub/.GitAttributes", 0))
+        );
+        assert_eq!(
+            overlap(&paths(&["a.txt"]), &paths(&["a.txt", ".gitattributes"])),
+            Some(named("a.txt", 0)),
+            "remote paths meeting local ones win over the attributes file"
+        );
+        assert_eq!(
+            overlap(&paths(&["a.txt"]), &paths(&[".gitattributes", "sub/.gitattributes"])),
+            Some(named(".gitattributes", 1)),
+            "the attributes files are listed in the worktree's order"
+        );
+    }
+
+    #[test]
+    fn two_overlaps_name_the_first_and_count_the_rest() {
+        assert_eq!(overlap(&paths(&["a.txt", "c.txt"]), &paths(&["a.txt", "c.txt"])), Some(named("a.txt", 1)));
+        assert_eq!(
+            overlap(&paths(&["c.txt", "a.txt"]), &paths(&["a.txt", "c.txt"])),
+            Some(named("c.txt", 1)),
+            "the remote changes' own order names the first"
+        );
+    }
+
     #[test]
     fn the_sync_back_lines_cut_the_commits_to_eight_hex_digits() {
         assert_eq!(
@@ -3482,8 +3980,47 @@ mod tests {
             "gate: ignored stale remote changes 8e8777a0: not made from snapshot b8a48121"
         );
         assert_eq!(
-            not_applied_line(SNAPSHOT, BACK),
-            "gate: remote changes not applied: the worktree changed during the run; see git diff b8a48121 8e8777a0"
+            not_applied_line(
+                SNAPSHOT,
+                BACK,
+                &Overlap {
+                    first: "a.txt".to_owned(),
+                    more: 0
+                }
+            ),
+            "gate: remote changes not applied: the worktree changed during the run: a.txt; see git diff b8a48121 8e8777a0"
+        );
+        assert_eq!(
+            in_the_way_line("gen", SNAPSHOT, BACK),
+            "gate: remote changes not applied: gen is in the way here; see git diff b8a48121 8e8777a0"
+        );
+        assert_eq!(
+            in_the_way_line("a\nb", SNAPSHOT, BACK),
+            r"gate: remote changes not applied: a\nb is in the way here; see git diff b8a48121 8e8777a0",
+            "a name from the worktree cannot break the line"
+        );
+        assert_eq!(
+            not_applied_line(
+                SNAPSHOT,
+                BACK,
+                &Overlap {
+                    first: "a.txt".to_owned(),
+                    more: 1
+                }
+            ),
+            "gate: remote changes not applied: the worktree changed during the run: a.txt and 1 more; see git diff b8a48121 8e8777a0"
+        );
+        assert_eq!(
+            not_applied_line(
+                SNAPSHOT,
+                BACK,
+                &Overlap {
+                    first: "a\nb.txt".to_owned(),
+                    more: 0
+                }
+            ),
+            r"gate: remote changes not applied: the worktree changed during the run: a\nb.txt; see git diff b8a48121 8e8777a0",
+            "a name from the worktree cannot break the line"
         );
         assert_eq!(
             ignored_line("abc", "de"),
@@ -4068,6 +4605,11 @@ mod tests {
 
     impl PairCase {
         fn new(name: &str) -> PairCase {
+            PairCase::new_with(name, &[])
+        }
+
+        /// [`PairCase::new`] with `extra` files also written into both worktrees before their snapshot commits.
+        fn new_with(name: &str, extra: &[(&str, &str)]) -> PairCase {
             let folder = crate::test_support::temp_dir().join(format!("gate-pair-{name}-{}", std::process::id()));
             if folder.exists() {
                 std::fs::remove_dir_all(&folder).expect("an earlier run's pair is removed");
@@ -4079,6 +4621,9 @@ mod tests {
                 asked(&root, &[], &["init", "--quiet"]).expect("the worktree is made a repository");
                 put(&root.join("a.txt"), "a\n");
                 put(&root.join(".gitignore"), "d.txt\n");
+                for (path, text) in extra {
+                    put(&root.join(path), text);
+                }
                 asked(&root, &[], &["add", "-A"]).expect("the files are added");
                 asked(&root, &[], &[&COMMITTER[..], &["commit", "--quiet", "-m", "snapshot"]].concat()).expect("the snapshot is committed");
                 let commit = asked(&root, &[], &["rev-parse", "HEAD"]).expect("HEAD is read").trim_end().to_owned();
@@ -4112,8 +4657,25 @@ mod tests {
         /// Plants a back commit of the repository at `at`, its snapshot with `files` written, at the builder's
         /// `refs/gate-back/<key>`, made in a clone so the worktree's own store lacks it: the commit.
         fn plant(&self, at: usize, files: &[(&str, &str)]) -> String {
+            self.plant_changes(at, files, &[])
+        }
+
+        /// [`PairCase::plant`] with `removed` paths also deleted from the snapshot before its commit.
+        fn plant_changes(&self, at: usize, files: &[(&str, &str)], removed: &[&str]) -> String {
             let scratch = self.folder.join(format!("scratch-{}", PAIR[at]));
             asked(&self.folder, &[], &["clone", "--quiet", &self.roots[at], &scratch.to_string_lossy()]).expect("the worktree is cloned");
+            for path in removed {
+                std::fs::remove_file(scratch.join(path)).expect("the back file is removed");
+            }
+            for path in removed {
+                let mut parent = scratch.join(path).parent().map(Path::to_path_buf);
+                while let Some(folder) = parent {
+                    if folder == scratch || std::fs::remove_dir(&folder).is_err() {
+                        break;
+                    }
+                    parent = folder.parent().map(Path::to_path_buf);
+                }
+            }
             for (path, text) in files {
                 put(&scratch.join(path), text);
             }
@@ -4292,6 +4854,676 @@ mod tests {
         );
         assert_eq!(case.kept(0), Some(app), "app's back commit is kept");
         assert_eq!(case.kept(1), Some(lib), "lib's is");
+        case.remove();
+    }
+
+    /// The single repository's sync-back of `case`'s app through the local transport.
+    fn single_app(case: &PairCase) -> Result<Synced, End> {
+        let target = Target::new(routed(PAIR[0], &case.roots[0]), PAIR[0], &case.snapshots[0], KEY);
+        case.with_attempt(&case.local(), None, |attempt| sync_back(attempt, &[target], None, 0, false))
+    }
+
+    #[test]
+    fn a_disjoint_local_edit_lets_the_change_in_and_logs_one_other_file() {
+        let case = PairCase::new("disjoint-log");
+        case.plant(0, &[("b.txt", "b\n")]);
+        put(&case.root(0).join("a.txt"), "local\n");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(0),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("b.txt")).expect("b.txt is there"),
+            "b\n",
+            "the remote change is applied"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("a.txt")).expect("a.txt is there"),
+            "local\n",
+            "the local edit stands"
+        );
+        assert_eq!(case.kept(0), None, "an applied back commit is not kept");
+        assert_eq!(
+            without_sync_back(&case),
+            [
+                "gate: synced back 1 file(s): b.txt".to_owned(),
+                "gate: 1 other file(s) changed here during the run; the remote changes touch none of them".to_owned()
+            ]
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn a_change_the_worktree_changed_the_same_way_is_refused() {
+        let case = PairCase::new("same-way");
+        let app = case.plant(0, &[("a.txt", "same\n")]);
+        put(&case.root(0).join("a.txt"), "same\n");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: the worktree changed during the run: a.txt; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("a.txt")).expect("a.txt is there"),
+            "same\n",
+            "a local change to the same content is no special case"
+        );
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_local_commit_of_another_file_does_not_refuse_the_change() {
+        let case = PairCase::new("local-commit");
+        case.plant(0, &[("a.txt", "remote\n")]);
+        let root = case.root(0).to_path_buf();
+        super::BEFORE_FETCH.set(Some(Box::new(move |_| {
+            put(&root.join("b.txt"), "committed\n");
+            asked(&root, &[], &["add", "b.txt"]).expect("b.txt is added");
+            asked(&root, &[], &[&COMMITTER[..], &["commit", "--quiet", "-m", "local"]].concat()).expect("b.txt is committed");
+        })));
+
+        let ended = single_app(&case);
+
+        super::BEFORE_FETCH.set(None);
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(0),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("a.txt")).expect("a.txt is there"),
+            "remote\n",
+            "the remote change is applied"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("b.txt")).expect("b.txt is there"),
+            "committed\n",
+            "the committed local file stays"
+        );
+        assert_ne!(
+            asked(case.root(0), &[], &["rev-parse", "HEAD"]).expect("HEAD is read").trim_end(),
+            case.snapshots[0].commit,
+            "the local commit was made here during the run"
+        );
+        assert_eq!(
+            without_sync_back(&case),
+            [
+                "gate: synced back 1 file(s): a.txt".to_owned(),
+                "gate: 1 other file(s) changed here during the run; the remote changes touch none of them".to_owned()
+            ]
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn a_pair_refuses_whole_when_one_repo_overlaps() {
+        let case = PairCase::new("pair-one-overlaps");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        put(&case.root(1).join("c.txt"), "local\n");
+
+        let ended = case.synced(Some(&line_of([Some(&app), Some(&lib)])));
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: Some(reason)
+                }) if *reason == super::PAIR_NOT_APPLIED
+            ),
+            "{ended:?}"
+        );
+        assert!(!case.root(0).join("b.txt").exists(), "nothing is applied to app");
+        assert_eq!(
+            std::fs::read_to_string(case.root(1).join("c.txt")).expect("c.txt is there"),
+            "local\n",
+            "lib's own change stands"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: lib: the worktree changed during the run: c.txt; see git diff {} {}",
+            &case.snapshots[1].commit[..8],
+            &lib[..8]
+        );
+        assert_eq!(
+            without_sync_back(&case),
+            [
+                refused,
+                "gate: remote changes not applied to app either: a sync-back of a pair is all or nothing".to_owned()
+            ]
+        );
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), Some(lib)), "both back commits are kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_pair_applies_a_disjoint_edit_in_each_repo() {
+        let case = PairCase::new("pair-disjoint");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        put(&case.root(0).join("a.txt"), "app local\n");
+        put(&case.root(1).join("a.txt"), "lib local\n");
+
+        let ended = case.synced(Some(&line_of([Some(&app), Some(&lib)])));
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(0),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(case.root(0).join("b.txt")).expect("b.txt is there"),
+                std::fs::read_to_string(case.root(1).join("c.txt")).expect("c.txt is there")
+            ),
+            ("b\n".to_owned(), "c\n".to_owned()),
+            "both remote changes are applied"
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(case.root(0).join("a.txt")).expect("a.txt is there"),
+                std::fs::read_to_string(case.root(1).join("a.txt")).expect("a.txt is there")
+            ),
+            ("app local\n".to_owned(), "lib local\n".to_owned()),
+            "both local edits stand"
+        );
+        assert_eq!(
+            without_sync_back(&case),
+            [
+                "gate: synced back 1 file(s) in app: b.txt".to_owned(),
+                "gate: 1 other file(s) changed here during the run in app; the remote changes touch none of them".to_owned(),
+                "gate: synced back 1 file(s) in lib: c.txt".to_owned(),
+                "gate: 1 other file(s) changed here during the run in lib; the remote changes touch none of them".to_owned()
+            ]
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_where_an_empty_folder_stands_is_refused() {
+        let case = PairCase::new_with("way-empty-folder", &[("z.txt", "before\n")]);
+        let app = case.plant(0, &[("gen", "gen\n"), ("z.txt", "box\n")]);
+        std::fs::create_dir_all(case.root(0).join("gen")).expect("the empty folder can be made");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert!(case.root(0).join("gen").is_dir(), "the folder stays a folder");
+        assert_eq!(
+            std::fs::read_dir(case.root(0).join("gen")).expect("the folder is listed").count(),
+            0,
+            "nothing is written into the folder"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("z.txt")).expect("z.txt is there"),
+            "before\n",
+            "z.txt is untouched"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: gen is in the way here; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_where_a_folder_of_ignored_files_stands_is_refused() {
+        let case = PairCase::new_with("way-ignored-folder", &[("z.txt", "before\n")]);
+        let app = case.plant(0, &[("gen", "gen\n"), ("z.txt", "box\n")]);
+        put(&case.root(0).join("gen/ignored.txt"), "ignored\n");
+        put(&case.root(0).join(".git/info/exclude"), "gen/\n");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("gen/ignored.txt")).expect("the ignored file is there"),
+            "ignored\n",
+            "the ignored file stands"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("z.txt")).expect("z.txt is there"),
+            "before\n",
+            "z.txt is untouched"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: gen is in the way here; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_replacing_a_tracked_folder_whose_only_file_it_deletes_is_applied() {
+        let case = PairCase::new_with("way-replace-folder", &[("gen/a.txt", "a\n")]);
+        case.plant_changes(0, &[("gen", "gen\n")], &["gen/a.txt"]);
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(0),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert!(case.root(0).join("gen").is_file(), "the folder is replaced by the file");
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("gen")).expect("gen is there"),
+            "gen\n",
+            "the returned file is written"
+        );
+        assert_eq!(case.kept(0), None, "an applied back commit is not kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_where_a_folder_of_a_deleted_file_and_an_ignored_file_stands_is_refused() {
+        let case = PairCase::new_with("way-ignored-extra", &[("gen/a.txt", "a\n")]);
+        let app = case.plant_changes(0, &[("gen", "gen\n")], &["gen/a.txt"]);
+        put(&case.root(0).join("gen/ignored.txt"), "ignored\n");
+        put(&case.root(0).join(".git/info/exclude"), "gen/\n");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert!(case.root(0).join("gen").is_dir(), "the folder stays a folder");
+        let refused = format!(
+            "gate: remote changes not applied: gen is in the way here; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_under_an_ignored_file_is_refused() {
+        let case = PairCase::new("way-ignored-file");
+        let app = case.plant(0, &[("gen/x.txt", "x\n")]);
+        put(&case.root(0).join("gen"), "ignored\n");
+        put(&case.root(0).join(".git/info/exclude"), "gen\n");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("gen")).expect("gen is there"),
+            "ignored\n",
+            "the ignored file stands"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: gen is in the way here; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_replacing_a_tracked_file_it_deletes_is_applied() {
+        let case = PairCase::new_with("way-replace-file", &[("gen", "snap\n")]);
+        case.plant_changes(0, &[("gen/x.txt", "x\n")], &["gen"]);
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(0),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("gen/x.txt")).expect("gen/x.txt is there"),
+            "x\n",
+            "the returned file is written in the new folder"
+        );
+        assert_eq!(case.kept(0), None, "an applied back commit is not kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_in_new_folders_applies() {
+        let case = PairCase::new("way-new-folders");
+        case.plant(0, &[("new/deep/x.txt", "x\n")]);
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(0),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("new/deep/x.txt")).expect("new/deep/x.txt is there"),
+            "x\n",
+            "the returned file is written"
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn a_pair_with_one_repo_blocked_is_refused_whole() {
+        let case = PairCase::new("pair-blocked");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("gen", "gen\n")]);
+        std::fs::create_dir_all(case.root(1).join("gen")).expect("lib's folder can be made");
+
+        let ended = case.synced(Some(&line_of([Some(&app), Some(&lib)])));
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: Some(reason)
+                }) if *reason == super::PAIR_NOT_APPLIED
+            ),
+            "{ended:?}"
+        );
+        assert!(!case.root(0).join("b.txt").exists(), "nothing is applied to app");
+        assert!(case.root(1).join("gen").is_dir(), "lib's folder stays a folder");
+        assert_eq!(
+            std::fs::read_dir(case.root(1).join("gen")).expect("the folder is listed").count(),
+            0,
+            "nothing is written into lib's folder"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: lib: gen is in the way here; see git diff {} {}",
+            &case.snapshots[1].commit[..8],
+            &lib[..8]
+        );
+        assert_eq!(
+            without_sync_back(&case),
+            [
+                refused,
+                "gate: remote changes not applied to app either: a sync-back of a pair is all or nothing".to_owned()
+            ]
+        );
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), Some(lib)), "both back commits are kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_pair_folder_appearing_after_the_first_check_is_refused_before_any_write() {
+        let case = PairCase::new("pair-way-recheck");
+        let app = case.plant(0, &[("gen", "gen\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        let count = case.folder.join("calls").to_string_lossy().replace('\\', "/");
+        let changed = case.root(0).join("gen").to_string_lossy().replace('\\', "/");
+        let pack =
+            format!("f() {{ echo x >> '{count}'; if [ $(wc -l < '{count}') -ge 3 ]; then mkdir -p '{changed}'; fi; git-upload-pack \"$@\"; }}; f");
+        let through = Through {
+            local: case.local(),
+            pack: Some(pack),
+            interrupt: None,
+            readied: std::cell::Cell::new(0),
+        };
+
+        let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &through, |_| {});
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: Some(_)
+                })
+            ),
+            "{ended:?}"
+        );
+        assert!(case.root(0).join("gen").is_dir(), "the folder appeared");
+        assert_eq!(
+            std::fs::read_dir(case.root(0).join("gen")).expect("the folder is listed").count(),
+            0,
+            "nothing is written into app's folder"
+        );
+        assert!(!case.root(1).join("c.txt").exists(), "nothing is written to lib");
+        let refused = format!(
+            "gate: remote changes not applied: app: gen is in the way here; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(
+            without_sync_back(&case),
+            [
+                refused,
+                "gate: remote changes not applied to lib either: a sync-back of a pair is all or nothing".to_owned()
+            ]
+        );
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), Some(lib)), "both back commits are kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_under_a_junction_to_a_folder_is_applied_through_it() {
+        let case = PairCase::new_with("way-junction-above", &[("data/o.txt", "old\n")]);
+        case.plant(0, &[("data/o.txt", "box\n")]);
+        let target = case.folder.join("target-data");
+        put(&target.join("o.txt"), "old\n");
+        std::fs::remove_file(case.root(0).join("data/o.txt")).expect("the snapshot file is removed");
+        std::fs::remove_dir(case.root(0).join("data")).expect("the snapshot folder is removed");
+        junction(&case.root(0).join("data"), &target);
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(0),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("data/o.txt")).expect("data/o.txt is there through the junction"),
+            "box\n",
+            "the change is applied through the junction"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("o.txt")).expect("the target file is there"),
+            "box\n",
+            "the target holds the applied file"
+        );
+        assert_eq!(case.kept(0), None, "an applied back commit is not kept");
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_in_a_new_folder_under_a_junction_is_applied() {
+        let case = PairCase::new("way-junction-new-folder");
+        case.plant(0, &[("data/new/x.txt", "x\n")]);
+        let target = case.folder.join("target-new");
+        std::fs::create_dir_all(&target).expect("the target folder can be made");
+        junction(&case.root(0).join("data"), &target);
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(0),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("data/new/x.txt")).expect("data/new/x.txt is there through the junction"),
+            "x\n",
+            "the change is applied through the junction"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("new/x.txt")).expect("the target file is there"),
+            "x\n",
+            "the target holds the applied file"
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_under_a_junction_whose_target_is_gone_is_refused() {
+        let case = PairCase::new("way-dangling-junction");
+        let app = case.plant(0, &[("data/o.txt", "box\n")]);
+        let target = case.folder.join("target-gone");
+        std::fs::create_dir_all(&target).expect("the target folder can be made");
+        junction(&case.root(0).join("data"), &target);
+        std::fs::remove_dir(&target).expect("the target folder is removed");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: data is in the way here; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        assert!(
+            std::fs::symlink_metadata(case.root(0).join("data")).is_ok(),
+            "the junction is still there"
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn a_returned_file_where_an_ignored_junction_stands_is_refused() {
+        let case = PairCase::new("way-ignored-junction");
+        let app = case.plant(0, &[("gen", "gen\n")]);
+        let target = case.folder.join("target-gen");
+        std::fs::create_dir_all(&target).expect("the target folder can be made");
+        junction(&case.root(0).join("gen"), &target);
+        put(&case.root(0).join(".git/info/exclude"), "gen\n");
+
+        let ended = single_app(&case);
+
+        assert!(
+            matches!(
+                &ended,
+                Ok(Synced {
+                    end: End::Status(1),
+                    reason: None
+                })
+            ),
+            "{ended:?}"
+        );
+        let refused = format!(
+            "gate: remote changes not applied: gen is in the way here; see git diff {} {}",
+            &case.snapshots[0].commit[..8],
+            &app[..8]
+        );
+        assert_eq!(without_sync_back(&case), [refused]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        assert!(std::fs::symlink_metadata(case.root(0).join("gen")).is_ok(), "the junction is still there");
+        assert_eq!(
+            std::fs::read_dir(&target).expect("the target is listed").count(),
+            0,
+            "nothing was written through the junction"
+        );
         case.remove();
     }
 
@@ -4483,7 +5715,7 @@ mod tests {
         let app = case.plant(0, &[("b.txt", "b\n")]);
         let lib = case.plant(1, &[("c.txt", "c\n")]);
         let count = case.folder.join("calls").to_string_lossy().replace('\\', "/");
-        let changed = case.root(0).join("a.txt").to_string_lossy().replace('\\', "/");
+        let changed = case.root(0).join("b.txt").to_string_lossy().replace('\\', "/");
         let pack = format!(
             "f() {{ echo x >> '{count}'; if [ $(wc -l < '{count}') -ge 3 ]; then echo changed > '{changed}'; fi; git-upload-pack \"$@\"; }}; f"
         );
@@ -4506,12 +5738,14 @@ mod tests {
             ),
             "{ended:?}"
         );
-        assert!(
-            !case.root(0).join("b.txt").exists() && !case.root(1).join("c.txt").exists(),
-            "nothing is written"
+        assert_eq!(
+            std::fs::read_to_string(case.root(0).join("b.txt")).expect("the worktree's b.txt is there"),
+            "changed\n",
+            "the worktree's own change stands"
         );
+        assert!(!case.root(1).join("c.txt").exists(), "nothing is written to lib");
         let refused = format!(
-            "gate: remote changes not applied: app: the worktree changed during the run; see git diff {} {}",
+            "gate: remote changes not applied: app: the worktree changed during the run: b.txt; see git diff {} {}",
             &case.snapshots[0].commit[..8],
             &app[..8]
         );

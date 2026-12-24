@@ -401,13 +401,13 @@ pub(super) fn ended(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, ran: &Ran<'_
 
 /// Why the outputs of a run whose command ended `status` were not brought back once its sync-back ended as `synced`:
 /// for a passing run the sync-back turned to 1, the sync-back's own reason, and for a single repository's, whose
-/// sync-back gives none, the worktree that changed during the run. `None` for any other end.
+/// sync-back gives none, the remote changes that were not applied. `None` for any other end.
 fn turned_reason(status: i64, synced: &Synced) -> Option<&'static str> {
-    (status == 0 && matches!(synced.end, End::Status(1))).then(|| synced.reason.unwrap_or(WORKTREE_CHANGED))
+    (status == 0 && matches!(synced.end, End::Status(1))).then(|| synced.reason.unwrap_or(REMOTE_CHANGES_NOT_APPLIED))
 }
 
 /// Why a single repository's passing run that its sync-back turned to 1 brings no outputs back.
-const WORKTREE_CHANGED: &str = "the worktree changed during the run";
+const REMOTE_CHANGES_NOT_APPLIED: &str = "the remote changes were not applied";
 
 /// The end of the outputs step [`ended`] says, and whether it left the PC every output the box packed or found the PC
 /// holding them all, the box's names skip aside: never for a failed run, whose end [`reports_end`] gives. A passing run
@@ -1842,7 +1842,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_sync_back_s_refusal_is_said_as_its_own_reason_and_a_single_repo_s_as_a_changed_worktree() {
+    fn a_pair_sync_back_s_refusal_keeps_its_reason_and_a_single_repo_s_says_not_applied() {
         let synced = |status: i64, reason: Option<&'static str>| Synced {
             end: End::Status(status),
             reason,
@@ -1851,9 +1851,9 @@ mod tests {
         assert_eq!(
             turned_reason(0, &synced(1, Some(PAIR_NOT_APPLIED))),
             Some("the pair's remote changes were not applied"),
-            "a pair's refusal is not a changed worktree"
+            "a pair's refusal is not a single repository's"
         );
-        assert_eq!(turned_reason(0, &synced(1, None)), Some("the worktree changed during the run"));
+        assert_eq!(turned_reason(0, &synced(1, None)), Some("the remote changes were not applied"));
         assert_eq!(turned_reason(0, &synced(0, None)), None, "a passing run that synced back");
         assert_eq!(
             turned_reason(3, &synced(3, Some(PAIR_NOT_APPLIED))),

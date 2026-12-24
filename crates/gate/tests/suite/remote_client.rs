@@ -6094,7 +6094,7 @@ fn a_worktree_changed_during_the_run_keeps_the_changes_and_fails_a_passing_run()
     let steps = ssh_steps(&case, "ssh", &["ok", &format!("hold {}", shown(go.path()))]);
     let run = start(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "mark", "made-on-box.txt"]));
     run.wait_until("the run call", || calls(&steps).len() == 2);
-    write(&case, "a.txt", "after\n");
+    write(&case, "made-on-box.txt", "after\n");
     fs::write(go.path(), "").expect("the go file can be made");
 
     let outcome = run.finish();
@@ -6104,7 +6104,7 @@ fn a_worktree_changed_during_the_run_keeps_the_changes_and_fails_a_passing_run()
     let back = builder_ref(&case, &format!("refs/gate-back/{key}"));
     assert!(is_sha(&back), "the box wrote the back commit: {back:?}");
     let line = format!(
-        "gate: remote changes not applied: the worktree changed during the run; see git diff {} {}",
+        "gate: remote changes not applied: the worktree changed during the run: made-on-box.txt; see git diff {} {}",
         pushed_snapshot(&case, "out.log"),
         &back[..8]
     );
@@ -6114,11 +6114,15 @@ fn a_worktree_changed_during_the_run_keeps_the_changes_and_fails_a_passing_run()
         back,
         "the changes are kept at the key's -back ref"
     );
-    assert!(!case.folder().join("made-on-box.txt").exists(), "the box's change is not here");
     assert_eq!(
-        fs::read_to_string(case.folder().join("a.txt")).expect("the file is there"),
+        fs::read_to_string(case.folder().join("made-on-box.txt")).expect("the file is there"),
         "after\n",
         "the worktree's own change stands"
+    );
+    assert_eq!(
+        fs::read_to_string(case.folder().join("a.txt")).expect("the file is there"),
+        "before\n",
+        "the worktree's untouched file stands"
     );
 }
 
@@ -6135,7 +6139,7 @@ fn a_failing_run_keeps_its_status_when_the_worktree_changed_during_it() {
         &[r".\tool.exe", "mark", "made-on-box.txt", "exit", "3"],
     ));
     run.wait_until("the run call", || calls(&steps).len() == 2);
-    write(&case, "a.txt", "after\n");
+    write(&case, "made-on-box.txt", "after\n");
     fs::write(go.path(), "").expect("the go file can be made");
 
     let outcome = run.finish();
@@ -6145,12 +6149,48 @@ fn a_failing_run_keeps_its_status_when_the_worktree_changed_during_it() {
     let back = builder_ref(&case, &format!("refs/gate-back/{key}"));
     assert!(is_sha(&back), "the box wrote the back commit: {back:?}");
     let line = format!(
-        "gate: remote changes not applied: the worktree changed during the run; see git diff {} {}",
+        "gate: remote changes not applied: the worktree changed during the run: made-on-box.txt; see git diff {} {}",
         pushed_snapshot(&case, "out.log"),
         &back[..8]
     );
     assert!(outcome.stderr.contains(&line), "{outcome:?}");
-    assert!(!case.folder().join("made-on-box.txt").exists(), "the box's change is not here");
+    assert_eq!(
+        fs::read_to_string(case.folder().join("made-on-box.txt")).expect("the file is there"),
+        "after\n",
+        "the worktree's own change stands"
+    );
+}
+
+#[test]
+fn a_file_changed_here_that_the_run_does_not_touch_lets_its_changes_and_outputs_in() {
+    let case = outputs_case("client-disjoint-local-edit", &BIN);
+    write(&case, "local.txt", "before\n");
+    write(&case, "made-on-box.txt", "before\n");
+    git(&case, &["add", "local.txt", "made-on-box.txt"]);
+    git(&case, &["commit", "--quiet", "-m", "local"]);
+    let go = Go(case.folder().join("ssh").join("go"));
+    let steps = ssh_steps(&case, "ssh", &["ok", &format!("hold {}", shown(go.path())), "ok"]);
+    let run = start(client_gate(
+        &case,
+        "out.log",
+        &steps,
+        &[r".\tool.exe", "write", "made-on-box.txt", "box", "write", r"bin\new.txt", "built"],
+    ));
+    run.wait_until("the run call", || calls(&steps).len() == 2);
+    write(&case, "local.txt", "after\n");
+    fs::write(go.path(), "").expect("the go file can be made");
+
+    let outcome = run.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(worktree_text(&case, "made-on-box.txt"), "box", "the box's change is applied");
+    assert_eq!(worktree_text(&case, "local.txt"), "after\n", "the local edit is kept");
+    assert_eq!(worktree_text(&case, r"bin\new.txt"), "built", "the output is brought back");
+    let line = "gate: 1 other file(s) changed here during the run; the remote changes touch none of them";
+    let log = log_texts(&case.folder().join("out.log"));
+    assert_eq!(log.lines().filter(|said| *said == line).count(), 1, "the line is logged once: {log}");
+    assert!(!outcome.stderr.contains(line), "the line is in the log alone: {outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run", "outputs"]);
 }
 
 #[test]
@@ -8372,13 +8412,13 @@ fn a_run_whose_worktree_changed_says_outputs_were_not_brought_back() {
     let steps = ssh_steps(&case, "ssh", &["ok", &format!("hold {}", shown(go.path()))]);
     let run = start(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "mark", "made-on-box.txt"]));
     run.wait_until("the run call", || calls(&steps).len() == 2);
-    write(&case, "a.txt", "after\n");
+    write(&case, "made-on-box.txt", "after\n");
     fs::write(go.path(), "").expect("the go file can be made");
 
     let outcome = run.finish();
 
     assert_eq!(outcome.code, Some(1), "a passing run becomes 1: {outcome:?}");
-    let line = "gate: remote outputs not brought back: the worktree changed during the run";
+    let line = "gate: remote outputs not brought back: the remote changes were not applied";
     assert!(outcome.stderr.contains(line), "{outcome:?}");
     assert!(
         pending_marker(&case).exists(),
