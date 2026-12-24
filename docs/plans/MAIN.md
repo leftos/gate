@@ -7,6 +7,7 @@
 - [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
 - [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
 - [ ] GATE-1293 Find why the Windows builder's work volume wedges, and say a wedged builder is not unreachable — Urgent · Remote
+- [ ] GATE-1329 Find why the sibling's deleted LFS object was sent in a_pair_whose_sibling_object_is_missing_falls_back_lfs_naming_the_sibling — Urgent · Remote
 - [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
 - [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
@@ -20,15 +21,10 @@
 ## Local gate
 
 - [!] GATE-1037 List a stalled run's open handles in its stall capture
-- [ ] GATE-1323 Re-read docs/design/gate-durations.md against the commits on the files it names
 
 ## Remote
 
 - [ ] GATE-1046 Learn a busy builder desktop before taking the builder slot
-- [ ] GATE-887 Close GATE-861's remaining built-here gaps: a listed repo's nothing-back built list, add-only waits, client clear lines
-- [ ] GATE-885 Close GATE-873's remaining launch-window and path-read gaps
-- [ ] GATE-879 Release a builder slot a passing preflight took when the PC falls back on its own judgement
-- [ ] GATE-792 Read a work folder's idleness from its stamped lock alone in the Windows box prune
 - [ ] GATE-614 Lock the Unix box's work root down: held open, ACLs, the folders above it, a pinned root
   - [ ] GATE-775 Judge the Unix box's login PATH folders and the folder xcode-select names
   - [ ] GATE-776 Walk the folders above the Unix box's work root to /
@@ -51,7 +47,6 @@
 - [ ] GATE-273 Read a dotnet tools manifest at the repo root as a toolchain pin
 - [ ] GATE-109 Remote: carry every verb of a routed run over one ssh connection (gate box serve)
 - [ ] GATE-1102 Bound an archive's list at the writer and by its item count
-- [ ] GATE-29 Sync-back: narrow the 'worktree changed during the run' refusal to changes that could matter
 - [ ] GATE-27 Remote: remember a builder's failures per host (short backoff, loss counter)
 - [ ] GATE-1107 Cover a partial clone's sparse or ssh-promisor and alternate-store cases in the snapshot push
 - [ ] GATE-21 Remote: a critical pool on the builder for timing-sensitive gates (decide after measuring)
@@ -86,7 +81,6 @@
 - [ ] GATE-289 Bind the back commits line to the box so a command's printed copy is never applied
 - [ ] GATE-1134 Remove dead drain session records on a builder at admission
 - [ ] GATE-290 Make the worktree lock exclude every gate that can write the worktree
-- [ ] GATE-291 Keep a routed run's changes when its sync-back cannot take the worktree lock
 - [ ] GATE-294 End the box's tool restore and drain its output when its wait fails
 - [ ] GATE-296 Name the box's own reason when a preflight exits 2 and the run falls back
 - [ ] GATE-297 Bound each field of a box request, now that the command line no longer does
@@ -123,7 +117,6 @@
 - [ ] GATE-343 Heal every wrong cached input hash at once
 - [ ] GATE-344 Leave git-tracked folders out of a routed build's stale line
 - [ ] GATE-345 Bound a routed pair's sibling walks for the stale line
-- [ ] GATE-348 Keep a run local when remote.json allows siblings its worktree does not declare
 - [ ] GATE-349 pnpm restore: check every workspace package's node_modules is ignored
 - [ ] GATE-350 Run the box's dotnet tool restore with the command's restricted token
 - [ ] GATE-352 Treat a stop during the dotnet tool restore's start as a stop, not a tools refusal
@@ -366,8 +359,9 @@
 - [ ] GATE-1260 Carry -s as --source in the pre-restore for verbs where it means the source
 - [ ] GATE-1262 Give lanes to routed runs that bring outputs back
 - [ ] GATE-1263 Remove a nothing-back record only when it is the one the clear decided on
-- [ ] GATE-1315 Cap the suite's threads on the builder so other repos' runs keep their speed (sub-issue of GATE-1293)
-- [ ] GATE-1324 Let the Unix box's preflight clear a stale git lock file, so one killed git step does not send a worktree's runs home
+- [/] GATE-1315 Cap the suite's threads on the builder so other repos' runs keep their speed (sub-issue of GATE-1293)
+- [ ] GATE-1327 Tell a box git step that exits 255 apart from a lost ssh connection
+- [ ] GATE-1328 Keep a nothing-back record's built list from outliving a newer build on the builder
 
 ## Cutover sweep
 
@@ -390,6 +384,7 @@
 
 ## Backlog
 
+- [ ] GATE-879 Release a builder slot a passing preflight took when the PC falls back on its own judgement
 - [ ] GATE-611 Prune the PC cache folder of a builder removed from remote.json
 - [ ] GATE-803 Add Task Index rows for suite cases, gate.ps1 arguments and the state journal
 - [ ] GATE-140 End an escaped tree at the box, remote client and push kill sites
@@ -431,6 +426,7 @@
 - [ ] GATE-382 Open the PC state root's folders without following links before reading, writing or deleting a file in them
 - [ ] GATE-388 Write a covered gate's marker before journaling its covered line
 - [ ] GATE-391 Remove the reserved-name files the walk tests make, so worktrees can be deleted
+- [ ] GATE-291 Keep a routed run's changes when its sync-back cannot take the worktree lock
 - [ ] GATE-393 Refuse an MSYS keeper or a box git.exe from an install the restricted token can write
 - [ ] GATE-1176 Say in route-local-runs that an engine run makes ignored state the next local run reads
 - [ ] GATE-394 Keep the suite's box cases independent of whether this PC's Git is an admin install
@@ -460,6 +456,7 @@
 - [ ] GATE-549 Narrow the builder user's rights on the gate work root and audit what predates its lock-down
 - [ ] GATE-561 Promote desktop-session.md's shipped rulings into design.md
 - [ ] GATE-578 Find why a stalled local Unreal package run left a dotnet AutomationTool child alive
+- [ ] GATE-348 Keep a run local when remote.json allows siblings its worktree does not declare
 - [ ] GATE-582 Make the box-made folders of a routed work tree owned by the command's user, as on the PC
 - [ ] GATE-597 Replace RemoteRun::fallback with what its readers need
 - [ ] GATE-598 Stop a process tree in the wrapper when no gate.exe is installed
