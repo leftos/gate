@@ -4954,6 +4954,35 @@ mod unix {
         case.run_lock_let_go(LOCK_NAME);
     }
 
+    #[test]
+    fn a_preflight_of_a_key_a_live_run_holds_passes_and_leaves_the_tree_alone() {
+        let case = Case::new("preflight-live-run");
+        let commit = case.snapshot();
+        let (started, go) = (case.base.join("started"), case.base.join("go"));
+        let script = format!(": > '{}'; {}", started.display(), waits_for_file(&go));
+        let command = json!({ "Command": ["/bin/sh", "-c", script] });
+        let holder = lock_run(&[], &case.request(&commit, &command), Vec::new(), false, None);
+        until(|| started.exists(), "the run's command started");
+        let config = format!("{}/.git/config", case.work());
+        let before = fs::read(&config).expect("the tree's config is read");
+        let config_lock = format!("{}/.git/config.lock", case.work());
+        fs::write(&config_lock, "").expect("a lock file takes the config's lock name");
+
+        let ended = preflighted(&case, &json!({}));
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        assert!(Path::new(&config_lock).exists(), "the stale lock file is left to the run");
+        assert_eq!(
+            fs::read(&config).expect("the tree's config is read again"),
+            before,
+            "the preflight writes nothing in the tree while the run holds it"
+        );
+        fs::remove_file(&config_lock).expect("the stale lock file is removed");
+        fs::write(&go, "").expect("the run's command is let go");
+        let run = holder.ended();
+        assert_eq!(run.status, Some(0), "{:?}", run.err);
+    }
+
     /// A probe run of the work folder [`LOCK_OTHER_KEY`] on the lock, waiting 300 ms for it: refused `lock` with 75,
     /// its command never run.
     fn assert_probe_refused(case: &Case, commit: &str) {

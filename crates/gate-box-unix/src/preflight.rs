@@ -173,16 +173,21 @@ fn folder_refusal(flaw: FolderFlaw, private: bool) -> Refusal {
 /// before anything is made; a work root another account may write in is refused after the version line with the
 /// work-root line, as the Windows box refuses one. Once the root is trusted and before any record of the work folder is
 /// read, the call is admitted by the drain ([`drain::admit`]) or refused after the version line, as the Windows box
-/// refuses it, so a refused preflight writes nothing under the work folder. It says [`NEW_WORK_TREE`] after the warm
-/// line when a run of one repo's tree was made now ([`ready`]), when anything is at the interrupted-command record
-/// `<work>.command`, when the layout record names another layout than the run's, a pair's first run having none, and
-/// when no plain file is at the ran record ([`crate::command::has_run`]), as no command has started in the folder since
-/// it was laid out. Its last line is the builder's own slots as a look without the drain lock finds them
-/// ([`slots::looked`]), for a root with a count file or a `slots/` folder.
+/// refuses it, so a refused preflight writes nothing under the work folder. It makes every bare repository, then takes
+/// the work lock ([`readied`]) around the reads of the work folder's records and its writes in the folder, letting it
+/// go before its first line, the version line. It says [`NEW_WORK_TREE`] after the warm line when a run of one repo's
+/// tree was made now ([`ready`]), when anything is at the interrupted-command record `<work>.command`, when the layout
+/// record names another layout than the run's, a pair's first run having none, and when no plain file is at the ran
+/// record ([`crate::command::has_run`]), as no command has started in the folder since it was laid out. Its last line
+/// is the builder's own slots as a look without the drain lock finds them ([`slots::looked`]), for a root with a count
+/// file or a `slots/` folder.
 pub fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> u8 {
-    let checked = folders(payload).and_then(|(bare, work, pair)| Ok((bare, work, checked_root(work, bare, pair.is_some())?, pair)));
+    let checked = folders(payload).and_then(|folders| {
+        let (root, parent) = checked_root(folders.work, folders.bare, folders.pair.is_some())?;
+        Ok((folders, root, parent))
+    });
     let drain_read = drain::session_of(payload, "", "").and_then(|session| Ok((session, payload.no_ticket()?)));
-    let ((bare, work, (root, parent), pair), (session, no_ticket)) = match checked.and_then(|checked| Ok((checked, drain_read?))) {
+    let ((folders, root, parent), (session, no_ticket)) = match checked.and_then(|checked| Ok((checked, drain_read?))) {
         Ok(checked) => checked,
         Err(line) => {
             console.err(&line);
@@ -190,9 +195,9 @@ pub fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> 
         }
     };
     // Every repo's bare repository: `Bare`, the main repo's, then on a pair each sibling's beside it.
-    let bares = bares(bare, pair.as_ref());
+    let bares = bares(folders.bare, folders.pair.as_ref());
     let trusted = trusted_root(&root, parent).and_then(|()| {
-        std::iter::once(work)
+        std::iter::once(folders.work)
             .chain(bares.iter().map(|(bare, _)| *bare))
             .find_map(|folder| files::unusable_folder(Path::new(folder), false))
             .map_or(Ok(()), |flaw| Err(folder_refusal(flaw, false)))
@@ -226,34 +231,17 @@ pub fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> 
     // admission and so while its session is held: the slot it took is let go as a run's end lets it go. Kept once the
     // preflight passes.
     let slot = claimed.then(|| slots::Release::at_end(Path::new(&root), payload));
-    // Read before the tree is readied, which would make a missing `.git`, and so a stale record, look current. A
-    // record naming another layout than the run's, a pair's first run having none, has the run clear the whole folder
-    // and lay its trees out again.
-    let layout = layout_record(work);
-    let relaid = names_another_layout(&layout, &layout_text_for(pair.as_ref()));
-    let warm = warm_state(work, pair.as_ref(), relaid);
-    let interrupted = files::exists(Path::new(&format!("{work}.command")));
-    // Only a command started in the folder makes it warm: a tree laid out by a preflight whose run never came is new.
-    let ran = crate::command::has_run(work);
     let git = Git::of(&root, parent);
-    // A pair's trees are laid out by its run, under the work lock.
-    let readied = match &pair {
-        None => ready(&git, bare, work, &layout, console),
-        Some(_) => bares
-            .iter()
-            .try_for_each(|(bare, name)| bare_made(&git, bare, *name, console))
-            .map(|()| false),
-    };
-    let made = match readied {
-        Ok(made) => made,
+    let readied = match readied(&git, &folders, console) {
+        Ok(readied) => readied,
         Err(failed) => {
             failed.lines.iter().for_each(|line| console.err(line));
             return failed.status;
         }
     };
     console.out(&version_line());
-    console.out(&warm_line(warm.as_deref()));
-    if made || interrupted || relaid || !ran {
+    console.out(&warm_line(readied.warm.as_deref()));
+    if readied.made || readied.cleared || !readied.ran {
         console.out(NEW_WORK_TREE);
     }
     boot::say(console);
@@ -267,16 +255,30 @@ pub fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> 
     0
 }
 
-/// The payload's `Bare`, `Work` and `Pair`, once `Key`, `Lock`, `Index`, `OutputFolder` and `Job` fit the work folder;
-/// else the usage line.
-fn folders(payload: &Payload) -> Result<(&str, &str, Option<Pair>), String> {
+/// The paths a preflight works in, from its payload: the bare repository `bare`, the work folder `work`, its lock `lock`
+/// and `pair` for a pair of repos.
+struct Folders<'a> {
+    bare: &'a str,
+    work: &'a str,
+    lock: &'a str,
+    pair: Option<Pair>,
+}
+
+/// The payload's [`Folders`], once `Key`, `Lock`, `Index`, `OutputFolder` and `Job` fit the work folder; else the usage
+/// line.
+fn folders(payload: &Payload) -> Result<Folders<'_>, String> {
     let bare = payload.path("Bare")?;
     let (key, work) = payload.work_folder()?;
-    payload.beside_work("Lock", work, "lock")?;
+    let lock = payload.beside_work("Lock", work, "lock")?;
     payload.beside_work("Index", work, "index")?;
     payload.output_folder(work)?;
     payload.job(key)?;
-    Ok((bare, work, payload.pair()?))
+    Ok(Folders {
+        bare,
+        work,
+        lock,
+        pair: payload.pair()?,
+    })
 }
 
 /// The work root of `work`, `<root>/work/<key>`, and its `<root>/work`, with `bare` at `<root>/<name>.git` unless
@@ -366,14 +368,75 @@ fn warm_state(work: &str, pair: Option<&Pair>, relaid: bool) -> Option<String> {
     warm_record_hash(&bytes)
 }
 
-/// Readies the bare repository `bare`, made when missing, and, when the layout record lets it ([`readies_single`]),
-/// the tree at `work`: made, its stale warm record removed first, when nothing is at its `.git`; then, a folder at
+/// What [`readied`] did and found: whether the tree at the work folder was made now (`made`), the warm record's hash
+/// (`warm`), whether an interrupted command left its record or the layout record names another layout (`cleared`), and
+/// whether a command has started in the folder (`ran`).
+struct Readied {
+    made: bool,
+    warm: Option<String>,
+    cleared: bool,
+    ran: bool,
+}
+
+/// Makes every bare repository of `folders` when missing ([`bare_made`]), shared by every key of the repo, so whether
+/// the lock is held or not; then takes the work lock `folders.lock` ([`files::take_lock`]) and, under it when this box
+/// holds the lock, readies the tree at `folders.work` ([`ready`]). The work folder's records (`.layout`, `.warm`,
+/// `.command`, `.ran`) are read after the lock take, held or not, and before the tree is readied. A lock another process
+/// holds, or one that cannot be opened (its line said on stderr, as [`run::lock_untaken`] gives it), leaves the tree to
+/// the run: nothing is written in the work folder, and the tree counts as new when it has no plain file at its
+/// `.git/HEAD`. The lock is let go before this returns; what was found and done.
+fn readied(git: &Git<'_>, folders: &Folders<'_>, console: &mut Console) -> Result<Readied, Failed> {
+    for (bare, name) in bares(folders.bare, folders.pair.as_ref()) {
+        bare_made(git, bare, name, console)?;
+    }
+    let held = match files::take_lock(Path::new(folders.lock)) {
+        Ok(files::Locked::Held(held)) => Some(held),
+        Ok(files::Locked::Busy) => None,
+        Err(error) => {
+            say_lock_untaken(&error, folders.lock, console);
+            None
+        }
+    };
+    let layout = layout_record(folders.work);
+    let relaid = names_another_layout(&layout, &layout_text_for(folders.pair.as_ref()));
+    let warm = warm_state(folders.work, folders.pair.as_ref(), relaid);
+    let interrupted = files::exists(Path::new(&format!("{}.command", folders.work)));
+    let cleared = interrupted || relaid;
+    // Only a command started in the folder makes it warm: a tree laid out by a preflight whose run never came is new.
+    let ran = crate::command::has_run(folders.work);
+    // A pair's trees are laid out by its run, under the work lock.
+    let made = match (&folders.pair, &held) {
+        (Some(_), _) => false,
+        (None, Some(_)) => ready(git, folders.bare, folders.work, &layout)?,
+        (None, None) => !plain_head(folders.work),
+    };
+    drop(held);
+    Ok(Readied { made, warm, cleared, ran })
+}
+
+/// Says why the work lock `lock` could not be taken, as [`run::lock_untaken`] gives it: its line, or the text it gives
+/// for a lock file another user owns.
+fn say_lock_untaken(error: &io::Error, lock: &str, console: &mut Console) {
+    match run::lock_untaken(error, lock) {
+        run::NotLaidOut::Failed(failed) => failed.lines.iter().for_each(|line| console.err(line)),
+        run::NotLaidOut::Refused(why) => console.err(&why),
+        // `lock_untaken` never answers busy.
+        run::NotLaidOut::Busy => {}
+    }
+}
+
+/// Whether a plain file is at `<work>/.git/HEAD`, looked at as itself and never followed.
+fn plain_head(work: &str) -> bool {
+    fs::symlink_metadata(Path::new(work).join(".git").join("HEAD")).is_ok_and(|metadata| metadata.is_file())
+}
+
+/// Readies the tree at `work`, its bare repository already made ([`readied`]), when the layout record lets it
+/// ([`readies_single`]): made, its stale warm record removed first, when nothing is at its `.git`; then, a folder at
 /// `.git`, its `origin` set to `bare`, its line-ending config written and its alternates file naming `bare`'s objects.
 /// A link or a file at `.git`, `.git/objects` or `.git/objects/info` is never followed, and a tree the run's layout
 /// check refuses ([`run::tree_checked`]: another account may write in it, or its `.git/commondir` names another
 /// repository's folders) is left as it is, no git step run on it. Whether the tree was made now.
-fn ready(git: &Git<'_>, bare: &str, work: &str, layout: &io::Result<Option<String>>, console: &mut Console) -> Result<bool, Failed> {
-    bare_made(git, bare, None, console)?;
+fn ready(git: &Git<'_>, bare: &str, work: &str, layout: &io::Result<Option<String>>) -> Result<bool, Failed> {
     if !readies_single(layout) {
         return Ok(false);
     }
@@ -498,20 +561,25 @@ fn say_sdks_and_tools(payload: &Payload, console: &mut Console) {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test whose temp folder or payload cannot be made must fail loudly")]
 mod tests {
+    use std::ffi::CString;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
+    use gate_wire::floor::PRUNE_STAMP;
     use gate_wire::slots::{BOX_SLOTS_LINE, BoxSlots, Claim, HoldClaim};
     use gate_wire::{PathForm, Payload, root_unsafe_line};
     use serde_json::{Value, json};
 
     use super::preflight;
     use crate::console::Console;
-    use crate::files::{HeldLock, Locked, effective_uid, take_lock, user_name};
+    use crate::files::{HeldLock, Locked, effective_uid, held_for_test, take_lock, user_name};
     use crate::git::Git;
     use crate::lines::WORK_ROOT_STEP;
     use gate_wire::{NEW_WORK_TREE, created_line, version_line, warm_line};
@@ -525,6 +593,23 @@ mod tests {
         std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
             .create(path)
             .expect("the private folders are made");
+    }
+
+    /// Makes a FIFO at `path`.
+    fn fifo_at(path: &Path) {
+        let name = CString::new(path.as_os_str().as_bytes()).expect("the path holds no NUL");
+        // SAFETY: `name` is a NUL-terminated path that lives across the call; `mkfifo` only reads it.
+        let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+    }
+
+    /// Waits until `done`, a hang guard of 120 s only: the case waits on a file or a line, never on the clock.
+    fn until(done: impl Fn() -> bool, what: &str) {
+        let guard = Instant::now() + Duration::from_secs(120);
+        while !done() && Instant::now() < guard {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done(), "{what}");
     }
 
     /// A temp folder of the case `name`, private to this process, removed when the case ends.
@@ -867,6 +952,149 @@ mod tests {
         fs::write(format!("{}.warm", case.work()), format!("{HASH}\n")).expect("the warm record is written");
         let (_, console) = preflighted(&payload);
         assert_eq!(console.out[1], warm_line(None), "a line end is not a hash's, as on the Windows box");
+    }
+
+    #[test]
+    fn a_preflight_whose_work_lock_is_held_writes_nothing_in_the_work_folder() {
+        let case = Case::new("held-writes");
+        let payload = case.payload(&json!({}));
+        assert_eq!(preflighted(&payload).0, 0);
+        let lock = format!("{}.lock", case.work());
+        let _held = held_for_test(Path::new(&lock));
+        let alternates = format!("{}/.git/objects/info/alternates", case.work());
+        fs::remove_file(&alternates).expect("the alternates file is removed");
+        let config_lock = format!("{}/.git/config.lock", case.work());
+        fs::write(&config_lock, "").expect("a lock file takes the config's lock name");
+        let config = format!("{}/.git/config", case.work());
+        let before = fs::read(&config).expect("the tree's config is read");
+
+        let (status, console) = preflighted(&payload);
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert!(!Path::new(&alternates).exists(), "the tree is not readied");
+        assert!(Path::new(&config_lock).exists(), "the stale lock file is left to the run");
+        assert_eq!(
+            fs::read(&config).expect("the tree's config is read again"),
+            before,
+            "the tree's config is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_preflight_whose_work_lock_is_held_and_whose_tree_is_missing_says_new_and_makes_nothing() {
+        let case = Case::new("held-no-tree");
+        private_folders(&format!("{}/work", case.root()));
+        ran_written(&case);
+        let lock = format!("{}.lock", case.work());
+        let _held = held_for_test(Path::new(&lock));
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert!(console.out.iter().any(|line| line == NEW_WORK_TREE), "{:?}", console.out);
+        assert!(!Path::new(&case.work()).exists(), "nothing is made at the work folder");
+        assert!(Path::new(&case.bare()).join("HEAD").is_file(), "the bare repository is made");
+    }
+
+    #[test]
+    fn a_preflight_whose_work_lock_is_held_and_whose_tree_has_run_is_not_new() {
+        let case = Case::new("held-ran");
+        assert_eq!(preflighted(&case.payload(&json!({}))).0, 0);
+        ran_written(&case);
+        let lock = format!("{}.lock", case.work());
+        let _held = held_for_test(Path::new(&lock));
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert!(
+            console.out.iter().all(|line| line != NEW_WORK_TREE),
+            "a tree with a plain .git/HEAD and a ran record is not new: {:?}",
+            console.out
+        );
+    }
+
+    #[test]
+    fn a_preflight_whose_work_lock_is_held_leaves_a_stale_warm_record_beside_a_missing_tree() {
+        let case = Case::new("held-stale-warm");
+        private_folders(&format!("{}/work", case.root()));
+        let warm = format!("{}.warm", case.work());
+        fs::write(&warm, HASH).expect("the stale warm record is written");
+        let lock = format!("{}.lock", case.work());
+        let _held = held_for_test(Path::new(&lock));
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(fs::read_to_string(&warm).expect("the record is read"), HASH, "the record stays");
+        assert!(!Path::new(&case.work()).exists(), "nothing is made at the work folder");
+    }
+
+    #[test]
+    fn a_preflight_whose_work_lock_cannot_be_opened_says_its_line_and_writes_nothing() {
+        let case = Case::new("held-unopenable");
+        private_folders(&format!("{}/work", case.root()));
+        let lock = format!("{}.lock", case.work());
+        fs::create_dir(&lock).expect("a folder takes the lock's name");
+        let error = take_lock(Path::new(&lock)).expect_err("a folder at the lock's name cannot be opened");
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.err, [format!("gate: remote could not open the work folder lock {lock}: {error}")]);
+        assert!(!Path::new(&case.work()).exists(), "nothing is made at the work folder");
+    }
+
+    #[test]
+    fn a_preflight_lets_the_work_lock_go_when_it_returns() {
+        let case = Case::new("lock-freed");
+        let (status, console) = preflighted(&case.payload(&json!({})));
+        assert_eq!(status, 0, "{:?}", console.err);
+        let lock = format!("{}.lock", case.work());
+        assert!(Path::new(&lock).exists(), "the preflight made the lock file");
+
+        assert!(
+            matches!(take_lock(Path::new(&lock)), Ok(Locked::Held(_))),
+            "the lock is free once the preflight returned"
+        );
+    }
+
+    #[test]
+    fn a_preflight_lets_the_work_lock_go_before_it_starts_a_prune() {
+        let case = Case::new("lock-before-prune");
+        let fifo = case.base.join("prune-record");
+        fifo_at(&fifo);
+        let seams = space_seams(given(50 << 30), gate_args::PruneStartSeam::Record(fifo.clone()));
+        let payload = case.payload(&json!({}));
+        let running = thread::spawn(move || preflighted_with(&payload, &seams));
+        let stamp = Path::new(&case.root()).join(PRUNE_STAMP);
+        until(|| stamp.exists(), "the preflight reaches the prune start");
+        let lock = format!("{}.lock", case.work());
+
+        assert!(
+            matches!(take_lock(Path::new(&lock)), Ok(Locked::Held(_))),
+            "the lock is let go before the prune starts"
+        );
+        let reader = fs::OpenOptions::new().read(true).open(&fifo).expect("the prune record opens for reading");
+        let (status, console) = running.join().expect("the preflight thread ends");
+        drop(reader);
+        assert_eq!(status, 0, "{:?}", console.err);
+    }
+
+    #[test]
+    fn a_pair_preflight_whose_work_lock_is_held_still_makes_its_bares() {
+        let case = Case::new("held-pair");
+        private_folders(&format!("{}/work", case.root()));
+        let lock = format!("{}.lock", case.work());
+        let _held = held_for_test(Path::new(&lock));
+
+        let (status, console) = preflighted(&case.payload(&pair()));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        for bare in [case.bare(), case.lib_bare()] {
+            assert!(Path::new(&bare).join("HEAD").is_file(), "{bare} is made");
+        }
+        assert!(!Path::new(&case.work()).exists(), "no tree is made while the lock is held");
     }
 
     /// Readies `case`'s root and its `slots/` at mode 0700 with a count file of `count` slots and a hold's claim in slot

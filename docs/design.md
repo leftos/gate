@@ -6333,6 +6333,10 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   It takes no config fast path: the steps are `git init --bare`, `git init`, `git remote add` (or a `remote.origin.url` check) and the two `git config` calls, which it runs every time it readies a single tree. A new tree also removes `<Work>.warm` and `<Work>.ran`; when that fails it says `gate: remote could not remove <Work>.warm: <error>` (or `<Work>.ran`) and exits 1.
 
   The preflight says `gate: remote new work tree` as well when `<Work>.ran` is not a plain file, and a folder at that name is removed. A run writes `<Work>.ran` from `run_with`'s started hook, once the command has started and only when no plain file is there; a failed write says `gate: remote could not write <Work>.ran: <error>` and the command runs on.
+
+  The preflight makes every bare repository, then takes the work lock without waiting around its reads of the key's records (`.layout`, `.warm`, `.command`, `.ran`) and its writes in the work folder, and lets it go before its first line, so before the free-space lines, the probes and the slots look. It never removes a git lock file.
+
+  A lock another process holds, or one that cannot be opened (said on stderr as the run says it), leaves the tree to the run: nothing is written in the work folder, the preflight still passes, and a single tree counts as new when it has no plain file at `.git/HEAD`. This is the Windows box's rule ([The box side](#the-box-side), `preflight`).
 - **Lines.** `gate: remote created <Bare>` and `gate: remote sdks <list>` escape their text. A warm record is read only when it is a plain file holding exactly 64 lower-case hex digits and no line end, else `none`, as on the Windows box.
 - **The free-space lines** follow the boot line, as on the Windows box ([The box side](#the-box-side), the preflight's free-space lines): `gate: remote free <free_bytes> <total_bytes>` from the same `statfs` read the age prune's floor uses, and under the floor's low mark the prune line.
 
@@ -6374,6 +6378,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   A file removed under all 4 opens fails as `was removed each of the 4 times it was opened`. A lock file with 2 or more hard links is refused: `<path> has <n> hard links, so another name shares its lock: remove <path>`.
 
   A lock file another account owns is refused `layout` (status 75) with `<lock> is not owned by <user>`, whether or not the box can open it, so the PC runs the command itself. The box user's own lock open to others (a group or other bit) is set to 0600 on its descriptor before it is locked.
+
+  `preflight`, `run`, `inputs`, `lfs` and the prune take it. `preflight` and the prune pass over a key whose lock is held: the preflight leaves the tree to the run (`preflight`, above) and the prune keeps the key ([The age prune](#the-unix-box)).
 - **`stop`** needs a `Work` laid out as above. It judges the root as the preflight does and makes nothing: an untrusted root is the root line with status 1, a linked or foreign `<root>/work` the folder line with status 1, and a missing root or `<root>/work` exits 0 with no output.
 
   A run records each git step's process group in `<Work>.pgid` (the job name, the decimal group, the decimal session id and the leader's start as `<sec>.<usec>` with six digits, one per line) a tool restore's in `<Work>.tools.pgid` and a package restore's in `<Work>.packages.pgid`.
