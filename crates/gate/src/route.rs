@@ -2,7 +2,7 @@
 //! drive table, then, for a command that would still route in a repo whose warm-up is set up, the hash of its warm-up
 //! file, and the lines they say. git runs on the run thread, before any command is started.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -40,7 +40,7 @@ use crate::resolve::{self, Environment, ResolvedRoot};
 use crate::slots::{BuilderPool, Survey, ThisGate};
 use crate::{durations, wait, warm, worktree_record};
 use gate_inputs::names::PATH_DEPTH_LIMIT;
-use gate_state::v1;
+use gate_state::{DurationStore, StoreRead, read_store, v1};
 
 /// The `notRouted` value of a heavy or light gate its caller kept here with `--local`.
 const LOCAL_FLAG: &str = "--local";
@@ -1512,15 +1512,18 @@ pub(crate) struct FigureReader<'a> {
     command: Option<String>,
     /// Whether the run is a critical gate's, which its durations key.
     critical: bool,
+    /// The durations store as this reader's first read of it found it, kept for every later ask of the decision: the
+    /// current store, or `None` when it is missing, not current or cannot be read.
+    store: OnceCell<Option<DurationStore>>,
 }
 
 impl<'a> FigureReader<'a> {
     /// The run's learned p50 here, for the worktree at `place`: its exact key's, with at least five passing runs in
-    /// the window ([`durations::local_p50`], one read of the store); `None` when the gate's journal identity cannot be
-    /// read, as the run then has no durations.
+    /// the window ([`durations::local_p50`], from the decision's one read of the store); `None` when the gate's journal
+    /// identity cannot be read, as the run then has no durations.
     fn local_p50(&self, place: &Place) -> Option<f64> {
         let command = self.command.as_deref()?;
-        durations::local_p50(&self.root.path, place, command, self.critical)
+        durations::local_p50(self.store(), place, command, self.critical)
     }
 
     /// The reader of the figures of `request`'s run, the gate `gate` under the state root `root`.
@@ -1530,21 +1533,41 @@ impl<'a> FigureReader<'a> {
             gate,
             command: gate.journal_identity().ok().map(|identity| identity.command),
             critical: matches!(request.slot, Slot::Critical),
+            store: OnceCell::new(),
         }
     }
 
-    /// The figures of each of `builders`, in order, for the run of the worktree at `place`, read now: the free slots
-    /// of each builder's remote pool on this PC and the wait for one ([`wait::pools_now`], every pool probed before
-    /// the other gates' tickets and claims are read once for all of them, and [`wait::queue_wait`]), the run's learned
-    /// duration and cold gap on it ([`durations::builder_durations`], one read of the store), and whether the worktree
-    /// record of the run's work-folder key lists it among the builders holding a work folder; none is listed when there
-    /// is no record or it cannot be read. Each problem in reading the pools is kept once among `notes`, for the log.
+    /// The durations store as this decision's first read of it found it, read now on the first ask and kept for every
+    /// later one: the current store, or `None` when it is missing, not current or cannot be read.
+    fn store(&self) -> Option<&DurationStore> {
+        self.store
+            .get_or_init(|| match read_store(&self.root.path) {
+                StoreRead::Current(store) => Some(store),
+                StoreRead::NeedsRebuild(_) | StoreRead::Unavailable(_) | StoreRead::Newer => None,
+            })
+            .as_ref()
+    }
+
+    /// The learned seconds of each of `aliases`, in order, for the run of the worktree at `place`, read now: each
+    /// builder's figure on `remote:<alias>`, as [`durations::builder_durations`] reads it from the decision's one read
+    /// of the store; none when the gate's journal identity cannot be read, as the run then has no durations.
+    fn learned(&self, place: &Place, aliases: &[&str]) -> Vec<durations::Learned> {
+        match &self.command {
+            Some(command) => durations::builder_durations(self.store(), place, command, self.critical, aliases),
+            None => vec![durations::Learned::default(); aliases.len()],
+        }
+    }
+
+    /// The figures of each of `builders`, in order, for the run of the worktree at `place`: the free slots
+    /// of each builder's remote pool on this PC and the wait for one, read now ([`wait::pools_now`], every pool probed
+    /// before the other gates' tickets and claims are read once for all of them, and [`wait::queue_wait`]), the run's
+    /// learned duration and cold gap on it ([`durations::builder_durations`], from the decision's one read of the
+    /// store), and whether the worktree record of the run's work-folder key lists it among the builders holding a work
+    /// folder; none is listed when there is no record or it cannot be read. Each problem in reading the pools is kept
+    /// once among `notes`, for the log.
     fn figures(&self, place: &Place, builders: &[&Builder], notes: &RefCell<Vec<String>>) -> Vec<BuilderFigures> {
         let aliases: Vec<&str> = builders.iter().map(|builder| builder.alias.as_str()).collect();
-        let learned = match &self.command {
-            Some(command) => durations::builder_durations(&self.root.path, place, command, self.critical, &aliases),
-            None => vec![durations::Learned::default(); aliases.len()],
-        };
+        let learned = self.learned(place, &aliases);
         let record = v1::worktree_record_path(&self.root.path, &work_folder_key(&place.root));
         let holding = worktree_record::read_worktree_record(&record)
             .map(|record| record.builders)
@@ -3120,6 +3143,7 @@ fn lists_path(file: &[u8], path: &[u8]) -> bool {
     reason = "a test that cannot make its folders, or whose folder is not present, must fail loudly"
 )]
 mod tests {
+    use std::ffi::OsString;
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
@@ -3131,20 +3155,25 @@ mod tests {
         CarriedSibling, Config, CrossBlocked, CrossTarget, Facts, FolderId, FolderSends, GitignoredInput, LocalReason, Place, Route, SiblingFolder,
         SiblingRoot, Target,
     };
+    use gate_state::{DurationKey, DurationStore, KeyInputs, KeyPlace, RunFacts, StateRoot, Verdict, duration_key, durations_path, write_store};
+    use jiff::{SignedDuration, Timestamp};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     use super::{
-        CHANGE_DEADLINE, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, GATE_FILE_NOT_A_FILE, Machine, Origin, SIBLING_GIT_LINK, SIBLING_LINK,
-        SIBLING_NOT_A_FOLDER, Sent, Source, balanced_line, change_error, change_limit, checkout_of, holds_existing_path, is_fixed_local,
-        is_share_target, judge_declarations, not_routed, nul_separated, parse_head, parse_place, queue_reason, read_declaration, read_siblings,
-        same_folder, sibling_folder, unsent_folder, worktree_of,
+        CHANGE_DEADLINE, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, FigureReader, GATE_FILE_NOT_A_FILE, Machine, Origin, SIBLING_GIT_LINK,
+        SIBLING_LINK, SIBLING_NOT_A_FOLDER, Sent, Source, balanced_line, change_error, change_limit, checkout_of, holds_existing_path,
+        is_fixed_local, is_share_target, judge_declarations, not_routed, nul_separated, parse_head, parse_place, queue_reason, read_declaration,
+        read_siblings, same_folder, sibling_folder, unsent_folder, worktree_of,
     };
+    use crate::durations;
     use crate::remote::box_trees;
     use crate::remote::git;
+    use crate::resolve::ResolvedRoot;
+    use crate::slots::ThisGate;
     use crate::test_support::junction;
-    use gate_args::TestSeams;
+    use gate_args::{RunRequest, Slot, TestSeams};
     use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
     /// The folder the place cases are asked of, spelled on a subst drive as a gate started there spells it.
@@ -5120,5 +5149,169 @@ mod tests {
             "no id to read, so the spellings count"
         );
         assert!(!same_folder(git, Path::new(r"X:\dev\no such other\.git")));
+    }
+
+    /// A state root of its own in the unit tests' temp folder, holding no store yet; removed when dropped.
+    struct ScratchRoot(ResolvedRoot);
+
+    impl ScratchRoot {
+        fn new(test: &str) -> ScratchRoot {
+            let path = crate::test_support::temp_dir().join(format!("gate-route-{}-{test}", std::process::id()));
+            // A folder left by an earlier run of the same pid is cleared first.
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("the state root folder can be made");
+            let root = StateRoot::new(path.to_str().expect("the state root has a Unicode path"), None);
+            ScratchRoot(ResolvedRoot { path, root })
+        }
+    }
+
+    impl Drop for ScratchRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0.path);
+        }
+    }
+
+    /// A light run of `command` as the gate reads one, for a reader keying its figures.
+    fn request_of(command: &[&str]) -> RunRequest {
+        RunRequest {
+            slot: Slot::Light,
+            timeout: gate_args::Ceiling::Given(60),
+            log: PathBuf::from("out.log"),
+            stall: 60,
+            tail: 0,
+            no_markers: false,
+            local: false,
+            alone: false,
+            builder: None,
+            os: None,
+            desktop_hidden: false,
+            godot: None,
+            lock: None,
+            reason: None,
+            bring_tracked: Vec::new(),
+            env: Vec::new(),
+            state_dir: None,
+            cd: None,
+            command: command.iter().map(OsString::from).collect(),
+            test_seams: TestSeams::default(),
+            print_request: false,
+            spelling: gate_args::Spelling::Cli,
+        }
+    }
+
+    /// A place as the routing decision places the root of a worktree of `repo`.
+    fn durations_place() -> Place {
+        Place {
+            root: "X:/work/repo.wt/slug".to_owned(),
+            prefix: String::new(),
+            checkout: "repo".to_owned(),
+            folder: "X:/work/repo.wt/slug".to_owned(),
+        }
+    }
+
+    /// The key `place`'s runs of `command` file under on `remote_host`, `None` for this PC.
+    fn store_key(place: &Place, remote_host: Option<&str>, command: &str) -> DurationKey {
+        duration_key(&KeyInputs {
+            folder: &KeyPlace::InGit {
+                repo: place.checkout.clone(),
+                sub: place.prefix.clone(),
+                worktree_root: place.root.clone(),
+            },
+            remote_host,
+            critical: false,
+            temp_root: durations::temp_root().as_deref(),
+            command,
+        })
+    }
+
+    /// Records `walls` as passing warm runs of `key` in `store`, each released a second apart just before `now`.
+    fn record_passing(store: &mut DurationStore, key: &DurationKey, now: Timestamp, walls: &[f64]) {
+        let count = i64::try_from(walls.len()).expect("a few runs");
+        for (index, &wall) in (1_i64..=count).zip(walls) {
+            let time = now
+                .checked_sub(SignedDuration::from_secs(count - index))
+                .expect("a moment just before now");
+            let facts = RunFacts {
+                wall_seconds: wall,
+                adjusted_seconds: None,
+                avg_cores: None,
+                peak_cores: None,
+                free_cores: None,
+                verdict: Verdict::Passed,
+            };
+            store.record(key, time, &facts, false);
+        }
+    }
+
+    /// A store of five passing local runs of `cargo build` from `place`, 1 s to 5 s, five on `win-1` of 10 s and five
+    /// on `win-2` of 20 s.
+    fn durations_store(place: &Place) -> DurationStore {
+        let mut store = DurationStore::new();
+        let now = Timestamp::now();
+        record_passing(&mut store, &store_key(place, None, "cargo build"), now, &[1.0, 2.0, 3.0, 4.0, 5.0]);
+        record_passing(&mut store, &store_key(place, Some("win-1"), "cargo build"), now, &[10.0; 5]);
+        record_passing(&mut store, &store_key(place, Some("win-2"), "cargo build"), now, &[20.0; 5]);
+        store
+    }
+
+    /// Replaces `root`'s durations store with bytes that are no store.
+    fn ruin_store(root: &ResolvedRoot) {
+        fs::write(durations_path(&root.path), b"not a durations store").expect("the store file can be written");
+    }
+
+    #[test]
+    fn a_decision_reads_the_durations_store_once() {
+        let place = durations_place();
+        let request = request_of(&["cargo", "build"]);
+        let gate = ThisGate::read(&request).expect("this process's start can be read");
+        let learned = |reader: &FigureReader<'_>, aliases: &[&str]| reader.learned(&place, aliases);
+
+        // The local figure first, then the learned figures: the store is written before the first ask and ruined before
+        // the second, yet both answers come from the first read.
+        let local_first = ScratchRoot::new("durations-store-local-first");
+        write_store(&local_first.0.path, &durations_store(&place)).expect("the store can be written");
+        let reader = FigureReader::of(&request, &local_first.0, &gate);
+        assert_eq!(reader.local_p50(&place), Some(3.0), "the local p50 of five passing runs");
+        ruin_store(&local_first.0);
+        assert_eq!(
+            learned(&reader, &["win-1", "win-2"]),
+            vec![
+                durations::Learned {
+                    duration: Some(10.0),
+                    cold_gap: None,
+                },
+                durations::Learned {
+                    duration: Some(20.0),
+                    cold_gap: None,
+                },
+            ],
+            "the learned figures come from the first read"
+        );
+
+        // The reverse: the learned figures first, then the local figure.
+        let learned_first = ScratchRoot::new("durations-store-learned-first");
+        write_store(&learned_first.0.path, &durations_store(&place)).expect("the store can be written");
+        let reader = FigureReader::of(&request, &learned_first.0, &gate);
+        assert_eq!(
+            learned(&reader, &["win-1"]),
+            vec![durations::Learned {
+                duration: Some(10.0),
+                cold_gap: None,
+            }],
+            "the learned figure of the first read"
+        );
+        ruin_store(&learned_first.0);
+        assert_eq!(reader.local_p50(&place), Some(3.0), "the local p50 comes from the first read");
+
+        // A store missing at the first ask stays none after it is written.
+        let missing = ScratchRoot::new("durations-store-missing");
+        let reader = FigureReader::of(&request, &missing.0, &gate);
+        assert_eq!(reader.local_p50(&place), None, "no store, no proof");
+        write_store(&missing.0.path, &durations_store(&place)).expect("the store can be written");
+        assert_eq!(
+            learned(&reader, &["win-1", "win-2"]),
+            vec![durations::Learned::default(); 2],
+            "the missing store was not read again"
+        );
     }
 }

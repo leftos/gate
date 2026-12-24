@@ -251,11 +251,11 @@ pub(crate) fn unreadable_line(error: &StoreReadError) -> String {
 /// The learned seconds of the command `command`, a critical run's when `critical`, of the folder the routing decision
 /// placed at `place`, on each builder of `aliases`, in order: the figure the expected-time line says as `about` (the
 /// estimate's mean) with the estimate's cold gap, under the key place `remote:<alias>`, read as
-/// [`RunDurations::estimate`] reads it, the exact key else the family key. The store under the state root `root` is
-/// read once for every builder, with no lock; a store that is missing, not current or cannot be read gives neither
+/// [`RunDurations::estimate`] reads it, the exact key else the family key. The figures come from `store`, the
+/// decision's one read of the store; `None` (a store that is missing, not current or cannot be read) gives neither
 /// figure for any builder, and a key without an estimate neither for its builder.
-pub(crate) fn builder_durations(root: &Path, place: &Place, command: &str, critical: bool, aliases: &[&str]) -> Vec<Learned> {
-    let StoreRead::Current(store) = read_store(root) else {
+pub(crate) fn builder_durations(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool, aliases: &[&str]) -> Vec<Learned> {
+    let Some(store) = store else {
         return vec![Learned::default(); aliases.len()];
     };
     let folder = from_route(place);
@@ -292,12 +292,10 @@ pub(crate) struct Learned {
 /// The learned p50, in seconds, of the command `command`, a critical run's when `critical`, run here from the folder
 /// the routing decision placed at `place`: the key a local run files under ([`RunDurations::key`] with no build box),
 /// counted only from that exact key with at least five passing runs in the window, never from its family key. The
-/// store under the state root `root` is read once, with no lock; a store that is missing, not current or cannot be
-/// read gives `None`, as does a key with fewer runs.
-pub(crate) fn local_p50(root: &Path, place: &Place, command: &str, critical: bool) -> Option<f64> {
-    let StoreRead::Current(store) = read_store(root) else {
-        return None;
-    };
+/// figure comes from `store`, the decision's one read of the store; `None` (a store that is missing, not current or
+/// cannot be read) gives `None`, as does a key with fewer runs.
+pub(crate) fn local_p50(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool) -> Option<f64> {
+    let store = store?;
     let key = duration_key(&KeyInputs {
         folder: &from_route(place),
         remote_host: None,
@@ -1140,13 +1138,17 @@ mod tests {
     fn a_local_p50_needs_five_runs_of_its_exact_key() {
         let place = routed_place();
         let four = Root::new("local-p50-four");
-        store_runs(&four.0, &place, "cargo build", 4);
-        assert_eq!(local_p50(&four.0, &place, "cargo build", false), None, "four runs are no proof");
+        let store = store_runs(&four.0, &place, "cargo build", 4);
+        assert_eq!(local_p50(Some(&store), &place, "cargo build", false), None, "four runs are no proof");
 
         let five = Root::new("local-p50-five");
-        store_runs(&five.0, &place, "cargo build", 5);
-        assert_eq!(local_p50(&five.0, &place, "cargo build", false), Some(3.0), "the p50 of 1 s to 5 s");
-        assert_eq!(local_p50(&five.0, &place, "cargo build", true), None, "a critical run's key is another");
+        let store = store_runs(&five.0, &place, "cargo build", 5);
+        assert_eq!(local_p50(Some(&store), &place, "cargo build", false), Some(3.0), "the p50 of 1 s to 5 s");
+        assert_eq!(
+            local_p50(Some(&store), &place, "cargo build", true),
+            None,
+            "a critical run's key is another"
+        );
     }
 
     #[test]
@@ -1161,9 +1163,9 @@ mod tests {
                 .is_some_and(|estimate| estimate.family),
             "the store estimates the command from its family key"
         );
-        assert_eq!(local_p50(&root.0, &place, mine, false), None, "which is no proof");
+        assert_eq!(local_p50(Some(&store), &place, mine, false), None, "which is no proof");
         assert_eq!(
-            local_p50(&root.0, &place, "cargo nextest run -E other", false),
+            local_p50(Some(&store), &place, "cargo nextest run -E other", false),
             Some(3.0),
             "the runs' own exact key is"
         );
@@ -1199,7 +1201,7 @@ mod tests {
         write_store(&root.0, &store).expect("the store can be written");
 
         assert_eq!(
-            builder_durations(&root.0, &place, "cargo build", false, &["win-1", "win-2"]),
+            builder_durations(Some(&store), &place, "cargo build", false, &["win-1", "win-2"]),
             [
                 Learned {
                     duration: Some(10.0),
