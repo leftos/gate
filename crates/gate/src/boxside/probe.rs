@@ -354,8 +354,7 @@ fn named_as_found(install: &str, found: Probed, named: fn(&str, &str) -> bool) -
     let folder = Path::new(install)
         .parent()
         .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     if named(&folder, &version) {
         Probed::Version(version)
     } else {
@@ -636,7 +635,7 @@ pub(crate) fn installed_blender(root: &OsStr, version: &str, place: &ProgramPlac
         let why = match kept {
             Probed::Skipped(why) => Some(why),
             Probed::Version(other) => {
-                let name = candidate.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = candidate.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
                 Some(format!("named {} but reports {other}", escaped(&name)))
             }
             Probed::Present | Probed::Missing => None,
@@ -677,7 +676,7 @@ fn unreal_install(folder: &Path) -> Option<Probed> {
     if !plain_file(&file) {
         return None;
     }
-    let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = folder.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
     Some(build_version(&file).map_or_else(Probed::Skipped, |version| named_as(&name, version)))
 }
 

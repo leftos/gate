@@ -373,11 +373,7 @@ fn item_includes(text: &str) -> Vec<String> {
         let name = &after[..name_end];
         let named = NAME_ITEMS.iter().any(|item| name.eq_ignore_ascii_case(item));
         if !name.is_empty() && !named {
-            found.extend(
-                attribute(&after[name_end..name_end + tag], "Include")
-                    .map(|include| include_parts(&include))
-                    .unwrap_or_default(),
-            );
+            found.extend(attribute(&after[name_end..name_end + tag], "Include").map_or_default(|include| include_parts(&include)));
         }
         rest = &after[name_end + tag + 1..];
     }

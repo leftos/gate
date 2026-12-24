@@ -112,8 +112,7 @@ fn invalid(root: &Path) -> Option<StoreReadError> {
 fn walls_of(store: &DurationStore, key: &str) -> Vec<f64> {
     store
         .history(key)
-        .map(|history| history.samples.iter().map(|sample| sample.wall).collect())
-        .unwrap_or_default()
+        .map_or_default(|history| history.samples.iter().map(|sample| sample.wall).collect())
 }
 
 /// Commands in the shapes the gate's journal holds, each with the command part of its exact and family keys.

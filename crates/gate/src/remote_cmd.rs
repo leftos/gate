@@ -153,7 +153,7 @@ fn backup_path(path: &Path, tag: Option<&str>, now: Timestamp) -> PathBuf {
 /// failed on it.
 fn back_up(first: &Path, bytes: &[u8], stage: impl FnOnce(&mut fs::File, &[u8]) -> io::Result<()>) -> Result<PathBuf, String> {
     let refused = |path: &Path, why: &str| format!("remote: cannot make the backup {}: {why}; nothing written", path.display());
-    let name = first.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = first.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
     for number in 1..=LAST_BACKUP_NUMBER {
         let path = if number == 1 {
             first.to_path_buf()

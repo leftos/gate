@@ -1081,7 +1081,7 @@ fn fallback_head(host: &str, reason: FallbackReason, detail: Option<&str>) -> St
     match reason {
         FallbackReason::Client => format!("gate: remote {host} client could not start: {}", detail.unwrap_or("no reason given")),
         FallbackReason::Push => {
-            let hint = detail.map(|hint| format!(" ({hint})")).unwrap_or_default();
+            let hint = detail.map_or_default(|hint| format!(" ({hint})"));
             format!("gate: the snapshot push to {host} failed{hint}")
         }
         _ => format!("gate: remote {host} {}", reason.as_str()),

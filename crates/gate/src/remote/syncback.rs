@@ -1170,7 +1170,7 @@ fn write_failed(failed: End, fetched: &[Fetched<'_>], at: usize) -> End {
     let (before, after) = fetched.split_at(at);
     let names = |repos: &[Fetched<'_>]| repos.iter().map(|repo| escaped(repo.name())).collect::<Vec<_>>().join(", ");
     let applied = if before.is_empty() { "none".to_owned() } else { names(before) };
-    let failing = after.first().map(Fetched::name).unwrap_or_default();
+    let failing = after.first().map_or_default(Fetched::name);
     End::Failed(format!(
         "git apply failed in {} ({why}); applied: {applied}; not applied: {}",
         escaped(failing),
@@ -1187,8 +1187,7 @@ fn kept_all_after(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>], fa
     let kept = keep_all(attempt, fetched);
     let see = fetched
         .first()
-        .map(|repo| format!("see git diff in each repo at {}", repo.worktree.target.kept))
-        .unwrap_or_default();
+        .map_or_default(|repo| format!("see git diff in each repo at {}", repo.worktree.target.kept));
     let (end, said) = after_keep(failed, kept, &see);
     if let Some(line) = said {
         attempt.say(line);

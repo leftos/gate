@@ -446,7 +446,7 @@ impl Watch {
     /// that sample's share, as the load-adjusted clock counts it. `None` until an unpaused sample has counted one.
     #[must_use]
     pub fn free_share(&self) -> Option<f64> {
-        (self.tally.unpaused_samples > 0 && !self.share_wall.is_zero()).then(|| self.adjusted / self.share_wall.as_secs_f64())
+        (self.tally.unpaused_samples > 0 && !self.share_wall.is_zero()).then_some(self.adjusted / self.share_wall.as_secs_f64())
     }
 
     /// The share of the machine the last sample found free, as a whole percent with halves to even: `None` before the

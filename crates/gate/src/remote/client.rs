@@ -3217,11 +3217,7 @@ impl Attempt<'_, '_> {
     /// `cap` bytes, for a call git answers from what it is fed and a caller whose own cap bounds the answer.
     fn git_bytes_within(&self, folder: &Path, git: &Git, args: &[&str], stdin: Option<&[u8]>, cap: usize) -> Result<Vec<u8>, GitError> {
         // A run of one repository gives git no variable of its own.
-        let set = self
-            .bound_at(folder)
-            .map_err(GitError::Failed)?
-            .map(|bound| bound.variables())
-            .unwrap_or_default();
+        let set = self.bound_at(folder).map_err(GitError::Failed)?.map_or_default(|bound| bound.variables());
         git.output_bytes_within(&self.git_call(folder, args, &set, stdin), cap)
     }
 
@@ -3361,7 +3357,7 @@ impl Attempt<'_, '_> {
             place: place.as_ref(),
         });
         // A run of one repository gives git no variable of its own.
-        let variables = bound.map(|bound| bound.variables()).unwrap_or_default();
+        let variables = bound.map_or_default(|bound| bound.variables());
         let ssh_command = target.ssh_command.as_deref().map(|ssh| ("GIT_SSH_COMMAND", std::ffi::OsStr::new(ssh)));
         let allowed = ("GIT_ALLOW_PROTOCOL", std::ffi::OsStr::new(protocol));
         let set: Vec<(&str, &std::ffi::OsStr)> = ssh_command.into_iter().chain([allowed]).chain(variables.iter().copied()).collect();

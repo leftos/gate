@@ -702,8 +702,7 @@ fn slnf_entries(folder: &Path, text: &str) -> (PathBuf, Vec<String>) {
     };
     let entries = solution["projects"]
         .as_array()
-        .map(|projects| projects.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default();
+        .map_or_default(|projects| projects.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect());
     (base, entries)
 }
 

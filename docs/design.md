@@ -6729,7 +6729,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   The script needs pwsh 7.3 or later (`#Requires -Version 7.3`), the version `tools/gate.ps1` needs; `install: could not prepare the install: <message>` says its small C# type for the file checks could not be added.
 
 - Before a build (never with `-Exe`), the script checks the toolchain:
-  - Rust is ready when rustup and cargo are on PATH, cargo is in rustup's folder, a `stable-x86_64-pc-windows-msvc` toolchain is installed, and the active toolchain in the repo root is an MSVC one whose `rustc` is 1.85 or newer (edition 2024 sets the floor).
+  - Rust is ready when rustup and cargo are on PATH, cargo is in rustup's folder, a `stable-x86_64-pc-windows-msvc` toolchain is installed, and the active toolchain in the repo root is an MSVC one whose `rustc` is 1.98 or newer (`Option::map_or_default` sets the floor).
   - The C++ Build Tools are ready when vswhere finds an instance with `Microsoft.VisualStudio.Component.VC.Tools.x86.x64` and a Windows SDK component.
 
   Each missing piece is named on its own line (`install: missing: Rust (rustup with the stable MSVC toolchain)`, `install: missing: Visual Studio C++ Build Tools (about 6 GB; Windows asks for admin rights)`), and the script asks once: `install: install them now with winget? [y/N]`.

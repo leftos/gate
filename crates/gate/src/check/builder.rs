@@ -59,7 +59,7 @@ const DRAIN_REFUSED: i32 = 75;
 
 /// The one line of a check the builder's `drain` refused: the barrier's times, left out when the box said none stands.
 fn drained_line(drain: Drain) -> String {
-    let times = drain.times().map(|times| format!(" ({times})")).unwrap_or_default();
+    let times = drain.times().map_or_default(|times| format!(" ({times})"));
     format!("gate: check: the builder is drained{times}; nothing was checked; check again after gate drain --lift")
 }
 
@@ -445,7 +445,7 @@ fn box_why(status: Option<i32>, last: Option<String>) -> String {
         Some(line) if line.starts_with("gate: ") => line["gate: ".len()..].to_owned(),
         last => {
             let status = status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
-            let said = last.map(|line| format!(": {line}")).unwrap_or_default();
+            let said = last.map_or_default(|line| format!(": {line}"));
             format!("the probe call failed: the box exited with status {status}{said}")
         }
     }
@@ -512,7 +512,7 @@ fn probe_end(error: GitError, late: &str, name: &str, dial: Option<Probed>, host
         Some(Probed::Failed(pc)) => format!(" after {pc}"),
         _ => String::new(),
     };
-    let unstopped = unstopped.map(|kill| format!(", and ssh {NOT_STOPPED}{kill}")).unwrap_or_default();
+    let unstopped = unstopped.map_or_default(|kill| format!(", and ssh {NOT_STOPPED}{kill}"));
     format!("{late}{after}{unstopped}")
 }
 
@@ -581,7 +581,7 @@ fn refusal(host: &str, root: &str, heard: &Heard) -> Option<String> {
         }
         status => {
             let status = status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
-            let why = last.map(|last| format!(": {last}")).unwrap_or_default();
+            let why = last.map_or_default(|last| format!(": {last}"));
             return Some(format!("check: {host}: preparing {root} failed (status {status}){why}"));
         }
     }
@@ -687,7 +687,7 @@ impl Answer<'_> {
     /// Why the SDK pin is skipped when the builder sent no SDK list: that, and the last line its call said on standard
     /// error when it said one, cut as a line shows it.
     fn no_sdk_list(&self) -> String {
-        let why = self.last_error.map(|line| format!(": {}", shown(line))).unwrap_or_default();
+        let why = self.last_error.map_or_default(|line| format!(": {}", shown(line)));
         format!("{} sent no SDK list{why}", self.host)
     }
 

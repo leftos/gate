@@ -517,7 +517,7 @@ fn failed(why: &str, console: &mut Console) -> u32 {
 /// the hold's own, and ends the job at `ceiling` seconds; the command's status, or [`CEILING_STATUS`] after the ceiling
 /// line, or [`NOT_STARTED_STATUS`] after the line saying why it could not start.
 fn held_run(command: &[OsString], ceiling: u64, console: &mut Console) -> u32 {
-    let shown = command.first().map(|word| word.to_string_lossy().into_owned()).unwrap_or_default();
+    let shown = command.first().map_or_default(|word| word.to_string_lossy().into_owned());
     let (job, running, stdout, stderr) = match launched(command) {
         Ok(launched) => launched,
         Err(why) => {

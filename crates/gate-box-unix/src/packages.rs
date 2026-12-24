@@ -1085,9 +1085,7 @@ mod restore {
 
             /// The installs the shims noted, each its folder, words and `CI`; none when none ran.
             fn installs(&self) -> Vec<String> {
-                fs::read_to_string(self.log())
-                    .map(|text| text.lines().map(str::to_owned).collect())
-                    .unwrap_or_default()
+                fs::read_to_string(self.log()).map_or_default(|text| text.lines().map(str::to_owned).collect())
             }
 
             /// The shim folder, then the test's own `PATH`.

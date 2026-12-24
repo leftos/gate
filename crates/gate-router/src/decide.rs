@@ -2233,7 +2233,7 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
         };
         return Err(another_worktree(config, &unmatched, git_hook, facts).into());
     }
-    let given = inputs.given.map(|given| written(&opened, given, facts)).unwrap_or_default();
+    let given = inputs.given.map_or_default(|given| written(&opened, given, facts));
     check_local(&opened.place, &[&sent.words, &given], facts)?;
     // Known before any steer-off, speed check or settling, so none of them keeps a desktop run here.
     let found = desktop_pattern(&opened.place, &sent.words, facts)?;

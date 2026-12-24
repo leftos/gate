@@ -1978,9 +1978,7 @@ mod unix {
 
     /// The lines of the shim's log at `log`; none when the shim never wrote it.
     fn logged(log: &Path) -> Vec<String> {
-        fs::read_to_string(log)
-            .map(|text| text.lines().map(str::to_owned).collect())
-            .unwrap_or_default()
+        fs::read_to_string(log).map_or_default(|text| text.lines().map(str::to_owned).collect())
     }
 
     /// The line a run of one repo says once it removed its tree's broken `.venv`.

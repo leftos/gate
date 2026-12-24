@@ -6841,7 +6841,7 @@ fn a_routed_run_behind_the_builder_drain_waits_then_runs_there_and_never_falls_b
     assert_in_order(&outcome.stderr, &[&waiting, DRAIN_LIFTED]);
     assert!(outcome.stdout.contains("ran there"), "{outcome:?}");
     assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
-    let session = recorded(&call)["session"].as_str().map(str::to_owned).unwrap_or_default();
+    let session = recorded(&call)["session"].as_str().map_or_default(str::to_owned);
     assert!(
         session.len() == 32 && session.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
         "the run names its session: {session}"
@@ -7347,7 +7347,7 @@ fn each_routed_run_has_its_own_session() {
             let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
             let outcome = finish(case.gate(&routed_words(&format!("{name}.log"), &steps, &[], &[r".\tool.exe", "out", "hi"])));
             assert_eq!(outcome.code, Some(0), "{outcome:?}");
-            recorded(&call)["session"].as_str().map(str::to_owned).unwrap_or_default()
+            recorded(&call)["session"].as_str().map_or_default(str::to_owned)
         })
         .collect();
 
@@ -8232,8 +8232,7 @@ fn worktree_builders(case: &Case) -> Vec<String> {
     let record: Value = serde_json::from_str(&text).expect("the worktree record is JSON");
     record
         .get("builders")
-        .map(|builders| serde_json::from_value(builders.clone()).expect("the builders are a list of aliases"))
-        .unwrap_or_default()
+        .map_or_default(|builders| serde_json::from_value(builders.clone()).expect("the builders are a list of aliases"))
 }
 
 #[test]

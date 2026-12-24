@@ -894,9 +894,7 @@ impl Case {
 
 /// The restores the dotnet shim noted in `log`, each its folder and words; none when it never ran.
 fn restores(log: &Path) -> Vec<String> {
-    fs::read_to_string(log)
-        .map(|text| text.lines().map(str::to_owned).collect())
-        .unwrap_or_default()
+    fs::read_to_string(log).map_or_default(|text| text.lines().map(str::to_owned).collect())
 }
 
 /// The words after `dotnet` of the pre-restore the framework override cases send as `PreRestore`.

@@ -267,7 +267,7 @@ fn report_of(released: &Released, desktop: Option<&HiddenDesktop>) -> Message {
         pid: released.pid,
         process,
         thread: released.thread.addr() as u64,
-        desktop: desktop.map(|desktop| desktop.name().to_owned()).unwrap_or_default(),
+        desktop: desktop.map_or_default(|desktop| desktop.name().to_owned()),
     }
 }
 

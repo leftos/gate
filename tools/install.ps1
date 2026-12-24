@@ -29,7 +29,7 @@
     taking it.
 
     Before a build it checks the toolchain the build needs: rustup and its own cargo on PATH, the
-    stable-x86_64-pc-windows-msvc toolchain installed, and an active MSVC toolchain in the repo whose rustc is 1.85 or
+    stable-x86_64-pc-windows-msvc toolchain installed, and an active MSVC toolchain in the repo whose rustc is 1.98 or
     newer; and an instance of Visual Studio with the x64 C++ tools and a Windows SDK, which vswhere (on PATH, or the
     Visual Studio Installer's own copy) must find. A cargo outside rustup's folder, and Visual Studio without the C++
     tools, are refused. It names each missing piece, asks once whether to install them, installs the Build Tools with
@@ -796,8 +796,8 @@ function Add-UserPath {
 
 # The toolchain a build needs, as the missing lines name each piece.
 $rustToolchain = 'stable-x86_64-pc-windows-msvc'
-# The oldest rustc that builds the workspace: edition 2024 sets it.
-$minimumRust = [version]'1.85'
+# The oldest rustc that builds the workspace: Option::map_or_default is stable from it.
+$minimumRust = [version]'1.98'
 $rustPiece = 'Rust (rustup with the stable MSVC toolchain)'
 $buildToolsPiece = 'Visual Studio C++ Build Tools (about 6 GB; Windows asks for admin rights)'
 $buildToolsId = 'Microsoft.VisualStudio.2022.BuildTools'

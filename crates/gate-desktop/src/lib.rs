@@ -141,7 +141,6 @@ impl HelperExit {
     }
 
     /// The exit code as a process's `main` returns it.
-    #[must_use]
     pub fn exit_code(self) -> std::process::ExitCode {
         // Every code is below 256.
         std::process::ExitCode::from(u8::try_from(self.code()).unwrap_or(u8::MAX))

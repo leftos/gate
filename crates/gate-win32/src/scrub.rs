@@ -127,8 +127,7 @@ fn first_stem(line: &str) -> String {
     });
     first
         .and_then(|argument| Path::new(argument.trim_matches('"')).file_stem())
-        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
+        .map_or_default(|stem| stem.to_string_lossy().to_ascii_lowercase())
 }
 
 /// `line`, the command line of the program `program`, with its secrets hidden: a URL's credentials, keeping a user

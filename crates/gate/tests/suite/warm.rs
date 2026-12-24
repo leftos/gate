@@ -1159,8 +1159,7 @@ fn record_builders(case: &Case) -> Vec<String> {
     let record: Value = serde_json::from_str(&text).expect("the worktree record is JSON");
     record
         .get("builders")
-        .map(|builders| serde_json::from_value(builders.clone()).expect("the builders are a list of aliases"))
-        .unwrap_or_default()
+        .map_or_default(|builders| serde_json::from_value(builders.clone()).expect("the builders are a list of aliases"))
 }
 
 /// A warm-up whose run call began lists its builder on the worktree record of its key, as a routed run does; a later

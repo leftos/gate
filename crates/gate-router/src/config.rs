@@ -617,7 +617,7 @@ impl Config {
     /// the top-level `failureOutputs` for `host` and a `hosts` entry; none when that list does not name the repo.
     pub(crate) fn failure_outputs_on(&self, builder: &Builder, repo: &str) -> Vec<String> {
         match self.entries.iter().find(|entry| entry.builder == *builder) {
-            Some(entry) => find(&entry.failure_outputs, repo).map(globs_text).unwrap_or_default(),
+            Some(entry) => find(&entry.failure_outputs, repo).map_or_default(globs_text),
             None => self.failure_outputs(repo),
         }
     }
@@ -625,7 +625,7 @@ impl Config {
     /// The failure output globs the top-level `failureOutputs` lists for `repo`: none when it does not name it.
     #[must_use]
     pub fn failure_outputs(&self, repo: &str) -> Vec<String> {
-        find(&self.failure_outputs, repo).map(globs_text).unwrap_or_default()
+        find(&self.failure_outputs, repo).map_or_default(globs_text)
     }
 
     /// The runtime identifier `builder`'s `builders` entry cross-builds `repo`'s routed dotnet builds for, its repo name

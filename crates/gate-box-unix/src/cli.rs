@@ -61,7 +61,6 @@ pub fn version_text() -> String {
 
 /// Answers `args` on the process's stdout and stderr, reading the request from stdin; the status to exit with.
 #[cfg(unix)]
-#[must_use]
 pub fn main(args: Vec<OsString>) -> std::process::ExitCode {
     // An ignored SIGCHLD, inherited from whatever started the box, has the kernel reap its children unasked, so the
     // runner could not see a program's exit (`waitid` fails with `ECHILD`) and its group's id could be another's.

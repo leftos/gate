@@ -327,7 +327,7 @@ fn seam_bytes(name: &str, read: usize) -> io::Result<Option<u64>> {
     let Some(value) = std::env::var_os(name) else {
         return Ok(None);
     };
-    let counts: Vec<&str> = value.to_str().map(|text| text.split(',').collect()).unwrap_or_default();
+    let counts: Vec<&str> = value.to_str().map_or_default(|text| text.split(',').collect());
     counts
         .get(read)
         .or(counts.last())

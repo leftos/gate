@@ -2889,8 +2889,7 @@ mod tests {
 
         let paths: Vec<&str> = installed
             .as_ref()
-            .map(|moves| moves.moved.iter().map(|moved| moved.entry.path.as_str()).collect())
-            .unwrap_or_default();
+            .map_or_default(|moves| moves.moved.iter().map(|moved| moved.entry.path.as_str()).collect());
         assert_eq!(paths, ["bin/a.txt"], "only a is moved: {installed:?}");
         assert_eq!(fs::read_to_string(&pc).expect("b stays"), "box");
         assert!(staged.exists(), "the staged b is not moved");
@@ -3284,8 +3283,7 @@ mod tests {
 
         let paths: Vec<&str> = installed
             .as_ref()
-            .map(|moves| moves.moved.iter().map(|moved| moved.entry.path.as_str()).collect())
-            .unwrap_or_default();
+            .map_or_default(|moves| moves.moved.iter().map(|moved| moved.entry.path.as_str()).collect());
         assert_eq!(paths, [path], "the member is moved: {installed:?}");
         assert_eq!(fs::read_to_string(&pc).expect("the file lands"), format!("{PC_ROOT}\\src\n"));
     }
@@ -3479,8 +3477,7 @@ mod tests {
 
         let paths: Vec<&str> = installed
             .as_ref()
-            .map(|moves| moves.moved.iter().map(|moved| moved.entry.path.as_str()).collect())
-            .unwrap_or_default();
+            .map_or_default(|moves| moves.moved.iter().map(|moved| moved.entry.path.as_str()).collect());
         assert_eq!(paths, ["bin/a.txt"], "only a is moved: {installed:?}");
         assert_eq!(fs::read(&pc).expect("the PC file stays"), b"the PC writer's roots");
         assert!(staged.exists(), "the staged roots file is not moved");

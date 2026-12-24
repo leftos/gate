@@ -1569,9 +1569,7 @@ impl<'a> FigureReader<'a> {
         let aliases: Vec<&str> = builders.iter().map(|builder| builder.alias.as_str()).collect();
         let learned = self.learned(place, &aliases);
         let record = v1::worktree_record_path(&self.root.path, &work_folder_key(&place.root));
-        let holding = worktree_record::read_worktree_record(&record)
-            .map(|record| record.builders)
-            .unwrap_or_default();
+        let holding = worktree_record::read_worktree_record(&record).map_or_default(|record| record.builders);
         let mut survey = Survey::new(self.gate);
         let mut problems = Vec::new();
         let pools: Vec<BuilderPool> = builders.iter().map(|builder| BuilderPool::of(builder)).collect();

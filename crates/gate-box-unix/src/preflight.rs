@@ -349,9 +349,7 @@ fn bares<'a>(bare: &'a str, pair: Option<&'a Pair>) -> Vec<(&'a str, Option<&'a 
 /// another layout than the run's (`relaid`), a tree the run's layout holds ([`trees`]) has no plain folder at its
 /// `.git`, or the record is missing or not a plain file.
 fn warm_state(work: &str, pair: Option<&Pair>, relaid: bool) -> Option<String> {
-    let names: Vec<&str> = pair
-        .map(|pair| pair.siblings().iter().map(PairSibling::name).collect())
-        .unwrap_or_default();
+    let names: Vec<&str> = pair.map_or_default(|pair| pair.siblings().iter().map(PairSibling::name).collect());
     let (main, siblings) = trees(work, pair.map(|pair| (pair.leaf(), names.as_slice())), PathForm::Unix);
     let plain = std::iter::once(&main)
         .chain(&siblings)

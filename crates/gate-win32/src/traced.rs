@@ -192,8 +192,7 @@ pub(crate) fn name_each<K: Ord + Copy>(traces: &Mutex<Traces<K>>, joins: &Receiv
         let program = path
             .as_deref()
             .and_then(Path::file_stem)
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|stem| stem.to_string_lossy().into_owned());
         if !lock(traces).name(key, |named| named.image = image) {
             continue;
         }

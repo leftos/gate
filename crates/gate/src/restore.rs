@@ -248,7 +248,7 @@ fn two_word_property(word: &str, rest: &mut slice::Iter<'_, String>) -> Option<V
 /// follows it after `=` or `:`; empty for a spelling with no word after it.
 fn kept(word: &str, rest: &mut slice::Iter<'_, String>, spellings: &[&str]) -> Option<Vec<String>> {
     if spellings.contains(&word) {
-        return Some(rest.next().map(|value| vec![word.to_owned(), value.clone()]).unwrap_or_default());
+        return Some(rest.next().map_or_default(|value| vec![word.to_owned(), value.clone()]));
     }
     inline_value(word, spellings).map(|_| vec![word.to_owned()])
 }

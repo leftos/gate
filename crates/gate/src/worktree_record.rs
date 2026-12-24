@@ -59,7 +59,7 @@ pub(crate) fn leave(state: &Path, root: &str, repo: &str, key: &str, console: &m
         repo: repo.to_owned(),
         last_routed: Timestamp::now(),
         gone_since: None,
-        builders: existing.as_ref().map(|record| record.builders.clone()).unwrap_or_default(),
+        builders: existing.as_ref().map_or_default(|record| record.builders.clone()),
     };
     if !v1::needs_write(existing.as_ref(), &fresh) {
         return;

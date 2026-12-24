@@ -39,7 +39,7 @@ impl EnvironmentKey {
 impl Drop for EnvironmentKey {
     /// Takes the case's key, and the folder that holds it once no case needs it, away.
     fn drop(&mut self) {
-        let parent = self.0.rsplit_once('\\').map(|(parent, _)| parent).unwrap_or_default();
+        let parent = self.0.rsplit_once('\\').map_or_default(|(parent, _)| parent);
         let remove = format!(
             "Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue; \
              Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue; exit 0",
@@ -227,7 +227,7 @@ fn asides_of(case: &Case, prefix: &str) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
             let aside = Path::new(&name)
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("old"));

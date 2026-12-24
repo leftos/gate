@@ -384,7 +384,7 @@ pub(crate) fn needs_of(manifest: &Manifest) -> Vec<(String, String)> {
         .tools
         .iter()
         .filter(|tool| is_sent(tool))
-        .map(|tool| (tool.name.clone(), tool.min.map(|min| min.to_string()).unwrap_or_default()))
+        .map(|tool| (tool.name.clone(), tool.min.map_or_default(|min| min.to_string())))
         .collect()
 }
 
@@ -462,7 +462,7 @@ pub(crate) fn blender_required(manifest: Option<&Result<Manifest, String>>) -> O
 /// The names a repo's manifest `[env]` sets to an engine install a routed run chose, each with its kind
 /// ([`Manifest::env`]); none when the manifest names none, cannot be read or the repo has none.
 pub(crate) fn engine_env(manifest: Option<&Result<Manifest, String>>) -> Vec<(String, EngineKind)> {
-    readable(manifest).map(|manifest| manifest.env.clone()).unwrap_or_default()
+    readable(manifest).map_or_default(|manifest| manifest.env.clone())
 }
 
 /// The manifest `manifest` when the repo has one that reads.
