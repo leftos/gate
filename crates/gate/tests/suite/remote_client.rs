@@ -32,8 +32,8 @@ use crate::remote_inputs::inputs_case;
 use crate::support::{
     ANSWERING, Case, FAKE_GATE, FAKE_SSH, FAKE_TOOL, GATE, GATE_VARIABLE, GIT_REDIRECTS, Go, HANG_GUARD, Junction, LOCAL_REASON, NetfxKey, Outcome,
     PREFLIGHT_SEAMS_VARIABLE, Running, STEPS_VARIABLE, allow_breakaway, assert_in_order, beside, build_version, calls, copy_tool, events, finish,
-    git, git_init, heavy_words, hold_folder_mutex, latest_run_of, log_texts, nothing_back, refuse_breakaway, release, run_words, shown, ssh_steps,
-    start, wait_until, wait_until_closed, write_remote_json,
+    free_channel_port, git, git_init, heavy_words, hold_folder_mutex, latest_run_of, log_texts, nothing_back, refuse_breakaway, release, run_words,
+    shown, ssh_steps, start, wait_until, wait_until_closed, write_remote_json,
 };
 
 pub(super) const HOST: &str = "builder";
@@ -14069,13 +14069,6 @@ fn a_routed_run_s_status_and_output_are_unchanged_by_the_sweep() {
 
 /// The line a routed run's log gets once its outputs pull moved its archive over the data channel.
 const CHANNEL_PULL: &str = r"(?m)^gate: data channel: pull (\d+) in \d+\.\d s\r?$";
-
-/// A loopback port free a moment ago: the system's pick for a listener closed at once, which the box's channel then
-/// listens on alone.
-pub(super) fn free_channel_port() -> u16 {
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("a loopback listener binds");
-    listener.local_addr().expect("the listener's address is read").port()
-}
 
 /// A [`client_case`] whose repo routes its `*tool*` commands to the Windows `builders` entry [`FIRST_BUILDER`] alone,
 /// with the output globs [`BIN`] and, when given, the `data` address `data`; `bin/` is left out of git.

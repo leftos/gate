@@ -2,7 +2,7 @@
 //! proofs, the box's channel and refusal lines, and the PC's connect and proof exchange.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpStream};
 
 use serde_json::Value;
 
@@ -41,12 +41,6 @@ pub(super) fn hex_bytes(hex: &str) -> Vec<u8> {
         .step_by(2)
         .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("the case's hex is hex"))
         .collect()
-}
-
-/// A loopback port free a moment ago: the system's pick for a listener closed at once.
-pub(super) fn free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback listener binds");
-    listener.local_addr().expect("the listener's address is read").port()
 }
 
 /// Whether `text` holds the whole line `line`.

@@ -253,7 +253,10 @@ impl Listener {
     /// A listener on `address` at the first port of `first..=last` it can bind, trying from `start` upward and wrapping
     /// to `first` after `last`; a `start` outside the range starts at `first`. Each port is tried on a new socket with
     /// `SO_EXCLUSIVEADDRUSE` set before the bind; a port another socket holds (`WSAEADDRINUSE`) or that the system
-    /// refuses (`WSAEACCES`) is passed over. `None` when every port of the range is passed over.
+    /// refuses (`WSAEACCES`) is passed over. `None` when every port of the range is passed over. A port held only by a
+    /// bind to every address (`0.0.0.0`) made by the same user without `SO_EXCLUSIVEADDRUSE` is not passed over: Windows
+    /// lets the two stand side by side, and a connection to `address` comes to this listener, the more specific one; one
+    /// made with `SO_EXCLUSIVEADDRUSE`, or by another account, is refused (`WSAEACCES`) and so passed over.
     ///
     /// # Errors
     ///
@@ -551,14 +554,14 @@ impl AsRawSocket for Stream {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test that cannot make its sockets must fail loudly")]
 mod tests {
-    use std::io::Write;
+    use std::io::{ErrorKind, Write};
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Networking::WinSock::{SO_REUSEADDR, WSAEACCES};
 
-    use super::{Listener, Socket, Stream, random_port};
+    use super::{BACKLOG, Listener, Socket, Stream, listen, random_port};
 
     /// How long a case waits for an event before it calls the socket hung.
     const GUARD: Duration = Duration::from_secs(30);
@@ -575,10 +578,14 @@ mod tests {
     /// The port the search for a low block ends at, exclusive.
     const LOW_BLOCK_CEILING: u16 = 40000;
 
-    /// A loopback port free a moment ago: the system's pick for a listener closed at once.
+    /// A loopback port free a moment ago: drawn at random from the low block (`LOW_BLOCK_FLOOR` to
+    /// `LOW_BLOCK_CEILING`), the first that binds on loopback alone, closed again.
     fn free_port() -> u16 {
-        let listener = TcpListener::bind((LOOPBACK, 0)).expect("a loopback listener binds");
-        listener.local_addr().expect("the listener's address is read").port()
+        let start = random_port(LOW_BLOCK_FLOOR, LOW_BLOCK_CEILING - 1).expect("a port is drawn");
+        Listener::bind_in_range(LOOPBACK, LOW_BLOCK_FLOOR, LOW_BLOCK_CEILING - 1, start)
+            .expect("the bind does not fail")
+            .expect("a port of the low block is free")
+            .port()
     }
 
     /// A listener on the loopback port `port` alone.
@@ -650,6 +657,69 @@ mod tests {
                 .expect("the bind does not fail")
                 .is_none()
         );
+    }
+
+    /// Binds a loopback listener beside a wildcard bind of `port`, and when Windows gives one, connects to loopback
+    /// and checks the listener took the connection, its peer the client's address; whether Windows gave the listener.
+    fn listener_beside_wildcard(port: u16, wildcard_took: impl Fn() -> bool) -> bool {
+        let Some(listener) = Listener::bind_in_range(LOOPBACK, port, port, port).expect("the bind does not fail") else {
+            return false;
+        };
+        let client = TcpStream::connect((LOOPBACK, port)).expect("the client connects");
+        let taken = listener.accept(Instant::now() + GUARD).expect("the accept does not fail");
+        assert!(
+            !wildcard_took(),
+            "the connection reached the wildcard listener instead of the loopback listener"
+        );
+        let accepted = taken.expect("the loopback listener takes the connection");
+        assert_eq!(
+            SocketAddr::V4(accepted.peer),
+            client.local_addr().expect("the client's address is read"),
+            "the accepted peer is the client's address"
+        );
+        assert!(accepted.stream.is_ok(), "the connection is set up");
+        true
+    }
+
+    /// Windows lets a loopback listener bind beside a wildcard bind of the same port, and the more specific listener
+    /// takes the connections to it, whether the wildcard socket is a plain `TcpListener` or one with `SO_REUSEADDR`.
+    #[test]
+    #[expect(
+        clippy::panic,
+        reason = "a wildcard listener whose accept fails for any reason but WouldBlock fails the case"
+    )]
+    fn socket_a_listener_beside_a_wildcard_bind_of_its_port_gets_the_connections() {
+        let plain_port = free_port();
+        let plain = TcpListener::bind((Ipv4Addr::UNSPECIFIED, plain_port)).expect("a wildcard listener binds");
+        plain.set_nonblocking(true).expect("the wildcard listener is non-blocking");
+        let plain_bound = listener_beside_wildcard(plain_port, || match plain.accept() {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(error) => panic!("the wildcard listener's accept fails: {error}"),
+        });
+        assert!(plain_bound, "Windows lets the loopback listener bind beside a plain wildcard listener");
+        drop(plain);
+
+        let reuse_port = free_port();
+        let reuse = Socket::tcp().expect("a socket is made");
+        reuse.set_option(SO_REUSEADDR, 1).expect("SO_REUSEADDR is set");
+        reuse
+            .bind_to(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, reuse_port))
+            .expect("the socket binds the wildcard address");
+        // SAFETY: the socket is open and bound, and BACKLOG is a valid listen backlog.
+        assert_eq!(unsafe { listen(reuse.0, BACKLOG) }, 0, "the wildcard socket listens");
+        let wildcard = Listener {
+            socket: reuse,
+            port: reuse_port,
+        };
+        let reuse_bound = listener_beside_wildcard(reuse_port, || {
+            wildcard.accept(Instant::now()).expect("the accept does not fail").is_some()
+        });
+        assert!(
+            reuse_bound,
+            "Windows lets the loopback listener bind beside a wildcard SO_REUSEADDR listener"
+        );
+        drop(wildcard);
     }
 
     #[test]

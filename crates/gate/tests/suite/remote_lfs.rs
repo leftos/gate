@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::remote_client::{HOST, Tuned, client_case, client_gate, client_gate_tuned, fallbacks, pair_case, sibling_repository, write};
 use crate::routing::assert_refused;
-use crate::support::{Case, Outcome, assert_in_order, beside, calls, events, finish, git, log_texts, shown, ssh_steps};
+use crate::support::{Case, Outcome, assert_in_order, beside, calls, events, finish, free_channel_port, git, log_texts, shown, ssh_steps};
 
 /// The content of the case's LFS file, `a.bin`, which its snapshot holds as a pointer.
 const CONTENT: &str = "the LFS file's content, never pointer text\n";
@@ -864,7 +864,7 @@ fn channel_lfs_case(name: &str, data: bool) -> Case {
 fn channel_gate(case: &Case, log: &str, steps: &Path, extra: &[&str]) -> std::process::Command {
     let tuned = Tuned { extra, ..Tuned::default() };
     let mut gate = client_gate_tuned(case, log, steps, &tuned, &PRINT);
-    let port = crate::remote_client::free_channel_port();
+    let port = free_channel_port();
     gate.env(
         BOX_SEAMS_VARIABLE,
         format!("--test-box-channel-ports {port}-{port} --test-box-channel-accept-ms 3600000 --test-box-channel-idle-ms 3600000"),

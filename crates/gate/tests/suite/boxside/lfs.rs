@@ -15,15 +15,13 @@ use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, READ_CONTROL};
 
 use super::ReadBack;
-use super::channel_pc::{
-    BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, free_port, listening, not_completed, pc_connected, proved, with_windows,
-};
+use super::channel_pc::{BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, listening, not_completed, pc_connected, proved, with_windows};
 use super::{
     BACK_COMMIT_NONE, Does, after_checkout, after_checkout_start, box_call, field, gate_box, git, has_ref, lines, pair_payload, pair_snapshot,
     pair_tree, passed, path_for_run, payload, refused_line, renamed, run_box, run_box_with_env, run_box_with_path, sibling_bare, snapshot,
     started_line, status_said, stub_git_doing,
 };
-use crate::support::{Case, FAKE_TOOL, Outcome, Running, box_payload, shown};
+use crate::support::{Case, FAKE_TOOL, Outcome, Running, box_payload, free_channel_port, shown};
 
 /// The lower-case hex SHA-256 of `bytes`.
 fn sha256(bytes: &[u8]) -> String {
@@ -1938,7 +1936,7 @@ fn box_lfs_put_unpacks_the_archive_from_the_data_channel_and_installs_it_once_th
     let payload = lfs_payload(&case);
     let bytes = objects_archive(&[A, B]);
     let put = channel_put(&payload, &bytes);
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_lfs(&case, &put, port, &[], &manifest_line(&[A, B]));
     listening(&running, &put, port);
 
@@ -1961,7 +1959,7 @@ fn box_lfs_put_refuses_a_digest_that_differs_and_installs_nothing_with_the_chann
     let payload = lfs_payload(&case);
     let bytes = objects_archive(&[A]);
     let put = channel_put_declaring(&payload, bytes.len(), &sha256(b"another archive"));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_lfs(&case, &put, port, &[], &manifest_line(&[A]));
     listening(&running, &put, port);
 
@@ -1990,7 +1988,7 @@ fn box_lfs_put_refuses_a_stream_shorter_than_the_declared_length_with_the_channe
     let bytes = objects_archive(&[A]);
     let declared = bytes.len() + 10;
     let put = channel_put_declaring(&payload, declared, &sha256(&bytes));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_lfs(&case, &put, port, &[], &manifest_line(&[A]));
     listening(&running, &put, port);
 
@@ -2011,7 +2009,7 @@ fn box_lfs_put_refuses_a_wrong_pc_proof_with_the_channel_tag_and_removes_the_sta
     let payload = lfs_payload(&case);
     let bytes = objects_archive(&[A]);
     let put = channel_put(&payload, &bytes);
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_lfs(&case, &put, port, &[], &manifest_line(&[A]));
     listening(&running, &put, port);
 
@@ -2042,7 +2040,14 @@ fn box_lfs_put_over_the_budget_is_refused_before_any_channel_line() {
     let put = channel_put_declaring(&payload, length, &sha256(&bytes));
     let budget = budget.to_string();
 
-    let outcome = channel_lfs(&case, &put, free_port(), &["--test-lfs-budget-bytes", &budget], &manifest_line(&[A])).finish_read();
+    let outcome = channel_lfs(
+        &case,
+        &put,
+        free_channel_port(),
+        &["--test-lfs-budget-bytes", &budget],
+        &manifest_line(&[A]),
+    )
+    .finish_read();
 
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
     assert_eq!(
@@ -2069,7 +2074,7 @@ fn box_lfs_put_at_the_sent_limit_opens_the_channel() {
     let length = usize::try_from(limit).expect("the limit fits a usize");
     let put = channel_put_declaring(&payload, length, &sha256(&bytes));
     let budget = budget.to_string();
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_lfs(&case, &put, port, &["--test-lfs-budget-bytes", &budget], &manifest_line(&[A]));
     listening(&running, &put, port);
 
@@ -2110,7 +2115,7 @@ fn box_lfs_put_with_a_drained_box_is_refused_before_any_channel_line() {
     let later = (T + 1).to_string();
     let seams = ["--test-box-now", later.as_str(), "--test-box-drain-readable-only", "true"];
 
-    let outcome = channel_lfs(&case, &put, free_port(), &seams, &manifest_line(&[A])).finish_read();
+    let outcome = channel_lfs(&case, &put, free_channel_port(), &seams, &manifest_line(&[A])).finish_read();
 
     assert_eq!(outcome.code, Some(75), "{outcome:?}");
     assert_eq!(
@@ -2133,7 +2138,7 @@ fn box_lfs_put_on_an_unelevated_box_is_refused_before_any_channel_line() {
     let outcome = channel_lfs_env(
         &case,
         &put,
-        free_port(),
+        free_channel_port(),
         &[],
         &manifest_line(&[A]),
         &[("GATE_TEST_BOX_ELEVATION", "check")],
@@ -2172,7 +2177,7 @@ fn box_lfs_put_whose_member_differs_from_its_pointer_after_a_whole_stream_says_t
     let payload = lfs_payload(&case);
     let bytes = archive(&[(&sha256(B), A)]);
     let put = channel_put(&payload, &bytes);
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_lfs(&case, &put, port, &[], &manifest_line(&[B]));
     listening(&running, &put, port);
 

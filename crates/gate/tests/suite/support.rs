@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::os::windows::process::ExitStatusExt;
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fs, process, thread};
 
 use gate_win32::StoppableProcess;
+use gate_win32::socket::{Listener, random_port};
 use gate_wire::stamp::{Tag, is_process_line, unstamped};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -1286,6 +1288,27 @@ impl Drop for Junction {
             let _ = writeln!(io::stderr(), "could not remove the junction {}: {error}", self.0.display());
         }
     }
+}
+
+/// The first port a case's data channel draws a free port from: below the system's dynamic range (49152 up), so the
+/// system never hands a port a case releases here to another process.
+const CHANNEL_PORT_FLOOR: u16 = 20000;
+/// The last port a case's data channel draws a free port from.
+const CHANNEL_PORT_CEILING: u16 = 39999;
+
+/// A loopback port free a moment ago for a case's data channel: drawn at random from [`CHANNEL_PORT_FLOOR`] to
+/// [`CHANNEL_PORT_CEILING`], below the system's dynamic range (49152 up), so the system never hands the port to another
+/// process between here and the box's bind; the first from there that binds on loopback alone, closed again.
+///
+/// # Panics
+///
+/// When no port of the range binds.
+pub fn free_channel_port() -> u16 {
+    let start = random_port(CHANNEL_PORT_FLOOR, CHANNEL_PORT_CEILING).expect("a port is drawn");
+    Listener::bind_in_range(Ipv4Addr::LOCALHOST, CHANNEL_PORT_FLOOR, CHANNEL_PORT_CEILING, start)
+        .expect("the bind does not fail")
+        .expect("a loopback port of the range is free")
+        .port()
 }
 
 /// The reason a run the suite keeps here with `--local` gives, the two words a run's options take.

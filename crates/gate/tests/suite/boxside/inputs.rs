@@ -17,14 +17,12 @@ use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL};
 
 use super::ReadBack;
-use super::channel_pc::{
-    BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, free_port, has_line, listening, not_completed, pc_connected, proved, with_windows,
-};
+use super::channel_pc::{BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, has_line, listening, not_completed, pc_connected, proved, with_windows};
 use super::{
     PAIR_KEY, box_call, field, gate_box, git, lines, pair_payload, pair_snapshot, passed, path_for_run, payload, refused_line, restore_lines,
     run_box, run_box_with_path, sibling_bare, snapshot, stub_dotnet_running, stub_dotnet_words, stub_dotnet_words_doing,
 };
-use crate::support::{Case, FAKE_TOOL, Outcome, Running, box_payload, junction, shown};
+use crate::support::{Case, FAKE_TOOL, Outcome, Running, box_payload, free_channel_port, junction, shown};
 
 /// The lower-case hex SHA-256 of `bytes`.
 fn sha256(bytes: &[u8]) -> String {
@@ -2035,7 +2033,7 @@ fn box_inputs_put_unpacks_the_archive_from_the_data_channel_and_installs_it_once
     let case = Case::new("box_inputs_channel_whole");
     let bytes = archive(&[HELPER, DATA]);
     let put = channel_put(&inputs_payload(&case, "put"), &bytes);
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &[], &manifest_line(&[HELPER, DATA]));
     listening(&running, &put, port);
 
@@ -2072,7 +2070,7 @@ fn box_inputs_put_with_a_drained_box_is_refused_before_any_channel_line() {
     let later = (T + 1).to_string();
     let seams = ["--test-box-now", later.as_str(), "--test-box-drain-readable-only", "true"];
 
-    let outcome = channel_inputs(&case, &put, free_port(), &seams, &manifest_line(&[DATA])).finish_read();
+    let outcome = channel_inputs(&case, &put, free_channel_port(), &seams, &manifest_line(&[DATA])).finish_read();
 
     assert_eq!(outcome.code, Some(75), "{outcome:?}");
     assert!(has_line(&outcome.stderr, &refused_line(&put, "drain")), "{outcome:?}");
@@ -2086,7 +2084,7 @@ fn box_inputs_put_of_an_out_of_scope_sent_build_opens_no_channel() {
     let bytes = archive(&[DATA]);
     let put = channel_put(&sent(&inputs_payload(&case, "put")), &bytes);
 
-    let outcome = channel_inputs(&case, &put, free_port(), &[], &manifest_line(&[DATA])).finish_read();
+    let outcome = channel_inputs(&case, &put, free_channel_port(), &[], &manifest_line(&[DATA])).finish_read();
 
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
     assert!(
@@ -2104,7 +2102,7 @@ fn box_inputs_put_refuses_a_digest_that_differs_and_installs_nothing_with_the_ch
     let case = Case::new("box_inputs_channel_digest");
     let bytes = archive(&[DATA]);
     let put = channel_put_declaring(&inputs_payload(&case, "put"), bytes.len(), &sha256(b"another archive"));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &[], &manifest_line(&[DATA]));
     listening(&running, &put, port);
 
@@ -2133,7 +2131,7 @@ fn box_inputs_put_refuses_a_stream_shorter_than_its_declared_length_with_the_cha
     let bytes = archive(&[DATA]);
     let declared = bytes.len() + 10;
     let put = channel_put_declaring(&inputs_payload(&case, "put"), declared, &sha256(&bytes));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &[], &manifest_line(&[DATA]));
     listening(&running, &put, port);
 
@@ -2155,7 +2153,7 @@ fn box_inputs_put_reads_no_byte_past_its_declared_length() {
     let case = Case::new("box_inputs_channel_past_length");
     let bytes = archive(&[DATA]);
     let put = channel_put(&inputs_payload(&case, "put"), &bytes);
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &[], &manifest_line(&[DATA]));
     listening(&running, &put, port);
 
@@ -2182,7 +2180,7 @@ fn box_inputs_put_refuses_a_wrong_pc_proof_with_the_channel_tag_and_removes_the_
     let case = Case::new("box_inputs_channel_wrong_proof");
     let bytes = archive(&[DATA]);
     let put = channel_put(&inputs_payload(&case, "put"), &bytes);
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &[], &manifest_line(&[DATA]));
     listening(&running, &put, port);
 
@@ -2206,7 +2204,7 @@ fn box_inputs_put_with_no_pc_within_the_accept_window_says_the_channel_tag() {
     let case = Case::new("box_inputs_channel_no_pc");
     let bytes = archive(&[DATA]);
     let put = channel_put(&inputs_payload(&case, "put"), &bytes);
-    let port = free_port();
+    let port = free_channel_port();
 
     let outcome = channel_inputs(&case, &put, port, &["--test-box-channel-accept-ms", "200"], &manifest_line(&[DATA])).finish_read();
 
@@ -2227,7 +2225,7 @@ fn box_inputs_put_with_a_silent_pc_ends_at_the_idle_limit_with_the_channel_tag()
     let case = Case::new("box_inputs_channel_silent_pc");
     let bytes = archive(&[DATA]);
     let put = channel_put(&inputs_payload(&case, "put"), &bytes);
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &["--test-box-channel-idle-ms", "300"], &manifest_line(&[DATA]));
     listening(&running, &put, port);
 
@@ -2255,7 +2253,7 @@ fn box_inputs_put_over_its_budget_is_refused_as_the_stdin_path_is_not_with_the_c
     // The archive's own length: the declared length is within it, and the tar it unpacks to, of 512-byte blocks, is not.
     let length = bytes.len().to_string();
     let budget = ["--test-inputs-budget-bytes", length.as_str()];
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &budget, &manifest_line(&[DATA]));
     listening(&running, &put, port);
 
@@ -2294,7 +2292,7 @@ fn box_inputs_put_declaring_more_than_its_budget_is_refused_before_any_channel_l
     let outcome = channel_inputs(
         &case,
         &put,
-        free_port(),
+        free_channel_port(),
         &["--test-inputs-budget-bytes", budget.as_str()],
         &manifest_line(&[DATA]),
     )
@@ -2319,7 +2317,7 @@ fn box_inputs_put_declaring_a_length_between_its_budget_and_the_sent_limit_is_ta
     let put = channel_put(&inputs_payload(&case, "put"), &bytes);
     let budget = (bytes.len() - 1).to_string();
     let seams = ["--test-inputs-budget-bytes", budget.as_str()];
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &seams, &manifest_line(&[DATA]));
     listening(&running, &put, port);
 
@@ -2354,7 +2352,7 @@ fn box_inputs_put_after_the_ack_never_says_the_channel_tag() {
         .share_mode(0)
         .open(field(&put, "Lock"))
         .expect("the work folder's lock can be held");
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_inputs(&case, &put, port, &[], &manifest_line(&[DATA]));
     listening(&running, &put, port);
 

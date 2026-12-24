@@ -20,14 +20,14 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use super::ReadBack;
 use super::channel_pc::{
-    BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, free_port, has_line, hex_bytes, listening, not_completed, pc_connected, proved, with_windows,
+    BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, has_line, hex_bytes, listening, not_completed, pc_connected, proved, with_windows,
 };
 use super::{
     BoxCall, Does, PARKED_GIT_GUARD, QUIET_CLIENT_GONE_GUARD, bare_box_call, box_call, ended_within, field, gate_box, git, git_folder, has_ref,
     parked_pid, path_for_run, payload, renamed, run_box, run_box_with_path, snapshot, stub_git_doing, wait_until_gone,
 };
 use crate::remote_client::MARKED_BEFORE_THE_KILL_GUARD;
-use crate::support::{Case, FAKE_TOOL, HANG_GUARD, Outcome, Running, StderrCloser, box_payload, shown};
+use crate::support::{Case, FAKE_TOOL, HANG_GUARD, Outcome, Running, StderrCloser, box_payload, free_channel_port, shown};
 
 /// The ignore file of an outputs case's snapshot: `bin/` is build output, so no back commit carries it.
 const IGNORE_BIN: (&str, &str) = (".gitignore", "bin/\n");
@@ -2261,7 +2261,7 @@ fn box_outputs_sends_the_archive_over_the_data_channel_and_removes_it_once_acked
     let case = Case::new("box_outputs_channel_whole");
     let bytes = channel_archive();
     let (payload, archive) = channel_payload(&case, Some(&bytes));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_box(&case, &payload, port, &[]);
     listening(&running, &payload, port);
 
@@ -2288,7 +2288,7 @@ fn box_outputs_sends_the_archive_over_the_data_channel_and_removes_it_once_acked
 fn box_outputs_keeps_the_archive_when_the_pcs_proof_is_wrong() {
     let case = Case::new("box_outputs_channel_wrong_proof");
     let (payload, archive) = channel_payload(&case, Some(&channel_archive()));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_box(&case, &payload, port, &[]);
     listening(&running, &payload, port);
 
@@ -2321,7 +2321,7 @@ fn box_outputs_keeps_the_archive_when_the_pc_closes_before_its_ack() {
     let case = Case::new("box_outputs_channel_no_ack");
     let bytes = channel_archive();
     let (payload, archive) = channel_payload(&case, Some(&bytes));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_box(&case, &payload, port, &[]);
     listening(&running, &payload, port);
 
@@ -2351,7 +2351,7 @@ fn box_outputs_with_a_channel_says_a_missing_archive_and_opens_no_channel() {
     let (payload, _) = channel_payload(&case, None);
     let name = archive_name(&payload);
 
-    let outcome = channel_box(&case, &payload, free_port(), &[]).finish_read();
+    let outcome = channel_box(&case, &payload, free_channel_port(), &[]).finish_read();
 
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
     assert_eq!(outcome.stdout, "");
@@ -2365,7 +2365,7 @@ fn box_outputs_with_a_channel_refuses_another_keys_archive_before_any_channel_li
     let other = format!("other-{}.tar.zst", field(&payload, "Nonce"));
     payload["Name"] = json!(other);
 
-    let outcome = channel_box(&case, &payload, free_port(), &[]).finish_read();
+    let outcome = channel_box(&case, &payload, free_channel_port(), &[]).finish_read();
 
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
     assert_eq!(outcome.stdout, "");
@@ -2392,7 +2392,7 @@ fn box_outputs_of_a_drained_box_sends_over_the_channel_and_keeps_the_archive() {
     )
     .finish();
     assert_eq!(raised.code, Some(0), "{raised:?}");
-    let port = free_port();
+    let port = free_channel_port();
     let later = (T + 1).to_string();
     let running = channel_box(
         &case,
@@ -2425,7 +2425,7 @@ fn box_outputs_closes_a_connection_from_another_address_unread_and_serves_the_pc
     let case = Case::new("box_outputs_channel_other_peer");
     let bytes = channel_archive();
     let (payload, archive) = channel_payload(&case, Some(&bytes));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_box(&case, &payload, port, &[]);
     listening(&running, &payload, port);
 
@@ -2465,7 +2465,7 @@ fn box_outputs_closes_a_connection_from_another_address_unread_and_serves_the_pc
 fn box_outputs_refuses_a_proof_not_whole_by_its_fixed_end() {
     let case = Case::new("box_outputs_channel_slow_proof");
     let (payload, archive) = channel_payload(&case, Some(&channel_archive()));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_box(&case, &payload, port, &["--test-box-channel-proof-ms", "300"]);
     listening(&running, &payload, port);
 
@@ -2494,7 +2494,7 @@ fn box_outputs_refuses_a_proof_not_whole_by_its_fixed_end() {
 fn box_outputs_refuses_the_channel_when_no_pc_connects_within_the_accept_window() {
     let case = Case::new("box_outputs_channel_no_pc");
     let (payload, archive) = channel_payload(&case, Some(&channel_archive()));
-    let port = free_port();
+    let port = free_channel_port();
 
     let outcome = channel_box(&case, &payload, port, &["--test-box-channel-accept-ms", "200"]).finish_read();
 
@@ -2514,7 +2514,7 @@ fn box_outputs_refuses_the_channel_when_no_pc_connects_within_the_accept_window(
 fn box_outputs_refuses_the_channel_when_the_pc_goes_silent_after_its_proof() {
     let case = Case::new("box_outputs_channel_silent_pc");
     let (payload, archive) = channel_payload(&case, Some(&channel_archive()));
-    let port = free_port();
+    let port = free_channel_port();
     let running = channel_box(&case, &payload, port, &["--test-box-channel-idle-ms", "300"]);
     listening(&running, &payload, port);
 
@@ -2536,6 +2536,42 @@ fn box_outputs_refuses_the_channel_when_the_pc_goes_silent_after_its_proof() {
     assert_no_proof(&outcome);
 }
 
+/// An archive as large as the send buffer leaves the PC draining it after the box's last write: the box beats while it
+/// waits for the ack, so the wait outlasts the plain idle limit, and the call passes once the ack comes.
+#[test]
+fn box_outputs_beats_and_waits_for_the_ack_of_an_archive_a_slow_path_still_drains() {
+    let case = Case::new("box_outputs_channel_ack_beats");
+    let bytes: Vec<u8> = (0..=255_u8).cycle().take(16 * 1024 * 1024).collect();
+    let (payload, _archive) = channel_payload(&case, Some(&bytes));
+    let port = free_channel_port();
+    let ports = format!("{port}-{port}");
+    let seams = ["--test-box-channel-idle-ms", "300"];
+    let mut args = vec!["box", "--test-heartbeat-ms", "50", "--test-box-channel-ports", &ports];
+    args.extend(with_windows(&seams));
+    args.push("outputs");
+    let running = bare_box_call(&case, &args, &self::payload(&payload)).start();
+    listening(&running, &payload, port);
+
+    let mut stream = pc_connected(port);
+    proved(&mut stream, PC_PROOF);
+    let pulled = pulled(&mut stream, bytes.len());
+    running.wait_for_stderr_where("two beats", |said| {
+        said.lines().filter(|line| *line == "gate-remote-heartbeat: 0").count() >= 2
+    });
+    stream.write_all(&Sha256::digest(&pulled)).expect("the ack is sent");
+    let outcome = running.finish_read();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(pulled == bytes, "the archive's bytes, exactly");
+    assert!(
+        has_line(
+            &outcome.stderr,
+            &format!("gate: data channel sent {} bytes sha256 {}", bytes.len(), sha256(&bytes))
+        ),
+        "{outcome:?}"
+    );
+}
+
 /// A PC that proves itself and then reads nothing leaves the box's writes no room: with the box's send buffer narrowed
 /// and an archive larger than the buffers hold, a write of the archive waits out the idle limit, and the box says so
 /// and keeps the archive.
@@ -2544,7 +2580,7 @@ fn box_outputs_refuses_the_channel_when_the_pc_takes_nothing_of_the_archive() {
     let case = Case::new("box_outputs_channel_pc_takes_nothing");
     let bytes: Vec<u8> = (0..=255_u8).cycle().take(4 * 1024 * 1024 + 1).collect();
     let (payload, archive) = channel_payload(&case, Some(&bytes));
-    let port = free_port();
+    let port = free_channel_port();
     let seams = ["--test-box-channel-idle-ms", "300", "--test-box-channel-send-buffer-bytes", "4096"];
     let running = channel_box(&case, &payload, port, &seams);
     listening(&running, &payload, port);
@@ -2573,7 +2609,7 @@ fn box_outputs_refuses_the_channel_when_the_pc_takes_nothing_of_the_archive() {
 fn box_outputs_ends_when_its_client_goes_during_the_accept_wait() {
     let case = Case::new("box_outputs_channel_client_gone");
     let (payload, archive) = channel_payload(&case, Some(&channel_archive()));
-    let port = free_port();
+    let port = free_channel_port();
     let call = channel_call(&case, &payload, port, &["--test-box-channel-accept-ms", "600000"]);
     let (running, stderr) = call.start_with_closable_stderr();
     listening(&running, &payload, port);

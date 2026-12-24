@@ -31,7 +31,8 @@ const ACCEPT_WINDOW: Duration = Duration::from_secs(10);
 const PROOF_WAIT: Duration = Duration::from_secs(10);
 /// How long each read and write of a data channel may wait: 10 s, shorter than the PC's 15 s stall floor, because the
 /// idle limit must be shorter than the PC's stall window so the PC hears the box's `channel` verdict before its stall
-/// watch ends the call.
+/// watch ends the call. The one exception is the box's wait for a pull's acknowledgement, which may be longer; the box
+/// beats on stderr meanwhile, so the PC's stall watch does not end the call first.
 const IDLE: Duration = Duration::from_secs(10);
 /// How often a data channel's waits probe stderr for a gone client.
 const PROBE_EVERY: Duration = Duration::from_secs(1);

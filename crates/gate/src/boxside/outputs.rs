@@ -55,6 +55,9 @@ const GIB: u64 = 1024 * 1024 * 1024;
 pub(crate) const OUTPUTS_BUDGET: u64 = 50 * GIB;
 /// The line a pack says when there was nothing to bring back, and so no archive was written.
 pub(super) const NOTHING_PACKED: &str = "gate-remote-outputs: 0";
+/// How long is added to the idle limit for the PC's acknowledgement for each whole MiB the send buffer can still hold
+/// unsent: it covers a path of 128 KiB/s.
+const ACK_SLOW_PATH_PER_MIB: Duration = Duration::from_secs(8);
 
 /// What a run with output or failure output globs asks for: the globs, the failure output globs, whether every file
 /// counts as changed (`OutputsFull`), the caps a failed command's set is held to, the name of its archive and the folder
@@ -751,6 +754,42 @@ fn removed(removal: &Removal, path: &Path, name: &str, console: &mut Console) {
     }
 }
 
+/// How long the box waits for the PC's acknowledgement once `sent` bytes are in a `send_buffer`-byte send buffer: `idle`
+/// plus [`ACK_SLOW_PATH_PER_MIB`] for each whole MiB of `sent` the buffer can still hold unsent, a negative buffer
+/// counting as 0.
+fn ack_wait(idle: Duration, sent: u64, send_buffer: i32) -> Duration {
+    let buffered = sent.min(u64::from(send_buffer.max(0).cast_unsigned()));
+    let whole_mib = buffered / (1024 * 1024);
+    idle + ACK_SLOW_PATH_PER_MIB * u32::try_from(whole_mib).unwrap_or(u32::MAX)
+}
+
+/// Reads the PC's acknowledgement of the archive on `stream` within `wait`: when `beat` holds the period, the heartbeat
+/// says `gate-remote-heartbeat: 0` on stderr every period meanwhile, as [`waited`] beats, so the PC's stall watch does
+/// not cut the wait; a beat that cannot start is said and the wait goes on without. The acknowledgement, else why it did
+/// not come.
+fn acknowledged(
+    stream: &Stream,
+    wait: Duration,
+    beat: Option<Duration>,
+    console: &mut Console,
+    watch: &mut Watch,
+) -> Result<[u8; SHA256_BYTES], String> {
+    let lock = OutputLock::default();
+    let gone = ClientGone::default();
+    let pump = beat.and_then(|period| {
+        heartbeat::start(&lock, &gone, period)
+            .inspect_err(|error| stamping::err(console, &gate_watchdog::start_failed_line(&error)))
+            .ok()
+    });
+    let mut ack = [0_u8; SHA256_BYTES];
+    let read = read_exactly(stream, &mut ack, Limit::Idle(wait), watch);
+    if let Some(pump) = pump {
+        // Stopped before any other line, so none lands inside a beat; a pump left stuck changes nothing here.
+        let _ = pump.stop_within(DRAIN);
+    }
+    read.map(|()| ack).map_err(|why| format!("{why} before its acknowledgement"))
+}
+
 /// Serves the opened `archive` over the data channel `channel` of the call carrying `nonce`: opens it ([`proved`]),
 /// sends the archive and checks the PC's ack against its SHA-256, then says the sent line. The connection once acked;
 /// else why the channel did not complete, which never holds a proof.
@@ -764,8 +803,9 @@ fn served(archive: &File, channel: &Channel, nonce: &str, seams: &BoxSeams, cons
         .set_send_buffer(send_buffer)
         .map_err(|error| format!("cannot set the send buffer: {}", shown_error(&error)))?;
     let (sha256, bytes) = archive_sent(archive, &stream, idle, &mut watch)?;
-    let mut ack = [0_u8; SHA256_BYTES];
-    read_exactly(&stream, &mut ack, Limit::Idle(idle), &mut watch).map_err(|why| format!("{why} before its acknowledgement"))?;
+    let wait = ack_wait(idle, bytes, send_buffer);
+    let beat = (wait > idle).then(|| heartbeat::period(seams));
+    let ack = acknowledged(&stream, wait, beat, console, &mut watch)?;
     if lower_hex(&ack) != sha256 {
         return Err("the PC's acknowledgement does not match what was sent".to_owned());
     }
@@ -874,7 +914,9 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
-    use super::{ARCHIVE_AGE, Asked, GONE_BEFORE_SENT, MANIFEST_LIMIT, prune, read_manifest, remove_archive, remove_if_old, skipped_line, trim};
+    use super::{
+        ARCHIVE_AGE, Asked, GONE_BEFORE_SENT, MANIFEST_LIMIT, ack_wait, prune, read_manifest, remove_archive, remove_if_old, skipped_line, trim,
+    };
     use crate::outputs::walk::{Found, Stamp};
 
     /// The name of an outputs archive of the work folder `k`, its nonce 32 copies of `digit`.
@@ -1268,6 +1310,30 @@ mod tests {
             skipped_line(&[&first, &second]).as_deref(),
             Some("gate: remote outputs: skipped 2 file(s) with names this PC cannot take: bin/m~10.txt, \u{2026}")
         );
+    }
+
+    #[test]
+    fn the_ack_wait_grows_with_what_the_send_buffer_can_still_hold() {
+        const MIB: u64 = 1024 * 1024;
+        const BUFFER: i32 = 16 * 1024 * 1024;
+        let idle = Duration::from_secs(10);
+        let cases = [
+            (0, BUFFER, idle),
+            (MIB - 1, BUFFER, idle),
+            (MIB, BUFFER, idle + Duration::from_secs(8)),
+            (16 * MIB, BUFFER, idle + Duration::from_secs(128)),
+            (1 << 30, BUFFER, idle + Duration::from_secs(128)),
+            (1 << 30, 4096, idle),
+            (1 << 30, -1, idle),
+        ];
+
+        for (sent, send_buffer, expected) in cases {
+            assert_eq!(
+                ack_wait(idle, sent, send_buffer),
+                expected,
+                "{sent} bytes with a {send_buffer}-byte buffer"
+            );
+        }
     }
 
     #[test]

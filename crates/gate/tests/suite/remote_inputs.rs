@@ -18,7 +18,9 @@ use crate::remote_client::{
     CLIENT_IGNORED, HOST, SENT_TEST, Tuned, client_case, client_gate, client_gate_tuned, dotnet_gate, fallbacks, pair_case, sent_build_case,
     sibling_repository, work_folder, write,
 };
-use crate::support::{Case, Go, Outcome, assert_in_order, beside, calls, events, finish, git, log_texts, shown, ssh_steps, start, write_remote_json};
+use crate::support::{
+    Case, Go, Outcome, assert_in_order, beside, calls, events, finish, free_channel_port, git, log_texts, shown, ssh_steps, start, write_remote_json,
+};
 
 /// The case's one input, `/`-separated as its glob matches it, and as the builder's work folder holds it.
 const INPUT: &str = "secrets/keys.json";
@@ -1596,7 +1598,7 @@ fn channel_inputs_case(name: &str, data: bool) -> Case {
 fn channel_gate(case: &Case, log: &str, steps: &Path, extra: &[&str]) -> std::process::Command {
     let tuned = Tuned { extra, ..Tuned::default() };
     let mut gate = client_gate_tuned(case, log, steps, &tuned, &RAN);
-    let port = crate::remote_client::free_channel_port();
+    let port = free_channel_port();
     gate.env(
         BOX_SEAMS_VARIABLE,
         format!("--test-box-channel-ports {port}-{port} --test-box-channel-accept-ms 3600000 --test-box-channel-idle-ms 3600000"),
