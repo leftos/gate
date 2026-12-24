@@ -480,6 +480,7 @@ zprofile_block() {
         'export DOTNET_CLI_TELEMETRY_OPTOUT=1' \
         "export GATE_GODOT_ROOT=\"$prefix/godot\"" \
         "export GATE_BLENDER_ROOT=\"$prefix/blender\"" \
+        "export GATE_UNREAL_ROOT=\"$prefix/unreal\"" \
         'export HOMEBREW_NO_AUTO_UPDATE=1' \
         'export HOMEBREW_NO_ANALYTICS=1' \
         "$zprofile_end"

@@ -345,6 +345,7 @@ case_login_path_block() {
         expect [ "$(line_count 'export DOTNET_CLI_TELEMETRY_OPTOUT=1' "$zp")" = 1 ] &&
         expect [ "$(line_count "export GATE_GODOT_ROOT=\"$second/godot\"" "$zp")" = 1 ] &&
         expect [ "$(line_count "export GATE_BLENDER_ROOT=\"$second/blender\"" "$zp")" = 1 ] &&
+        expect [ "$(line_count "export GATE_UNREAL_ROOT=\"$second/unreal\"" "$zp")" = 1 ] &&
         expect [ "$(line_count 'export HOMEBREW_NO_AUTO_UPDATE=1' "$zp")" = 1 ] &&
         expect [ "$(line_count 'export HOMEBREW_NO_ANALYTICS=1' "$zp")" = 1 ] &&
         expect [ "$(head -n 1 "$zp")" = 'export KEEP_ME=1' ]
