@@ -230,11 +230,11 @@ impl<'a> Late<'a> {
         let State::Waiting { wait, .. } = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!("the state was waiting a moment ago")
         };
-        let Waited::Taken { taken, .. } = waited else {
+        let Waited::Taken { taken, pool } = waited else {
             unreachable!("a late wait is under no parent, has no limit and reads no Ctrl+C, so only a take ends it")
         };
         let waited = since.elapsed().as_secs_f64();
-        let took_line = wait.took_line(waited);
+        let took_line = wait.took_line(pool, waited);
         wait.end(console);
         let parent_pid = self.of.taker.parent_pid;
         let slot = self.of.held.insert(LateSlot {

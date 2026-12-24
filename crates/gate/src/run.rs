@@ -5153,10 +5153,10 @@ impl<'r> Run<'r> {
     }
 
     /// [`Run::take`] of a slot of `pool`, or, with `also` the other listed builders' pools in score order each with its
-    /// alias, of whichever listed pool frees a slot first ([`Wait::queue_listed`]), and which listed pool it took, 0 for
-    /// `pool`. The ticket is deleted straight after the take; then everything of the take follows the builder taken:
-    /// the run's remote tag names it, and its estimate, re-read for it, gives the claim's `expected`, the ceiling and
-    /// the expected-time line.
+    /// alias, of whichever listed pool frees a slot first ([`Wait::queue_listed`]), and the index in that wait's listed
+    /// pools of the one it took, 0 for `pool`. The ticket is deleted straight after the take; then everything of the
+    /// take follows the builder taken: the run's remote tag names it, and its estimate, re-read for it, gives the
+    /// claim's `expected`, the ceiling and the expected-time line.
     fn take_listed(
         &mut self,
         (pool, also): (Pool, &[&RemoteRun]),
@@ -5236,7 +5236,7 @@ impl<'r> Run<'r> {
             }
         };
         let waited = queued.elapsed().as_secs_f64();
-        let took_line = wait.took_line(waited);
+        let took_line = wait.took_line(index, waited);
         // No listed pool is held back past the take: the ticket goes before any step of the builder taken.
         wait.end(console);
         let took = Instant::now();
