@@ -1777,7 +1777,7 @@ impl Stubs {
         rustup: true,
         toolchains: &["stable-x86_64-pc-windows-msvc (default)"],
         active: Some("stable-x86_64-pc-windows-msvc"),
-        rustc: "1.91.0",
+        rustc: "1.101.0",
         rust_installs: true,
         rustup_fails: false,
         instance: true,
@@ -1810,7 +1810,7 @@ const RUSTUP_CMD: &str = "@echo off\r\n>>\"%STUB_CALLS%\" echo rustup %*\r\n\
     if exist \"%~dp0rustup.fails\" exit /b 1\r\n\
     if not exist \"%~dp0rust.installs\" exit /b 0\r\n\
     if \"%1\"==\"toolchain\" >>\"%~dp0toolchains.txt\" echo %3\r\n\
-    if \"%1\"==\"toolchain\" >\"%~dp0rustc-version.txt\" echo 1.91.0\r\n\
+    if \"%1\"==\"toolchain\" >\"%~dp0rustc-version.txt\" echo 1.101.0\r\n\
     if \"%1\"==\"default\" >\"%~dp0active.txt\" echo %2\r\n\
     exit /b 0\r\n\
     :show\r\n\
@@ -2309,11 +2309,11 @@ fn rustup_without_the_stable_msvc_toolchain_skips_winget() {
 fn an_old_stable_is_updated_and_stays_the_default() {
     let case = Case::new("an_old_stable_is_updated_and_stays_the_default");
     let key = EnvironmentKey::new("an_old_stable_is_updated_and_stays_the_default");
-    // A stable older than edition 2024 needs; the stand-in's toolchain install updates it to 1.91.0.
+    // The last stable below the script's floor; the stand-in's toolchain install updates it to 1.101.0.
     let stubs = toolchain_stubs(
         &case,
         Stubs {
-            rustc: "1.80.1",
+            rustc: "1.97.1",
             ..Stubs::READY
         },
     );
