@@ -242,8 +242,8 @@ Host {builder}
 
 The installer runs from `C:\build-box\gate\`, which the prep's `C:\build-box ACL` step leaves writable by Administrators and SYSTEM only, so the files go there in two steps ([routing-a-repo.md, Builder setup](routing-a-repo.md#builder-setup), Copy):
 
-1. From this PC's clone, copy the installer and the scripts it needs beside it into the builder user's home: `scp tools/builder/install-toolchains.ps1 tools/builder/wsl-setup.sh tools/builder/windows-update.ps1 tools/builder/virtual-display.ps1 {builder}:C:/Users/{builder user}/`.
-2. In an elevated session on the builder (the builder user's ssh session is one, since the account is in Administrators), from pwsh, make the folder if it does not exist and copy those exact files into it, never by a wildcard: `New-Item -ItemType Directory -Force C:\build-box\gate`, then `Copy-Item ~\install-toolchains.ps1, ~\wsl-setup.sh, ~\windows-update.ps1, ~\virtual-display.ps1 C:\build-box\gate\`. The other three must sit beside the installer.
+1. From this PC's clone, build `ssh-shell.exe` (`cargo build -p ssh-shell --bin ssh-shell --release`, through the gate with `-Local`), then copy the installer and the files it needs beside it into the builder user's home: `scp tools/builder/install-toolchains.ps1 tools/builder/wsl-setup.sh tools/builder/windows-update.ps1 tools/builder/virtual-display.ps1 target/release/ssh-shell.exe {builder}:C:/Users/{builder user}/`.
+2. In an elevated session on the builder (the builder user's ssh session is one, since the account is in Administrators), from pwsh, make the folder if it does not exist and copy those exact files into it, never by a wildcard: `New-Item -ItemType Directory -Force C:\build-box\gate`, then `Copy-Item ~\install-toolchains.ps1, ~\wsl-setup.sh, ~\windows-update.ps1, ~\virtual-display.ps1, ~\ssh-shell.exe C:\build-box\gate\`. All but the installer itself must sit beside it.
 
 Then run the installer in the builder user's own ssh session, under Windows PowerShell 5.1, while no gate runs on the builder:
 

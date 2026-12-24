@@ -1412,6 +1412,161 @@ Invoke-Step 'Unused AMD graphics off' {
     foreach ($device in $enabled) { Disable-AmdGraphics -Id $device.InstanceId }
 }
 
+# Removes every ssh-shell*.exe in $Dir other than $Keep, which is the file DefaultShell now names and is never touched.
+# One that is still running, because a login session runs it, cannot go yet and stays for the next run, which the log
+# records.
+function Remove-SshShellOldFile {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'unattended script')]
+    param([string]$Dir, [string]$Keep)
+    foreach ($stale in @(Get-ChildItem -LiteralPath $Dir -Filter 'ssh-shell*.exe' -File)) {
+        if ($stale.FullName -eq $Keep) { continue }
+        try { Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop }
+        catch { Write-InstallLog "ssh shell: old $($stale.Name) is still running; it stays for the next run" }
+    }
+}
+
+# Installs ssh-shell.exe from $Source into $Dir as ssh-shell-<first 8 hex of the source's SHA-256, lower case>.exe and
+# returns that path. sshd reads DefaultShell for every connection, so a new version lands beside the live one and only
+# takes over once proven. A file there holding the source's hash is left alone; one holding other bytes (a copy cut
+# short) is copied over, and after a copy the file's hash is checked against the source's.
+function Install-SshShell([string]$Source, [string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Source)) {
+        throw ("$Source is missing; build it with cargo build -p ssh-shell --release and copy it to the builder beside " +
+            'install-toolchains.ps1')
+    }
+    if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Force $Dir | Out-Null }
+    $sourceHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
+    $installed = Join-Path $Dir ('ssh-shell-{0}.exe' -f $sourceHash.Substring(0, 8).ToLowerInvariant())
+    $same = $false
+    if (Test-Path -LiteralPath $installed) {
+        $same = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -eq $sourceHash
+    }
+    if (-not $same) {
+        Copy-Item -LiteralPath $Source -Destination $installed -Force
+        $copied = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
+        if ($copied -ne $sourceHash) {
+            throw "ssh-shell $installed holds hash $copied after the copy, expected $sourceHash"
+        }
+    }
+    return $installed
+}
+
+# Starts ssh-shell.exe once per line as sshd does without a terminal: argument string -c "LINE" with LINE raw, standard
+# input redirected and closed empty (a console would change how the exe reads the line), stdout and stderr captured and
+# 60 s to finish. Throws on the first wrong exit status or output, naming the line, the exit status and the output.
+function Test-SshShell([string]$Exe) {
+    $probes = @(
+        @{
+            Line = '"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -NonInteractive -Command exit 5'
+            Exit = 5
+            Output = ''
+        }
+        @{
+            Line = "Write-Output ('gate' + '-shell')"
+            Exit = 0
+            Output = 'gate-shell'
+        }
+        @{
+            Line = 'cmd /d /c exit 37'
+            Exit = 37
+            Output = ''
+        }
+    )
+    foreach ($probe in $probes) {
+        # Not Start-Process: under Windows PowerShell 5.1 it adds a blank after the argument string, which sshd does
+        # not, and hands back no exit code. ProcessStartInfo passes the argument string through verbatim.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $Exe
+        $psi.Arguments = ('-c "{0}"' -f $probe.Line)
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $p.StandardInput.Close()
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) {
+                $p.Kill()
+                throw "ssh-shell $Exe did not finish '$($probe.Line)' within 60 s"
+            }
+            $p.WaitForExit()
+            $stdout = $outTask.GetAwaiter().GetResult().Trim()
+            $stderr = $errTask.GetAwaiter().GetResult().Trim()
+            $shown = "$stdout $stderr".Trim()
+            if ($p.ExitCode -ne $probe.Exit -or $stdout -ne $probe.Output) {
+                throw ("ssh-shell $Exe answered '$($probe.Line)' with exit $($p.ExitCode) and output '$shown', " +
+                    "expected exit $($probe.Exit) and output '$($probe.Output)'")
+            }
+        }
+        finally {
+            $p.Dispose()
+        }
+    }
+}
+
+# Makes ssh-shell.exe sshd's login shell under $Key, creating the key when missing. DefaultShellEscapeArguments is set
+# to 0 first, because without it sshd escapes the quotes inside gate's lines and they fail; any old
+# DefaultShellCommandOption is removed; DefaultShell is set last, since sshd reads the values for every connection. It
+# writes nothing that already holds the wanted value, reads all three back and throws on a mismatch, and returns whether
+# anything changed.
+function Set-SshDefaultShell {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'unattended script')]
+    param([string]$Key, [string]$Exe)
+    $changed = $false
+    if (-not (Test-Path -LiteralPath $Key)) {
+        New-Item -Path $Key -Force | Out-Null
+        $changed = $true
+    }
+    if ((Get-RegistryValue -Key $Key -Name 'DefaultShellEscapeArguments') -ne 0) {
+        New-ItemProperty -LiteralPath $Key -Name 'DefaultShellEscapeArguments' -PropertyType DWord -Value 0 -Force |
+            Out-Null
+        $changed = $true
+    }
+    if ($null -ne (Get-RegistryValue -Key $Key -Name 'DefaultShellCommandOption')) {
+        Remove-ItemProperty -LiteralPath $Key -Name 'DefaultShellCommandOption'
+        $changed = $true
+    }
+    if ((Get-RegistryValue -Key $Key -Name 'DefaultShell') -ne $Exe) {
+        New-ItemProperty -LiteralPath $Key -Name 'DefaultShell' -PropertyType String -Value $Exe -Force | Out-Null
+        $changed = $true
+    }
+    $escape = Get-RegistryValue -Key $Key -Name 'DefaultShellEscapeArguments'
+    if ($escape -ne 0) { throw "DefaultShellEscapeArguments under $Key reads '$escape', expected 0" }
+    $option = Get-RegistryValue -Key $Key -Name 'DefaultShellCommandOption'
+    if ($null -ne $option) { throw "DefaultShellCommandOption under $Key is still present ('$option')" }
+    $shell = Get-RegistryValue -Key $Key -Name 'DefaultShell'
+    if ($shell -ne $Exe) { throw "DefaultShell under $Key reads '$shell', expected '$Exe'" }
+    return $changed
+}
+
+# Installs ssh-shell.exe beside the installer as sshd's login shell: install, hand the folder and exe to Administrators,
+# prove it on three lines sshd would start it with, and only then point OpenSSH's DefaultShell at it, so a failure
+# before that leaves the registry as it was. Older copies go last, once sshd names the proven file, so a login still
+# running one is never cut off.
+Invoke-Step 'Ssh shell' {
+    $source = Join-Path $PSScriptRoot 'ssh-shell.exe'
+    $dir = 'C:\build-box\ssh-shell'
+    $key = 'HKLM:\SOFTWARE\OpenSSH'
+    $exe = Install-SshShell -Source $source -Dir $dir
+    # The installer runs elevated as the builder user, so it could leave the folder and the exe owned by that user, and
+    # an owner holds WRITE_DAC with no ACE at all. Administrators own them instead, as they own the work root.
+    foreach ($path in @($dir, $exe)) {
+        & icacls.exe $path /setowner '*S-1-5-32-544' /q | Out-Null
+        if ($LASTEXITCODE) { throw "icacls $path /setowner exited $LASTEXITCODE" }
+    }
+    Assert-WritableOnlyByAdmins -Path $dir
+    Assert-WritableOnlyByAdmins -Path $exe
+    Test-SshShell -Exe $exe
+    if (Set-SshDefaultShell -Key $key -Exe $exe) {
+        Write-InstallLog "ssh shell: sshd login shell changed to $exe"
+    }
+    else { Write-InstallLog "ssh shell: sshd login shell already set to $exe" }
+    Remove-SshShellOldFile -Dir $dir -Keep $exe
+}
+
 Sync-SessionPath
 $env:Path += ';' + (Join-Path $env:USERPROFILE '.cargo\bin')
 Write-InstallLog '--- versions'

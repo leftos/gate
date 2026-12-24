@@ -326,7 +326,7 @@ A timeout stops only the local ssh, so the builder's install may still finish.
 
 The call is `pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand <bootstrap>` through the transport's ssh words ([Routing](#routing)), with `-o RequestTTY=no` ahead of them so stdin never passes through a pseudo-terminal.
 
-The bootstrap is a short fixed PowerShell line that reads stdin's first line and runs it as the install script, so the call stays within the 8127 characters cmd takes (8191, less 64 for sshd's own `cmd.exe /c`, `%LOCALAPPDATA%` counted as 100) however long the script grows, which a unit test checks.
+The bootstrap is a short fixed PowerShell line that reads stdin's first line and runs it as the install script, so the call stays within the 8127 characters cmd takes (8191, less 64 for sshd's own `cmd.exe /c`, `%LOCALAPPDATA%` counted as 100) however long the script grows, which a unit test checks. The builder's login shell may be `ssh-shell`, which hands the line to cmd unchanged, so the limit is the same.
 
 Stdin is three lines: line 1, the install script as base64 of its UTF-8 with this PC's SHA-256 of the exe and of the helper put in (and the registration command); line 2, the exe as base64 text of its gzip (flate2's best level); line 3, the helper the same way. The push call is not asked for ssh compression: the bytes are already compressed.
 

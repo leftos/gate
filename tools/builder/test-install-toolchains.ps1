@@ -9,7 +9,9 @@
 # log's assignment is read from the AST. The Smart App Control step's block runs against a stubbed registry read and
 # write, and the AMD graphics step's block against stubbed PnP devices and a stubbed pnputil.exe. The Godot export
 # template cases run the installer's function under Windows PowerShell 5.1 on a small fake archive with a scratch
-# APPDATA. Prints ok/FAIL per case and exits with the failure count.
+# APPDATA. The ssh shell cases run Install-SshShell, Remove-SshShellOldFile, Test-SshShell and Set-SshDefaultShell under
+# Windows PowerShell 5.1 on scratch folders, a compiled C# stand-in and a scratch HKCU key, and run the step's block
+# against stubs. Prints ok/FAIL per case and exits with the failure count.
 #
 #   pwsh -NoProfile -File tools/builder/test-install-toolchains.ps1
 param()
@@ -595,6 +597,152 @@ function Get-GodotTemplateProblem {
     if ($Result.Deny -ne '2') { return "the version folder has '$($Result.Deny)' write-deny ACEs for the user, expected 2" }
     if (-not (Test-Path -LiteralPath $Result.Archive)) { return 'the download is gone' }
     return ''
+}
+
+# Compiles a C# stand-in for ssh-shell.exe to a file under $root, once, and returns its path. It appends its raw command
+# line, whether stdin was redirected and how many bytes stdin held to the file GATE_SSH_SHELL_STANDIN_LOG names, then
+# answers Test-SshShell's three lines: exit 5 with no output, "gate-shell" and exit 0, exit 37. With
+# GATE_SSH_SHELL_STANDIN_FAULT 'exit' the first line exits 1; with 'output' the second prints "wrong".
+$script:sshShellStandIn = $null
+function Get-SshShellStandIn {
+    if ($script:sshShellStandIn) { return $script:sshShellStandIn }
+    $source = Join-Path $root 'ssh-shell-standin.cs'
+    $exe = Join-Path $root 'ssh-shell-standin.exe'
+    $code = @'
+using System;
+using System.IO;
+
+class SshShellStandIn {
+    static int Main() {
+        string log = Environment.GetEnvironmentVariable("GATE_SSH_SHELL_STANDIN_LOG");
+        string fault = Environment.GetEnvironmentVariable("GATE_SSH_SHELL_STANDIN_FAULT");
+        string raw = Environment.CommandLine;
+        string mode = Console.IsInputRedirected ? "redirected" : "console";
+        string stdin = Console.IsInputRedirected ? Console.In.ReadToEnd() : "";
+        if (!string.IsNullOrEmpty(log)) {
+            File.AppendAllText(log, raw + "|STDIN|" + mode + "|LEN|" + stdin.Length + "\n");
+        }
+        if (raw.Contains("exit 5")) { return fault == "exit" ? 1 : 5; }
+        if (raw.Contains("Write-Output")) {
+            Console.Out.Write(fault == "output" ? "wrong" : "gate-shell");
+            return 0;
+        }
+        if (raw.Contains("exit 37")) { return 37; }
+        return 99;
+    }
+}
+'@
+    Set-Content -LiteralPath $source -Value $code
+    & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /out:"$exe" "$source" | Out-Null
+    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $exe)) {
+        throw "csc failed to build the ssh-shell stand-in: exit $LASTEXITCODE"
+    }
+    $script:sshShellStandIn = $exe
+    return $exe
+}
+
+# Runs a Windows PowerShell 5.1 child over install-toolchains.ps1's functions $Functions with $Body after them, given
+# $WorkDir and, when -Exe is passed, $Exe; returns the child's stdout lines. Throws when the child exited non-zero or
+# wrote stderr.
+function Invoke-InstallerChild {
+    param(
+        [Parameter(Mandatory)][string]$Tag,
+        [Parameter(Mandatory)][string[]]$Functions,
+        [Parameter(Mandatory)][string]$Body,
+        [string]$Exe = ''
+    )
+    $dir = Join-Path $root "$Tag-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $child = Join-Path $dir 'run.ps1'
+    $header = @'
+param([string]$WorkDir, [string]$Exe = '')
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
+function Write-InstallLog([string]$Message) { "LOG $Message" }
+'@
+    $functions = Get-InstallerFunctionText $Functions
+    Set-Content -LiteralPath $child -Value ($header + "`n" + $functions + "`n" + $Body)
+    $r = Invoke-Child -Path $child -ScriptArguments @($dir, $Exe)
+    if ($r.StdErr) { throw "the child wrote stderr: $($r.StdErr)" }
+    if ($r.ExitCode) { throw "the child exited $($r.ExitCode): $($r.StdOut)" }
+    return @($r.StdOut -split '\r?\n' | Where-Object { $_ -ne '' })
+}
+
+# Runs install-toolchains.ps1's Test-SshShell against the C# stand-in $Exe in a Windows PowerShell 5.1 child, with
+# GATE_SSH_SHELL_STANDIN_FAULT set to $Fault, and returns the lines the stand-in logged and the message Test-SshShell
+# threw ('' when it passed).
+function Invoke-SshShellChild {
+    param([Parameter(Mandatory)][string]$Exe, [string]$Fault = '')
+    $body = @'
+$log = Join-Path $WorkDir 'standin.log'
+$env:GATE_SSH_SHELL_STANDIN_LOG = $log
+$message = ''
+try { Test-SshShell -Exe $Exe } catch { $message = $_.Exception.Message }
+if ($message) { "ERROR $message" }
+if (Test-Path -LiteralPath $log) { foreach ($line in [IO.File]::ReadAllLines($log)) { "SEEN $line" } }
+'@
+    $previousFault = [Environment]::GetEnvironmentVariable('GATE_SSH_SHELL_STANDIN_FAULT')
+    [Environment]::SetEnvironmentVariable('GATE_SSH_SHELL_STANDIN_FAULT', $Fault)
+    try { $lines = Invoke-InstallerChild -Tag 'ssh-probe' -Functions 'Test-SshShell' -Body $body -Exe $Exe }
+    finally { [Environment]::SetEnvironmentVariable('GATE_SSH_SHELL_STANDIN_FAULT', $previousFault) }
+    $errors = @($lines | Where-Object { $_ -like 'ERROR *' } | ForEach-Object { $_.Substring(6) })
+    $seen = @($lines | Where-Object { $_ -like 'SEEN *' } | ForEach-Object { $_.Substring(5) })
+    return [pscustomobject]@{ Log = $seen; Error = ($errors -join ' ') }
+}
+
+# Runs the Ssh shell step's block against stubs that record each call in order: Install-SshShell (answering
+# ssh-shell-abcdef12.exe), icacls.exe, Assert-WritableOnlyByAdmins, Test-SshShell (which throws 'stub: shell test failed'
+# with -TestThrows), Set-SshDefaultShell and Remove-SshShellOldFile. Write-InstallLog records the log lines. Returns the
+# calls, the thrown message and the log.
+function Invoke-SshShellStep {
+    param([switch]$TestThrows)
+    $block = Get-StepBlock 'Ssh shell'
+    if (-not $block) { throw 'install-toolchains.ps1 has no Ssh shell step' }
+    $calls = [System.Collections.Generic.List[string]]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $throwOnTest = [bool]$TestThrows
+    function Write-InstallLog([string]$Message) { [void]$log.Add($Message) }
+    function Install-SshShell {
+        param([string]$Source, [string]$Dir)
+        [void]$calls.Add("install $Source -> $Dir")
+        return (Join-Path $Dir 'ssh-shell-abcdef12.exe')
+    }
+    function Assert-WritableOnlyByAdmins {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'stub of the installer function')]
+        param([string]$Path)
+        [void]$calls.Add("assert $Path")
+    }
+    function Test-SshShell {
+        param([string]$Exe)
+        [void]$calls.Add("test $Exe")
+        if ($throwOnTest) { throw 'stub: shell test failed' }
+    }
+    function Set-SshDefaultShell {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'stub')]
+        param([string]$Key, [string]$Exe)
+        [void]$calls.Add("registry $Key -> $Exe")
+        return $true
+    }
+    function Remove-SshShellOldFile {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'stub')]
+        param([string]$Dir, [string]$Keep)
+        [void]$calls.Add("remove $Dir keep $Keep")
+    }
+    function icacls.exe {
+        [void]$calls.Add("icacls $($args -join ' ')")
+        $global:LASTEXITCODE = 0
+    }
+    $resolved = (Get-Command icacls.exe -ErrorAction SilentlyContinue).CommandType
+    if ($resolved -ne 'Function') { throw "Get-Command icacls.exe resolved to '$resolved', not the stub function" }
+    # A scriptblock created from text has no $PSScriptRoot, so the block's source folder is put in as a literal.
+    $text = $block.Extent.Text.Trim()
+    if ($text.StartsWith('{') -and $text.EndsWith('}')) { $text = $text.Substring(1, $text.Length - 2) }
+    $text = $text.Replace('$PSScriptRoot', "'C:\Program Files\gate\builder'")
+    $message = ''
+    try { $null = & ([scriptblock]::Create($text)) }
+    catch { $message = $_.Exception.Message }
+    return [pscustomobject]@{ Calls = @($calls); Error = $message; Log = @($log) }
 }
 
 $godotTemplateNames = @(
@@ -1775,6 +1923,378 @@ try {
         if (($r.Installs[0].Arguments -join ' ') -ne '/install /quiet /norestart') {
             return "it passed the installer: $($r.Installs[0].Arguments -join ' ')"
         }
+        return ''
+    }
+
+    Test-Case 'Install-SshShell copies a new source into a missing folder under its hash name and returns that path' {
+        $body = @'
+$src = Join-Path $WorkDir 'src'
+New-Item -ItemType Directory -Force $src | Out-Null
+$source = Join-Path $src 'ssh-shell.exe'
+Set-Content -LiteralPath $source -Value 'version one'
+$hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.Substring(0, 8).ToLower()
+$dir = Join-Path $WorkDir 'ssh-shell'
+$got = Install-SshShell -Source $source -Dir $dir
+$want = Join-Path $dir "ssh-shell-$hash.exe"
+if ($got -ne $want) { throw "it returned '$got', expected '$want'" }
+if (-not (Test-Path -LiteralPath $want)) { throw 'the installed exe is missing' }
+if ((Get-Content -LiteralPath $want -Raw).Trim() -ne 'version one') { throw 'the installed exe holds the wrong content' }
+'INSTALLED'
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-first' -Functions 'Install-SshShell', 'Remove-SshShellOldFile' -Body $body
+        if ($lines -notcontains 'INSTALLED') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Install-SshShell leaves a file that already holds the source''s SHA-256 alone on a rerun' {
+        $body = @'
+$source = Join-Path $WorkDir 'ssh-shell.exe'
+Set-Content -LiteralPath $source -Value 'same version'
+$dir = Join-Path $WorkDir 'ssh-shell'
+$installed = Install-SshShell -Source $source -Dir $dir
+$old = (Get-Date).AddDays(-3).ToUniversalTime()
+(Get-Item -LiteralPath $installed).LastWriteTimeUtc = $old
+$again = Install-SshShell -Source $source -Dir $dir
+if ($again -ne $installed) { throw "the second run returned '$again', expected '$installed'" }
+$after = (Get-Item -LiteralPath $installed).LastWriteTimeUtc
+if ($after -ne $old) { throw "the second run rewrote the exe: last write $after, was $old" }
+$files = @(Get-ChildItem -LiteralPath $dir -File)
+if ($files.Count -ne 1) { throw "the folder holds $($files.Name -join ', ')" }
+'LEFT'
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-same' -Functions 'Install-SshShell', 'Remove-SshShellOldFile' -Body $body
+        if ($lines -notcontains 'LEFT') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Install-SshShell puts a new source in a second file and leaves the first file''s bytes as they were' {
+        $body = @'
+$dir = Join-Path $WorkDir 'ssh-shell'
+$one = Join-Path $WorkDir 'one.exe'
+Set-Content -LiteralPath $one -Value 'version one'
+$first = Install-SshShell -Source $one -Dir $dir
+$firstIs = (Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash
+$firstWrite = (Get-Item -LiteralPath $first).LastWriteTimeUtc
+$two = Join-Path $WorkDir 'two.exe'
+Set-Content -LiteralPath $two -Value 'version two'
+$second = Install-SshShell -Source $two -Dir $dir
+if ($second -eq $first) { throw "both versions installed to '$first'" }
+if ((Get-Content -LiteralPath $second -Raw).Trim() -ne 'version two') { throw 'the second file holds the wrong content' }
+if ((Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash -ne $firstIs) { throw 'the first file bytes changed' }
+if ((Get-Item -LiteralPath $first).LastWriteTimeUtc -ne $firstWrite) { throw 'the first file was rewritten' }
+$files = @(Get-ChildItem -LiteralPath $dir -File)
+if ($files.Count -ne 2) { throw "the folder holds $($files.Count) files: $($files.Name -join ', ')" }
+'BESIDE'
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-beside' -Functions 'Install-SshShell', 'Remove-SshShellOldFile' -Body $body
+        if ($lines -notcontains 'BESIDE') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Install-SshShell copies over a cut-short file at the new name and checks the copy''s hash' {
+        $body = @'
+$dir = Join-Path $WorkDir 'ssh-shell'
+New-Item -ItemType Directory -Force $dir | Out-Null
+$source = Join-Path $WorkDir 'ssh-shell.exe'
+Set-Content -LiteralPath $source -Value 'complete version'
+$hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.Substring(0, 8).ToLower()
+$target = Join-Path $dir "ssh-shell-$hash.exe"
+Set-Content -LiteralPath $target -Value 'cut short'
+$got = Install-SshShell -Source $source -Dir $dir
+if ($got -ne $target) { throw "it returned '$got', expected '$target'" }
+if ((Get-Content -LiteralPath $target -Raw).Trim() -ne 'complete version') { throw 'the cut-short file was not replaced' }
+if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) {
+    throw 'the installed file hash differs from the source'
+}
+'REPLACED'
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-cut' -Functions 'Install-SshShell', 'Remove-SshShellOldFile' -Body $body
+        if ($lines -notcontains 'REPLACED') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Install-SshShell throws when the copied file''s hash differs from the source''s' {
+        $body = @'
+$dir = Join-Path $WorkDir 'ssh-shell'
+$source = Join-Path $WorkDir 'ssh-shell.exe'
+Set-Content -LiteralPath $source -Value 'good bytes'
+function Copy-Item {
+    param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+    Set-Content -LiteralPath $Destination -Value 'tampered bytes'
+}
+$message = ''
+try { $null = Install-SshShell -Source $source -Dir $dir } catch { $message = $_.Exception.Message }
+if ($message -notlike '*after the copy*') { throw "it threw '$message', expected a hash mismatch after the copy" }
+'TAMPERED'
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-tampered' -Functions 'Install-SshShell', 'Remove-SshShellOldFile' -Body $body
+        if ($lines -notcontains 'TAMPERED') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Install-SshShell throws the build hint when the source is missing' {
+        $body = @'
+$missing = Join-Path $WorkDir 'absent\ssh-shell.exe'
+$dir = Join-Path $WorkDir 'ssh-shell'
+$want = "$missing is missing; build it with cargo build -p ssh-shell --release and copy it to the builder beside install-toolchains.ps1"
+$message = ''
+try { $null = Install-SshShell -Source $missing -Dir $dir } catch { $message = $_.Exception.Message }
+if ($message -ne $want) { throw "it threw '$message', expected '$want'" }
+'THREW'
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-missing' -Functions 'Install-SshShell', 'Remove-SshShellOldFile' -Body $body
+        if ($lines -notcontains 'THREW') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Remove-SshShellOldFile keeps the live file and removes the rest, leaving one a login runs' {
+        $body = @'
+$dir = Join-Path $WorkDir 'ssh-shell'
+New-Item -ItemType Directory -Force $dir | Out-Null
+$keep = Join-Path $dir 'ssh-shell-11111111.exe'
+$plain = Join-Path $dir 'ssh-shell.exe'
+$other = Join-Path $dir 'ssh-shell-22222222.exe'
+$running = Join-Path $dir 'ssh-shell-33333333.exe'
+$unrelated = Join-Path $dir 'notes.txt'
+Copy-Item -LiteralPath 'C:\Windows\System32\ping.exe' -Destination $running
+foreach ($file in $keep, $plain, $other, $unrelated) { Set-Content -LiteralPath $file -Value 'x' }
+$p = Start-Process -FilePath $running -ArgumentList '-n 30 127.0.0.1' -PassThru -WindowStyle Hidden
+try {
+    Remove-SshShellOldFile -Dir $dir -Keep $keep
+    if (-not (Test-Path -LiteralPath $keep)) { throw 'the kept file was removed' }
+    if (Test-Path -LiteralPath $plain) { throw 'the plain ssh-shell.exe was not removed' }
+    if (Test-Path -LiteralPath $other) { throw 'the other version was not removed' }
+    if (-not (Test-Path -LiteralPath $unrelated)) { throw 'an unrelated file was removed' }
+    if (-not (Test-Path -LiteralPath $running)) { throw 'the running file is gone' }
+}
+finally {
+    if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+    [void]$p.WaitForExit(10000)
+}
+Remove-SshShellOldFile -Dir $dir -Keep $keep
+if (Test-Path -LiteralPath $running) { throw 'the next run left the old running file' }
+'KEPT'
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-remove' -Functions 'Remove-SshShellOldFile' -Body $body
+        $logLine = 'LOG ssh shell: old ssh-shell-33333333.exe is still running; it stays for the next run'
+        if ($lines -notcontains $logLine) { return "the child did not log '$logLine': $($lines -join ' | ')" }
+        if ($lines -notcontains 'KEPT') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'a failed proof leaves DefaultShell and the first file as they were' {
+        $standIn = Get-SshShellStandIn
+        $body = @'
+$key = 'HKCU:\Software\gate-test-' + [guid]::NewGuid().ToString('N')
+$dir = Join-Path $WorkDir 'ssh-shell'
+try {
+    $first = Install-SshShell -Source $Exe -Dir $dir
+    Test-SshShell -Exe $first
+    $null = Set-SshDefaultShell -Key $key -Exe $first
+    Remove-SshShellOldFile -Dir $dir -Keep $first
+    $firstHash = (Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash
+    $bad = Join-Path $WorkDir 'bad-source.exe'
+    Set-Content -LiteralPath $bad -Value 'not a program'
+    $second = Install-SshShell -Source $bad -Dir $dir
+    if ($second -eq $first) { throw "both sources installed to '$first'" }
+    $proved = $true
+    try { Test-SshShell -Exe $second } catch { $proved = $false }
+    if ($proved) { throw 'the proof passed for a source that is no program' }
+    $named = Get-RegistryValue -Key $key -Name 'DefaultShell'
+    if ($named -ne $first) { throw "DefaultShell reads '$named', expected '$first'" }
+    if ((Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash -ne $firstHash) { throw 'the first file bytes changed' }
+    if (-not (Test-Path -LiteralPath $second)) { throw 'the rejected second file is gone' }
+    'HELD'
+} finally { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force } }
+'@
+        $functions = 'Install-SshShell', 'Test-SshShell', 'Set-SshDefaultShell', 'Get-RegistryValue',
+        'Remove-SshShellOldFile'
+        $lines = Invoke-InstallerChild -Tag 'ssh-failed-proof' -Functions $functions -Body $body -Exe $standIn
+        if ($lines -notcontains 'HELD') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Test-SshShell runs the three sshd lines with the raw -c argument string and an empty redirected stdin' {
+        $r = Invoke-SshShellChild -Exe (Get-SshShellStandIn)
+        if ($r.Error) { return "it threw: $($r.Error)" }
+        $want = @(
+            '"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -NonInteractive -Command exit 5'
+            "Write-Output ('gate' + '-shell')"
+            'cmd /d /c exit 37'
+        )
+        if ($r.Log.Count -ne $want.Count) { return "the stand-in ran $($r.Log.Count) time(s), expected $($want.Count)" }
+        for ($i = 0; $i -lt $want.Count; $i++) {
+            $parts = $r.Log[$i] -split '\|STDIN\|'
+            if ($parts.Count -ne 2) { return "the stand-in logged: $($r.Log[$i])" }
+            $tail = '-c "' + $want[$i] + '"'
+            if (-not $parts[0].EndsWith($tail)) {
+                return "line $($i + 1) had argument string '$($parts[0])', expected it to end with '$tail'"
+            }
+            if ($parts[1] -ne 'redirected|LEN|0') { return "line $($i + 1) had stdin '$($parts[1])', expected an empty redirected file" }
+        }
+        return ''
+    }
+
+    Test-Case 'Test-SshShell throws naming the line, exit status and output when a line exits wrong' {
+        $r = Invoke-SshShellChild -Exe (Get-SshShellStandIn) -Fault 'exit'
+        $line = '"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -NonInteractive -Command exit 5'
+        if (-not $r.Error) { return 'it passed with the first line exiting 1' }
+        foreach ($wanted in $line, 'exit 1') {
+            if (-not $r.Error.Contains($wanted)) { return "the error does not name '$wanted': $($r.Error)" }
+        }
+        if ($r.Log.Count -ne 1) { return "it ran $($r.Log.Count) line(s), expected to stop at the first" }
+        return ''
+    }
+
+    Test-Case 'Test-SshShell throws naming the line, exit status and output when a line answers wrong' {
+        $r = Invoke-SshShellChild -Exe (Get-SshShellStandIn) -Fault 'output'
+        $line = "Write-Output ('gate' + '-shell')"
+        if (-not $r.Error) { return 'it passed with the second line answering wrong' }
+        foreach ($wanted in $line, 'exit 0', "'wrong'") {
+            if (-not $r.Error.Contains($wanted)) { return "the error does not name '$wanted': $($r.Error)" }
+        }
+        if ($r.Log.Count -ne 2) { return "it ran $($r.Log.Count) line(s), expected to stop at the second" }
+        return ''
+    }
+
+    Test-Case 'Set-SshDefaultShell sets the escape value, removes the command option and sets DefaultShell on an empty key' {
+        $body = @'
+$key = 'HKCU:\Software\gate-test-' + [guid]::NewGuid().ToString('N')
+$exe = Join-Path $WorkDir 'ssh-shell.exe'
+try {
+    $changed = Set-SshDefaultShell -Key $key -Exe $exe
+    if (-not $changed) { throw 'it reported no change from an empty key' }
+    $item = Get-Item -LiteralPath $key
+    if ($item.GetValueKind('DefaultShellEscapeArguments').ToString() -ne 'DWord') { throw 'the escape value is not a DWord' }
+    if ($item.GetValue('DefaultShellEscapeArguments') -ne 0) { throw 'the escape value is not 0' }
+    if ($item.GetValueKind('DefaultShell').ToString() -ne 'String') { throw 'DefaultShell is not a String' }
+    if ($item.GetValue('DefaultShell') -ne $exe) { throw "DefaultShell is '$($item.GetValue('DefaultShell'))', expected '$exe'" }
+    if ($null -ne (Get-RegistryValue -Key $key -Name 'DefaultShellCommandOption')) { throw 'DefaultShellCommandOption is present' }
+    'SET'
+} finally { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force } }
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-reg-empty' -Functions 'Get-RegistryValue', 'Set-SshDefaultShell' -Body $body
+        if ($lines -notcontains 'SET') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Set-SshDefaultShell removes an existing DefaultShellCommandOption' {
+        $body = @'
+$key = 'HKCU:\Software\gate-test-' + [guid]::NewGuid().ToString('N')
+$exe = Join-Path $WorkDir 'ssh-shell.exe'
+try {
+    New-Item -Path $key -Force | Out-Null
+    New-ItemProperty -LiteralPath $key -Name 'DefaultShellCommandOption' -PropertyType String -Value '/c' -Force | Out-Null
+    $changed = Set-SshDefaultShell -Key $key -Exe $exe
+    if (-not $changed) { throw 'it reported no change with the command option present' }
+    if ($null -ne (Get-RegistryValue -Key $key -Name 'DefaultShellCommandOption')) { throw 'DefaultShellCommandOption is still there' }
+    if ((Get-RegistryValue -Key $key -Name 'DefaultShellEscapeArguments') -ne 0) { throw 'the escape value is not 0' }
+    if ((Get-RegistryValue -Key $key -Name 'DefaultShell') -ne $exe) { throw 'DefaultShell is not the exe' }
+    'REMOVED'
+} finally { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force } }
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-reg-option' -Functions 'Get-RegistryValue', 'Set-SshDefaultShell' -Body $body
+        if ($lines -notcontains 'REMOVED') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Set-SshDefaultShell reports no change on a second run' {
+        $body = @'
+$key = 'HKCU:\Software\gate-test-' + [guid]::NewGuid().ToString('N')
+$exe = Join-Path $WorkDir 'ssh-shell.exe'
+try {
+    $first = Set-SshDefaultShell -Key $key -Exe $exe
+    $second = Set-SshDefaultShell -Key $key -Exe $exe
+    if (-not $first) { throw 'the first run reported no change' }
+    if ($second) { throw 'the second run reported a change' }
+    if ((Get-RegistryValue -Key $key -Name 'DefaultShell') -ne $exe) { throw 'DefaultShell changed' }
+    'UNCHANGED'
+} finally { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force } }
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-reg-again' -Functions 'Get-RegistryValue', 'Set-SshDefaultShell' -Body $body
+        if ($lines -notcontains 'UNCHANGED') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'Set-SshDefaultShell writes DefaultShellEscapeArguments before DefaultShell' {
+        $body = @'
+$key = 'HKCU:\Software\gate-test-' + [guid]::NewGuid().ToString('N')
+$exe = Join-Path $WorkDir 'ssh-shell.exe'
+function New-ItemProperty {
+    param([string]$LiteralPath, [string]$Name, [string]$PropertyType, $Value, [switch]$Force)
+    if ($Name -eq 'DefaultShellEscapeArguments') { throw 'stub: escape write' }
+    Microsoft.PowerShell.Management\New-ItemProperty -LiteralPath $LiteralPath -Name $Name `
+        -PropertyType $PropertyType -Value $Value -Force
+}
+try {
+    $message = ''
+    try { $null = Set-SshDefaultShell -Key $key -Exe $exe } catch { $message = $_.Exception.Message }
+    if ($message -ne 'stub: escape write') { throw "it threw '$message', expected the stub error" }
+    if ($null -ne (Get-RegistryValue -Key $key -Name 'DefaultShell')) { throw 'DefaultShell was written first' }
+    'ORDERED'
+} finally { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force } }
+'@
+        $lines = Invoke-InstallerChild -Tag 'ssh-reg-order' -Functions 'Get-RegistryValue', 'Set-SshDefaultShell' -Body $body
+        if ($lines -notcontains 'ORDERED') { return "the child printed: $($lines -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'the Ssh shell step comes directly after the Unused AMD graphics off step' {
+        $names = @(Get-StepName $sourceScript)
+        $index = $names.IndexOf('Unused AMD graphics off')
+        if ($index -lt 0) { return "the Unused AMD graphics off step is missing from: $($names -join ', ')" }
+        $next = if ($index + 1 -lt $names.Count) { $names[$index + 1] } else { '' }
+        if ($next -ne 'Ssh shell') { return "the step after it is '$next', expected 'Ssh shell'" }
+        return ''
+    }
+
+    Test-Case 'the Ssh shell step installs, checks ownership and writers, tests, sets the registry, then removes old files' {
+        $r = Invoke-SshShellStep
+        if ($r.Error) { return "the step threw: $($r.Error)" }
+        $calls = $r.Calls
+        $kinds = @($calls | ForEach-Object { ($_ -split ' ')[0] })
+        $installAt = [array]::IndexOf($kinds, 'install')
+        $testAt = [array]::IndexOf($kinds, 'test')
+        $registryAt = [array]::IndexOf($kinds, 'registry')
+        $removeAt = [array]::IndexOf($kinds, 'remove')
+        if ($installAt -ne 0) { return "the first call is not install: $($calls -join ' | ')" }
+        $owners = @(0..($calls.Count - 1) | Where-Object { $kinds[$_] -in 'icacls', 'assert' })
+        if ($owners.Count -lt 4) { return "the step made $($owners.Count) owner/writer calls, expected 4: $($calls -join ' | ')" }
+        if (@($owners | Where-Object { $_ -lt $installAt -or $_ -gt $testAt }).Count) {
+            return "owner or writer checks are out of order: $($calls -join ' | ')"
+        }
+        if ($testAt -lt 0 -or $registryAt -lt 0 -or $removeAt -lt 0 -or $testAt -gt $registryAt -or
+            $registryAt -gt $removeAt -or $removeAt -ne $calls.Count - 1) {
+            return "test, registry and removal are out of order: $($calls -join ' | ')"
+        }
+        if ($calls[0] -notmatch 'ssh-shell\.exe -> C:\\build-box\\ssh-shell$') { return "the install call is: $($calls[0])" }
+        foreach ($icaclsCall in @($calls | Where-Object { $_ -like 'icacls *' })) {
+            foreach ($wanted in '/setowner', '*S-1-5-32-544', '/q') {
+                if (-not $icaclsCall.Contains($wanted)) { return "the icacls call does not name '$wanted': $icaclsCall" }
+            }
+        }
+        $exe = 'C:\build-box\ssh-shell\ssh-shell-abcdef12.exe'
+        foreach ($path in 'C:\build-box\ssh-shell', $exe) {
+            if ($calls -notcontains "assert $path") { return "the step never checks `$path: $($calls -join ' | ')" }
+        }
+        if ($calls[$testAt] -ne "test $exe") { return "the test call is: $($calls[$testAt])" }
+        if ($calls[$registryAt] -ne "registry HKLM:\SOFTWARE\OpenSSH -> $exe") {
+            return "the registry call is: $($calls[$registryAt])"
+        }
+        if ($calls[$removeAt] -ne "remove C:\build-box\ssh-shell keep $exe") { return "the removal call is: $($calls[$removeAt])" }
+        if ($r.Log.Count -ne 1 -or $r.Log[0] -notmatch 'login shell') { return "the step logged: $($r.Log -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'a failing Test-SshShell stops the Ssh shell step before the registry and the removal' {
+        $r = Invoke-SshShellStep -TestThrows
+        if ($r.Error -ne 'stub: shell test failed') { return "the step threw '$($r.Error)', expected the stub's error" }
+        foreach ($kind in 'registry', 'remove') {
+            if (@($r.Calls | Where-Object { $_ -like "$kind *" }).Count) {
+                return "the step still ran $kind`: $($r.Calls -join ' | ')"
+            }
+        }
+        if ($r.Log.Count) { return "the step logged: $($r.Log -join ' | ')" }
         return ''
     }
 }
