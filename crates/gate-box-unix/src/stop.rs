@@ -5,6 +5,10 @@
 //! signalled only while its record names it for the payload's own job and the process whose pid is the group's id has
 //! the recorded start, so a stop that arrives late finds another run's record, or none, or a group id another's took,
 //! and signals nothing; once a group ends, the stop follows the record to a later group of the same job.
+//!
+//! Before it reads any record the stop writes the marker `<Work>.stop`, naming its job, so it reaches a run that is
+//! between two of its steps, when no record names a group: the run starts no further step a stop ends
+//! ([`crate::process::GroupRecord::stoppable`]). Only a later run or a prune removes the marker.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +24,7 @@ use crate::lines::{
     record_without_group, root_flaw, signal_guard, work_layout,
 };
 use crate::pid_info::{self, Process, Start};
+use crate::run::{marker_text, stop_marker};
 
 /// The most the group has to end after `SIGTERM`, less once the stop's budget runs out.
 const TERM_WAIT: Duration = Duration::from_secs(10);
@@ -62,6 +67,8 @@ impl Budget {
 /// Every wait of the stop ends by [`STOP_BUDGET`] of its start, its `SIGTERM` waits and its wait for a record's leader
 /// start by [`TERM_BUDGET`], though one [`POLL`] sleep may overrun an instant; the pauses between two reads of a
 /// group's members are bounded by count instead.
+///
+/// The stop marker is written once the records may be read and before the first is ([`marked`]).
 pub fn stop(payload: &Payload, console: &mut Console) -> u8 {
     let budget = Budget::starting(Instant::now());
     let named = payload
@@ -82,7 +89,17 @@ pub fn stop(payload: &Payload, console: &mut Console) -> u8 {
             return status;
         }
     }
+    marked(work, job, console);
     stopped_records(work, job, console, budget, live_record)
+}
+
+/// Writes the stop marker of the work folder `work`, naming the run's job `job` ([`stop_marker`], [`marker_text`]). One
+/// that cannot be written is said and changes nothing more: the stop goes on to the records, whose groups it ends all
+/// the same.
+fn marked(work: &str, job: &str, console: &mut Console) {
+    if let Err(failure) = files::replace_plain(Path::new(&stop_marker(work)), marker_text(job).as_bytes()) {
+        console.err(&format!("gate: remote could not signal the stop of job {job}: {failure}"));
+    }
 }
 
 /// Whether the job records may be read from `parent`, the work root `root`'s `<root>/work`, judged as the preflight
@@ -899,6 +916,58 @@ mod tests {
         let (status, console) = stopped(&case);
         assert_eq!(status, 0, "{:?}", console.err);
         assert_eq!(console.out, [format!("gate: remote stopped job {JOB}")]);
+        let ended = reaper.join().expect("the reaper ends").expect("the sleep is reaped");
+        assert!(!ended.success(), "the sleep was ended by the stop: {ended:?}");
+    }
+
+    /// The stop marker of the case's work folder.
+    fn marker(case: &Case) -> PathBuf {
+        PathBuf::from(format!("{}.stop", case.work()))
+    }
+
+    #[test]
+    fn stop_leaves_a_marker_naming_its_job() {
+        let case = Case::new("marker");
+        let (status, console) = stopped(&case);
+        assert_eq!((status, console.out.len(), console.err.len()), (0, 0, 0), "no record: silent");
+        assert_eq!(fs::read_to_string(marker(&case)).ok(), Some(format!("{JOB}\n")), "with no record");
+
+        fs::write(marker(&case), "gate-remote-repo-0123abcd-ffffffffffff\n").expect("an earlier job's marker is written");
+        let child = sleeping_group();
+        case.record(".pgid", JOB, pid_of(&child));
+        let reaper = thread::spawn(move || {
+            let mut child = child;
+            child.wait()
+        });
+        let (status, console) = stopped(&case);
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.out, [format!("gate: remote stopped job {JOB}")]);
+        assert!(console.err.is_empty(), "{:?}", console.err);
+        assert_eq!(fs::read_to_string(marker(&case)).ok(), Some(format!("{JOB}\n")), "with a record");
+        reaper.join().expect("the reaper ends").expect("the sleep is reaped");
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_written_is_said_and_the_stop_goes_on() {
+        let case = Case::new("marker-unwritable");
+        fs::create_dir(marker(&case)).expect("a folder takes the marker's name");
+        let child = sleeping_group();
+        case.record(".pgid", JOB, pid_of(&child));
+        let reaper = thread::spawn(move || {
+            let mut child = child;
+            child.wait()
+        });
+        let (status, console) = stopped(&case);
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(
+            console.err,
+            [format!("gate: remote could not signal the stop of job {JOB}: it is not a plain file")]
+        );
+        assert_eq!(
+            console.out,
+            [format!("gate: remote stopped job {JOB}")],
+            "the recorded group is still ended"
+        );
         let ended = reaper.join().expect("the reaper ends").expect("the sleep is reaped");
         assert!(!ended.success(), "the sleep was ended by the stop: {ended:?}");
     }

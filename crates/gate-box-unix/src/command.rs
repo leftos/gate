@@ -1,6 +1,7 @@
 //! `gate-box box run`'s command: the payload's words started directly, with no shell, in the run's place, found along
 //! the login shell's `PATH`, as the leader of a process group of its own that the bounded runner watches
-//! ([`run_watched`]), both its streams forwarded line by line. The start marker is said first; the interrupted-command
+//! ([`run_watched`]), both its streams forwarded line by line. The start marker is said first, but for a run a `box stop`
+//! marked, whose command never starts; the interrupted-command
 //! record `<Work>.command` is written just before the start and removed only once the command ended clean. How the
 //! command ended is given back ([`CommandEnd`]); the status the run ends on is derived from it in one place,
 //! [`crate::lines::command_status`].
@@ -29,7 +30,7 @@ use crate::files::{self, HeldLock};
 use crate::lines::{Along, CommandEnd, Godot, command_environment, command_status, round_trip, write_failure};
 use crate::process::{EndedBy, Ending, Forward, GroupRecord, Halt, NotRan, Ran, Watch, is_still_there, run_watched};
 use crate::process_lines::ProcessLines;
-use crate::run::group_record;
+use crate::run::{group_record, stop_marked};
 
 /// How long the command's group has, once asked to end with `SIGTERM`, before `SIGKILL`: the git steps' grace.
 const END_GRACE: Duration = Duration::from_secs(2);
@@ -479,14 +480,19 @@ pub fn ran_removed(work: &str) -> io::Result<()> {
 /// ([`crate::lines::command_status`]) the run ends on: a command that exits 127 itself is [`CommandEnd::Exited`], one
 /// that never started [`CommandEnd::NotStarted`], both status 127.
 ///
-/// The start marker is said first; the client is probed, and a run whose chosen Blender did not resolve
+/// A run a `box stop` marked says the line of a command stopped before it started and ends [`CommandEnd::Failed`],
+/// nothing else said or written ([`stopped_already`]); one marked later, before the program runs, says that line after
+/// the start marker and leaves no record.
+///
+/// The start marker is said first otherwise; the client is probed, and a run whose chosen Blender did not resolve
 /// ([`Launch::blender`]) says that line and ends [`CommandEnd::NotStarted`], nothing written; the interrupted-command record written
 /// (`{UTC start} {job}`, [`files::replace_plain`]), and the client probed again, so a client gone at either probe
 /// ends the run as [`CommandEnd::Gone`] and nothing started; then the command runs ([`run_watched`]) with standard input
 /// null, its group written to `<work>.pgid` from the child, ended `SIGTERM` first on a gone client. The record is kept
 /// unless the command exited of itself, the client still there and no leftover holding its output; it is removed for a
-/// command that never started and for one whose setup failed, no program reached. Every removal looks first that the
-/// work lock is still held. Once the command started, its ran record is written unless a plain file is there already
+/// command that never started, for one whose setup failed and for one the stop marker refused, no program reached.
+/// Every removal looks first that the work lock is still held. Once the command started, its ran record is written unless
+/// a plain file is there already
 /// ([`ran_record`]), a failure said and the command left to run.
 ///
 /// Once the command's readers start, the heartbeat watches its group's CPU ([`GroupCpu`]) and the box's ceiling begins
@@ -516,6 +522,9 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
         let _ = output.say(Stream::Err, GAT, &failed_line("the run has no command"));
         return CommandEnd::Failed;
     };
+    if stopped_already(launch, output) {
+        return CommandEnd::Failed;
+    }
     // A client that has gone has no one left to tell; the probe below ends the run.
     let _ = output.say(Stream::Err, Stamp::Bare, &started_line(launch.nonce));
     if output.client_gone_probe() {
@@ -539,7 +548,7 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
         removed_if_held(&record, launch.lock, output);
         return CommandEnd::Gone;
     }
-    let group = GroupRecord::new(PathBuf::from(group_record(launch.work)), launch.job, launch.lock);
+    let group = GroupRecord::new(PathBuf::from(group_record(launch.work)), launch.job, launch.lock).stoppable(launch.work, launch.job);
     let forwarding: Arc<dyn Forwarding> = Arc::clone(output) as Arc<dyn Forwarding>;
     let processes = ProcessLines::new(Arc::clone(&forwarding));
     let ceiling = Ceiling::new(launch.timeout, launch.sample, launch.sampler, launch.work);
@@ -591,6 +600,23 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
     ended(launch, &record, ran, &ceiling.verdict(), output)
 }
 
+/// Whether a `box stop` marked the run `launch` is of before its command started, its line said ([`stopped_line`]). A
+/// marker that cannot be read is said and counts as none, so the command starts.
+fn stopped_already<S: LineSink>(launch: &Launch<'_>, output: &Output<S>) -> bool {
+    let (stopped, line) = match stop_marked(launch.work, launch.job) {
+        Ok(false) => return false,
+        Ok(true) => (true, stopped_line(launch.job)),
+        Err(error) => {
+            let job = launch.job;
+            let line = format!("gate: remote cannot read the stop signal of job {job}: {error}; starting the command");
+            (false, line)
+        }
+    };
+    // A client that has gone has no one left to tell; the run's own next look finds it gone.
+    let _ = output.say(Stream::Err, GAT, &line);
+    stopped
+}
+
 /// How a run's cross build ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrossEnd {
@@ -598,7 +624,8 @@ pub enum CrossEnd {
     Passed(Duration),
     /// It exited with this other code of its own, 143 included.
     Failed(u8),
-    /// A signal the box did not send ended it, a `box stop`'s `SIGTERM` among them, or it could not be started, or the
+    /// A signal the box did not send ended it, a `box stop`'s `SIGTERM` among them, or it could not be started, a
+    /// `box stop` having marked the run among the reasons, or the
     /// box could not see it to its end: the status a command that ended so gives ([`command_status`]).
     Ended(u8),
     /// The box killed it for its ceiling or its backstop, its kill line and tag said ([`killed`]).
@@ -617,7 +644,7 @@ pub fn run_cross<S: LineSink + 'static>(launch: &Launch<'_>, words: &[String], o
     let Some((program, rest)) = words.split_first() else {
         return CrossEnd::Ended(command_status(CommandEnd::NotStarted));
     };
-    let group = GroupRecord::new(PathBuf::from(group_record(launch.work)), launch.job, launch.lock);
+    let group = GroupRecord::new(PathBuf::from(group_record(launch.work)), launch.job, launch.lock).stoppable(launch.work, launch.job);
     let ceiling = Ceiling::new(launch.timeout, launch.sample, launch.sampler, launch.work);
     let started = |group: i32| {
         let cpu: Arc<dyn CpuSource> = Arc::new(GroupCpu::new(group));
@@ -714,8 +741,9 @@ fn started_program<'a>(godot: Godot<'a>, word: &'a str) -> io::Result<&'a str> {
 }
 
 /// How the run's command, `launch`'s words, ended, having run as `ran`, its record `record` removed when the command
-/// ended clean, never started, or failed its setup, and the line of a start that failed or of the box's own failure
-/// said, after the line of the ceiling's sampler's failure when `verdict` holds one; a command that ran is followed by
+/// ended clean, never started, failed its setup, or was refused by the run's stop marker, and the line of a start that
+/// failed or of the box's own failure said, after the line of the ceiling's sampler's failure when `verdict` holds one; a
+/// command that ran is followed by
 /// the ceiling's end lines ([`said_end_lines`]). For a command the box killed, what [`killed`] gives. A client gone
 /// once the runner failed is [`CommandEnd::Gone`], never cut: the group may still be there or the lock lost, so
 /// nothing is packed; only a command that ran to an end is cut ([`end_of`]).
@@ -732,9 +760,10 @@ fn ended<S: LineSink>(launch: &Launch<'_>, record: &str, ran: Result<Ran, NotRan
             let _ = output.say(Stream::Err, GAT, &line);
             return CommandEnd::NotStarted;
         }
-        Err(NotRan::Setup(why)) => {
+        // No program was reached.
+        Err(not @ (NotRan::Setup(_) | NotRan::Stopped { .. })) => {
             removed_if_held(record, launch.lock, output);
-            return not_ran_end(verdict, NotRan::Setup(why), output);
+            return not_ran_end(verdict, not, output);
         }
         Err(not) => {
             // The records stay: the group may still be there, or the lock is lost.
@@ -857,10 +886,22 @@ fn end_of(ran: &Ran, gone: bool) -> CommandEnd {
 fn unran(not: NotRan) -> String {
     match not {
         NotRan::Setup(why) | NotRan::Failed(why) => why,
+        NotRan::Stopped { job } => stopped_why(&job),
         NotRan::Start(error) => error.to_string(),
         NotRan::TimedOut { group } => format!("its process group {group} ran past its deadline"),
         NotRan::OverCap => "it printed more than the box keeps".to_owned(),
     }
+}
+
+/// Why the program of the job `job` never ran: a `box stop` came first.
+pub(crate) fn stopped_why(job: &str) -> String {
+    format!("the job {job} was stopped before the command started")
+}
+
+/// The line of a command, a cross build or a restore of the job `job` that a `box stop` kept from starting, as the
+/// Windows box says it.
+pub(crate) fn stopped_line(job: &str) -> String {
+    failed_line(&stopped_why(job))
 }
 
 /// The line of the box's own failure while it ran the command, as the Windows box says it.
@@ -1851,6 +1892,64 @@ mod tests {
         assert!(case.record().exists(), "the record is kept once the lock is lost");
         let lines = said(&output, Stream::Err);
         assert_eq!(lines, [format!("gate: the gate failed while running the command: {why}")]);
+    }
+
+    /// The line of a command, or a cross build, a stop came before.
+    fn stopped_before_start() -> String {
+        format!("gate: the gate failed while running the command: the job {JOB} was stopped before the command started")
+    }
+
+    /// A sink that keeps every line and writes a stop marker once it is given the start marker, as a `box stop` that
+    /// comes right after it does.
+    struct StoppingSink {
+        marker: PathBuf,
+        lines: Mutex<Vec<String>>,
+    }
+
+    impl LineSink for StoppingSink {
+        fn write_line(&self, _stream: Stream, line: &str) -> io::Result<()> {
+            if line.starts_with("gate-remote-started:") {
+                fs::write(&self.marker, format!("{JOB}\n"))?;
+            }
+            self.lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(unstamped(line).text.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_command_refused_by_the_marker_at_its_spawn_says_so_and_leaves_no_record() {
+        let case = Case::new("stopped-spawn");
+        let output = Arc::new(Output::new(StoppingSink {
+            marker: PathBuf::from(format!("{}.stop", case.work)),
+            lines: Mutex::default(),
+        }));
+        let status = case.run(&["/bin/sh", "-c", ": > ran"], &[], None, &output);
+        assert_eq!(status, 1);
+        let lines = output.sink().lines.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|line| !is_process_line(line) && !line.starts_with("process lines: "))
+            .collect();
+        assert_eq!(said, [&started_line(NONCE), &stopped_before_start()]);
+        assert!(!case.place.join("ran").exists(), "the command never ran");
+        assert!(!case.record().exists() && !case.group_record().exists(), "no record is left");
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_read_is_said_and_the_command_starts() {
+        let case = Case::new("stopped-unread");
+        fs::create_dir(format!("{}.stop", case.work)).expect("a folder takes the marker's name");
+        let output = recording();
+        assert_eq!(case.run(&["/bin/sh", "-c", ": > ran"], &[], None, &output), 0);
+        let lines = said(&output, Stream::Err);
+        let error = io::Error::from_raw_os_error(libc::EISDIR);
+        let unread = format!("gate: remote cannot read the stop signal of job {JOB}: {error}; starting the command");
+        assert_eq!(lines.first(), Some(&unread), "{lines:?}");
+        assert_eq!(lines.get(1), Some(&started_line(NONCE)), "{lines:?}");
+        assert!(case.place.join("ran").exists(), "the command ran");
     }
 
     #[test]

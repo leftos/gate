@@ -5139,6 +5139,65 @@ mod unix {
         case.run_lock_let_go(LOCK_NAME);
     }
 
+    /// Runs `script` in `sh` in the work folder of a case `name`, which makes the file `$0` once it is ready to be stopped,
+    /// and stops it with `box stop` then; checks that no back ref is left, and gives how the run ended.
+    fn command_stopped(name: &str, script: &str) -> Ended {
+        let case = Case::new(name);
+        let commit = case.snapshot();
+        let marker = case.base.join("started");
+        let command = json!({ "Command": ["/bin/sh", "-c", script, marker.display().to_string()] });
+        let request = case.request(&commit, &command);
+        let run = lock_run(&[], &request, Vec::new(), false, None);
+        let record = format!("{}.pgid", case.work());
+        let names_a_start = || {
+            fs::read(&record)
+                .ok()
+                .and_then(|bytes| gate_box_unix::lines::recorded_group(&bytes))
+                .is_some_and(|recorded| recorded.started.is_some())
+        };
+        until(|| marker.exists() && names_a_start(), "the command started and its group is recorded");
+        let mut stop = Command::new(env!("CARGO_BIN_EXE_gate-box"))
+            .args(["box", "stop", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("gate-box starts");
+        let mut stdin = stop.stdin.take().expect("stdin is piped");
+        stdin.write_all(format!("{request}\n").as_bytes()).expect("the request is written");
+        drop(stdin);
+        let stopped = stop.wait_with_output().expect("the stop is waited for");
+        let ended = run.ended();
+
+        assert_eq!(stopped.status.code(), Some(0), "{}", String::from_utf8_lossy(&stopped.stderr));
+        assert!(
+            Path::new(&format!("{}/made.txt", case.work())).exists(),
+            "the command changed the tree: {:?}",
+            ended.err
+        );
+        assert_eq!(case.back(), None, "no back commit: {:?}", ended.err);
+        let texts = ended.err_texts();
+        assert!(
+            !texts
+                .iter()
+                .any(|line| *line == BACK_COMMIT_NONE || line.starts_with("gate: remote sync-back failed")),
+            "no back commit is tried: {texts:?}"
+        );
+        ended
+    }
+
+    #[test]
+    fn a_command_that_traps_a_stop_s_signal_and_exits_0_ends_1_with_no_back_commit() {
+        let ended = command_stopped("stop-trapped", "trap 'exit 0' TERM; echo x > made.txt; : > \"$0\"; sleep 600; exit 9");
+        assert_eq!(ended.status, Some(1), "{:?}", ended.err);
+    }
+
+    #[test]
+    fn a_command_a_stop_s_signal_ends_keeps_143_with_no_back_commit() {
+        let ended = command_stopped("stop-signalled", "echo x > made.txt; : > \"$0\"; sleep 600; exit 9");
+        assert_eq!(ended.status, Some(143), "{:?}", ended.err);
+    }
+
     #[test]
     fn a_lock_wait_that_runs_out_is_refused_lock_and_starts_nothing() {
         let case = Case::new("lock-ran-out");

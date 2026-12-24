@@ -26,6 +26,7 @@ use crate::forward::{COMMAND_SOURCE, GIT_SOURCE, Readers, Take};
 use crate::lines::{Login, leader_start_text};
 use crate::pid_info;
 use crate::process_lines::{ProcessLines, image_of};
+use crate::run::{marker_text, stop_marker};
 
 /// The most bytes of a program's standard error kept: its tail.
 const STDERR_TAIL: usize = 64 * 1024;
@@ -101,6 +102,12 @@ pub enum NotRan {
     /// It ran, and its exit or its output could not be read, its group was still there after `SIGKILL`, or its group
     /// record could not be removed.
     Failed(String),
+    /// A `box stop` had marked its run ([`GroupRecord::stoppable`]) when it was started, so the program never ran and
+    /// its group record is removed.
+    Stopped {
+        /// The job its group record names.
+        job: String,
+    },
 }
 
 /// How the runner ends what is left of a program's process group: at once, or asked first.
@@ -121,6 +128,8 @@ pub struct GroupRecord<'a> {
     path: PathBuf,
     job: String,
     lock: &'a HeldLock,
+    /// The stop marker that keeps the program from running; `None` for a program a stop's marker does not hold back.
+    marker: Option<StopMarker>,
 }
 
 impl<'a> GroupRecord<'a> {
@@ -131,7 +140,31 @@ impl<'a> GroupRecord<'a> {
             path,
             job: job.to_owned(),
             lock,
+            marker: None,
         }
+    }
+
+    /// This record for a program the stop marker of the work folder `work` keeps from running while it names the run's
+    /// job `job`, never a restore's own ([`NotRan::Stopped`]).
+    #[must_use]
+    pub fn stoppable(self, work: &str, job: &str) -> GroupRecord<'a> {
+        GroupRecord {
+            marker: Some(StopMarker::new(&stop_marker(work), job)),
+            ..self
+        }
+    }
+
+    /// The job this record names when its stop marker keeps its program from running ([`GroupRecord::stoppable`]); `None`
+    /// for a record with no marker and for a marker that names another job or cannot be read.
+    fn stopped_job(&self) -> Option<&str> {
+        let marked = self.marker.as_ref().is_some_and(|marker| matches!(marker.names_job(), Ok(true)));
+        marked.then_some(self.job.as_str())
+    }
+
+    /// This record for a program a stop's marker does not hold back, though a stop still ends its group.
+    #[must_use]
+    pub fn unstoppable(self) -> GroupRecord<'a> {
+        GroupRecord { marker: None, ..self }
     }
 
     /// Why the record may not be changed now: the work lock no longer held ([`HeldLock::still_held`]), or not looked
@@ -150,6 +183,77 @@ impl<'a> GroupRecord<'a> {
             .and_then(|()| files::folder_synced(&self.path))
             .map_err(|error| format!("its group record could not be removed: {error}"))
     }
+}
+
+/// The most bytes of a stop marker looked at: one as long or longer names no job.
+const MARKER_LIMIT: usize = 512;
+
+/// A work folder's stop marker as a run of one job looks at it, its name and the text it is compared with made before
+/// any fork, so a child can look before its exec.
+#[derive(Clone, Debug)]
+pub(crate) struct StopMarker {
+    path: CString,
+    text: Vec<u8>,
+}
+
+impl StopMarker {
+    /// The marker at `path`, looked at for the job `job`.
+    pub(crate) fn new(path: &str, job: &str) -> StopMarker {
+        StopMarker {
+            path: c_path(Path::new(path)),
+            text: marker_text(job).into_bytes(),
+        }
+    }
+
+    /// Whether the marker names the job: its whole text is the job's ([`marker_text`]). Not for a missing one, one of
+    /// another text or one of [`MARKER_LIMIT`] bytes or more; a link at its name is not followed and a FIFO not waited
+    /// on. Async-signal-safe calls only, and no allocation, as a child looks between its fork and its exec.
+    ///
+    /// # Errors
+    ///
+    /// Why the marker could not be opened or read.
+    pub(crate) fn names_job(&self) -> io::Result<bool> {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: the path is a NUL-terminated string that lives across the call, which only reads it.
+        let fd = unsafe { libc::open(self.path.as_ptr(), flags) };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENOENT) {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        let mut held = [0_u8; MARKER_LIMIT];
+        let read = read_into(fd, &mut held);
+        // SAFETY: `fd` was opened above and is used no more; a close of a file only read loses nothing.
+        unsafe {
+            libc::close(fd);
+        }
+        let length = read?;
+        Ok(length < MARKER_LIMIT && held[..length] == *self.text)
+    }
+}
+
+/// Reads `fd` into `held` with `read` to its end or until `held` is full, retrying an interrupted read: the bytes read.
+fn read_into(fd: RawFd, held: &mut [u8]) -> io::Result<usize> {
+    let mut length = 0;
+    while length < held.len() {
+        let rest = &mut held[length..];
+        // SAFETY: `rest` lives across the call, which writes at most its length into it.
+        let read = unsafe { libc::read(fd, rest.as_mut_ptr().cast(), rest.len()) };
+        match usize::try_from(read) {
+            Ok(0) => break,
+            Ok(read) => length += read,
+            Err(_) => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(length)
 }
 
 /// Why a record may not be changed now: the work lock `lock` no longer held ([`HeldLock::still_held`]), or not looked
@@ -399,14 +503,17 @@ fn unfed(error: &io::Error, watch: &Watch<'_>) -> Why {
 
 /// Starts `command` as the leader of a process group of its own, standard input null, or piped when it is `fed`, its
 /// output piped, its group written to `watch.record` from the child before the program runs, the work lock checked
-/// first.
+/// first. The child of a stoppable record looks at the stop marker once its record is in place and never runs its
+/// program when the marker names its job, so a stop, which writes the marker before it reads the record, finds the
+/// record or is found by the child.
 ///
 /// # Errors
 ///
 /// [`NotRan::Setup`] when the work lock is no longer held, the record's temp file cannot be made, or a recorded start
 /// fails with the temp file still there (a step before the exec failed); [`NotRan::Start`] for a start that fails with
-/// no record to watch or with the temp file gone (the child renamed it into place before its exec failed). The record
-/// and its temp file are removed after a start that failed.
+/// no record to watch or with the temp file gone (the child renamed it into place before its exec failed);
+/// [`NotRan::Stopped`] for any failed start of a stoppable record whose marker names its job. The record and its temp
+/// file are removed after a start that failed.
 fn spawned_recorded(mut command: Command, watch: &Watch<'_>, fed: bool) -> Result<Child, NotRan> {
     command
         .stdin(if fed { Stdio::piped() } else { Stdio::null() })
@@ -424,28 +531,34 @@ fn spawned_recorded(mut command: Command, watch: &Watch<'_>, fed: bool) -> Resul
     if let Some(staged) = &staged {
         let child_side = staged.child_side();
         // SAFETY: the closure runs in the child between fork and exec, and calls only `getpid`, `getsid`, `write`,
-        // `fsync` and `rename` on a descriptor and names made before the fork; it allocates nothing and takes no lock.
+        // `fsync`, `rename`, `open`, `read` and `close` on descriptors, names and texts made before the fork or on its
+        // own stack; it allocates nothing and takes no lock.
         unsafe {
             command.pre_exec(move || child_side.write());
         }
     }
-    let child = spawned(&mut command).map_err(|error| {
-        let before_exec = staged.as_ref().is_some_and(Staged::temp_left);
-        if let Some(staged) = &staged {
-            staged.abandon();
-        }
-        if before_exec {
-            NotRan::Setup(format!("could not start the child: {error}"))
-        } else {
-            NotRan::Start(error)
-        }
-    })?;
+    let child = spawned(&mut command).map_err(|error| start_failed(watch, staged.as_ref(), error))?;
     if let Some(staged) = &staged
         && let Err(why) = staged.stamped(&child)
     {
         unstamped_said(watch, &staged.path, &why);
     }
     Ok(child)
+}
+
+/// Why the start that failed with `error` never reached its program, what it left of its record `staged` removed: the
+/// stop marker is looked at first, as a child it refused has already put its record in place ([`spawned_recorded`]).
+fn start_failed(watch: &Watch<'_>, staged: Option<&Staged<'_>>, error: io::Error) -> NotRan {
+    let stopped = watch.record.and_then(GroupRecord::stopped_job);
+    let before_exec = staged.is_some_and(Staged::temp_left);
+    if let Some(staged) = staged {
+        staged.abandon();
+    }
+    match stopped {
+        Some(job) => NotRan::Stopped { job: job.to_owned() },
+        None if before_exec => NotRan::Setup(format!("could not start the child: {error}")),
+        None => NotRan::Start(error),
+    }
 }
 
 /// Says on the run's standard error, through `watch.output`, that the job record `record` keeps no leader start, and
@@ -794,6 +907,7 @@ struct Staged<'a> {
     path: PathBuf,
     job: Vec<u8>,
     lock: &'a HeldLock,
+    marker: Option<StopMarker>,
 }
 
 impl<'a> Staged<'a> {
@@ -807,16 +921,18 @@ impl<'a> Staged<'a> {
             path: record.path.clone(),
             job: format!("{}\n", record.job).into_bytes(),
             lock: record.lock,
+            marker: record.marker.clone(),
         })
     }
 
-    /// What the child needs to write the record: owned, so the child allocates nothing.
+    /// What the child needs to write the record and look at the stop marker: owned, so the child allocates nothing.
     fn child_side(&self) -> ChildSide {
         ChildSide {
             fd: self.file.as_raw_fd(),
             job: self.job.clone(),
             temp: c_path(&self.temp),
             path: c_path(&self.path),
+            marker: self.marker.clone(),
         }
     }
 
@@ -873,11 +989,14 @@ struct ChildSide {
     job: Vec<u8>,
     temp: CString,
     path: CString,
+    marker: Option<StopMarker>,
 }
 
 impl ChildSide {
     /// Writes the job's name, the child's pid, which is its group's id, on one line, and its session to the temp
-    /// file, syncs it and renames it over the record: async-signal-safe calls only, on what was made before the fork.
+    /// file, syncs it and renames it over the record, then looks at the stop marker: async-signal-safe calls only, on
+    /// what was made before the fork. `ECANCELED` when the marker names the job, so the program is never run; one that
+    /// cannot be read lets it run.
     fn write(&self) -> io::Result<()> {
         // SAFETY: `getpid` takes nothing and always succeeds.
         let pid = unsafe { libc::getpid() };
@@ -902,7 +1021,11 @@ impl ChildSide {
         if unsafe { libc::rename(self.temp.as_ptr(), self.path.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        // After the rename, never before it: a stop writes its marker, then reads the record.
+        match self.marker.as_ref().map(StopMarker::names_job) {
+            Some(Ok(true)) => Err(io::Error::from_raw_os_error(libc::ECANCELED)),
+            Some(Ok(false) | Err(_)) | None => Ok(()),
+        }
     }
 }
 
@@ -1037,6 +1160,8 @@ pub fn login_shell_of(shell: &std::ffi::OsStr) -> Result<Login, String> {
         NotRan::TimedOut { .. } => format!("{shown} -l did not answer in {} s", LOGIN_PATH_LIMIT.as_secs()),
         NotRan::OverCap => format!("{shown} -l wrote more than {} KiB", LOGIN_PATH_CAP / 1024),
         NotRan::Setup(why) | NotRan::Failed(why) => format!("{shown} -l failed: {why}"),
+        // The login shell has no group record, so no marker holds it back.
+        NotRan::Stopped { job } => format!("{shown} -l failed: the job {job} was stopped"),
     })?;
     if !ran.status.success() {
         return Err(format!("{shown} -l exited with {}", status_text(ran.status)));
@@ -1064,7 +1189,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        EndedBy, Ending, Forward, Group, GroupEnd, GroupRecord, Halt, KILL_WAIT, Login, NotRan, Settled, Staged, Watch, Why, end_group,
+        EndedBy, Ending, Forward, Group, GroupEnd, GroupRecord, Halt, KILL_WAIT, Login, NotRan, Ran, Settled, Staged, Watch, Why, end_group,
         is_still_there, login_shell, login_shell_of, run_bounded, run_watched, settled, signal_log, status_text, still_there_why, stopped_watching,
     };
     use crate::console::{FailingSink, Forwarding, LineSink, Output, RecordingSink, Stamp, Stream};
@@ -1389,6 +1514,76 @@ mod tests {
         command.current_dir(std::env::temp_dir().join(format!("gate-box-unix-unrecorded-{}", std::process::id())));
         let ran = run_bounded(command, 4, Instant::now() + HANG_GUARD);
         assert!(matches!(ran, Err(NotRan::Start(_))), "{ran:?}");
+    }
+
+    /// Runs `command` with a stoppable record of the job [`MARKED_JOB`] in a folder of the case `name` whose stop marker
+    /// holds `marker`, none when `None`: how it ran, and the names left in the folder.
+    fn ran_under_marker(name: &str, marker: Option<&str>, command: Command) -> (Result<Ran, NotRan>, Vec<String>) {
+        let folder = std::env::temp_dir().join(format!("gate-box-unix-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the case folder is made");
+        // Beside the folder, so the folder holds only what the run leaves.
+        let lock_path = folder.with_extension("lock");
+        let lock = held_for_test(&lock_path);
+        if let Some(marker) = marker {
+            std::fs::write(folder.join("k.stop"), marker).expect("the marker is written");
+        }
+        let work = folder.join("k").display().to_string();
+        let record = GroupRecord::new(folder.join("k.pgid"), "gate-remote-k-0123456789ab-tools", &lock).stoppable(&work, MARKED_JOB);
+        let mut command = command;
+        command.current_dir(&folder);
+        let ran = run_watched(command, &recorded_watch(&record));
+        let left = std::fs::read_dir(&folder)
+            .expect("the folder is read")
+            .map(|entry| entry.expect("an entry is read").file_name().to_string_lossy().into_owned())
+            .collect();
+        // Best effort: a folder left behind is in the temp folder and named for this process.
+        let _ = std::fs::remove_dir_all(&folder);
+        // Best effort: as above.
+        let _ = std::fs::remove_file(&lock_path);
+        (ran, left)
+    }
+
+    /// The run's job of [`ran_under_marker`].
+    const MARKED_JOB: &str = "gate-remote-k-0123456789ab";
+
+    #[test]
+    fn a_spawn_under_a_marker_for_its_job_runs_nothing_and_leaves_no_record() {
+        let marker = format!("{MARKED_JOB}\n");
+        let (ran, left) = ran_under_marker("marked", Some(&marker), sh(": > ran"));
+        assert!(
+            matches!(ran, Err(NotRan::Stopped { ref job }) if job == "gate-remote-k-0123456789ab-tools"),
+            "{ran:?}"
+        );
+        assert_eq!(
+            left,
+            ["k.stop"],
+            "the program never ran, and neither the record nor its temp file is left"
+        );
+    }
+
+    #[test]
+    fn a_marker_of_another_job_lets_the_program_start() {
+        let long = format!("{MARKED_JOB}\n").repeat(40);
+        for (name, marker) in [
+            ("marked-other", "gate-remote-k-ffffffffffff\n"),
+            ("marked-part", MARKED_JOB),
+            ("marked-long", long.as_str()),
+        ] {
+            let (ran, mut left) = ran_under_marker(name, Some(marker), sh(": > ran"));
+            left.sort();
+            assert!(ran.is_ok_and(|ran| ran.status.success()), "{name}");
+            assert_eq!(left, ["k.stop", "ran"], "{name}: the program ran, and the marker is left alone");
+        }
+    }
+
+    #[test]
+    fn a_spawn_whose_program_is_missing_under_no_marker_is_still_a_start_failure() {
+        let (ran, left) = ran_under_marker("unmarked", None, Command::new("gate-box-no-such-program"));
+        assert!(
+            matches!(ran, Err(NotRan::Start(ref error)) if error.kind() == io::ErrorKind::NotFound),
+            "{ran:?}"
+        );
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[cfg(target_os = "macos")]

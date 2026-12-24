@@ -149,6 +149,7 @@ impl<'a> Git<'a> {
                 NotRan::TimedOut { .. } => format!("git did not answer in {} s", GIT_LIMIT.as_secs()),
                 NotRan::OverCap => format!("git wrote more than {} MiB", GIT_OUTPUT_CAP / 1024 / 1024),
                 NotRan::Setup(why) | NotRan::Failed(why) => why,
+                NotRan::Stopped { job } => format!("the job {job} was stopped"),
             };
             Failed::line(step_unran(step, &why))
         })
@@ -421,7 +422,8 @@ pub fn alternates_written(info: &Path, bare: &str) -> Result<(), AlternatesFailu
 /// to [`GIT_OUTPUT_CAP`]. A step is bounded by the [`GitClass`] its caller gives it ([`step_limit`]); past its bound, or
 /// once the client is gone, its group is asked to end with `SIGTERM` and killed after [`END_GRACE`], unless the step
 /// writes the shared bare repository. Each step's group is written to the run's group record while it runs, when the
-/// run gives one, so `box stop` ends it.
+/// run gives one, so `box stop` ends it; a stoppable step is refused before its program runs once the run's stop
+/// marker names its job, but for a plain bare step ([`RunGit::bare_step`]).
 pub struct RunGit<'a, S: LineSink + 'static> {
     git: Git<'a>,
     /// The safety options and the LFS pins, each step's first words.
@@ -434,13 +436,40 @@ pub struct RunGit<'a, S: LineSink + 'static> {
     stamp: Stamp,
 }
 
+/// How a step's group record stands under the run's stop marker, and whether a client gone keeps the step from starting
+/// or ends it.
+#[derive(Clone, Copy)]
+enum Stepping {
+    /// The step is refused by the run's stop marker at its spawn, and a client already gone keeps it from starting and
+    /// ends it.
+    Stoppable,
+    /// A step that writes the shared bare repository: its record carries no stop marker, so neither a stop nor a client
+    /// gone keeps it from starting, and a client gone does not cut it short.
+    Bare,
+    /// A bare step the run's stop marker refuses at its spawn, while a client gone neither keeps it from starting nor
+    /// cuts it short.
+    BareStoppable,
+}
+
+impl Stepping {
+    /// Whether a client already gone keeps the step from starting and a failed forward ends it.
+    fn ends_on_gone(self) -> bool {
+        matches!(self, Stepping::Stoppable)
+    }
+
+    /// Whether the run's stop marker refuses the step at its spawn.
+    fn stoppable(self) -> bool {
+        matches!(self, Stepping::Stoppable | Stepping::BareStoppable)
+    }
+}
+
 /// What a run's git step does with git's standard error and with a client gone.
 #[derive(Clone, Copy)]
 struct Mode<'f> {
     /// Whether git's standard error is forwarded; else it is read and dropped.
     forward: bool,
-    /// Whether a failed forward ends git, and a client already gone keeps it from starting.
-    ends_on_gone: bool,
+    /// How the step's record stands under the run's stop marker, and how a client gone is ruled for it.
+    stepping: Stepping,
     /// The most bytes of git's standard output kept; more fails the step.
     cap: usize,
     /// Whether git runs with the usual umask 022 in place of the box's 077 ([`shared_umask`]).
@@ -454,7 +483,7 @@ impl Mode<'_> {
     /// [`GIT_OUTPUT_CAP`], the box's umask, and no input.
     const FORWARDED: Mode<'static> = Mode {
         forward: true,
-        ends_on_gone: true,
+        stepping: Stepping::Stoppable,
         cap: GIT_OUTPUT_CAP,
         shared: false,
         feed: None,
@@ -636,25 +665,49 @@ impl<'a, S: LineSink + 'static> RunGit<'a, S> {
 
     /// Runs the step `step` of the class `class`, which writes the shared bare repository, with `args`, its standard
     /// error forwarded: a client gone neither keeps it from starting nor cuts it short, so the bare repository is never
-    /// left half written, though the step still fails with [`client_gone`].
+    /// left half written, though the step still fails with [`client_gone`]. Its record carries no stop marker, so a stop
+    /// never keeps it from starting either.
     ///
     /// # Errors
     ///
     /// The failure of a git that did not run to an exit or exited non-zero, or a client gone.
     pub fn bare_step(&self, step: &str, args: &[&str], class: GitClass) -> Result<(), Failed> {
         let mode = Mode {
-            ends_on_gone: false,
+            stepping: Stepping::Bare,
             ..Mode::FORWARDED
         };
         let ran = self.ran_as(step, args, mode, class, &[])?;
         self.passed(step, ran).map(drop)
     }
 
+    /// [`RunGit::bare_step`] for a bare step the run's stop marker refuses at its spawn, as it does any other step: a
+    /// refused child never runs git, so it writes nothing of the shared bare repository, while a client gone still
+    /// neither keeps the step from starting nor cuts it short.
+    ///
+    /// # Errors
+    ///
+    /// The failure of a git that did not run to an exit or exited non-zero, or a client gone.
+    pub fn bare_step_stoppable(&self, step: &str, args: &[&str], class: GitClass) -> Result<(), Failed> {
+        let mode = Mode {
+            stepping: Stepping::BareStoppable,
+            ..Mode::FORWARDED
+        };
+        let ran = self.ran_as(step, args, mode, class, &[])?;
+        self.passed(step, ran).map(drop)
+    }
+
+    /// The group record of a step run as `mode` says: the run's, carrying its stop marker, for a stoppable step; a
+    /// record with no marker for a bare step that keeps running under one.
+    fn record_for(&self, mode: Mode<'_>) -> Option<GroupRecord<'a>> {
+        let record = self.record.clone()?;
+        Some(if mode.stepping.stoppable() { record } else { record.unstoppable() })
+    }
+
     /// Runs the step `step` with `args` as `mode` says, to its exit or the bound of `class`, git given the variables
     /// `env` besides. A client gone, seen by a failed write of any kind or by a probe of the box's output, fails the step
     /// with [`client_gone`].
     fn ran_as(&self, step: &str, args: &[&str], mode: Mode<'_>, class: GitClass, env: &[(&str, &str)]) -> Result<Ran, Failed> {
-        if mode.ends_on_gone && self.output.client_gone_probe() {
+        if mode.stepping.ends_on_gone() && self.output.client_gone_probe() {
             return Err(client_gone(step));
         }
         let mut command = self.git.command(&self.args(args));
@@ -670,6 +723,7 @@ impl<'a, S: LineSink + 'static> RunGit<'a, S> {
             }
         }
         let limit = step_limit(step, class);
+        let record = self.record_for(mode);
         let output: Arc<dyn Forwarding> = Arc::clone(self.output) as Arc<dyn Forwarding>;
         let watch = Watch {
             cap: mode.cap,
@@ -677,8 +731,8 @@ impl<'a, S: LineSink + 'static> RunGit<'a, S> {
             ending: Ending::TermThenKill(END_GRACE),
             output: Some(output),
             forward: if mode.forward { Forward::Err(self.stamp) } else { Forward::Kept },
-            ends_on_gone: mode.ends_on_gone,
-            record: self.record.as_ref(),
+            ends_on_gone: mode.stepping.ends_on_gone(),
+            record: record.as_ref(),
             check: None,
             on_started: None,
             on_leader_exit: None,
@@ -693,15 +747,19 @@ impl<'a, S: LineSink + 'static> RunGit<'a, S> {
             // A client that has gone has no one left to tell; the next step finds it gone.
             let _ = self.output.say(Stream::Err, self.stamp, GIT_LEFTOVER);
         }
-        ran.map_err(|not| {
-            let why = match not {
-                NotRan::Start(error) => error.to_string(),
-                NotRan::TimedOut { .. } => late_git_line(limit),
-                NotRan::OverCap => format!("it printed more than {} bytes", mode.cap),
-                NotRan::Setup(why) | NotRan::Failed(why) => why,
-            };
-            Failed::line(step_unran(step, &why))
-        })
+        ran.map_err(|not| Failed::line(step_unran(step, &unran(not, limit, mode.cap))))
+    }
+}
+
+/// Why the runner gave no exit for a run's git step bounded by `limit` whose standard output was kept up to `cap`
+/// bytes, `not`: for one the run's stop marker refused, the line the Windows box says of a stopped step.
+fn unran(not: NotRan, limit: Duration, cap: usize) -> String {
+    match not {
+        NotRan::Start(error) => error.to_string(),
+        NotRan::TimedOut { .. } => late_git_line(limit),
+        NotRan::OverCap => format!("it printed more than {cap} bytes"),
+        NotRan::Setup(why) | NotRan::Failed(why) => why,
+        NotRan::Stopped { job } => format!("the job {job} was stopped"),
     }
 }
 
@@ -1082,6 +1140,71 @@ mod tests {
                 .expect_err("the client is still gone");
             assert_eq!(again.status, CLOSED_STATUS, "a bare step still starts");
         });
+    }
+
+    /// Runs `check` with the run's git of `case`, its groups recorded under a job the case's stop marker names.
+    fn with_git_marked(case: &Case, check: impl FnOnce(&RunGit<'_, RecordingSink>)) {
+        let (output, parent, lock) = (recording(), case.parent(), case.lock());
+        let (work, job) = (format!("{}/k", parent.display()), "gate-remote-k-0123456789ab");
+        fs::write(format!("{work}.stop"), format!("{job}\n")).expect("the marker is written");
+        let held = held_for_test(Path::new(&lock));
+        let record = GroupRecord::new(case.record(), job, &held).stoppable(&work, job);
+        check(&RunGit::new(Git::of(case.root(), &parent), &lock, &output, Some(record), Stamp::Bare));
+    }
+
+    #[test]
+    fn a_bare_write_under_the_marker_still_runs() {
+        let case = Case::new("bare-marked");
+        let (bare, tree) = (case.base.join("bare-ran"), case.base.join("tree-ran"));
+        with_git_marked(&case, |git| {
+            let script = alias(&format!("touch '{}'", bare.display()));
+            assert!(
+                git.bare_step("back ref reset", &words(&script), GitClass::Short).is_ok(),
+                "the bare write passes"
+            );
+            let script = alias(&format!("touch '{}'", tree.display()));
+            let failed = git
+                .forwarded("checkout", &words(&script), GitClass::Short)
+                .expect_err("the step is refused");
+            assert_eq!(failed.status, 1);
+        });
+        assert!(bare.exists() && !tree.exists(), "only the bare write ran");
+    }
+
+    #[test]
+    fn a_git_step_under_the_marker_says_the_job_was_stopped() {
+        let case = Case::new("step-marked");
+        with_git_marked(&case, |git| {
+            let failed = git
+                .forwarded("fetch", &words(&alias("true")), GitClass::Short)
+                .expect_err("the step is refused");
+            assert_eq!(
+                failed.lines,
+                ["gate: remote fetch failed: the job gate-remote-k-0123456789ab was stopped"]
+            );
+            assert_eq!(failed.status, 1);
+        });
+    }
+
+    #[test]
+    fn a_back_commit_s_push_under_a_marker_for_its_job_never_runs() {
+        let case = Case::new("push-marked");
+        let (refused, ran) = (case.base.join("refused"), case.base.join("ran"));
+        with_git_marked(&case, |git| {
+            let script = alias(&format!("touch '{}'", refused.display()));
+            let failed = git
+                .bare_step_stoppable("push", &words(&script), GitClass::Short)
+                .expect_err("the push is refused");
+            assert_eq!(failed.status, 1);
+            assert_eq!(failed.lines, ["gate: remote push failed: the job gate-remote-k-0123456789ab was stopped"]);
+            let script = alias(&format!("touch '{}'", ran.display()));
+            assert!(
+                git.bare_step("back ref reset", &words(&script), GitClass::Short).is_ok(),
+                "a plain bare step still runs"
+            );
+        });
+        assert!(!refused.exists(), "the refused push never ran");
+        assert!(ran.exists(), "the plain bare step ran");
     }
 
     #[test]

@@ -51,7 +51,7 @@ use crate::outputs::{self, Asked};
 use crate::packages;
 use crate::preflight::{checked_root, layout_record};
 use crate::probe;
-use crate::process::{self, GroupRecord, Ran};
+use crate::process::{self, GroupRecord, Ran, StopMarker};
 use crate::run_lock;
 use crate::slots::{self, Untaken};
 use crate::stop::{Record, own_group, record_current, records_folder, unusable_refusal};
@@ -878,14 +878,16 @@ fn login_result<S: LineSink>(output: &Output<S>, login: LoginShell) -> Result<Lo
 
 /// The run's git for `request`, holding the work lock `lock`, found along `login_path`, its lines said through
 /// `output` and each step's group recorded in `<work>.pgid` under the run's job: the checkout's and the back commit's
-/// alike, so both run with the same pins.
+/// alike, so both run with the same pins. A step is refused once the run's stop marker names its job, but for one that
+/// writes the shared bare repository other than the back commit's push, which is refused at its spawn like any other
+/// step.
 pub(crate) fn run_git<'a, S: LineSink + 'static>(
     request: &'a Request<'_>,
     lock: &'a HeldLock,
     login_path: Option<&'a str>,
     output: &'a Arc<Output<S>>,
 ) -> RunGit<'a, S> {
-    let record = GroupRecord::new(PathBuf::from(group_record(request.work)), request.job, lock);
+    let record = GroupRecord::new(PathBuf::from(group_record(request.work)), request.job, lock).stoppable(request.work, request.job);
     RunGit::new(
         Git::of(&request.root, request.parent).along(login_path),
         request.lock,
@@ -1150,7 +1152,8 @@ fn unstarted<S: LineSink>(mut ready: Ready<'_>, output: &Output<S>, status: u8) 
 
 /// How the command of the run `ready` ended, and the status the run gives once it has run, sampled from `watches`'
 /// sampler: the command's own ([`command_status`]), the back commit made only after an end of its own
-/// ([`of_its_own`]) and the outputs trimmed to `watches`' budget; a command the box killed at its ceiling early enough
+/// ([`of_its_own`]) of a run no `box stop` marked ([`stopped_brought_back`] ends a marked one) and the outputs trimmed
+/// to `watches`' budget; a command the box killed at its ceiling early enough
 /// has its failure outputs packed after its kill line and tag ([`killed_brought_back`]) and still ends killed, and any
 /// other kill packs nothing ([`pack_after_kill`]). Whatever path the run took, a client gone is ruled last, in one
 /// place ([`cut_ended`]), which the run's end applies once more with the end returned here ([`run_reading`]). A run
@@ -1199,7 +1202,9 @@ fn commanded<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output<S>>, 
         parked(park, output);
     }
     let status = command_status(end);
-    let status = if of_its_own(end) {
+    let status = if of_its_own(end) && run_stopped(request) {
+        stopped_brought_back(ready, output, status, watches)
+    } else if of_its_own(end) {
         synced_back(ready, output, status, watches, &launch)
     } else {
         let status = back_commits_failed(output, request, status);
@@ -1349,12 +1354,38 @@ fn killed_brought_back<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Ou
     }
 }
 
+/// The status of the run `ready` a `box stop` marked, whose command ended by itself with `status` or whose back commit the
+/// stop cut short: `status`, or [`FAILED_STATUS`] when it was 0, with no back commit and no cross build; a pair run says
+/// [`BACK_COMMITS_FAILED`], and the failed run's set is packed as a failed command's is ([`failed_set_packed`]).
+fn stopped_brought_back<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output<S>>, status: u8, watches: &Watches) -> u8 {
+    let status = if status == 0 { FAILED_STATUS } else { status };
+    let status = back_commits_failed(output, &ready.request, status);
+    failed_set_packed(ready, output, None, watches);
+    status
+}
+
+/// Packs the failed run's set of the run `ready` ([`Asked::failed_run`] under [`Caps::BUILT_IN`]), the main repo's back
+/// commit `main` left out only for a run no stop marker names, as a marked run's git steps are refused; its own status
+/// is only said. Nothing for a run that asks for no outputs or whose failed run set is empty.
+fn failed_set_packed<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output<S>>, main: Option<&str>, watches: &Watches) {
+    let (Some(asked), Some(read)) = (&ready.request.outputs, &ready.outputs) else {
+        return;
+    };
+    let Some(reports) = asked.failed_run(Caps::BUILT_IN) else {
+        return;
+    };
+    let main = if run_stopped(&ready.request) { None } else { main };
+    // The run ends on its own status, so the pack's own is only said.
+    let _ = brought_back(ready, (&reports, read), main, output, watches, Packing::Failed);
+}
+
 /// Whether the command that ended as `end` reached an end of its own, an exit or a signal the box did not send, which
 /// alone is followed by a back commit: one the box killed for its ceiling or backstop, whose client is gone, that never
 /// started or that the box could not see to its end makes none, as the PC applies nothing of it; one the box killed at
 /// its ceiling early enough still has its failure outputs packed ([`killed_brought_back`], [`pack_after_kill`]), and
 /// one cut once it started has its failed run's set packed by the run's last step ([`cut_ended`]). A `box stop`'s
-/// `SIGTERM` reads as any other signal.
+/// `SIGTERM` reads as any other signal here; what tells a stopped run, whose command makes no back commit either, is
+/// its stop marker ([`run_stopped`]), looked at beside this ([`commanded`]).
 fn of_its_own(end: CommandEnd) -> bool {
     matches!(end, CommandEnd::Exited(_) | CommandEnd::Signalled(_))
 }
@@ -1368,12 +1399,15 @@ fn of_its_own(end: CommandEnd) -> bool {
 /// command has only its test reports and failure outputs brought back ([`Asked::failed_run`] under
 /// [`Caps::BUILT_IN`]), with no cross build, and ends on its own status whatever the pack gives, and one with no glob
 /// naming a `TestResults` folder, a failed sync-back or a cross build that did not pass packs nothing. A command the
-/// box killed never reaches here: its failure outputs are packed with no back commit ([`killed_brought_back`]). A
+/// box killed never reaches here: its failure outputs are packed with no back commit ([`killed_brought_back`]), nor does
+/// one of a run already marked by a `box stop` ([`stopped_brought_back`]), which also ends a run marked during its back
+/// commit; one marked after it ends failed, its failed run's set packed, or on its cross build's stopped look
+/// ([`outputs_brought`]). A
 /// client gone at a pack is ruled there ([`brought_back`]); one gone at any other point, during the back commit or the
 /// cross build among them, has the failed run's set packed, after the line of a back commit that failed, and the run's
 /// status set, by the run's last step ([`cut_ended`]).
 fn synced_back<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output<S>>, status: u8, watches: &Watches, launch: &Launch<'_>) -> u8 {
-    let commits = match back_committed(ready, output, status) {
+    let commits = match back_committed(ready, output, status, watches) {
         Ok(commits) => commits,
         Err(ended) => return ended,
     };
@@ -1385,14 +1419,21 @@ fn synced_back<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output<S>>
 /// The back commits of the run `ready`, whose command ended with `status`, made and pushed ([`back::back_commit`]);
 /// else the status the run ends on, its lines said: a failure as the client went, said to no one; a step that failed
 /// says, on a pair run, [`BACK_COMMITS_FAILED`], then `gate: remote sync-back failed: <why>`, and gives
-/// [`FAILED_STATUS`] for a command that exited 0, else `status`. A client gone has the failed run's set packed after
-/// these lines, by the run's last step ([`cut_ended`]).
-fn back_committed<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output<S>>, status: u8) -> Result<Vec<Option<String>>, u8> {
+/// [`FAILED_STATUS`] for a command that exited 0, else `status`. A step that failed once a `box stop` marked the run says
+/// no sync-back line and ends the run as a stopped one ([`stopped_brought_back`]). A client gone has the failed run's
+/// set packed after these lines, by the run's last step ([`cut_ended`]).
+fn back_committed<S: LineSink + 'static>(
+    ready: &Ready<'_>,
+    output: &Arc<Output<S>>,
+    status: u8,
+    watches: &Watches,
+) -> Result<Vec<Option<String>>, u8> {
     let request = &ready.request;
     match back::back_commit(ready, output) {
         Ok(commits) => Ok(commits),
         // Said to no one: the client is gone.
         Err(BackFailed::Gone(failed)) => Err(failure(output, &failed)),
+        Err(BackFailed::Step(_)) if run_stopped(request) => Err(stopped_brought_back(ready, output, status, watches)),
         Err(BackFailed::Step(why)) => {
             let failed = if status == 0 { FAILED_STATUS } else { status };
             let line = format!("gate: remote sync-back failed: {why}");
@@ -1423,9 +1464,10 @@ fn commits_said<S: LineSink>(request: &Request<'_>, commits: &[Option<String>], 
 }
 
 /// The status of the run `ready`, whose command ended with `status` and whose main repo's back commit is `main`, once
-/// its outputs are brought back: a passing command's cross build run first ([`cross_built`]), then its outputs
-/// ([`brought_back`]); a failed command's failed run set, ending on its own status; `status` for a run asking for no
-/// outputs.
+/// its outputs are brought back: a command that failed, or a command that passed whose run a `box stop` marked and
+/// which asks for no cross build, ends before any cross build with the failed run's set packed ([`failed_end`]); a
+/// passing command's cross build runs first ([`cross_built`]), then its outputs ([`brought_back`]); a cross build whose
+/// end leaves 0 for a run now marked gives [`FAILED_STATUS`] ([`cross_ended`]); `status` for a run asking for no outputs.
 fn outputs_brought<S: LineSink + 'static>(
     ready: &Ready<'_>,
     output: &Arc<Output<S>>,
@@ -1434,16 +1476,12 @@ fn outputs_brought<S: LineSink + 'static>(
     launch: &Launch<'_>,
 ) -> u8 {
     let request = &ready.request;
+    if let Some(ended) = failed_end(ready, output, (status, main), watches) {
+        return ended;
+    }
     let (Some(asked), Some(read)) = (&request.outputs, &ready.outputs) else {
         return status;
     };
-    if status != 0 {
-        if let Some(reports) = asked.failed_run(Caps::BUILT_IN) {
-            // A failed command ends on its own status, so the pack's own is only said.
-            let _ = brought_back(ready, (&reports, read), main, output, watches, Packing::Failed);
-        }
-        return status;
-    }
     match request.cross.as_ref().map(|cross| cross_built(launch, cross, output)) {
         None | Some(Crossed::Passed) => {
             if let Some(park) = watches.park_pack.as_deref() {
@@ -1451,9 +1489,38 @@ fn outputs_brought<S: LineSink + 'static>(
             }
             brought_back(ready, (asked, read), main, output, watches, Packing::Passed)
         }
-        Some(Crossed::Ended(ended)) => ended,
+        Some(Crossed::Ended(ended)) => cross_ended(request, ended),
         Some(Crossed::Gone) => CLOSED_STATUS,
     }
+}
+
+/// Whether the run `ready`, whose command ended with `status` and whose main repo's back commit is `main`, ends before
+/// any cross build with the failed run's set packed ([`failed_set_packed`]), and the status it ends on: a command that
+/// failed, or a command that passed whose run a `box stop` marked and which asks for no cross build. `None` while the
+/// run goes on, to its cross build and its outputs.
+fn failed_end<S: LineSink + 'static>(
+    ready: &Ready<'_>,
+    output: &Arc<Output<S>>,
+    (status, main): (u8, Option<&str>),
+    watches: &Watches,
+) -> Option<u8> {
+    let request = &ready.request;
+    let stopped = status == 0 && run_stopped(request);
+    if status == 0 && !stopped {
+        return None;
+    }
+    if stopped && request.cross.is_some() {
+        return None;
+    }
+    failed_set_packed(ready, output, main, watches);
+    Some(if stopped { FAILED_STATUS } else { status })
+}
+
+/// The status the cross build that ended as `ended` leaves the run `request`: a run a `box stop` marked by now ends
+/// [`FAILED_STATUS`] even when the cross build exited by a code, as a build that trapped the stop's signal does, with
+/// the lines the cross build already said.
+fn cross_ended(request: &Request<'_>, ended: u8) -> u8 {
+    if ended == 0 && run_stopped(request) { FAILED_STATUS } else { ended }
 }
 
 /// How a run's cross build leaves the run ([`cross_built`]).
@@ -1471,12 +1538,19 @@ enum Crossed {
 /// passed, the line saying how long it took said; else the status the run ends on, its outputs not brought back
 /// ([`Crossed::Ended`]), or [`Crossed::Gone`] for a client gone before or during it. A cross build that
 /// exited by a non-zero code says it failed and [`outputs::not_brought_back`]'s line, and leaves the passing command's
-/// 0, a build that trapped a `box stop`'s signal and exited by code among them; one a signal ended, that could not
+/// 0, a run a `box stop` marked by then ending [`FAILED_STATUS`] ([`cross_ended`]); one a signal ended, that could not
 /// start or that the box could not see to its end says the same lines and gives [`FAILED_STATUS`]; one the box killed gives
 /// [`KILLED_STATUS`](crate::lines::KILLED_STATUS) after its kill line and tag, as the box's kill of the command does.
+/// A run a `box stop` marked before this starts no cross build and says no start line of one: it says the line of a
+/// command stopped before it started ([`command::stopped_line`]), then the failed cross build's lines, and gives
+/// [`FAILED_STATUS`], as one the marker refuses at its spawn does after its start line.
 fn cross_built<S: LineSink + 'static>(launch: &Launch<'_>, build: &CrossBuild, output: &Arc<Output<S>>) -> Crossed {
     if output.client_gone() {
         return Crossed::Gone;
+    }
+    if matches!(stop_marked(launch.work, launch.job), Ok(true)) {
+        noted(output, GAT, &command::stopped_line(launch.job));
+        return cross_failed(build, command_status(CommandEnd::Failed), FAILED_STATUS, output);
     }
     noted(output, GAT, &cross_start_line(&build.rid, &build.words));
     let (cross_status, status) = match command::run_cross(launch, &build.words, output) {
@@ -1489,6 +1563,12 @@ fn cross_built<S: LineSink + 'static>(launch: &Launch<'_>, build: &CrossBuild, o
         CrossEnd::Killed => return Crossed::Ended(crate::lines::KILLED_STATUS),
         CrossEnd::Gone => return Crossed::Gone,
     };
+    cross_failed(build, cross_status, status, output)
+}
+
+/// Says that the cross build `build` failed with `cross_status` and that its outputs are not brought back; the run ends
+/// on `status`.
+fn cross_failed<S: LineSink>(build: &CrossBuild, cross_status: u8, status: u8, output: &Output<S>) -> Crossed {
     let not_brought = outputs::not_brought_back(cross::FAILED_REASON);
     Crossed::Ended(said(output, &[&cross::failed_line(&build.rid, cross_status), &not_brought], status))
 }
@@ -1840,7 +1920,7 @@ fn locked<S: LineSink + 'static>(
 ) -> Result<Placed, Unready> {
     let laying = request.laying();
     // Before the sweep, so a git an earlier run left running keeps its lock files.
-    earlier_group_cleared(&laying).map_err(|not| not_laid_out(output, request, not))?;
+    earlier_run_cleared(&laying, request.job).map_err(|not| not_laid_out(output, request, not))?;
     // Before the run's first git step, so no lock file an earlier run's ended git left fails it.
     swept(&laying).map_err(|not| not_laid_out(output, request, not))?;
     // Refused before the layout, so a payload naming a folder outside the work folder changes nothing there; the
@@ -2243,6 +2323,33 @@ pub(crate) fn group_record(work: &str) -> String {
     format!("{work}.pgid")
 }
 
+/// The stop marker of the work folder `work`, `<work>.stop`: `box stop` writes it, naming its job ([`marker_text`]),
+/// before it reads any group record; the run it names starts no further step a stop ends, and a later run removes it.
+pub(crate) fn stop_marker(work: &str) -> String {
+    format!("{work}.stop")
+}
+
+/// The whole text of a stop marker naming the run's job `job`: the name and a line feed.
+pub(crate) fn marker_text(job: &str) -> String {
+    format!("{job}\n")
+}
+
+/// Whether a `box stop` marked the run of the job `job` in the work folder `work`: its stop marker names the job
+/// ([`StopMarker::names_job`]), the answer a step's child gets before its program would run.
+///
+/// # Errors
+///
+/// Why the marker could not be read.
+pub(crate) fn stop_marked(work: &str, job: &str) -> io::Result<bool> {
+    StopMarker::new(&stop_marker(work), job).names_job()
+}
+
+/// Whether a `box stop` marked the run of `request` ([`stop_marked`]); a marker that cannot be read counts as none, as it
+/// does for a step's child.
+pub(crate) fn run_stopped(request: &Request<'_>) -> bool {
+    matches!(stop_marked(request.work, request.job), Ok(true))
+}
+
 /// Looks at each group record an earlier run of `laying`'s work folder left, its git step's `<work>.pgid`, its tool
 /// restore's `<work>.tools.pgid` and its package restore's `<work>.packages.pgid` ([`earlier_record_cleared`]), a box
 /// that ended without removing it:
@@ -2261,6 +2368,37 @@ pub(crate) fn earlier_group_cleared(laying: &Laying<'_>) -> Result<(), NotLaidOu
         earlier_record_cleared(&record)?;
     }
     Ok(())
+}
+
+/// What an earlier run of `laying`'s work folder left cleared for the run of the job `job`, under the work lock: its
+/// group records ([`earlier_group_cleared`]), then the stop marker of another job ([`earlier_stop_cleared`]).
+fn earlier_run_cleared(laying: &Laying<'_>, job: &str) -> Result<(), NotLaidOut> {
+    earlier_group_cleared(laying)?;
+    earlier_stop_cleared(laying.work, job)
+}
+
+/// Removes the stop marker of the work folder `work` unless it names the run's own job `job`: a stop that came before
+/// the run held the work lock still holds. A missing one is fine. The marker is renamed aside, looked at again there and
+/// put back when it names the run's job, so a stop of this run that writes it meanwhile is not lost. One that cannot be
+/// read, a folder or a link at its name, or that cannot be removed refuses the run `layout`.
+fn earlier_stop_cleared(work: &str, job: &str) -> Result<(), NotLaidOut> {
+    let marker = stop_marker(work);
+    let refused = |what: &str, error: &io::Error| NotLaidOut::Refused(format!("cannot {what} {marker}: {error}"));
+    if stop_marked(work, job).map_err(|error| refused("read", &error))? {
+        return Ok(());
+    }
+    // Named as a record's temp file is, so a prune of the key removes one a killed box left.
+    let aside = format!("{marker}.gate-new-{}-aside", std::process::id());
+    match fs::rename(&marker, &aside) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        moved => moved.map_err(|error| refused("remove", &error))?,
+    }
+    let own = StopMarker::new(&aside, job).names_job().map_err(|error| refused("read", &error))?;
+    if own {
+        fs::rename(&aside, &marker).map_err(|error| refused("put back", &error))
+    } else {
+        removed(&aside)
+    }
 }
 
 /// [`earlier_group_cleared`] for the one group record `record`: a git step's `<work>.pgid`, a tool restore's
@@ -7267,5 +7405,293 @@ mod tests {
             "{said:?}"
         );
         assert!(!case.has_back_ref(), "no back commit");
+    }
+
+    /// The job of the case's runs.
+    fn own_job() -> String {
+        format!("gate-remote-{KEY}-0123456789ab")
+    }
+
+    /// The line of a command, a restore or a cross build a stop of `job` came before.
+    fn stopped_before(job: &str) -> String {
+        format!("gate: the gate failed while running the command: the job {job} was stopped before the command started")
+    }
+
+    /// The stop marker of the case's work folder.
+    fn marker_of(case: &Case) -> PathBuf {
+        PathBuf::from(format!("{}.stop", case.work()))
+    }
+
+    /// Whether a line of `said` starts with `start`.
+    fn says(said: &[String], start: &str) -> bool {
+        said.iter().any(|line| line.starts_with(start))
+    }
+
+    /// A sink that keeps every line and stops the job of `payload` with `box stop` once it is given a line starting with
+    /// `from`, before the run goes on.
+    struct StopFrom {
+        from: String,
+        payload: Payload,
+        stopped: AtomicBool,
+        lines: Mutex<Vec<String>>,
+    }
+
+    impl LineSink for StopFrom {
+        fn write_line(&self, _stream: Stream, line: &str) -> std::io::Result<()> {
+            let text = gate_wire::stamp::unstamped(line).text;
+            self.lines.lock().unwrap_or_else(PoisonError::into_inner).push(text.to_owned());
+            if text.starts_with(&self.from) && !self.stopped.swap(true, Ordering::SeqCst) {
+                let mut console = Console::captured();
+                if stop(&self.payload, &mut console) != 0 {
+                    return Err(std::io::Error::other(format!("the stop failed: {:?}", console.err)));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs the whole run of `json` along `login`'s `PATH`, stopped with `box stop` as it says its first line starting
+    /// with `from`; the status and the lines said.
+    fn run_stopped_at(json: &Value, from: &str, login: super::LoginShell) -> (u8, Vec<String>) {
+        let payload = decoded(json);
+        let output = Arc::new(Output::new(StopFrom {
+            from: from.to_owned(),
+            payload: decoded(json),
+            stopped: AtomicBool::new(false),
+            lines: Mutex::default(),
+        }));
+        let status = run_reading(&payload, &output, &free_watches(), login, &mut fed(NO_FILES));
+        let said = output.sink().lines.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(
+            output.sink().stopped.load(Ordering::SeqCst),
+            "the run said the line the stop waits for: {said:?}"
+        );
+        (status, said)
+    }
+
+    #[test]
+    fn an_earlier_jobs_marker_is_removed_by_the_next_run() {
+        let case = Case::new("marker-earlier");
+        let commit = case.snapshot(&[("a.txt", "a\n")]);
+        fs::write(marker_of(&case), format!("gate-remote-{KEY}-ffffffffffff\n")).expect("the marker is written");
+        let (status, said) = ran(&case.json(&commit, &json!({})));
+        assert_eq!(status, 0, "{said:?}");
+        assert_eq!(case.head(), commit);
+        let left: Vec<String> = fs::read_dir(format!("{}/work", case.root()))
+            .expect("the folder is read")
+            .map(|entry| entry.expect("an entry is read").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".stop"))
+            .collect();
+        assert!(left.is_empty(), "the marker goes, and nothing of it is left: {left:?}");
+
+        fs::create_dir(marker_of(&case)).expect("a folder takes the marker's name");
+        let (status, said) = ran(&case.json(&commit, &json!({})));
+        assert_eq!(status, REFUSED_STATUS, "{said:?}");
+        assert_eq!(said[0], refused_line(NONCE, Refusal::Layout));
+    }
+
+    #[test]
+    fn a_marker_naming_this_run_s_job_is_kept_and_refuses_its_first_step() {
+        let case = Case::new("marker-own");
+        let commit = case.snapshot(&[("a.txt", "a\n")]);
+        let json = case.json(&commit, &json!({}));
+        assert_eq!(stop(&decoded(&json), &mut Console::captured()), 0, "a stop before the run's lock");
+        let (status, said) = ran(&json);
+        assert_eq!(status, 1, "{said:?}");
+        assert_eq!(said.len(), 1, "the first step's failure alone: {said:?}");
+        assert!(!Path::new(&format!("{}/.git/HEAD", case.work())).exists(), "git never ran");
+        assert_eq!(
+            fs::read_to_string(marker_of(&case)).ok(),
+            Some(format!("{}\n", own_job())),
+            "the marker is kept"
+        );
+    }
+
+    #[test]
+    fn a_stop_between_readiness_and_the_command_starts_nothing() {
+        let case = Case::new("stopped-ready");
+        let commit = case.snapshot(&[("a.txt", "a\n")]);
+        let payload = decoded(&case.commanded(&commit, &["/bin/sh", "-c", "echo x > x.txt"]));
+        let output = Arc::new(Output::new(RecordingSink::default()));
+        let mut ready = prepare(&payload, &output, quiet_periods(), own_path).expect("the run is ready");
+        assert_eq!(stop(&payload, &mut Console::captured()), 0);
+
+        let (end, status) = super::commanded(&ready, &output, &free_watches());
+
+        tmp_cleared(&mut ready);
+        let said = stderr_of(&output);
+        assert_eq!((end, status), (CommandEnd::Failed, 1), "{said:?}");
+        assert_eq!(said.last(), Some(&stopped_before(&own_job())), "{said:?}");
+        assert!(!said.contains(&started_line(NONCE)), "no start marker: {said:?}");
+        assert!(!Path::new(&format!("{}.command", case.work())).exists(), "no command record");
+        assert!(!Path::new(&case.work()).join("x.txt").exists(), "the command never ran");
+        assert!(!case.has_back_ref(), "no back commit");
+    }
+
+    /// Runs a run of `case` whose snapshot holds `files`, with `extra` keys, stopped right after its checkout, and checks
+    /// that its restore, along the dotnet shim, is refused.
+    fn restore_refused(case: &Case, files: &[(&str, &str)], extra: &Value) {
+        let log = case.dotnet_shim("exit 0");
+        let commit = case.snapshot(files);
+        let done = format!("{}done ", checkout_prefix(NONCE));
+        let (status, said) = run_stopped_at(&case.json(&commit, extra), &done, shim_login);
+        assert_eq!(status, 1, "{said:?}");
+        assert_eq!(said.last(), Some(&stopped_before(&format!("{}-tools", own_job()))), "{said:?}");
+        assert!(!said.contains(&refused_line(NONCE, Refusal::Tools)), "no tools tag: {said:?}");
+        assert!(!said.contains(&started_line(NONCE)), "no start marker: {said:?}");
+        assert!(restores(&log).is_empty(), "the restore never ran");
+        assert!(!case.tools_record().exists(), "no tools record");
+    }
+
+    #[test]
+    fn a_tool_restore_under_the_marker_says_so_with_status_1_and_no_tag() {
+        restore_refused(&Case::new("tools-marked"), &[(MANIFEST_PATH, MANIFEST)], &json!({}));
+    }
+
+    #[test]
+    fn a_pre_restore_under_the_marker_says_so_with_status_1_and_no_tag() {
+        restore_refused(
+            &Case::new("pre-restore-marked"),
+            &[("p.csproj", "<Project />\n")],
+            &json!({ "PreRestore": PRE_RESTORE }),
+        );
+    }
+
+    /// Runs a passing command with a cross build, stopped as the run says its first line starting with `from`, and checks
+    /// that the cross build never runs and the run ends 1 on its lines; the lines said.
+    fn cross_refused(name: &str, from: &str) -> Vec<String> {
+        let (case, commit) = outputs_case(name);
+        let marker = case.base.with_file_name("cross-ran");
+        let json = case.json(
+            &commit,
+            &json!({
+                "Command": ["/bin/sh", "-c", "mkdir -p bin && echo k > bin/kept.txt"],
+                "Identity": identity(),
+                "Outputs": ["bin/**"],
+                "CrossBuild": { "Rid": "win-x64", "Words": ["/bin/sh", "-c", format!(": > '{}'", marker.display())] },
+            }),
+        );
+        let (status, said) = run_stopped_at(&json, from, own_path);
+        assert_eq!(status, 1, "{said:?}");
+        let lines = [
+            stopped_before(&own_job()),
+            crate::cross::failed_line("win-x64", 1),
+            crate::outputs::not_brought_back(crate::cross::FAILED_REASON),
+        ];
+        assert!(said.ends_with(&lines), "{said:?}");
+        assert!(!marker.exists(), "the cross build never ran");
+        assert!(!case.archive().exists(), "nothing is packed");
+        said
+    }
+
+    #[test]
+    fn a_cross_build_under_the_marker_is_refused_at_its_spawn() {
+        cross_refused("cross-marked", gate_wire::CROSS_STEP_START);
+    }
+
+    #[test]
+    fn a_stop_between_the_back_commit_and_the_cross_build_starts_none() {
+        let said = cross_refused("cross-unstarted", gate_wire::BACK_COMMIT_NONE);
+        assert!(!says(&said, gate_wire::CROSS_STEP_START), "no cross build is started: {said:?}");
+    }
+
+    #[test]
+    fn a_cross_build_that_traps_a_stop_s_signal_and_exits_3_ends_1() {
+        let (case, commit) = outputs_case("cross-traps-stop");
+        let json = case.json(
+            &commit,
+            &json!({
+                "Command": ["/bin/sh", "-c", "mkdir -p bin && echo k > bin/kept.txt"],
+                "Identity": identity(),
+                "Outputs": ["bin/**"],
+                "CrossBuild": {
+                    "Rid": "win-x64",
+                    "Words": ["/bin/sh", "-c", "trap 'exit 3' TERM; echo cross-here; sleep 600"],
+                },
+            }),
+        );
+        let (status, said) = run_stopped_at(&json, "cross-here", own_path);
+        assert_eq!(status, 1, "{said:?}");
+    }
+
+    #[test]
+    fn a_stop_during_the_back_commit_says_no_sync_back_line_and_packs_the_failed_set() {
+        let (case, commit) = dumps_case("back-stopped");
+        shim_after_add(&case, &format!("echo {} > '{}'", own_job(), marker_of(&case).display()));
+        let script = "mkdir -p dumps && echo dmp > dumps/a.dmp; echo x > x.txt";
+        let json = failure_json(&case, &commit, script, (&["bin/**"], &["dumps/*.dmp"]));
+        let (status, said) = run_fed(&json, &mut fed(NO_FILES), &free_watches());
+        assert_eq!(status, 1, "a command that exited 0 under a stop: {said:?}");
+        let texts: Vec<String> = said.iter().map(|(_, line)| line.clone()).collect();
+        assert!(!says(&texts, "gate: remote sync-back failed"), "{said:?}");
+        assert!(!case.has_back_ref(), "no back commit");
+        assert_eq!(members_of(&case.archive()), ["dumps/a.dmp"], "the failed run's set is packed: {said:?}");
+    }
+
+    /// Runs every git step of this thread through a shim that runs `after` once git's step whose words hold `when` has
+    /// run; every other step is the real git's.
+    fn shim_after(case: &Case, when: &str, after: &str) {
+        let shim = case.base.with_file_name("git-shim");
+        let script = format!(
+            "#!/bin/sh\n'{git}' \"$@\"\nstatus=$?\ncase \" $* \" in\n*\" {when} \"*) {after};;\nesac\nexit $status\n",
+            git = real_git().display()
+        );
+        fs::write(&shim, script).expect("the shim is written");
+        fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("the shim is made runnable");
+        test_program::set(&shim);
+    }
+
+    #[test]
+    fn a_run_stopped_between_commit_tree_and_the_push_makes_no_back_commit_and_ends_1() {
+        let case = Case::new("stop-before-push");
+        let commit = case.snapshot(&[("a.txt", "a\n")]);
+        shim_after(&case, "commit-tree", &format!("echo {} > '{}'", own_job(), marker_of(&case).display()));
+        let json = case.commanded(&commit, &["/bin/sh", "-c", "echo x > x.txt"]);
+        let (status, said) = run_fed(&json, &mut fed(NO_FILES), &free_watches());
+        assert_eq!(status, 1, "{said:?}");
+        let texts: Vec<String> = said.iter().map(|(_, line)| line.clone()).collect();
+        assert!(!says(&texts, "gate: remote sync-back failed"), "{said:?}");
+        assert!(!case.has_back_ref(), "no back ref is pushed: {said:?}");
+    }
+
+    #[test]
+    fn a_run_stopped_after_its_back_commit_ends_1_with_no_outputs_asked_for() {
+        let case = Case::new("stop-after-push");
+        let commit = case.snapshot(&[("a.txt", "a\n")]);
+        shim_after(&case, "push", &format!("echo {} > '{}'", own_job(), marker_of(&case).display()));
+        let json = case.commanded(&commit, &["/bin/sh", "-c", "echo x > x.txt"]);
+        let (status, said) = run_fed(&json, &mut fed(NO_FILES), &free_watches());
+        assert_eq!(status, 1, "a run stopped after its back commit: {said:?}");
+        assert!(case.has_back_ref(), "the back commit was pushed before the stop: {said:?}");
+    }
+
+    #[test]
+    fn a_run_stopped_after_its_back_commit_packs_its_failed_set_and_ends_1() {
+        let (case, commit) = dumps_case("stop-after-push-outputs");
+        shim_after(&case, "push", &format!("echo {} > '{}'", own_job(), marker_of(&case).display()));
+        let script = "mkdir -p dumps && echo dmp > dumps/a.dmp; echo x > a.txt";
+        let json = failure_json(&case, &commit, script, (&["bin/**"], &["dumps/*.dmp"]));
+        let (status, said) = run_fed(&json, &mut fed(NO_FILES), &free_watches());
+        assert_eq!(status, 1, "a run stopped after its back commit: {said:?}");
+        assert!(case.has_back_ref(), "the back commit was pushed before the stop: {said:?}");
+        let texts: Vec<String> = said.iter().map(|(_, line)| line.clone()).collect();
+        assert!(!says(&texts, "gate: remote outputs not brought back"), "{said:?}");
+        assert_eq!(members_of(&case.archive()), ["dumps/a.dmp"], "the failed run's set is packed: {said:?}");
+    }
+
+    #[test]
+    fn a_stopped_add_says_no_lfs_check_line() {
+        let case = Case::new("stop-add-no-lfs");
+        let main = case.snapshot(&[("a.txt", "a\n")]);
+        let lib = case.lib_snapshot(&[("b.txt", "b\n")]);
+        shim_after(&case, "commit-tree", &format!("echo {} > '{}'", own_job(), marker_of(&case).display()));
+        let extra = json!({"Command": ["/bin/sh", "-c", "echo c > c.txt; echo d > ../lib/d.txt"], "Identity": identity()});
+        let (status, said) = whole_run(&case.pair_json(&main, &lib, &extra));
+        let texts: Vec<String> = said.iter().map(|(_, line)| line.clone()).collect();
+        assert_eq!(status, 1, "{said:?}");
+        assert!(
+            !texts.iter().any(|line| line.starts_with("gate: remote leftover-LFS check could not run")),
+            "no leftover-LFS check is said for a stopped add: {said:?}"
+        );
     }
 }

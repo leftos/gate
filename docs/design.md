@@ -6039,6 +6039,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
     After a command that exited 0 and pushed its back commits, and before the outputs are walked, the box runs `Words` as a second command with the first's working folder, environment and `Timeout`, a fresh ceiling of its own; its output is forwarded as the command's, and `box stop` ends it as it ends the command.
 
+    A run the stop marker names before it starts says the refused command's line, then the two failed cross build lines below, with status 1 and no start line; one refused at its spawn says them after its start line.
+
     Just before it starts, the box says `gate: cross build for <rid>: <Words joined by spaces>` on its stamped standard error; the PC's log scan ([Log and tail](#log-and-tail)) counts no `out` or `err` line after that line, so the cross build's own error text never fails a passing command, while the gate's own lines after it still do. It says no start marker, kill tag or adjusted line of its own.
 
   A cross build that exits 0 says `gate: the cross build for <rid> took <s> s` and the outputs are brought back. One that ends otherwise says `gate: the cross build for <rid> failed with exit <status>; the Windows outputs were not brought back`, then `gate: remote outputs not brought back: the cross build failed`.
@@ -6127,7 +6129,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A lock the age prune cannot open prints `gate: remote could not open the work folder lock <path>: <error>`, and the keyed prune that key's could-not line.
 
-  Under the lock, an idle key (or any named key) loses its records in this order: `<key>.layout` is written as `changing`; `.warm`, `.ran`, `.packages`, `.tools`, `.inputs`, `.sent-build`, `.ceiling`, `.command`, `.pgid`, `.tools.pgid` and `.packages.pgid` are removed; the folder is renamed to `<root>/pruned/<key>.<pid>.<nanos>`; then `.layout`, `.index`, `.index.lock` and the temp files of the key's records (`<key>.<name>.gate-new-*`) are removed.
+  Under the lock, an idle key (or any named key) loses its records in this order: `<key>.layout` is written as `changing`; `.warm`, `.ran`, `.packages`, `.tools`, `.inputs`, `.sent-build`, `.ceiling`, `.command`, `.stop`, `.pgid`, `.tools.pgid` and `.packages.pgid` are removed; the folder is renamed to `<root>/pruned/<key>.<pid>.<nanos>`; then `.layout`, `.index`, `.index.lock` and the temp files of the key's records (`<key>.<name>.gate-new-*`) are removed.
 
   The lock is let go and the renamed folder deleted. A key with no folder has its records removed. A failed rename leaves `.layout` reading `changing`, so the next run clears the folder whole.
 
@@ -6149,6 +6151,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   | `<key>.inputs` | the `inputs` verb's record of installed inputs | removes before the rename |
   | `<key>.packages` | the package restore's record of the lockfile folders whose install passed | removes before the rename |
   | `<key>.ran` | the ran record: when a command first started in the folder | removes before the rename |
+  | `<key>.stop` | the stop marker `box stop` writes | removes before the rename |
   | `<key>.warm`, `<key>.sent-build` | not written by the Unix box (named so a later writer needs no prune change) | removes before the rename |
   | `<key>.layout` | the layout record (`single`, `pair ...`) | marks `changing`, removes after the rename |
   | `<key>.index`, `<key>.index.lock` | the back commit's copied index and git's lock on it | removes after the rename |
@@ -6375,6 +6378,18 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A run records each git step's process group in `<Work>.pgid` (the job name, the decimal group, the decimal session id and the leader's start as `<sec>.<usec>` with six digits, one per line) a tool restore's in `<Work>.tools.pgid` and a package restore's in `<Work>.packages.pgid`.
 
+  Once the root and `<root>/work` are judged, and before it reads any record, `stop` writes the stop marker `<Work>.stop`, the base job's name and a line feed, so it reaches a run that is between two steps, when no record names a group.
+
+    One it cannot write says `gate: remote could not signal the stop of job <job>: <error>` and it goes on to the records, which alone give its status.
+
+    A run whose job the marker names starts no further git step, tool restore, pre-restore, package restore, command or cross build. Each child looks once its group record is in place and before its exec, so either the stop finds the record or the child finds the marker. A step that writes the shared bare repository is exempt, but for the back commit's push: refused at its spawn, it never runs git, so it leaves no lock there.
+
+    A refused git step says `gate: remote <step> failed: the job <job> was stopped` with status 1. A refused command, restore or install says `gate: the gate failed while running the command: the job <job> was stopped before the command started` with status 1.
+
+    The `<job>` of a refused restore is `<Job>-tools`, of a refused install `<Job>-packages`; neither has a `tools` refusal tag.
+
+    A later run, under the work lock and after its group records are cleared, removes a marker that does not name its own job; a prune removes it too. One that the run cannot read (a folder or a link at its name) or cannot remove refuses the run `layout`.
+
   A record that does not name the payload's job (`<Job>-tools` for the second, `<Job>-packages` for the third) stops nothing, and neither does a record that is stale (the stale-record rules in "The run's git steps" below): `stop` says nothing, exits 0 and leaves the record, since only a run removes one, under the work lock.
 
     The group gets `SIGTERM` with `SIGCONT` right after it (so a stopped group takes the TERM), then `SIGKILL` after 10 s, and 2 s more to end; the record is read again before each signal, and a group it no longer names is never signalled.
@@ -6395,6 +6410,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A record that cannot be read again before a signal fails the stop with `gate: remote could not stop job <name>: cannot read <record>: <error>` (status 1), and nothing more is signalled. The lines are the Windows box's `gate: remote stopped job <name>` and `gate: remote could not stop job <name>: <why>`.
 - **The command.** The routed command starts from the payload's word list, exec'd directly with no shell, the program found along the login `PATH`, with stdin null and both streams forwarded line by line. The order is the start marker `gate-remote-started: <nonce>` on stderr, bare, as the Windows box says it, a client-gone probe, `<Work>.command` written, a second probe, the spawn; a client gone at a probe starts nothing and gives 255.
+
+    A run the stop marker already names says the refused command's line (`stop`, above) with no start marker, and writes nothing; one marked later says it after the marker and leaves no `.command` record. A marker that cannot be read before the command says `gate: remote cannot read the stop signal of job <job>: <error>; starting the command`, and the command starts.
   - **Environment.** The box's own, then `PATH` set to the login shell's, then `NUGET_SCRATCH` (below), then the payload's `Env`, then `GODOT_PATH` (Godot, below), then the build-server settings (every case variant of each name removed first; the list is `build_server_settings` in `gate-wire`, which the Windows gate maps over unchanged), then `GATE_BOX_JOB=<job>`, then `GATE_CEILING_FILE=<Work>.ceiling` for a run with a `Timeout` (removed, an inherited value included, for one without).
 
     In the child before the exec, `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` are back to default and the signal mask is cleared.
@@ -6422,7 +6439,9 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
     When the run resolves no Godot (no root, the root not an absolute path, or no such install), `GODOT_PATH` is removed, an inherited value included, and a Godot console word fails 127 with `gate: remote could not start <word>: <error>`, never falling back to the `PATH`. A version with no root fails 127 here where the Windows box falls back to the `PATH` (GATE-699 owns the difference). The payload's `Env` setting `GODOT_PATH` is refused as on the Windows box.
   - **Blender.** A payload with a `BlenderVersion` resolves `<GATE_BLENDER_ROOT>/<folder>/Blender.app/Contents/MacOS/Blender` under the login shell's root, by the probe's choice of folder, and sets each blender-kind `EngineEnv` name to that path after the payload's `Env`, for every command. A payload without one removes each blender name's inherited value and keeps a caller's `Env` pair for it. A version that does not resolve ends the run 127 before its command (above, the run's refused keys).
-  - **`<Work>.command`.** The record is `{UTC start, round-trip format} {job}`, mode 0600, written before the spawn. It is kept when a signal ended the command, the box ended it (client gone), the client is gone at the end, the runner failed once the command had started or left the group, the lock was lost, or a leftover process still held the output; it is removed after a clean exit, for a command that never started and for one whose setup failed (Statuses, below), each removal only while the work lock is still held.
+  - **`<Work>.command`.** The record is `{UTC start, round-trip format} {job}`, mode 0600, written before the spawn.
+
+    It is kept when a signal ended the command, the box ended it (client gone), the client is gone at the end, the runner failed once the command had started or left the group, the lock was lost, or a leftover process still held the output; it is removed after a clean exit, for a command that never started, for one the stop marker refused and for one whose setup failed (Statuses, below), each removal only while the work lock is still held.
 
     A failed write says `gate: remote could not write <Work>.command: <error>` with status 1; a failed removal says `gate: remote could not remove <Work>.command: <error>` and the run's status stands. A `<Work>.command` that is not a plain file (a folder, a link) refuses `layout` (75) before the start marker, with the layout line `<Work>.command is a link or not a file`.
   - **Heartbeat.** From before the checkout to the run's end the box says `gate-remote-heartbeat: <cpu ms>` on stderr every 5 s, with the command group's CPU, each process counted once and mach ticks converted by the timebase. It is said under the output lock and dropped once the client is gone. A heartbeat that cannot start says `gate: remote heartbeat stopped: cannot start the heartbeat: <error>` and the run goes on.
@@ -6476,9 +6495,15 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   - **Rosetta.** Before the start marker, a `gate-box` translated by Rosetta (`sysctl.proc_translated` is 1) cannot read the CPU times of the run, so it refuses with status 75, `gate-remote-refused: <nonce> install` and `gate: remote gate-box runs under Rosetta on this builder, whose CPU times it cannot read: install the arm64 build`.
 
     A flag that cannot be read says `gate: remote could not read sysctl.proc_translated: <error>; taking the box as native` and goes on; off macOS a missing flag reads as native, silently.
-- **The back commit.** (A pair's is below.) After a command that ended on its own, an exit status or a signal the box did not send, and while the work lock is held, the box commits the tree the command left and pushes it to the bare repository's `refs/gate-back/<key>`.
+- **The back commit.** (A pair's is below.) After a command that ended on its own, an exit status or a signal the box did not send, of a run no stop marker names, and while the work lock is held, the box commits the tree the command left and pushes it to the bare repository's `refs/gate-back/<key>`.
 
-  None is made after a ceiling or backstop kill (124), a client gone (255), a command that never started or one the box failed to run. A `box stop` while the client is still connected is a signal the box did not send, so it is followed by a back commit.
+  None is made after a ceiling or backstop kill (124), a client gone (255), a command that never started or one the box failed to run.
+
+  A `box stop` while the client is still connected is followed by none, through its marker (`stop`, above); one that could not write the marker leaves a signal the box did not send, so it is followed by one.
+
+    A stopped run ends on the command's own status (143 for one the signal ended), or 1 when that was 0. It says no `gate: remote sync-back failed` line and starts no cross build, a pair run says `gate: remote back commits: failed`, and the failed run's set is packed as for a failed command (Outputs).
+
+    The same holds for a run marked during its back commit whose step the marker refused.
 
   The work folder's `.git/index` is copied to `<Work>.index` only while the work lock is held.
 
@@ -6521,7 +6546,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A wait that runs out says `gate: remote lock dotnet_tools stayed held past 300 s; nothing ran`, and a lock that cannot be taken `gate: remote could not take lock dotnet_tools: <why>`. Either is followed by the `tools` refusal tag and `gate: remote work folder <key> could not restore its dotnet tools`, status 75. A client gone during the wait ends 255 having started nothing.
 
-  A `box stop` does not end the wait, as it does not end a `--lock` wait. A killed box's restore keeps the next taker waiting until the restore's process group has ended, and a group that outlives its kill keeps the holder record. The short `--timeout` case and what the lock does not cover are as on the Windows box.
+  A `box stop` does not end the wait, as it does not end a `--lock` wait; the restore it waited for is then refused (`stop`, above). A killed box's restore keeps the next taker waiting until the restore's process group has ended, and a group that outlives its kill keeps the holder record. The short `--timeout` case and what the lock does not cover are as on the Windows box.
 
   A restore ended by a signal, a `box stop` among them, says `gate: remote tool restore failed (signal <n>)` and ends 1 with no tag.
 
@@ -6529,7 +6554,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   It says `gate: restore for the framework override took <n.n> s`. A nonzero exit says `gate: remote restore for the framework override failed (status <n>)`, a start that failed `gate: remote could not start the restore for the framework override: <why>`, and either then the `tools` refusal tag and `gate: remote work folder <key> could not restore its framework override`, status 75.
 
-  A signal says `... failed (signal <n>)` and ends 1 with no tag. A `box stop` during it ends its group and runs no command.
+  A signal says `... failed (signal <n>)` and ends 1 with no tag. A `box stop` during it ends its group and runs no command, and one before it starts refuses it (`stop`, above).
 
   Status 1 also follows `gate: remote could not read the tool manifest <path>: <error>`, `gate: remote could not place the tool manifest <path> under the work folder <work>`, `gate: remote could not write <Work>.tools: <why>`, `gate: remote could not resolve the work folder <work> or the folder <place>: <error>`, and `gate: remote could not see the dotnet tool restore to its end: <why>`; an unreadable record only notes `gate: remote could not read <Work>.tools: <error>; restoring the tools` and restores.
 
@@ -6556,7 +6581,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A link at a lockfile's name stops the walk and fails the run on the read (`gate: remote could not read the lockfile <path>: <error>`), as on Windows; a start folder that is a file walks on up.
 
-  A `check-ignore` ended by a signal, a `box stop` among them, ends the run with status 1 and `gate: remote check-ignore failed: git ended with signal <n>`.
+  A `check-ignore` ended by a signal, a `box stop` among them, ends the run with status 1 and `gate: remote check-ignore failed: git ended with signal <n>`, and one the stop marker refuses ends it with the refused git step's line (`stop`, above).
 
   A manager missing from the login `PATH`, or an install that fails, refuses the run 75 with the `tools` tag and `gate: remote work folder <key> could not restore its <name> packages`, the failed install first saying `gate: remote package restore failed (status <n>)`; one ended by a signal says `(signal <n>)` and ends 1 with no tag.
 

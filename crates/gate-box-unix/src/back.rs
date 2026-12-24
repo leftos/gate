@@ -16,7 +16,7 @@ use crate::command::removed_if_held;
 use crate::console::{GAT, LineSink, Output, Stream};
 use crate::files::{self, HeldLock};
 use crate::git::{Failed, GitClass, RunGit};
-use crate::run::{Ready, Repo, Request, back_ref_cleared, names_lfs, run_git};
+use crate::run::{Ready, Repo, Request, back_ref_cleared, names_lfs, run_git, run_stopped};
 
 /// The back commit's message, as the Windows box writes it.
 const MESSAGE: &str = "gate-remote back";
@@ -36,8 +36,10 @@ pub enum BackFailed {
 /// run, the failing repo's own ([`undone`]), so the PC finds a back commit of every changed repo or of none; a work
 /// lock found lost before or after a push deletes nothing, as another run may hold the back refs then. All under
 /// the run `ready`'s work lock, git found along its login `PATH` (the box's own for `None`), each repo's steps pinned to
-/// its LFS storage ([`crate::lfs::RunLfs::storage_of`]), its lines said through `output`. Each repo's commit in the
-/// order of [`Request::repos`], `None` for a repo whose tree is unchanged.
+/// its LFS storage ([`crate::lfs::RunLfs::storage_of`]), its lines said through `output`, and its push refused at its
+/// spawn once the run's stop marker names its job ([`RunGit::bare_step_stoppable`]), though still a bare write a client
+/// gone neither keeps from starting nor cuts short. Each repo's commit in the order of [`Request::repos`], `None` for a
+/// repo whose tree is unchanged.
 ///
 /// # Errors
 ///
@@ -58,7 +60,7 @@ pub fn back_commit<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<Output
         let step = repo.step("push");
         // A lock lost before the push deletes nothing: another run may hold the work folder and its back refs now.
         held(request, lock, &step).map_err(|failed| back_failed(output, failed))?;
-        if let Err(failed) = git.bare_step(
+        if let Err(failed) = git.bare_step_stoppable(
             &step,
             &repo.git_tree().args(&[
                 "push",
@@ -134,8 +136,9 @@ fn undone<S: LineSink + 'static>(request: &Request<'_>, pushed: &[&Repo<'_>], gi
 /// in turn. A tree equal to `HEAD^{tree}` is no commit; else `commit-tree -p HEAD`, the lock looked at before it. Else
 /// why the commit was not made: on a repo with no LFS scratch folder (`scratch` false) whose attributes name the LFS
 /// filter ([`names_lfs`]), a failed `add -A` says the Windows box's [`NO_STORAGE_ADD`], as git-lfs's clean found no
-/// storage it could make. With a scratch folder, git-lfs's clean of a file the command changed writes its object into
-/// that folder, which the run's end removes: the back commit carries the file's pointer, as on the Windows box.
+/// storage it could make; a failed `add -A` of a run a stop marker marked skips that check and says git's own failure.
+/// With a scratch folder, git-lfs's clean of a file the command changed writes its object into that folder, which the
+/// run's end removes: the back commit carries the file's pointer, as on the Windows box.
 fn repo_back_commit<S: LineSink + 'static>(
     request: &Request<'_>,
     (repo, scratch): (&Repo<'_>, bool),
@@ -151,7 +154,7 @@ fn repo_back_commit<S: LineSink + 'static>(
     let written = git
         .step_with(&add, &tree.args(&["add", "-A"]), GitClass::Long, &index)
         .map_err(|unadded| {
-            if scratch || output.client_gone() {
+            if scratch || output.client_gone() || run_stopped(request) {
                 return unadded;
             }
             match names_lfs(git, repo, output) {

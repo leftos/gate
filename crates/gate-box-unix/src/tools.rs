@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use gate_wire::{Refusal, build_server_settings, pre_restore_line, refused_line, tools_line};
 use sha2::{Digest, Sha256};
 
-use crate::command::signals_reset;
+use crate::command::{signals_reset, stopped_line, stopped_why};
 use crate::console::{Forwarding, GAT, LineSink, Output, Stamp, Stream};
 use crate::files::{self, HeldLock};
 use crate::git::CLOSED_STATUS;
@@ -130,8 +130,8 @@ enum Restored {
     Signalled(i32),
     /// It could not be started, for this.
     NotStarted(String),
-    /// The run ends with this status, its lines said: the client is gone, or the box could not see the restore to its
-    /// end.
+    /// The run ends with this status, its lines said: the client is gone, a `box stop` had marked the run, so the restore
+    /// never ran, or the box could not see the restore to its end.
     Ended(u8),
 }
 
@@ -146,7 +146,8 @@ enum Restored {
 /// How the run ends, its lines said: refused when the restore exited nonzero or could not start, after the failed
 /// line, the `tools` tag and [`tools_line`], said together, or when the builder-wide lock was not taken
 /// ([`restore_lock`]); status 1 when a manifest could not be read, the record
-/// could not be written, a signal ended the restore, or the box could not see it to its end; 255 when the client
+/// could not be written, a signal ended the restore, a `box stop` came before it started ([`stopped_line`]), or the box
+/// could not see it to its end; 255 when the client
 /// closed the connection during it or the wait for the lock.
 pub(crate) fn update<S: LineSink + 'static>(
     request: &Request<'_>,
@@ -274,7 +275,8 @@ const PRE_RESTORE: &str = "restore for the framework override";
 ///
 /// How the run ends, its lines said: refused when the restore exited nonzero or could not start, after the failed or
 /// could-not-start line, the `tools` tag and [`pre_restore_line`], said together, so the PC runs the command itself,
-/// whose own restore ran there; status 1 when a signal ended the restore or the box could not see it to its end; 255
+/// whose own restore ran there; status 1 when a signal ended the restore, a `box stop` came before it started
+/// ([`stopped_line`]) or the box could not see it to its end; 255
 /// when the client closed the connection during it.
 pub(crate) fn update_pre<S: LineSink + 'static>(
     request: &Request<'_>,
@@ -397,7 +399,8 @@ fn restored<S: LineSink + 'static>(
     restoring: &Restoring<'_>,
     output: &Arc<Output<S>>,
 ) -> Restored {
-    let record = GroupRecord::new(PathBuf::from(tools_group_record(request.work)), &tools_job(request.job), lock);
+    let record =
+        GroupRecord::new(PathBuf::from(tools_group_record(request.work)), &tools_job(request.job), lock).stoppable(request.work, request.job);
     let called = restoring.called;
     let mut command = restore_command(place, restoring);
     // SAFETY: the closure runs in the child between fork and exec and only resets the umask, signal dispositions and the
@@ -433,6 +436,7 @@ fn restored<S: LineSink + 'static>(
             drop(not);
             return Restored::Ended(CLOSED_STATUS);
         }
+        Err(NotRan::Stopped { job }) => return Restored::Ended(said(output, &[&stopped_line(&job)], FAILED_STATUS)),
         Err(not) => {
             let line = format!("gate: remote could not see the {called} to its end: {}", unran(not));
             return Restored::Ended(said(output, &[&line], FAILED_STATUS));
@@ -468,6 +472,7 @@ fn ended_said<S: LineSink>(ran: &Ran, called: &str, took: Duration, output: &Out
 fn unran(not: NotRan) -> String {
     match not {
         NotRan::Setup(why) | NotRan::Failed(why) => why,
+        NotRan::Stopped { job } => stopped_why(&job),
         NotRan::Start(error) => error.to_string(),
         NotRan::TimedOut { group } => format!("its process group {group} ran past its deadline"),
         NotRan::OverCap => "it printed more than the box keeps".to_owned(),

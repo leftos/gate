@@ -507,13 +507,13 @@ mod restore {
     use super::{
         Found, MANAGERS, Manager, NODE_MODULES, PACKAGES_SUFFIX, Record, hash, key_holdable, lockfile_for, packages_line, record_key, relative,
     };
-    use crate::command::signals_reset;
+    use crate::command::{signals_reset, stopped_line, stopped_why};
     use crate::console::{Forwarding, GAT, LineSink, Output, Stamp, Stream};
     use crate::files::{self, HeldLock};
     use crate::git::{CLOSED_STATUS, GitClass, RunGit, exit_failed};
     use crate::lines::{Along, FAILED_STATUS, NUGET_SCRATCH_VARIABLE};
     use crate::process::{self, EndedBy, Ending, Forward, GroupRecord, NotRan, Ran, Watch, run_watched};
-    use crate::run::{REFUSED_STATUS, Request, Unready};
+    use crate::run::{REFUSED_STATUS, Request, Unready, run_stopped};
 
     /// How long the install's group has, once asked to end with `SIGTERM`, before `SIGKILL`: the command's grace.
     const END_GRACE: Duration = Duration::from_secs(2);
@@ -588,8 +588,8 @@ mod restore {
         Signalled(i32),
         /// It could not be started, for this.
         NotStarted(String),
-        /// The run ends with this status, its lines said: the client is gone, or the box could not see the install to
-        /// its end.
+        /// The run ends with this status, its lines said: the client is gone, a `box stop` had marked the run, so the
+        /// install never ran, or the box could not see the install to its end.
         Ended(u8),
     }
 
@@ -604,7 +604,8 @@ mod restore {
     ///
     /// How the run ends, its lines said: refused when the install exited nonzero or could not start, after the failed
     /// line, the `tools` tag and [`packages_line`], said together; status 1 when a lockfile, a package file or a folder
-    /// could not be read, the record could not be written, a signal ended git's `check-ignore` or the install, or the
+    /// could not be read, the record could not be written, a signal ended git's `check-ignore` or the install, a
+    /// `box stop` came before either started, or the
     /// box could not see the install to its end; 255 when the client closed the connection during it or during git's
     /// `check-ignore`.
     pub(crate) fn update<S: LineSink + 'static>(
@@ -768,8 +769,8 @@ mod restore {
 
     /// Whether git ignores `node_modules` in the folder `place` of the main tree, asked with the run's git as its other
     /// read-only steps ask, its repository and work tree named; when it does not, or cannot say, the line saying why
-    /// `manager`'s install is skipped is said. A client gone while git runs is `Err` with the status the run ends on,
-    /// its lines said, so no install starts.
+    /// `manager`'s install is skipped is said. A client gone while git runs, or a run a `box stop` marked, is `Err` with
+    /// the status the run ends on, its lines said, so no install starts.
     fn ignored<S: LineSink + 'static>(restore: &Restore<'_, '_, S>, manager: &Manager, place: &str) -> Result<bool, Unready> {
         let output = restore.output;
         // `:(top)` reads the path from the work tree's top, wherever git's own working folder is.
@@ -801,9 +802,10 @@ mod restore {
                     return Err(Unready::Ended(said(output, &lines, failed.status)));
                 }
             },
-            Err(failed) if failed.status == CLOSED_STATUS => {
+            // A client gone, or a run a stop marked, ends here, as at every other git step.
+            Err(failed) if failed.status == CLOSED_STATUS || run_stopped(restore.request) => {
                 let lines: Vec<&str> = failed.lines.iter().map(String::as_str).collect();
-                return Err(Unready::Ended(said(output, &lines, CLOSED_STATUS)));
+                return Err(Unready::Ended(said(output, &lines, failed.status)));
             }
             Err(failed) => {
                 let unran = format!("gate: remote {step} failed: ");
@@ -843,7 +845,7 @@ mod restore {
     fn ran_install<S: LineSink + 'static>(restore: &Restore<'_, '_, S>, manager: &Manager, folder: &Path, place: &str) -> Installed {
         let (request, output) = (restore.request, restore.output);
         let job = format!("{}-packages", request.job);
-        let record = GroupRecord::new(PathBuf::from(packages_group_record(request.work)), &job, restore.lock);
+        let record = GroupRecord::new(PathBuf::from(packages_group_record(request.work)), &job, restore.lock).stoppable(request.work, request.job);
         let mut command = Command::new(manager.program);
         command.args(manager.install_words).current_dir(folder);
         process::with_path(&mut command, restore.along.path);
@@ -892,6 +894,7 @@ mod restore {
                 drop(not);
                 return Installed::Ended(CLOSED_STATUS);
             }
+            Err(NotRan::Stopped { job }) => return Installed::Ended(said(output, &[&stopped_line(&job)], FAILED_STATUS)),
             Err(not) => return Installed::Ended(said(output, &[&unseen(unran(not))], FAILED_STATUS)),
         };
         if output.client_gone() || ran.ended_by == Some(EndedBy::Gone) {
@@ -925,6 +928,7 @@ mod restore {
     fn unran(not: NotRan) -> String {
         match not {
             NotRan::Setup(why) | NotRan::Failed(why) => why,
+            NotRan::Stopped { job } => stopped_why(&job),
             NotRan::Start(error) => error.to_string(),
             NotRan::TimedOut { group } => format!("its process group {group} ran past its deadline"),
             NotRan::OverCap => "it printed more than the box keeps".to_owned(),
@@ -1461,6 +1465,47 @@ mod restore {
             assert_eq!(said, ["gate: remote check-ignore failed: git ended with signal 15"]);
             assert!(case.installs().is_empty(), "no install ran");
             assert!(!case.record().exists(), "no packages record");
+        }
+
+        #[test]
+        fn an_install_under_the_marker_says_so_with_status_1_and_no_tag() {
+            let case = Case::new("install-stopped");
+            case.shim("pnpm", "mkdir -p node_modules");
+            case.put("pnpm-lock.yaml", LOCKFILE);
+            let shim = case.base.join("git-shim");
+            // The stop comes once git answered, just before the install.
+            let script = format!(
+                "#!/bin/sh\n'{}' \"$@\"\nstatus=$?\ncase \" $* \" in\n\
+                 *\" check-ignore \"*) echo gate-remote-{KEY}-0123456789ab > '{}.stop';;\nesac\nexit $status\n",
+                test_program::real_git().display(),
+                case.work().display()
+            );
+            fs::write(&shim, script).expect("the git shim is written");
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).expect("the git shim is made runnable");
+            test_program::set(&shim);
+            let (status, said) = case.restored_along_shims(&["pnpm", "test"]);
+            assert_eq!(status, 1, "{said:?}");
+            assert_eq!(
+                said,
+                [format!(
+                    "gate: the gate failed while running the command: \
+                     the job gate-remote-{KEY}-0123456789ab-packages was stopped before the command started"
+                )]
+            );
+            assert!(case.installs().is_empty(), "no install ran");
+        }
+
+        #[test]
+        fn a_check_ignore_under_the_marker_ends_the_run() {
+            let case = Case::new("check-ignore-stopped");
+            case.shim("pnpm", "mkdir -p node_modules");
+            case.put("pnpm-lock.yaml", LOCKFILE);
+            let job = format!("gate-remote-{KEY}-0123456789ab");
+            fs::write(format!("{}.stop", case.work().display()), format!("{job}\n")).expect("the marker is written");
+            let (status, said) = case.restored_along_shims(&["pnpm", "test"]);
+            assert_eq!(status, 1, "{said:?}");
+            assert_eq!(said, [format!("gate: remote check-ignore failed: the job {job} was stopped")]);
+            assert!(case.installs().is_empty(), "no install ran");
         }
 
         #[test]

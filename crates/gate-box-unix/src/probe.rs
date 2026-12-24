@@ -116,6 +116,8 @@ fn ran(program: &str, args: &[&str], path: Option<&str>, deadline: Instant, read
         Err(NotRan::TimedOut { .. }) => Probed::Skipped(no_answer(PROBE_LIMIT)),
         Err(NotRan::OverCap) => Probed::Skipped(format!("{program} {} wrote more than 16 MiB", args.join(" "))),
         Err(NotRan::Setup(why) | NotRan::Failed(why)) => Probed::Skipped(format!("cannot run {program}: {why}")),
+        // A probe has no group record, so no marker holds it back.
+        Err(NotRan::Stopped { job }) => Probed::Skipped(format!("cannot run {program}: the job {job} was stopped")),
     }
 }
 
@@ -427,6 +429,8 @@ pub fn sdks(path: Option<&str>) -> Result<String, String> {
         Err(NotRan::TimedOut { .. }) => Err(format!("dotnet --list-sdks did not answer in {} s", DOTNET_LIMIT.as_secs())),
         Err(NotRan::OverCap) => Err("dotnet --list-sdks wrote more than 16 MiB".to_owned()),
         Err(NotRan::Setup(why) | NotRan::Failed(why)) => Err(format!("cannot run dotnet: {why}")),
+        // As above: no marker holds a probe back.
+        Err(NotRan::Stopped { job }) => Err(format!("cannot run dotnet: the job {job} was stopped")),
     }
 }
 

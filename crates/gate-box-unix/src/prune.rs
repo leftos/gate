@@ -54,7 +54,7 @@ const IDLE_AGE: Duration = Duration::from_hours(12);
 /// How long a leftover run folder in `/tmp` goes unused before a sweep removes it ([`leftover_idle`]).
 const LEFTOVER_IDLE_AGE: Duration = Duration::from_hours(24);
 /// The extensions of the files beside a work folder `<key>` named `<key>.<extension>`: its lock and its records.
-const KEY_FILES: [&str; 15] = [
+const KEY_FILES: [&str; 16] = [
     "lock",
     "warm",
     "layout",
@@ -66,6 +66,7 @@ const KEY_FILES: [&str; 15] = [
     "ceiling",
     "command",
     "ran",
+    "stop",
     "pgid",
     "tools.pgid",
     "packages.pgid",
@@ -81,8 +82,9 @@ pub(crate) fn group_current(recorded: Recorded, written: SystemTime) -> bool {
 }
 /// The records a sweep removes before it renames the work folder aside, in the order the box clears them, then the
 /// group records; `command` is the interrupted-command record, cleared like the others, `ran` the record of a
-/// command started there, and `ceiling` the ceiling reading a hard-killed box left.
-const RECORDS_BEFORE: [&str; 11] = [
+/// command started there, `ceiling` the ceiling reading a hard-killed box left, and `stop` the marker of the last
+/// `box stop` of a run there.
+const RECORDS_BEFORE: [&str; 12] = [
     "warm",
     "ran",
     "packages",
@@ -91,6 +93,7 @@ const RECORDS_BEFORE: [&str; 11] = [
     "sent-build",
     "ceiling",
     "command",
+    "stop",
     "pgid",
     "tools.pgid",
     "packages.pgid",
@@ -1783,6 +1786,7 @@ mod tests {
             ("warm", "w"),
             ("command", "c"),
             ("ran", "r"),
+            ("stop", "s"),
             ("layout", "single"),
             ("tools.pgid", "x"),
             ("packages.pgid", "x"),
@@ -2681,6 +2685,12 @@ mod tests {
     fn a_key_s_ceiling_reading_is_one_of_its_files() {
         assert_eq!(key_file_stem("k.ceiling"), Some("k"));
         assert!(RECORDS_BEFORE.contains(&"ceiling"), "a sweep clears it with the run's records");
+    }
+
+    #[test]
+    fn a_key_s_stop_marker_is_one_of_its_files() {
+        assert_eq!(key_file_stem("k.stop"), Some("k"));
+        assert!(RECORDS_BEFORE.contains(&"stop"), "a sweep clears it with the run's records");
     }
 
     #[test]
