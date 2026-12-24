@@ -7,6 +7,7 @@
 - [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
 - [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
 - [ ] GATE-1293 Find why the Windows builder's work volume wedges, and say a wedged builder is not unreachable — Urgent · Remote
+- [ ] GATE-1317 Fix the flaky Mac test that counts the machine's ticks between two load reads — Urgent · Remote
 - [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
 - [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
@@ -15,23 +16,17 @@
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
+- [ ] GATE-1318 Trial routing towercab-3d's headless Blender scenery renders to the Windows builder — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
 
 - [!] GATE-1037 List a stalled run's open handles in its stall capture
 - [ ] GATE-1267 Split the two run.rs files into modules by responsibility
-- [ ] GATE-1296 Make the suite's holder helpers wait for their own gate's take, not a reused pid's
-- [/] GATE-1303 Allow --desktop hidden for a run that stays on this PC
-  - [ ] GATE-1311 Journal and document the local hidden desktop run
 
 ## Remote
 
-- [ ] GATE-1056 Have the desktop helper report the hidden desktop it created
-- [ ] GATE-1050 Covered-gate log notes and the desktop helper's dropped setup errors
-- [ ] GATE-1049 Refuse a hidden desktop name another process created first
 - [ ] GATE-1048 Covered and held-back desktop edges from GATE-1043's review
-- [ ] GATE-1047 Keep a hidden desktop alive when the command root exits before its GUI child connects
 - [ ] GATE-1046 Learn a busy builder desktop before taking the builder slot
 - [ ] GATE-942 Fold the one-pool remote wait into the several-pool wait's path
 - [ ] GATE-888 Let a channel pull's ack wait outlast the box's 16 MiB send buffer on a slow path
@@ -40,9 +35,7 @@
 - [ ] GATE-881 Cover the data channel's wildcard bind, test port race and archive share mode
 - [ ] GATE-879 Release a builder slot a passing preflight took when the PC falls back on its own judgement
 - [ ] GATE-792 Read a work folder's idleness from its stamped lock alone in the Windows box prune
-- [ ] GATE-673 Settle how the Unix box reports a command that never started or ended oddly
 - [ ] GATE-672 Harden what the Unix box's command inherits: PATH entries, descriptors, umask, signals, PWD
-- [ ] GATE-666 Let the Unix box's stop reach a run between two steps with a stop marker
 - [ ] GATE-663 Keep the Unix box's preflight from racing a run's git lock sweep on the same key
 - [ ] GATE-971 Support pwsh as the builder's sshd default shell
 - [ ] GATE-804 Refuse or flag a timing or burn run whose local build is missing
@@ -552,6 +545,7 @@
 - [ ] GATE-1307 Read pwsh's -- and undocumented switch spellings in the launcher's argv
 - [ ] GATE-1312 Let the suite's pc-cut cases wait past the box's 120 s cut wait
 - [ ] GATE-1314 Start gate.exe without loading user32 through ole32
+- [ ] GATE-1316 Keep a stop marker that another job's stop would overwrite on the Unix box
 
 ## Design files
 
