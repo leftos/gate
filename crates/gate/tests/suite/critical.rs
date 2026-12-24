@@ -3,7 +3,9 @@
 //! slots but those left for light gates beside it, says and journals what it found, and releases it all; a Ctrl+C while
 //! it waits leaves nothing behind.
 
+use std::ffi::OsString;
 use std::fs;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -21,8 +23,8 @@ use crate::routing::{
     has_no_remote_fields, has_remote_tag, hold_marker, name_declarations, names, own, repo, routed_case, routed_words, seed_faster_here, stub,
 };
 use crate::support::{
-    Case, FAKE_TOOL, GATE, LOCAL_REASON, POLL, Running, UNTIL_KILLED, USAGE, assert_in_order, critical_words, events, events_of, finish, git,
-    heavy_words, log_texts, none_words, run_words, shown, start, take_of, wait_for_file, wait_until, write_counts, write_remote_json,
+    Case, FAKE_TOOL, GATE, LOCAL_REASON, Outcome, POLL, Running, UNTIL_KILLED, USAGE, assert_in_order, critical_words, events, events_of, finish,
+    git, heavy_words, log_texts, none_words, run_words, shown, start, take_of, wait_for_file, wait_until, write_counts, write_remote_json,
 };
 
 /// The status Windows reports for a process Ctrl+C ended, `STATUS_CONTROL_C_EXIT`, as a signed exit code.
@@ -1116,6 +1118,48 @@ fn a_light_gate_held_back_logging_into_another_worktree_stays_here_saying_so() {
     );
 }
 
+/// A light gate kept here at its start, waiting for a light slot behind three light holders until a critical request
+/// holds it back ([`HeldLight::release`]): its holders, the file letting them go, and the waiting light.
+struct HeldLight {
+    lights: Vec<Running>,
+    light_go: PathBuf,
+    light: Running,
+}
+
+impl HeldLight {
+    /// Starts three light holders and then `light`, a light run of `case`, and waits for `light` to say it is waiting
+    /// for a light slot.
+    fn start(case: &Case, light: impl FnOnce(&Case) -> Running) -> HeldLight {
+        let (lights, light_go) = light_holders(case, 3);
+        let running = light(case);
+        running.wait_for_stderr("gate: still waiting for a light slot (");
+        HeldLight {
+            lights,
+            light_go,
+            light: running,
+        }
+    }
+
+    /// Plants the critical request's heavies-held ticket, waits for `refusal` or the still-waiting line beside it,
+    /// removes the ticket and lets the holders go; the light run's outcome.
+    fn release(self, case: &Case, refusal: &str) -> Outcome {
+        let planted = (process::id(), own_start());
+        write_heavies_held_ticket(case, planted);
+        self.light
+            .wait_for_stderr_where("the refusal, or the wait going on beside the critical request", |text| {
+                text.contains(refusal) || text.contains(&still_beside(planted.0))
+            });
+        let ticket = v1::ticket_path(&case.root(), planted.0, planted.1.as_millisecond().unsigned_abs());
+        fs::remove_file(&ticket).expect("the planted ticket can be deleted");
+        let_go(&self.light_go);
+        let outcome = self.light.finish();
+        for light in self.lights {
+            assert_passed(&light.finish());
+        }
+        outcome
+    }
+}
+
 /// A light gate kept here at its start whose heavy re-ask, once a critical request holds it back, is refused ends there
 /// with the usage status, saying the refusal, and its command never runs. The refusal is staged by a desktop pattern
 /// declared and consented while the gate waits: its command names a path outside the worktree, which keeps any run here,
@@ -1123,15 +1167,13 @@ fn a_light_gate_held_back_logging_into_another_worktree_stays_here_saying_so() {
 #[test]
 fn a_light_gate_held_back_whose_heavy_re_ask_is_refused_ends_saying_so() {
     let case = reroute_case("a_light_gate_held_back_whose_heavy_re_ask_is_refused_ends_saying_so", 2);
-    let (lights, light_go) = light_holders(&case, 3);
     let call = case.folder().join("call.json");
     let steps = recording_stub(&case, &call);
     let marker = case.folder().join("marker");
     let marker_word = shown(&marker);
     // Run here, the command would pass, printing the outside path.
     let command = [r".\tool.exe", "mark", marker_word.as_str(), "out", FAKE_TOOL];
-    let light = light_with_client(&case, "light.log", &steps, &with_heartbeat(), &command);
-    light.wait_for_stderr("gate: still waiting for a light slot (");
+    let held = HeldLight::start(&case, |case| light_with_client(case, "light.log", &steps, &with_heartbeat(), &command));
 
     // The pattern is declared in the repo's declarations folder, so the re-ask holds a note for the log: where it read
     // the file from.
@@ -1142,19 +1184,8 @@ fn a_light_gate_held_back_whose_heavy_re_ask_is_refused_ends_saying_so() {
     let folder = declarations_holding(&case, &[("desktop.toml", &text)]);
     name_declarations(&case, &folder);
     let read = format!("gate: .gate/desktop.toml read from {}", folder.join("desktop.toml").display());
-    let planted = (process::id(), own_start());
-    write_heavies_held_ticket(&case, planted);
     let refusal = format!("gate: not routed: {FAKE_TOOL} is outside the worktree; a desktop run never runs here\n");
-    light.wait_for_stderr_where("the refusal, or the wait going on beside the critical request", |text| {
-        text.contains(&refusal) || text.contains(&still_beside(planted.0))
-    });
-    let ticket = v1::ticket_path(&case.root(), planted.0, planted.1.as_millisecond().unsigned_abs());
-    fs::remove_file(&ticket).expect("the planted ticket can be deleted");
-    let_go(&light_go);
-    let outcome = light.finish();
-    for light in lights {
-        assert_passed(&light.finish());
-    }
+    let outcome = held.release(&case, &refusal);
 
     assert_eq!(outcome.code, Some(2), "{outcome:?}");
     assert!(outcome.stderr.contains(&refusal), "{outcome:?}");
@@ -1162,6 +1193,41 @@ fn a_light_gate_held_back_whose_heavy_re_ask_is_refused_ends_saying_so() {
     let log = log_texts(&case.folder().join("light.log"));
     assert!(log.contains(&refusal), "{log}");
     assert!(log.lines().any(|line| line == read), "{read}: {log}");
+    assert!(!call.exists(), "nothing went to the builder: {outcome:?}");
+    assert!(!marker.exists(), "the command never ran here: {outcome:?}");
+}
+
+/// A light gate kept here at its start whose heavy re-ask, once a critical request holds it back, sees its command is a
+/// desktop run with a word that is not valid Unicode ends there with the usage status, saying the refusal, and its
+/// command never runs. The desktop pattern is declared and consented while the gate waits.
+#[test]
+fn a_light_gate_held_back_whose_desktop_command_has_a_word_that_is_not_unicode_ends_refused() {
+    let case = reroute_case(
+        "a_light_gate_held_back_whose_desktop_command_has_a_word_that_is_not_unicode_ends_refused",
+        2,
+    );
+    let call = case.folder().join("call.json");
+    let steps = shown(&recording_stub(&case, &call));
+    let marker = case.folder().join("marker");
+    let marker_word = shown(&marker);
+    let word = OsString::from_wide(&[u16::from(b'x'), 0xD800]);
+    let held = HeldLight::start(&case, |case| {
+        let command = [r".\tool.exe", "mark", marker_word.as_str(), "out", "x"];
+        let mut before = vec!["--test-remote-client", steps.as_str()];
+        before.extend(GIT_HANG_GUARDS);
+        before.extend(with_heartbeat());
+        let mut gate = case.gate(&run_words("light.log", &before, &command));
+        gate.arg(&word);
+        start(gate)
+    });
+    declare_marking_desktop(&case);
+    let refusal = "gate: not routed: a word of the command is not valid Unicode; a desktop run never runs here\n";
+    let outcome = held.release(&case, refusal);
+
+    assert_eq!(outcome.code, Some(2), "{outcome:?}");
+    assert!(outcome.stderr.contains(refusal), "{outcome:?}");
+    let log = log_texts(&case.folder().join("light.log"));
+    assert!(log.contains(refusal), "{log}");
     assert!(!call.exists(), "nothing went to the builder: {outcome:?}");
     assert!(!marker.exists(), "the command never ran here: {outcome:?}");
 }

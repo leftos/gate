@@ -489,18 +489,22 @@ pub(crate) enum AsHeavy {
 /// heavy slot, no proof of speed consulted, with the git limits and the `HEAD` a routed run reads. A run that would
 /// route is [`AsHeavy::Routed`]: says that the critical request of gate `by` sends the run to its builder, then the
 /// routed run's lines as [`route`] does, and notes the decision's log lines. [`AsHeavy::Here`] when the decision would
-/// keep the run here or a word is not valid Unicode, and when the log lies in another worktree of the run's repo than
-/// its root, which keeps the run here like a run that stays local and notes the refusal line
-/// ([`log_in_other_worktree`]). [`AsHeavy::Refused`] when the decision refuses the run: notes the decision's log lines,
-/// then says the refusal's line on stderr.
+/// keep the run here, and when the log lies in another worktree of the run's repo than its root, which keeps the run
+/// here like a run that stays local and notes the refusal line ([`log_in_other_worktree`]). A word that is not valid
+/// Unicode keeps the run here but for a desktop run, which is refused ([`not_unicode`]). [`AsHeavy::Refused`] when the
+/// decision refuses the run: notes the decision's log lines, then says the refusal's line on stderr.
 pub(crate) fn route_as_heavy(request: &RunRequest, decision: &Decision, by: u32, console: &mut Console) -> AsHeavy {
     // A commit's stage is judged once, under the commit's own slot: the judge is not asked again as heavy.
     let machine = Machine::of(decision.local_app_data.as_deref(), &request.test_seams)
         .with_state(decision)
         .judging_no_stage();
+    let route = match decide(&decision.inputs(gate_router::Slot::Heavy), &machine) {
+        Route::Routed(run) if !decision.unicode => not_unicode(decision, &run),
+        route => route,
+    };
     let mut refusal = None;
-    let routed = match decide(&decision.inputs(gate_router::Slot::Heavy), &machine) {
-        Route::Routed(run) if decision.unicode => match log_in_other_worktree(run_log(request).as_deref(), &run) {
+    let routed = match route {
+        Route::Routed(run) => match log_in_other_worktree(run_log(request).as_deref(), &run) {
             Some(why) => {
                 refusal = Some(why);
                 None
@@ -515,7 +519,7 @@ pub(crate) fn route_as_heavy(request: &RunRequest, decision: &Decision, by: u32,
             return AsHeavy::Refused;
         }
         // These facts judge no stage, so a commit is never a stage here.
-        Route::Routed(_) | Route::Local { .. } | Route::Stage(_) => None,
+        Route::Local { .. } | Route::Stage(_) => None,
     };
     let Some(run) = routed else {
         for line in machine.unsaid_notes() {

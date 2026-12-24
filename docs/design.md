@@ -2730,7 +2730,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   It does so only when it is not lent, not covered, not pinned with `--builder`, not given `--os`, and asked the decision at its start and was kept here by it. A light run that routed at its start and fell back here is never rerouted by a critical request. When its command would route, it says `gate: held back by the critical request of gate <pid>; sending this light run to <alias>`, then the route lines, and runs on the builder; it never prints its local waiting line.
 
-  A command the heavy decision refuses ends the run with exit 2: the refusal line on stderr, the decision's notes in the log only, the command never run. A log in another worktree of the run's repo keeps the run waiting here.
+  A command the heavy decision refuses ends the run with exit 2: the refusal line on stderr, the decision's notes in the log only, the command never run. A log in another worktree of the run's repo keeps the run waiting here. So does a word that is not valid Unicode, but for a desktop run, which is refused as it is at a start.
 
   A command that would not route waits on as before and says nothing new, as do `--local`, `--builder`, `--os`, covered, lent, in-box and commit gates.
 
