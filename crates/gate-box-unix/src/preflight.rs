@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use gate_args::BoxSeams;
 #[cfg(any(test, feature = "test-seams"))]
@@ -22,7 +22,7 @@ use gate_wire::{
 };
 
 use crate::console::Console;
-use crate::git::{Failed, Git, Steps, failed_for, for_repo};
+use crate::git::{Failed, GIT_LIMIT, Git, Steps, failed_for, for_repo};
 use crate::lines::{FAILED_STATUS, FolderFlaw, NEEDS_REFUSED, USAGE_STATUS, WORK_ROOT_STEP, folder_failure, login_path_line, root_flaw, work_layout};
 use crate::stop::open_folder_line;
 use crate::{boot, drain, files, probe, process, prune, slots};
@@ -373,7 +373,7 @@ struct Readied {
     ran: bool,
 }
 
-/// Makes every bare repository of `folders` when missing ([`bare_made`]), then reads the work folder's records
+/// Makes every bare repository of `folders` when missing or half-made ([`bare_made`]), then reads the work folder's records
 /// (`.layout`, `.warm`, `.command`, `.ran`) and whether its tree is there ([`plain_head`]), without the work lock: a run
 /// may hold it meanwhile. Nothing is written in the work folder or beside it, and no git runs in it: `inputs` and the
 /// run lay the tree out under the work lock, sweeping a stale lock file and making a half-made `.git` again. What was
@@ -398,17 +398,138 @@ fn plain_head(work: &str) -> bool {
     fs::symlink_metadata(Path::new(work).join(".git").join("HEAD")).is_ok_and(|metadata| metadata.is_file())
 }
 
-/// Makes the bare repository `bare` of the repo `name` (`None` on a run of one repo) when nothing is at its name, said
-/// as created; its step and its failure name the repo on a pair run ([`for_repo`], [`failed_for`]).
+/// Makes the bare repository `bare` when it is missing or lacks what `git init --bare` makes ([`is_whole_bare`]), as
+/// one an `init` cut short leaves, said as created; its step and its failure name the repo on a pair run ([`for_repo`],
+/// [`failed_for`]). The repair runs under the bare's own lock, `{bare}.lock` ([`files::take_lock`], never deleted),
+/// since every key of the repo shares the bare: one another preflight holds is waited for, tried again every
+/// [`BARE_LOCK_POLL`] up to [`BARE_LOCK_WAIT`], and the bare is looked at again once it is taken.
 fn bare_made(git: &Git<'_>, bare: &str, name: Option<&str>, console: &mut Console) -> Result<(), Failed> {
-    if files::exists(Path::new(bare)) {
+    bare_made_within(git, bare, name, console, BARE_LOCK_WAIT)
+}
+
+/// [`bare_made`], waiting at most `wait` for the bare repository's lock.
+fn bare_made_within(git: &Git<'_>, bare: &str, name: Option<&str>, console: &mut Console, wait: Duration) -> Result<(), Failed> {
+    if is_whole_bare(Path::new(bare)) {
         return Ok(());
     }
-    console.out(&created_line(bare));
+    let Some(_held) = wait_for_bare_lock(bare, wait)? else {
+        let spelled = format!(
+            "gate: remote {} is being made by another preflight and was not whole within {} s",
+            escaped(bare),
+            wait.as_secs()
+        );
+        return Err(Failed::line(spelled));
+    };
+    // The preflight that held the lock may have made it.
+    if is_whole_bare(Path::new(bare)) {
+        return Ok(());
+    }
+    unlock_half_made_bare(bare, name)?;
     let step = "git init --bare";
     git.step(&for_repo(step, name), &["init", "--bare", "-q", bare])
         .map(drop)
-        .map_err(|failed| failed_for(failed, step, name))
+        .map_err(|failed| failed_for(failed, step, name))?;
+    console.out(&created_line(bare));
+    Ok(())
+}
+
+/// How often a preflight tries a bare repository's lock again while another process holds it ([`bare_made`]).
+const BARE_LOCK_POLL: Duration = Duration::from_millis(100);
+
+/// How long a preflight waits for a bare repository's lock another preflight holds ([`bare_made`]): a preflight git
+/// step's bound, [`GIT_LIMIT`], and a margin, so a holder whose init takes nearly its whole bound still lets the waiter
+/// find the bare whole.
+const BARE_LOCK_WAIT: Duration = GIT_LIMIT.saturating_add(Duration::from_secs(30));
+
+/// Takes the bare repository `bare`'s lock `{bare}.lock` ([`files::take_lock`]), trying again every [`BARE_LOCK_POLL`]
+/// while another process holds it, for at most `wait`: the held lock, or `None` when the wait ran out. The lock file is
+/// never deleted, so a lock held at a reboot is free again. Else the failure of a lock file that could not be opened.
+fn wait_for_bare_lock(bare: &str, wait: Duration) -> Result<Option<files::HeldLock>, Failed> {
+    let lock = format!("{bare}.lock");
+    let deadline = Instant::now() + wait;
+    loop {
+        match files::take_lock(Path::new(&lock)) {
+            Ok(files::Locked::Held(held)) => return Ok(Some(held)),
+            Ok(files::Locked::Busy) => bare_lock_busy_seen(),
+            Err(error) => {
+                return Err(Failed::line(format!(
+                    "gate: remote could not open the bare lock {}: {}",
+                    escaped(&lock),
+                    escaped(&error.to_string())
+                )));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(BARE_LOCK_POLL);
+    }
+}
+
+// A hook a test sets on its thread to be called once when a preflight finds a bare repository's lock held by another
+// process ([`wait_for_bare_lock`]), so the test can make the bare whole and let the lock go.
+#[cfg(test)]
+thread_local! {
+    static BARE_LOCK_BUSY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets `hook` to be called once on this thread the next time a preflight finds a bare repository's lock held.
+#[cfg(test)]
+fn when_bare_lock_busy(hook: impl FnOnce() + 'static) {
+    BARE_LOCK_BUSY.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Calls the hook a test set on this thread when a bare repository's lock is found held, once.
+#[cfg(test)]
+fn bare_lock_busy_seen() {
+    BARE_LOCK_BUSY.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+/// Nothing in a box build: only a test sets the hook.
+#[cfg(not(test))]
+fn bare_lock_busy_seen() {}
+
+/// Removes the plain file `path` when there is one, so an `init` cut short does not fail on its lock file; a missing
+/// file, a link or a folder at the name is left for git's own failure to report. Else why it could not be removed.
+fn half_made_lock_removed(path: &Path) -> io::Result<()> {
+    let plain = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    match plain.then(|| fs::remove_file(path)) {
+        None => Ok(()),
+        Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Some(other) => other,
+    }
+}
+
+/// Removes the `HEAD.lock` and `config.lock` an `init` cut short can leave in the root of the bare repository `bare`
+/// that is not whole ([`is_whole_bare`]), so the `init` that makes it again does not fail on them: a missing one is
+/// fine and a link or folder at one is left for git's own failure. Else the failure, naming the repo `name` on a pair
+/// run as the step's other failures do ([`failed_for`]).
+fn unlock_half_made_bare(bare: &str, name: Option<&str>) -> Result<(), Failed> {
+    let step = "git init --bare";
+    for lock in ["HEAD.lock", "config.lock"] {
+        let path = Path::new(bare).join(lock);
+        if let Err(error) = half_made_lock_removed(&path) {
+            let why = format!(
+                "could not remove {}: {}",
+                escaped(&path.display().to_string()),
+                escaped(&error.to_string())
+            );
+            let line = format!("gate: remote {} failed: {why}", for_repo(step, name));
+            return Err(failed_for(Failed::line(line), step, name));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the bare repository `bare` is whole: a plain file `HEAD` and folders `objects` and `refs`, each looked at as
+/// itself, never through a link. `git init --bare` over a whole bare changes nothing in it.
+fn is_whole_bare(bare: &Path) -> bool {
+    let plain_file = |name: &str| fs::symlink_metadata(bare.join(name)).is_ok_and(|metadata| metadata.is_file());
+    plain_file("HEAD") && files::plain_folder(&bare.join("objects")) && files::plain_folder(&bare.join("refs"))
 }
 
 /// Says the SDK line and one line for each tool the payload's `Needs` names, in its order, the SDK list and the probes
@@ -454,6 +575,9 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -461,13 +585,13 @@ mod tests {
     use gate_wire::{PathForm, Payload, root_unsafe_line};
     use serde_json::{Value, json};
 
-    use super::preflight;
+    use super::{bare_made_within, half_made_lock_removed, is_whole_bare, preflight, when_bare_lock_busy};
     use crate::console::Console;
     use crate::files::{HeldLock, Locked, effective_uid, held_for_test, take_lock, user_name};
     use crate::git::Git;
     use crate::lines::WORK_ROOT_STEP;
     use crate::run;
-    use gate_wire::{NEW_WORK_TREE, created_line, version_line, warm_line};
+    use gate_wire::{NEW_WORK_TREE, created_line, escaped, version_line, warm_line};
 
     const KEY: &str = "repo-0123abcd";
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1483,5 +1607,187 @@ mod tests {
                 "{record}: no tree is readied for the run to clear"
             );
         }
+    }
+
+    /// A hang guard for a preflight thread the test must hear from: far past the wait it releases, never reached by a
+    /// preflight that works.
+    const BARE_LOCK_HANG_GUARD: Duration = Duration::from_mins(5);
+
+    #[test]
+    fn a_missing_bare_is_made_said_created_and_its_lock_file_left() {
+        let case = Case::new("bare-missing");
+        let bare = case.bare();
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.out[0], created_line(&bare), "{:?}", console.out);
+        assert!(is_whole_bare(Path::new(&bare)), "the bare is made");
+        assert!(Path::new(&format!("{bare}.lock")).is_file(), "the lock file is left");
+    }
+
+    #[test]
+    fn a_whole_bare_whose_lock_another_holds_passes_at_once_and_says_nothing() {
+        let case = Case::new("bare-whole-held");
+        let bare = case.bare();
+        private_folders(&format!("{bare}/objects"));
+        private_folders(&format!("{bare}/refs"));
+        fs::write(format!("{bare}/HEAD"), "ref: refs/heads/main\n").expect("the bare's HEAD is written");
+        let _held = held_for_test(Path::new(&format!("{bare}.lock")));
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.out[0], version_line(), "nothing created: {:?}", console.out);
+        assert!(is_whole_bare(Path::new(&bare)), "the whole bare is left");
+    }
+
+    #[test]
+    fn an_empty_folder_at_the_bare_is_made_whole_and_said_created() {
+        let case = Case::new("bare-empty");
+        let bare = case.bare();
+        private_folders(&bare);
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.out[0], created_line(&bare), "{:?}", console.out);
+        assert!(is_whole_bare(Path::new(&bare)), "the bare is made whole");
+        assert!(Path::new(&format!("{bare}.lock")).is_file(), "the lock file is left");
+    }
+
+    #[test]
+    fn a_no_head_bare_with_its_init_lock_files_is_made_whole_and_both_are_gone() {
+        let case = Case::new("bare-locks");
+        let bare = case.bare();
+        private_folders(&bare);
+        let head_lock = format!("{bare}/HEAD.lock");
+        let config_lock = format!("{bare}/config.lock");
+        fs::write(&head_lock, "half").expect("HEAD.lock is written");
+        fs::write(&config_lock, "half").expect("config.lock is written");
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.out[0], created_line(&bare), "{:?}", console.out);
+        assert!(is_whole_bare(Path::new(&bare)), "the bare is made whole");
+        assert!(!Path::new(&head_lock).exists(), "HEAD.lock is gone");
+        assert!(!Path::new(&config_lock).exists(), "config.lock is gone");
+        assert!(Path::new(&format!("{bare}.lock")).is_file(), "the lock file is left");
+    }
+
+    #[test]
+    fn a_bare_lock_held_until_the_bare_is_made_whole_passes_with_nothing_created() {
+        let case = Case::new("bare-lock-released");
+        let bare = case.bare();
+        private_folders(&bare);
+        let lock = format!("{bare}.lock");
+        let held = held_for_test(Path::new(&lock));
+        let payload = case.payload(&json!({}));
+        let (sender, receiver) = mpsc::channel();
+        let waiting = thread::spawn(move || {
+            when_bare_lock_busy(move || {
+                sender.send(()).expect("the test hears the busy lock");
+            });
+            preflighted(&payload)
+        });
+        receiver
+            .recv_timeout(BARE_LOCK_HANG_GUARD)
+            .expect("the preflight finds the bare lock held");
+        let made = Path::new(&bare);
+        fs::write(made.join("HEAD"), "ref: refs/heads/main\n").expect("the bare's HEAD is written");
+        fs::create_dir(made.join("objects")).expect("the bare's objects folder is made");
+        fs::create_dir(made.join("refs")).expect("the bare's refs folder is made");
+        drop(held);
+
+        let (status, console) = waiting.join().expect("the preflight thread ends");
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.out[0], version_line(), "nothing created: {:?}", console.out);
+        assert!(is_whole_bare(made), "the bare the test made is left whole");
+        assert!(Path::new(&lock).is_file(), "the lock file is left");
+    }
+
+    #[test]
+    fn a_bare_lock_held_past_the_bound_fails_with_the_busy_line() {
+        let case = Case::new("bare-lock-bound");
+        let bare = case.bare();
+        private_folders(&bare);
+        let _held = held_for_test(Path::new(&format!("{bare}.lock")));
+        let root = case.root();
+        let git = Git::of(&root, Path::new(&root));
+        let mut console = Console::captured();
+
+        let failed = bare_made_within(&git, &bare, None, &mut console, Duration::ZERO).expect_err("the held lock outlives the wait");
+
+        assert_eq!(
+            failed.lines,
+            [format!(
+                "gate: remote {} is being made by another preflight and was not whole within 0 s",
+                escaped(&bare)
+            )]
+        );
+        assert_eq!(failed.status, crate::lines::FAILED_STATUS);
+        assert!(console.out.is_empty(), "nothing is said: {:?}", console.out);
+        assert!(!is_whole_bare(Path::new(&bare)), "the bare is left as it was");
+    }
+
+    #[test]
+    fn a_pair_s_sibling_bare_that_is_an_empty_folder_is_made_whole() {
+        let case = Case::new("pair-empty-bare");
+        let lib = case.lib_bare();
+        private_folders(&lib);
+
+        let (status, console) = preflighted(&case.payload(&pair()));
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.out[..2], [created_line(&case.bare()), created_line(&lib)], "{:?}", console.out);
+        assert!(is_whole_bare(Path::new(&case.bare())), "the main bare is made");
+        assert!(is_whole_bare(Path::new(&lib)), "the sibling bare is made whole");
+    }
+
+    #[test]
+    fn a_folder_at_the_bare_lock_s_name_fails_the_preflight_saying_why() {
+        let case = Case::new("bare-lock-folder");
+        let bare = case.bare();
+        private_folders(&bare);
+        let lock = format!("{bare}.lock");
+        private_folders(&lock);
+
+        let (status, console) = preflighted(&case.payload(&json!({})));
+
+        assert_eq!(status, 1, "{:?}", console.err);
+        assert!(console.out.is_empty(), "nothing is said: {:?}", console.out);
+        assert_eq!(console.err.len(), 1, "{:?}", console.err);
+        let prefix = format!("gate: remote could not open the bare lock {}: ", escaped(&lock));
+        assert!(console.err[0].starts_with(&prefix), "{:?}", console.err);
+        assert!(!is_whole_bare(Path::new(&bare)), "the bare is left as it was");
+        assert_eq!(fs::read_dir(&bare).expect("the bare is listed").count(), 0, "the bare is left empty");
+    }
+
+    #[test]
+    fn a_link_at_a_half_made_bare_s_head_lock_is_left_and_its_target_kept() {
+        let case = Case::new("bare-head-lock-link");
+        let bare = PathBuf::from(case.bare());
+        private_folders(bare.to_str().expect("the temp folder is UTF-8"));
+        let target = case.base.join("kept");
+        fs::write(&target, "kept bytes").expect("the target is written");
+        let link = bare.join("HEAD.lock");
+        symlink(&target, &link).expect("the link is made");
+
+        half_made_lock_removed(&link).expect("the link is left, not failed on");
+
+        assert_eq!(
+            fs::read(&target).expect("the target is read"),
+            b"kept bytes",
+            "the target keeps its bytes"
+        );
+        let looked = fs::symlink_metadata(&link).expect("the link is still there");
+        assert!(looked.file_type().is_symlink(), "the link itself is left: {looked:?}");
+        assert_eq!(
+            fs::read_link(&link).expect("the link is read"),
+            target,
+            "the link still points at the target"
+        );
     }
 }

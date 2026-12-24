@@ -20,7 +20,7 @@ use crate::lines::{FAILED_STATUS, is_git_variable, step_unran};
 use crate::process::{Ending, Forward, GroupRecord, NotRan, Ran, Watch, run_bounded, run_fed, status_text};
 
 /// How long one preflight git step may take.
-const GIT_LIMIT: Duration = Duration::from_secs(120);
+pub(crate) const GIT_LIMIT: Duration = Duration::from_secs(120);
 /// The bound of a run's [`GitClass::Short`] step, as the Windows box's.
 const GIT_SHORT_LIMIT: Duration = Duration::from_mins(5);
 /// The bound of a run's [`GitClass::Long`] step, as the Windows box's.

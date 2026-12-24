@@ -4393,14 +4393,15 @@ mod unix {
         let case = Case::new("slots-failed-preflight");
         let root = case.root();
         counted(&root, 1);
-        // The folders the admission and the slot take write in are there, and the root itself takes no new entry, so the
-        // missing bare repository cannot be made.
+        // The folders the admission and the slot take write in are there, the bare's lock file is already there so it
+        // opens, and the root itself takes no new entry, so the missing bare repository cannot be made.
         for folder in ["drain/tickets", "drain/sessions", "slots"] {
             std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
                 .create(format!("{root}/{folder}"))
                 .expect("the root's folder is made");
         }
         fs::remove_dir_all(case.bare()).expect("the bare repository is removed");
+        fs::write(format!("{}.lock", case.bare()), "").expect("the bare's lock file is there");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).expect("the root is made read-only");
 
         let failed = preflighted(&case, &session_keys("s1"));
