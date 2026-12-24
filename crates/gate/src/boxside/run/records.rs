@@ -80,8 +80,9 @@ pub(super) fn written_command_record(record: &str, job: &str) -> io::Result<()> 
 /// The ran record of the work folder `work`, `{work}.ran`: the UTC start, in RFC 3339, of the first command of a run or
 /// a warm-up started in the folder since it was laid out, written once it started ([`ran_written`]) and removed with
 /// the warm record when a run lays the folder out again or a tree in it is made anew ([`WorkGit::lay_out`],
-/// [`preflight::ready_tree`]). The preflight says the folder new while it is missing, so a
-/// folder a preflight laid out for a run that never came stays new until a command starts in it.
+/// [`preflight::ready_tree`]). The preflight says the folder new while no plain file is at its ran record, as no
+/// command has started there, so a folder a run laid out for a command that never started stays new until a command
+/// starts in it.
 pub(in crate::boxside) fn ran_record(work: &str) -> String {
     format!("{work}{RAN_SUFFIX}")
 }

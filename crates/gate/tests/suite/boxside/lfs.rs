@@ -300,7 +300,6 @@ fn an_unprotected_store_lock_refuses_the_lfs_route() {
 fn a_work_folder_lock_that_cannot_be_opened_is_tagged_lfs() {
     let case = Case::new("box_lfs_lock_unopened");
     let payload = lfs_payload(&case);
-    fs::remove_file(field(&payload, "Lock")).expect("the lock the preflight made can be removed");
     fs::create_dir_all(field(&payload, "Lock")).expect("a folder can stand at the lock's path");
 
     let outcome = diff(&case, &payload, &[A]);
@@ -893,13 +892,16 @@ fn a_work_folder_config_that_breaks_the_clean_still_commits_back_a_pointer() {
     let case = Case::new("box_lfs_run_config_clean");
     let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "write", "new.bin", "new content", "out", "ran"]);
     snapshot(&case, &mut payload, &[ATTRIBUTES, ("a.txt", "a\n")]);
+    let mut laid = renamed(&payload, 1);
+    laid["Command"] = json!([FAKE_TOOL, "exit", "0"]);
+    assert_eq!(run_box(&case, &laid).code, Some(0), "the first run lays the tree out");
     let config = work_file(&payload, r".git\config");
     let config_text = config.to_str().expect("the case folder is Unicode");
     git(&["config", "-f", config_text, "filter.lfs.process", "gate-no-such-filter"]);
     git(&["config", "-f", config_text, "filter.lfs.clean", "gate-no-such-filter"]);
     git(&["config", "-f", config_text, "filter.lfs.required", "false"]);
 
-    let outcome = run_box(&case, &payload);
+    let outcome = run_box(&case, &renamed(&payload, 2));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     let bare = format!("--git-dir={}", field(&payload, "Bare"));

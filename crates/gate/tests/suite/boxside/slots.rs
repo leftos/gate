@@ -367,10 +367,8 @@ fn a_preflight_that_fails_after_its_slot_take_leaves_no_claim() {
     rooted(&case);
     counted(&root, 1);
     let broken = sessioned(&box_payload(&case, "k2", &[FAKE_TOOL, "out", "ran"]), "s1");
-    // A `.git` folder holding only an empty `HEAD` is no repository, so the preflight's first git step on it fails.
-    let git_folder = root.join("work").join("k2").join(".git");
-    fs::create_dir_all(&git_folder).expect("an empty .git folder can be made");
-    fs::write(git_folder.join("HEAD"), "").expect("an empty HEAD can be written");
+    // A file where the bare repository goes keeps `git init --bare` from making it, after the slot is taken.
+    fs::write(root.join("k2.git"), "a file where the bare goes").expect("a file can be written where the bare goes");
 
     let failed = verb_at(&case, "preflight", &broken, T, &[]);
 

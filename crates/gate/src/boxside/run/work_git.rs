@@ -50,11 +50,6 @@ impl preflight::TreeGit for WorkGit {
     fn run_code(&self, step: &str, args: &[&str], console: &mut Console) -> Result<i32, GitFailure> {
         self.quiet_code(step, &self.args(args), console)
     }
-
-    /// A [`WorkGit`] is made only once the run holds the lock ([`WorkGit::ready`]).
-    fn holds_the_lock(&self) -> bool {
-        true
-    }
 }
 
 /// git as the box runs it in the work folder: none of the variables that would point it elsewhere, no standard input,
@@ -159,17 +154,20 @@ impl WorkGit {
     /// ([`layout_changed`]), the record saying [`LAYOUT_CHANGING`] first ([`clear_work`]); then each repo's tree
     /// readied ([`WorkGit::ready_trees`]) on a pair run, after a clear, or when the main tree's `.git`, `.git\objects`
     /// or `.git\objects\info` is missing or not a folder of its own, or its `.git\config` is there and not a file of
-    /// its own, a link there leading git or the alternates file into another repository ([`preflight::git_is_plain`]);
+    /// its own, a link there leading git or the alternates file into another repository ([`preflight::git_is_plain`]),
+    /// or when its tree is not settled ([`preflight::git_is_settled`]: no plain `HEAD`, another bare's `origin` or
+    /// alternates, or other line-ending config);
     /// and the run's layout recorded after a clear. A clear removes the inputs record `{Work}.inputs` and the
     /// sent-build record `{Work}.sent-build` too, before the work folder's children, so no record outlives the files it
     /// lists, and the warm record `{Work}.warm` before it writes [`LAYOUT_CHANGING`], as it is removed too when the
     /// work folder is missing and made here, so no warm record outlives the folder state it describes; the ran record
     /// `{Work}.ran` ([`ran_record`]) goes with it in both cases, so the folder is new again until a command starts in
-    /// it. A run of one repo in a work folder of that layout whose `.git` is plain readies nothing here: the preflight
-    /// readied its tree. The interrupted-command record `{Work}.command` is removed with a missing work folder and
-    /// after a clear, each once the job it names is ended ([`WorkGit::job_emptied`]) before anything is removed; a
-    /// work folder of the run's layout that holds one has what the interrupted command left cleared before any tree is
-    /// readied ([`WorkGit::cleared_interrupted`]). The held folder, which the caller keeps through the checkouts.
+    /// it. A run of one repo in a work folder of that layout whose `.git` is plain and settled readies nothing here:
+    /// an earlier run readied its tree. The interrupted-command record `{Work}.command` is removed with a missing
+    /// work folder and after a clear, each once the job it names is ended ([`WorkGit::job_emptied`]) before anything
+    /// is removed; a work folder of the run's layout that holds one has what the interrupted command left cleared
+    /// before any tree is readied ([`WorkGit::cleared_interrupted`]). The held folder, which the caller keeps through
+    /// the checkouts.
     pub(super) fn lay_out(&self, laid: &Laid<'_>, console: &mut Console) -> Result<File, NotLaidOut> {
         let work = Path::new(laid.work);
         let warm = warm_record(laid.work);
@@ -202,7 +200,11 @@ impl WorkGit {
             self.cleared_interrupted(laid, &held, console)?;
         }
         // A tree readied here removes the warm record itself when its `.git` is made or repaired ([`WorkGit::ready_trees`]).
-        if changed || !laid.siblings.is_empty() || !preflight::git_is_plain(Path::new(&laid.main.tree)) {
+        if changed
+            || !laid.siblings.is_empty()
+            || !preflight::git_is_plain(Path::new(&laid.main.tree))
+            || !preflight::git_is_settled(Path::new(&laid.main.tree), &laid.main.bare)
+        {
             self.ready_trees(laid, console)?;
         }
         if changed {
@@ -360,9 +362,9 @@ impl WorkGit {
         stamping::err(console, line);
     }
 
-    /// Each repo's tree and its `.git` made folders of their own ([`plain_tree`]) and readied as the preflight readies
-    /// a run of one repo's ([`preflight::ready_tree`]), under the lock, so a link at `.git\objects` or
-    /// `.git\objects\info` is replaced by a folder too.
+    /// Each repo's tree and its `.git` made folders of their own ([`plain_tree`]) and its repository readied
+    /// ([`preflight::ready_tree`]), under the lock, so a link at `.git\objects` or `.git\objects\info` is replaced by
+    /// a folder too.
     fn ready_trees(&self, laid: &Laid<'_>, console: &mut Console) -> Result<(), NotLaidOut> {
         let (warm, ran) = (warm_record(laid.work), ran_record(laid.work));
         // A tree whose `.git` is made or repaired here is no longer the one the warm and ran records were written for.

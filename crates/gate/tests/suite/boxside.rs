@@ -368,8 +368,10 @@ fn boot_prints_one_round_trip_utc_line() {
     );
 }
 
+/// A preflight makes the bare repository alone, saying the work folder's tree is new; the run after it makes the work
+/// folder's tree with its origin, line-ending config and alternates.
 #[test]
-fn preflight_creates_the_bare_repo_and_work_folder() {
+fn preflight_creates_the_bare_repo_and_the_run_creates_the_work_folder() {
     let case = Case::new("preflight_creates_the_bare_repo_and_work_folder");
     let folders = Folders::new(&case);
 
@@ -379,17 +381,257 @@ fn preflight_creates_the_bare_repo_and_work_folder() {
     assert_eq!(printed.len(), 6, "{outcome:?}");
     assert_eq!(printed[0], format!("gate: remote created {}", folders.bare));
     assert_eq!(printed[1], format!("gate: remote version {}", build_version(&case)));
-    assert_eq!(printed[2], "gate: remote warm none", "a folder made now is not warm: {outcome:?}");
+    assert_eq!(printed[2], "gate: remote warm none", "a folder not made yet is not warm: {outcome:?}");
     assert_eq!(printed[3], "gate: remote new work tree", "{outcome:?}");
     assert!(printed[4].starts_with("gate: remote boot "), "{outcome:?}");
     assert!(printed[5].starts_with("gate: remote sdks "), "{outcome:?}");
-    assert!(Path::new(&folders.work).join(".git").is_dir());
+    assert!(!Path::new(&folders.work).exists(), "the preflight makes no work folder: {outcome:?}");
+    assert_eq!(case.folder_entries(), ["remote"], "the box writes only where the payload says");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+
+    let ran = run_box(&case, &payload);
+
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert!(
+        Path::new(&folders.work).join(".git").is_dir(),
+        "the run makes the work folder's tree: {ran:?}"
+    );
     assert_eq!(git(&["-C", &folders.work, "config", "--get", "remote.origin.url"]), folders.bare);
     assert_eq!(git(&["-C", &folders.work, "config", "--local", "--get", "core.autocrlf"]), "false");
     assert_eq!(git(&["-C", &folders.work, "config", "--local", "--get", "core.eol"]), "lf");
     assert_eq!(folders.alternates(), folders.written_alternates());
     assert!(!case.local_app_data().exists(), "the box reads and writes nothing under LOCALAPPDATA");
-    assert_eq!(case.folder_entries(), ["remote"], "the box writes only where the payload says");
+}
+
+/// A preflight beside a stale `.git\config.lock` that an ended git step left passes and leaves both the lock and a
+/// changed origin alone: it writes nothing in the work folder and runs no git there.
+#[test]
+fn a_preflight_beside_a_stale_config_lock_passes_and_leaves_it_and_the_config_alone() {
+    let case = Case::new("preflight_stale_config_lock");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the run lays the tree out");
+    let work = field(&payload, "Work");
+    let config = Path::new(work).join(r".git\config");
+    let lock = Path::new(work).join(r".git\config.lock");
+    git(&["-C", work, "config", "remote.origin.url", "C:/other/x.git"]);
+    fs::write(&lock, "held").expect("a stale config lock can be planted");
+    let before = fs::read(&config).expect("the config can be read");
+
+    let outcome = gate_box(&case, "preflight", &self::payload(&payload), None);
+
+    passed(&outcome);
+    assert_eq!(
+        fs::read(&config).expect("the config can still be read"),
+        before,
+        "the config is left as it was"
+    );
+    assert_eq!(
+        fs::read(&lock).expect("the stale lock still stands"),
+        b"held",
+        "the lock is left as it was"
+    );
+}
+
+/// A passing run, then a preflight and a run after a killed git step left `.git\config.lock`: both pass and the run
+/// sweeps the lock away before its layout.
+#[test]
+fn a_run_after_a_killed_git_config_sweeps_its_lock_and_passes() {
+    let case = Case::new("run_after_killed_config_lock");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run passes");
+    let lock = Path::new(field(&payload, "Work")).join(r".git\config.lock");
+    fs::write(&lock, "held").expect("a stale config lock can be planted");
+
+    let preflight = gate_box(&case, "preflight", &self::payload(&payload), None);
+    let again = run_box(&case, &renamed(&payload, 1));
+
+    passed(&preflight);
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert!(!lock.exists(), "the run's sweep removed the stale lock");
+}
+
+/// A run of one repo after a git init killed before its HEAD had been written makes the tree again.
+#[test]
+fn a_run_after_a_killed_git_init_makes_the_tree_again() {
+    let case = Case::new("run_after_killed_git_init");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let head = Path::new(field(&payload, "Work")).join(r".git\HEAD");
+    fs::remove_file(&head).expect("HEAD can be removed");
+
+    let again = run_box(&case, &renamed(&payload, 1));
+
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert!(head.is_file(), "the run made the tree again: {again:?}");
+    wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// A run of one repo puts back the line-ending config a command unset, before its checkout: a text file the first run
+/// did not have is checked out with its LF bytes.
+#[test]
+fn a_run_puts_back_a_missing_line_end_config() {
+    let case = Case::new("run_puts_back_line_end_config");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    git(&["-C", field(&payload, "Work"), "config", "--unset", "core.autocrlf"]);
+    git(&["-C", field(&payload, "Work"), "config", "--unset", "core.eol"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let home = case.folder().join("home");
+    fs::create_dir_all(&home).expect("the home folder can be made");
+    fs::write(home.join(".gitconfig"), "[core]\n\tautocrlf = true\n\teol = crlf\n").expect("the global config can be written");
+    let work = field(&payload, "Work");
+
+    let again = run_box_with_env(&case, &renamed(&payload, 1), "HOME", &shown(&home));
+
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert_eq!(git(&["-C", work, "config", "--local", "--get", "core.autocrlf"]), "false");
+    assert_eq!(git(&["-C", work, "config", "--local", "--get", "core.eol"]), "lf");
+    let bytes = fs::read(Path::new(work).join("b.txt")).expect("the new text file is checked out");
+    assert_eq!(bytes, b"b\n", "the checkout kept the snapshot's LF bytes: {again:?}");
+    wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// A run of one repo puts an origin with two urls back to the bare repository alone.
+#[test]
+fn a_run_puts_back_an_origin_with_two_urls() {
+    let case = Case::new("run_origin_two_urls");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let work = field(&payload, "Work");
+    git(&["-C", work, "config", "--unset-all", "remote.origin.url"]);
+    git(&["-C", work, "config", "--add", "remote.origin.url", "C:/other/one.git"]);
+    git(&["-C", work, "config", "--add", "remote.origin.url", "C:/other/two.git"]);
+
+    let again = run_box(&case, &renamed(&payload, 1));
+
+    assert_eq!(again.code, Some(0), "{again:?}");
+    let urls = git(&["-C", work, "config", "--local", "--get-all", "remote.origin.url"]);
+    assert_eq!(
+        urls.lines().collect::<Vec<_>>(),
+        [field(&payload, "Bare")],
+        "one url, the bare: {again:?}"
+    );
+    wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// A run of one repo puts line-ending config set twice back to one `core.autocrlf = false`.
+#[test]
+fn a_run_puts_back_line_end_config_set_twice() {
+    let case = Case::new("run_line_end_config_twice");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let work = field(&payload, "Work");
+    git(&["-C", work, "config", "--add", "core.autocrlf", "true"]);
+
+    let again = run_box(&case, &renamed(&payload, 1));
+
+    assert_eq!(again.code, Some(0), "{again:?}");
+    let autocrlf = git(&["-C", work, "config", "--local", "--get-all", "core.autocrlf"]);
+    assert_eq!(autocrlf.lines().collect::<Vec<_>>(), ["false"], "once, false: {again:?}");
+    wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// A run of one repo puts another url in an old-style dotted `[remote.origin]` section back to the bare repository.
+#[test]
+fn a_run_puts_back_a_dotted_remote_origin_url() {
+    let case = Case::new("run_dotted_remote_origin");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let work = field(&payload, "Work");
+    let config = Path::new(work).join(r".git\config");
+    git(&["-C", work, "config", "remote.origin.url", "C:/other/x.git"]);
+    let text = fs::read_to_string(&config)
+        .expect("the config reads")
+        .replace("[remote \"origin\"]", "[remote.origin]");
+    fs::write(&config, text).expect("the dotted section can be written");
+
+    let again = run_box(&case, &renamed(&payload, 1));
+
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert_eq!(
+        git(&["-C", work, "config", "--get", "remote.origin.url"]),
+        field(&payload, "Bare"),
+        "the run pointed the dotted remote at its own bare again"
+    );
+    wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// A run of one repo points `origin` at its own bare repository again and rewrites its alternates file when its
+/// command changed both.
+#[test]
+fn a_run_puts_back_another_origin_and_alternates() {
+    let case = Case::new("run_puts_back_origin_alternates");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let work = field(&payload, "Work");
+    let alternates = Path::new(work).join(r".git\objects\info\alternates");
+    git(&["-C", work, "config", "remote.origin.url", "C:/other/x.git"]);
+    fs::write(&alternates, "C:/other/objects\n").expect("the alternates file can be written");
+
+    let again = run_box(&case, &renamed(&payload, 1));
+
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert_eq!(
+        git(&["-C", work, "config", "--get", "remote.origin.url"]),
+        field(&payload, "Bare"),
+        "the run pointed origin at its own bare again"
+    );
+    assert_eq!(
+        fs::read_to_string(&alternates).expect("the alternates file can be read"),
+        format!("{}/objects\n", field(&payload, "Bare").replace('\\', "/")),
+        "the run rewrote the alternates file"
+    );
+    wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// A run of one repo on a tree an earlier run settled starts no `git config` step: a parked step named `git config`
+/// never fires and the run passes.
+#[test]
+fn a_run_of_a_settled_tree_starts_no_config_git() {
+    let case = Case::new("run_settled_no_config_git");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let stub = case.folder().join("stub");
+    let parked = case.folder().join("parked");
+    stub_git_on(&stub, "config", &parked);
+    let limit = format!("git config:{ARMED_LIMIT_MS}");
+
+    let outcome = run_box_parked(&case, &renamed(&payload, 1), &path_for_run(&[stub]), &["--test-box-git-limit", &limit]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(!parked.exists(), "no git config step is started: {outcome:?}");
+    wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// A first preflight makes the bare repository and neither the work folder nor the key's work lock: the work folder
+/// and its lock are the run's, inputs' and LFS verbs' alone.
+#[test]
+fn a_preflight_makes_no_work_folder_and_no_work_lock() {
+    let case = Case::new("preflight_no_work_folder_no_lock");
+    let folders = Folders::new(&case);
+
+    let outcome = gate_box(&case, "preflight", &folders.payload(), None);
+
+    passed(&outcome);
+    assert!(
+        Path::new(&folders.bare).join("HEAD").is_file(),
+        "the bare repository is made: {outcome:?}"
+    );
+    assert!(!Path::new(&folders.work).exists(), "no work folder is made: {outcome:?}");
+    assert!(
+        !Path::new(&format!("{}.lock", folders.work)).exists(),
+        "no work lock is made: {outcome:?}"
+    );
 }
 
 /// A volume's size the free-space cases give, whose floor's low mark is 200 GiB.
@@ -568,46 +810,56 @@ fn preflight_of_a_trusted_git_bin_says_no_path_line() {
     );
 }
 
+/// A run of one repo readies its tree again when the alternates file names another bare's objects or is empty.
 #[test]
-fn preflight_rewrites_alternates_with_other_content_and_an_empty_one() {
-    let case = Case::new("preflight_rewrites_alternates_with_other_content");
-    let folders = Folders::new(&case);
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+fn box_run_rewrites_alternates_with_other_content_and_an_empty_one() {
+    let case = Case::new("run_rewrites_alternates");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let alternates = Path::new(field(&payload, "Work")).join(r".git\objects\info\alternates");
+    let written = format!("{}/objects\n", field(&payload, "Bare").replace('\\', "/"));
 
-    fs::write(folders.alternates_path(), "C:/other/objects\n").expect("the alternates file can be written");
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+    fs::write(&alternates, "C:/other/objects\n").expect("the alternates file can be written");
+    let other = run_box(&case, &renamed(&payload, 1));
+    assert_eq!(other.code, Some(0), "{other:?}");
     assert_eq!(
-        folders.alternates(),
-        folders.written_alternates(),
+        fs::read_to_string(&alternates).expect("the alternates file can be read"),
+        written,
         "other content names the tree's own bare again"
     );
 
-    fs::write(folders.alternates_path(), "").expect("the alternates file can be emptied");
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
-    assert_eq!(folders.alternates(), folders.written_alternates(), "an empty file is written again");
+    fs::write(&alternates, "").expect("the alternates file can be emptied");
+    let empty = run_box(&case, &renamed(&payload, 2));
+    assert_eq!(empty.code, Some(0), "{empty:?}");
+    assert_eq!(
+        fs::read_to_string(&alternates).expect("the alternates file can be read"),
+        written,
+        "an empty file is written again"
+    );
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
+/// A run whose git step on a `.git` folder holding only an empty `HEAD` fails exits with the status its failure line
+/// names.
 #[test]
-fn preflight_a_failing_git_step_exits_with_its_status() {
-    let case = Case::new("preflight_a_failing_git_step");
-    let folders = Folders::new(&case);
-    // A `.git` folder holding only an empty `HEAD` is no repository, so its first git step fails; one with no `HEAD` is
-    // made again, as an `init` cut short leaves it, and a `.git` that is not a folder is skipped.
-    let git_folder = Path::new(&folders.work).join(".git");
+fn box_run_a_failing_git_step_exits_with_its_status() {
+    let case = Case::new("run_a_failing_git_step");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    let git_folder = Path::new(field(&payload, "Work")).join(".git");
     fs::create_dir_all(&git_folder).expect("an empty .git folder can be made");
     fs::write(git_folder.join("HEAD"), "").expect("an empty HEAD can be written");
     let shape = Regex::new(r"(?m)^gate: remote git [a-z .-]+ failed \(status (-?\d+)\)$").expect("the pattern compiles");
 
-    let outcome = gate_box(&case, "preflight", &folders.payload(), None);
+    let outcome = run_box(&case, &payload);
 
     let captures = shape.captures(&outcome.stderr).expect("a git step's failure line");
     let status: i32 = captures[1].parse().expect("the status is a number");
     assert_ne!(status, 0, "{outcome:?}");
-    assert_eq!(outcome.code, Some(status), "the gate exits with the status it printed: {outcome:?}");
-    assert!(
-        !outcome.stdout.contains("gate: remote version"),
-        "no trailing lines after a failure: {outcome:?}"
-    );
+    assert_eq!(outcome.code, Some(status), "the run exits with the status it printed: {outcome:?}");
+    assert!(!outcome.stdout.contains("command-ran"), "the command never ran: {outcome:?}");
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
 #[test]
@@ -937,18 +1189,20 @@ fn preflight_twice_creates_nothing_the_second_time() {
     let case = Case::new("preflight_twice_creates_nothing_the_second_time");
     let folders = Folders::new(&case);
     passed(&gate_box(&case, "preflight", &folders.payload(), None));
-    let alternates = folders.alternates();
 
     let outcome = gate_box(&case, "preflight", &folders.payload(), None);
 
     let printed = passed(&outcome);
     assert!(!printed.iter().any(|line| line.starts_with("gate: remote created")), "{outcome:?}");
     assert_eq!(printed[0], format!("gate: remote version {}", build_version(&case)));
-    assert_eq!(folders.alternates(), alternates);
+    assert_eq!(printed[1], "gate: remote warm none", "{outcome:?}");
+    assert_eq!(printed[2], "gate: remote new work tree", "{outcome:?}");
+    assert!(!Path::new(&folders.work).exists(), "still no work folder: {outcome:?}");
+    assert!(!Path::new(&format!("{}.lock", folders.work)).exists(), "still no work lock: {outcome:?}");
 }
 
-/// The preflight lays the tree out, but only a command started in the folder makes it warm: a second preflight with
-/// no run between, as after a client that fell back before its run call, still says the tree is new.
+/// A folder only a preflight has seen is not made warm: a second preflight with no run between, as after a client
+/// that fell back before its run call, still says the tree is new.
 #[test]
 fn a_second_preflight_with_no_run_between_still_says_new_work_tree() {
     let case = Case::new("preflight_new_until_a_run");
@@ -971,8 +1225,9 @@ fn made_work_root(folders: &Folders) -> PathBuf {
     work_root
 }
 
-/// A preflight whose key's lock another process holds (a run, a prune) leaves the work folder to the run, which is
-/// refused busy, and still says the tree is new, so the client raises the ceiling of a cold run.
+/// A preflight beside a work lock another process holds (a run, a prune) is the same as when the lock is free: it
+/// writes nothing in the work folder, opens no lock and still says the tree is new, so the client raises the ceiling
+/// of a cold run. The run after it is refused busy.
 #[test]
 fn a_preflight_whose_work_lock_is_held_writes_nothing_in_the_work_folder_and_says_it_is_new() {
     let case = Case::new("preflight_work_lock_held");
@@ -984,45 +1239,35 @@ fn a_preflight_whose_work_lock_is_held_writes_nothing_in_the_work_folder_and_say
     drop(held);
     let printed = passed(&outcome);
     assert!(printed.contains(&"gate: remote new work tree"), "{outcome:?}");
-    assert!(
-        !Path::new(&folders.work).join(".git").exists(),
-        "nothing is written in the work folder: {outcome:?}"
-    );
+    assert!(!Path::new(&folders.work).exists(), "nothing is made in the work folder: {outcome:?}");
     assert!(
         Path::new(&folders.bare).join("HEAD").is_file(),
         "the bare repository is still made: {outcome:?}"
     );
 }
 
-/// The preflight leaves the key's lock made, and free for the run that follows.
+/// A folder where the key's lock goes means nothing to a preflight, which never opens the lock: it passes with no
+/// line about the lock and makes nothing in the work folder. The run after it says why it cannot open the lock.
 #[test]
-fn a_preflight_leaves_its_work_lock_made_and_free() {
-    let case = Case::new("preflight_work_lock_let_go");
-    let folders = Folders::new(&case);
-
-    let outcome = gate_box(&case, "preflight", &folders.payload(), None);
-
-    passed(&outcome);
-    let work_root = Path::new(&folders.work).parent().expect("a work folder has a folder");
-    assert!(work_root.join("k.lock").is_file(), "the preflight took the lock: {outcome:?}");
-    drop(hold_lock(work_root, "k.lock"));
-}
-
-/// A folder where the key's lock goes cannot be opened as the lock: the preflight says why, writes nothing in the work
-/// folder and passes, leaving the run to fail on the same lock.
-#[test]
-fn a_preflight_whose_work_lock_is_a_folder_says_why_and_writes_nothing() {
+fn a_preflight_whose_work_lock_is_a_folder_says_nothing_and_writes_nothing() {
     let case = Case::new("preflight_work_lock_folder");
     let folders = Folders::new(&case);
     fs::create_dir_all(made_work_root(&folders).join("k.lock")).expect("a folder can be made where the lock goes");
 
     let outcome = gate_box(&case, "preflight", &folders.payload(), None);
 
-    assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert!(outcome.stderr.contains("gate: remote could not open the work folder lock"), "{outcome:?}");
+    passed(&outcome);
+    assert!(!outcome.stderr.contains("lock"), "no line about the lock: {outcome:?}");
+    assert!(!Path::new(&folders.work).exists(), "nothing is made in the work folder: {outcome:?}");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+
+    let ran = run_box(&case, &payload);
+
+    assert_eq!(ran.code, Some(1), "the run fails on the folder at the lock: {ran:?}");
     assert!(
-        !Path::new(&folders.work).join(".git").exists(),
-        "nothing is written in the work folder: {outcome:?}"
+        ran.stderr.contains("gate: remote could not open the work folder lock"),
+        "the run says why: {ran:?}"
     );
 }
 
@@ -1150,19 +1395,29 @@ fn a_single_payload_against_a_pair_recorded_folder_gets_the_cold_raise() {
 #[test]
 fn a_remade_tree_with_a_stale_ran_record_says_new_until_a_run_starts() {
     let case = Case::new("remade_tree_stale_ran");
-    let folders = Folders::new(&case);
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
-    let ran = format!("{}.ran", folders.work);
-    fs::write(&ran, "2026-01-01T00:00:00.0000000Z").expect("the ran record can be written");
-    fs::remove_dir_all(Path::new(&folders.work).join(".git")).expect("the tree's .git can be removed");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let ran = ran_record(&payload);
+    let stale = "2026-01-01T00:00:00.0000000Z";
+    fs::write(&ran, stale).expect("the ran record can be written");
+    fs::remove_dir_all(Path::new(field(&payload, "Work")).join(".git")).expect("the tree's .git can be removed");
 
-    let first = gate_box(&case, "preflight", &folders.payload(), None);
-    let second = gate_box(&case, "preflight", &folders.payload(), None);
+    let first = gate_box(&case, "preflight", &self::payload(&payload), None);
+    let second = gate_box(&case, "preflight", &self::payload(&payload), None);
 
     for outcome in [&first, &second] {
         assert!(said_cold(outcome), "no command has started in the remade tree: {outcome:?}");
     }
-    assert!(!Path::new(&ran).exists(), "the remade tree's record is gone: {second:?}");
+    assert_eq!(fs::read_to_string(&ran).expect("the preflight leaves the record"), stale);
+    let again = run_box(&case, &renamed(&payload, 1));
+    assert_eq!(again.code, Some(0), "the run makes the tree again: {again:?}");
+    let text = fs::read_to_string(&ran).expect("the run's command wrote the record again");
+    assert!(
+        text != stale && text.parse::<Timestamp>().is_ok(),
+        "a fresh record for the remade tree: {text:?}"
+    );
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
 #[test]
@@ -1207,16 +1462,25 @@ fn a_relaid_folder_loses_its_ran_record() {
     assert!(said_cold(&after), "no command has started in the cleared folder: {after:?}");
 }
 
+/// A run of one repo readies its tree again when `origin` is missing, adding it again for the tree's own bare.
 #[test]
-fn preflight_repairs_a_missing_origin() {
-    let case = Case::new("preflight_repairs_a_missing_origin");
-    let folders = Folders::new(&case);
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
-    git(&["-C", &folders.work, "remote", "remove", "origin"]);
+fn box_run_repairs_a_missing_origin() {
+    let case = Case::new("run_repairs_missing_origin");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
+    let work = field(&payload, "Work");
+    git(&["-C", work, "remote", "remove", "origin"]);
 
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+    let again = run_box(&case, &renamed(&payload, 1));
 
-    assert_eq!(git(&["-C", &folders.work, "config", "--get", "remote.origin.url"]), folders.bare);
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert_eq!(
+        git(&["-C", work, "config", "--get", "remote.origin.url"]),
+        field(&payload, "Bare"),
+        "the run added the tree's origin again"
+    );
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
 #[test]
@@ -1340,18 +1604,27 @@ fn preflight_ends_a_git_step_that_does_not_answer_within_its_limit() {
     wait_until_gone(parked_pid_ended(&parked));
 }
 
-/// The preflight's parked `init` of the work tree ends with its tree once the client closes the box's stderr, though no
-/// heartbeat runs in a preflight: the git wait probes stderr itself, and the box exits 255 as a lost connection does.
-/// The bare repository's `init` before it runs to its end, as a write of the shared bare repository does.
+/// The preflight's only git step, the bare repository's `init`, is a write of the shared bare repository: a parked one
+/// runs on past a gone client to its bound, which is armed by the pid file the stub's child writes, and the preflight
+/// then exits 255 as a lost connection does, ending the parked tree with it.
 #[test]
 fn preflight_ends_a_parked_git_step_when_the_client_goes() {
     let case = Case::new("preflight_git_gone");
     let folders = Folders::new(&case);
     let stub = case.folder().join("stub");
     let parked = case.folder().join("parked");
-    // The tree's `init` is the first step whose words hold the tree itself.
-    stub_git_on(&stub, &folders.work, &parked);
-    let mut call = bare_box_call(&case, &["box", "preflight"], &folders.payload());
+    stub_git_on(&stub, "init", &parked);
+    let limit = format!("git init --bare:{ARMED_LIMIT_MS}");
+    let armed = shown(&parked);
+    let words = [
+        "box",
+        "--test-box-git-limit",
+        limit.as_str(),
+        "--test-box-git-armed-by",
+        armed.as_str(),
+        "preflight",
+    ];
+    let mut call = box_call(&case, &words, &folders.payload());
     call.env("PATH", path_with_git(std::slice::from_ref(&stub)));
     let (running, stderr) = call.start_with_closable_stderr();
     let pid = parked_pid(&running, &stub, &parked);
@@ -1382,43 +1655,49 @@ fn preflight_initialises_a_bare_repository_left_without_its_head() {
     assert!(printed.contains(&created.as_str()), "{created}: {outcome:?}");
 }
 
-/// A preflight's `config --get` of an existing tree's origin that does not answer fails at its bound with its own line,
-/// and is never read as a tree with no origin: no `remote add` follows it.
+/// A run's `config --get` of an existing tree's origin that does not answer fails at its bound with its own line, and
+/// is never read as a tree with no origin: no `remote add` follows it.
 #[test]
-fn preflight_a_config_read_at_its_bound_fails_with_its_own_line() {
-    let case = Case::new("preflight_config_bound");
-    let folders = Folders::new(&case);
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+fn box_run_a_config_read_at_its_bound_fails_with_its_own_line() {
+    let case = Case::new("run_config_bound");
+    let mut payload = pair_payload(&case, &["lib"], &[FAKE_TOOL, "exit", "0"]);
+    pair_snapshot(&case, &mut payload, &[("a.txt", "a\n")], &[("lib", &[("b.txt", "b\n")])]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the pair out");
     let stub = case.folder().join("stub");
     let parked = case.folder().join("parked");
     stub_git_on(&stub, "--get", &parked);
-    let mut call = box_call(
+    let limit = format!("git config for app:{ARMED_LIMIT_MS}");
+    let armed = shown(&parked);
+    let again = renamed(&payload, 1);
+    let outcome = run_box_parked(
         &case,
-        &["box", "--test-box-git-limit", "git config:2000", "preflight"],
-        &folders.payload(),
+        &again,
+        &path_for_run(&[stub]),
+        &["--test-box-git-limit", &limit, "--test-box-git-armed-by", &armed],
     );
-    call.env("PATH", path_with_git(&[stub]));
-
-    let outcome = call.start().finish_read();
 
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
-    let bound = "gate: remote git config failed: git did not answer within 2 s";
+    let bound = "gate: remote git config failed for app: git did not answer within 2 s";
     assert!(outcome.stderr.lines().any(|line| line == bound), "{bound}: {outcome:?}");
     assert!(!outcome.stderr.contains("remote add"), "no remote add follows: {outcome:?}");
+    wait_until_gone(parked_pid_ended(&parked));
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
-/// The client closes the box's stderr while a second preflight's `config --get` of the tree's origin parks: the box
-/// exits 255, never reading the gone client as a tree with no origin, which a `remote add` would then fail on with its
-/// own status.
+/// The client closes the box's stderr while a second pair run's `config --get` of a tree's origin parks: the box exits
+/// 255, never reading the gone client as a tree with no origin, which a `remote add` would then fail on with its own
+/// status.
 #[test]
-fn preflight_ends_a_parked_config_read_when_the_client_goes() {
-    let case = Case::new("preflight_config_gone");
-    let folders = Folders::new(&case);
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+fn box_run_ends_a_parked_config_read_when_the_client_goes() {
+    let case = Case::new("run_config_gone");
+    let mut payload = pair_payload(&case, &["lib"], &[FAKE_TOOL, "exit", "0"]);
+    pair_snapshot(&case, &mut payload, &[("a.txt", "a\n")], &[("lib", &[("b.txt", "b\n")])]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the pair out");
     let stub = case.folder().join("stub");
     let parked = case.folder().join("parked");
     stub_git_on(&stub, "--get", &parked);
-    let mut call = bare_box_call(&case, &["box", "preflight"], &folders.payload());
+    let again = renamed(&payload, 1);
+    let mut call = box_call(&case, &["box", "run"], &self::payload(&again));
     call.env("PATH", path_with_git(std::slice::from_ref(&stub)));
     let (running, stderr) = call.start_with_closable_stderr();
     let pid = parked_pid(&running, &stub, &parked);
@@ -1428,6 +1707,7 @@ fn preflight_ends_a_parked_config_read_when_the_client_goes() {
 
     assert_eq!(outcome.code, Some(255), "a closed connection exits 255: {outcome:?}");
     wait_until_gone(pid);
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
 /// The builder's `dotnet --list-sdks` runs in the system folder, not the folder `gate box` was started in: the stub
@@ -2633,12 +2913,14 @@ fn renamed(payload: &Value, run: u16) -> Value {
     renamed
 }
 
-/// The names in the work folder of `payload`.
+/// The names in the work folder of `payload`, sorted.
 fn work_entries(payload: &Value) -> Vec<String> {
-    fs::read_dir(field(payload, "Work"))
+    let mut entries: Vec<String> = fs::read_dir(field(payload, "Work"))
         .expect("the work folder can be listed")
         .map(|entry| entry.expect("an entry can be read").file_name().to_string_lossy().into_owned())
-        .collect()
+        .collect();
+    entries.sort();
+    entries
 }
 
 /// Readies the payload's work folder with a preflight, then commits `files` in the case's source repository, pushes
@@ -3497,11 +3779,12 @@ fn box_run_removes_a_junction_named_index_lock_without_following_it() {
     let case = Case::new("box_run_sweeps_junction_lock");
     let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "out", "command-ran"]);
     snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
     let lock = Path::new(field(&payload, "Work")).join(r".git\index.lock");
     let target = canary(&case, "lock-target");
     junction(&lock, &target);
 
-    let outcome = run_box(&case, &payload);
+    let outcome = run_box(&case, &renamed(&payload, 1));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(fs::symlink_metadata(&lock).is_err(), "the junction was removed: {outcome:?}");
@@ -3907,6 +4190,8 @@ fn box_run_refuses_a_subfolder_outside_the_work_folder_and_deletes_the_back_ref(
     let case = Case::new("box_run_subfolder_outside");
     let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "out", "ran"]);
     let commit = snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &renamed(&payload, 1)).code, Some(0), "the first run lays the folder out");
+    let laid = work_entries(&payload);
     let kelvin = "..\\\u{212A}\\x";
     let subs = [
         r"C:\elsewhere",
@@ -3937,7 +4222,7 @@ fn box_run_refuses_a_subfolder_outside_the_work_folder_and_deletes_the_back_ref(
             format!("gate: remote subfolder {sub} is not a folder inside the work folder\n")
         );
         assert!(!has_ref(&payload, "refs/gate-back/k"), "{sub}: the back ref is deleted");
-        assert_eq!(work_entries(&payload), [".git"], "{sub}: nothing is checked out");
+        assert_eq!(work_entries(&payload), laid, "{sub}: nothing is checked out");
     }
 }
 
@@ -4532,6 +4817,10 @@ fn box_run_refuses_an_identity_name_outside_the_git_identity() {
     let case = Case::new("box_run_identity_refused");
     let mut payload = box_payload(&case, "k", &[r".\write.cmd"]);
     snapshot(&case, &mut payload, &[("write.cmd", "@echo x>new.txt\r\n")]);
+    let mut laid = renamed(&payload, 1);
+    laid["Command"] = json!([FAKE_TOOL, "exit", "0"]);
+    assert_eq!(run_box(&case, &laid).code, Some(0), "the first run lays the folder out");
+    let entries = work_entries(&payload);
     payload["Identity"] = json!({
         "GIT_AUTHOR_NAME": "a",
         "GIT_CONFIG_COUNT": "1",
@@ -4547,7 +4836,7 @@ fn box_run_refuses_an_identity_name_outside_the_git_identity() {
         outcome.stderr,
         "gate: box payload Identity may set only GIT_AUTHOR_* and GIT_COMMITTER_* names: GIT_CONFIG_COUNT\n"
     );
-    assert_eq!(work_entries(&payload), [".git"], "nothing is checked out or run");
+    assert_eq!(work_entries(&payload), entries, "nothing is checked out or run");
 }
 
 #[test]
@@ -4599,11 +4888,11 @@ fn box_run_refuses_a_malformed_env() {
         (hundred_thousand, "gate: box payload Env is over its cap of 64 names or 32 KiB"),
     ];
 
-    // One preflight lays the work folder out, so each refusal is shown to leave it as it was.
+    // One run lays the work folder out, so each refusal is shown to leave it as it was.
     let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "env", "A"]);
     snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &renamed(&payload, 1)).code, Some(0), "the first run lays the folder out");
     let laid = work_entries(&payload);
-    assert_eq!(laid, [".git"], "the preflight lays nothing else out");
 
     for (env, line) in refusing {
         let mut refused = payload.clone();
@@ -4824,6 +5113,7 @@ fn box_run_refuses_a_godot_version_that_is_no_version() {
         (json!(long), long_line),
     ];
     let payload = godot_payload(&case, &[FAKE_TOOL, "exit", "0"], None);
+    assert_eq!(run_box(&case, &renamed(&payload, 1)).code, Some(0), "the first run lays the folder out");
     let laid = work_entries(&payload);
 
     for (version, line) in refusing {
@@ -4966,7 +5256,10 @@ fn box_run_without_an_unreal_version_removes_an_inherited_engine_env_name() {
 fn box_run_refuses_an_engine_env_name_the_gate_owns() {
     let case = Case::new("box_run_engine_env_refused");
     let mut payload = unreal_payload(&case, &[FAKE_TOOL, "env", "UE_ROOT"], Some("5.8.0"));
-    let laid = work_entries(&payload);
+    let mut laid = renamed(&payload, 1);
+    laid.as_object_mut().expect("the payload is an object").remove("UnrealVersion");
+    assert_eq!(run_box(&case, &laid).code, Some(0), "the first run lays the folder out");
+    let entries = work_entries(&payload);
     payload["EngineEnv"] = json!({ "UE_ROOT": "unreal" });
 
     let outcome = run_box(&case, &payload);
@@ -4977,7 +5270,7 @@ fn box_run_refuses_an_engine_env_name_the_gate_owns() {
         outcome.stderr, "gate: box payload EngineEnv sets UE_ROOT, a name the gate sets or refuses\n",
         "{outcome:?}"
     );
-    assert_eq!(work_entries(&payload), laid, "nothing is checked out or run");
+    assert_eq!(work_entries(&payload), entries, "nothing is checked out or run");
 }
 
 /// Checks a run whose `UnrealVersion` 5.8.0 did not resolve failed to start, status 127, with the one line saying why
@@ -5238,6 +5531,7 @@ fn box_run_refuses_an_unreal_version_that_is_no_version() {
         (json!(5), "gate: box payload UnrealVersion is not a version: '5'"),
     ];
     let payload = unreal_payload(&case, &[FAKE_TOOL, "env", "UE_ROOT"], None);
+    assert_eq!(run_box(&case, &renamed(&payload, 1)).code, Some(0), "the first run lays the folder out");
     let laid = work_entries(&payload);
 
     for (version, line) in refusing {
@@ -5266,6 +5560,7 @@ fn box_run_refuses_an_unreal_version_that_is_no_version() {
 fn box_run_refuses_ue_root_as_a_caller_env_pair() {
     let case = Case::new("box_run_ue_root_env");
     let mut payload = unreal_payload(&case, &[FAKE_TOOL, "env", "UE_ROOT"], None);
+    assert_eq!(run_box(&case, &renamed(&payload, 1)).code, Some(0), "the first run lays the folder out");
     let laid = work_entries(&payload);
     payload["Env"] = json!({"UE_ROOT": r"C:\x\UE_5.8"});
 
@@ -7303,13 +7598,14 @@ fn box_run_git_in_a_tree_ignores_a_core_worktree_pointing_elsewhere() {
     let case = Case::new("box_run_ignores_core_worktree");
     let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
     snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the tree out");
     let canary = case.folder().join("canary");
     fs::create_dir_all(&canary).expect("the canary folder can be made");
     fs::write(canary.join("untracked.txt"), "keep").expect("the canary's file can be written");
     let canary_text = canary.to_str().expect("the case folder is Unicode");
     git(&["-C", field(&payload, "Work"), "config", "core.worktree", canary_text]);
 
-    let outcome = run_box(&case, &payload);
+    let outcome = run_box(&case, &renamed(&payload, 1));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(
@@ -9500,9 +9796,10 @@ fn a_framework_override_restore_runs_after_the_tool_restore_and_before_the_comma
 fn a_malformed_pre_restore_is_a_usage_error() {
     let case = Case::new("box_pre_restore_malformed");
     let line = "gate: box payload PreRestore must be a non-empty list of non-empty texts";
-    // One preflight lays the work folder out, so each refusal is shown to leave it as it was.
+    // One run lays the work folder out, so each refusal is shown to leave it as it was.
     let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "out", "ran"]);
     snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &renamed(&payload, 1)).code, Some(0), "the first run lays the folder out");
     let laid = work_entries(&payload);
 
     for pre_restore in [json!("restore p.csproj"), json!([]), json!(["restore", ""]), json!(["restore", 1])] {

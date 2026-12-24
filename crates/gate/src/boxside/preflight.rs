@@ -1,9 +1,10 @@
-//! `gate box preflight`, the first call of every routed run: readies the work folder and its bare repository as the
-//! PowerShell wrapper's `Initialize-WorkFolder` does, then says the version and warm lines, the new work tree line when
-//! it laid the work folder's tree out now, the boot line, the free-space line of the work root's volume and, under its
-//! floor's low mark, the line of the age prune it started out of schedule, the reboot line when a reboot is pending,
-//! the SDK lines, a line for each tool the payload's `Needs` names,
-//! a line for each user tool its `UserTools` names, and the path line when no trusted Git `bin` was found for the command's `PATH`.
+//! `gate box preflight`, the first call of every routed run: readies the bare repository as the PowerShell wrapper's
+//! `Initialize-WorkFolder` does, writes nothing in the work folder and runs no git there, then says the version and warm
+//! lines, the new work tree line when a run of one repo's work folder has no plain file at `.git\HEAD`, the boot line,
+//! the free-space line of the work root's volume and, under its floor's low mark, the line of the age prune it started
+//! out of schedule, the reboot line when a reboot is pending, the SDK lines, a line for each tool the payload's `Needs`
+//! names, a line for each user tool its `UserTools` names, and the path line when no trusted Git `bin` was found for the
+//! command's `PATH`.
 
 use std::cell::Cell;
 use std::convert::Infallible;
@@ -105,8 +106,9 @@ pub(crate) fn git_failed(step: &str, code: i32) -> Failed {
     }
 }
 
-/// Readies the folders the payload's `Bare` and `Work` name, then says the version and warm lines, [`NEW_WORK_TREE`]
-/// when the work folder of a run of one repo had no `.git` ([`ready_new_tree`]), when the work folder holds an
+/// Readies the bare repository the payload's `Bare` names and the folder above the work folder `Work` names, writing
+/// nothing in the work folder and running no git there, then says the version and warm lines, [`NEW_WORK_TREE`] when
+/// the work folder of a run of one repo has no plain file at `.git\HEAD` ([`ready`]), when the work folder holds an
 /// interrupted-command record ([`crate::boxside::run::command_record`]; anything at its name counts, looked at as
 /// itself and never opened or followed), when its layout record names another layout than the run's, or a pair's has
 /// none yet, as the run then clears the whole folder ([`names_another_layout`]), and when no plain file is at its ran
@@ -130,9 +132,9 @@ pub(crate) fn git_failed(step: &str, code: i32) -> Failed {
 /// until it returns; a refusal or a drain that fails says the version line, then the drain's
 /// ([`drain::admission_said`]). Right after its admission, before anything else is done for the run, it takes a builder
 /// slot for its session when the root has a count file ([`slots::taken`]), refused `full` when none is free, and lets
-/// it go again when a later step fails ([`slots::Release`]). It readies the bare repositories, then takes the key's
-/// work-folder lock `Lock` around its reads of the key's records and its writes in the work folder ([`ready`]), and
-/// lets it go before its version line, so the run right after it is never refused busy by it. Its last line is the
+/// it go again when a later step fails ([`slots::Release`]). It readies the bare repositories, then reads the key's
+/// records beside the work folder ([`ready`]): it takes no work-folder lock and writes nothing in the work folder, which
+/// the run, inputs and LFS verbs lay out under the lock themselves. Its last line is the
 /// builder's own slots as a look without the drain lock finds them ([`slots::looked`]), for a root with a count file or
 /// a `slots\` folder.
 pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> u32 {
@@ -147,10 +149,11 @@ pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Conso
     }
     let read = payload.path("Bare").and_then(|bare| {
         let work = payload.work_folder()?.1;
-        Ok((bare, work, payload.beside_work("Lock", work, "lock")?, payload.pair()?))
+        payload.beside_work("Lock", work, "lock")?;
+        Ok((bare, work, payload.pair()?))
     });
     let drain_read = drain::session_of(payload, "", "").and_then(|session| Ok((session, payload.no_ticket()?)));
-    let ((bare, work, lock, pair), (session, no_ticket)) = match read.and_then(|folders| Ok((folders, drain_read?))) {
+    let ((bare, work, pair), (session, no_ticket)) = match read.and_then(|folders| Ok((folders, drain_read?))) {
         Ok(read) => read,
         Err(line) => {
             stamping::err(console, &line);
@@ -194,7 +197,7 @@ pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Conso
     // admission and so while its session is held: the slot it took is let go as a run's end lets it go. Kept once the
     // preflight passes.
     let slot = claimed.then(|| slots::Release::at_end(work, payload));
-    let Readied { made, warm, cleared, ran } = match ready(bare, work, lock, pair.as_ref(), console) {
+    let Readied { made, warm, cleared, ran } = match ready(bare, work, pair.as_ref(), console) {
         Ok(readied) => readied,
         Err(failed) => {
             stamping::err(console, &failed.line);
@@ -545,10 +548,10 @@ fn laid_out_trees(work: &str, layout: &io::Result<Option<String>>) -> Option<Vec
     Some(std::iter::once(main).chain(sibling_trees).collect())
 }
 
-/// What the preflight read of the key's records under the key's lock, and whether the work folder's tree is new.
+/// What the preflight read of the key's records, and whether the work folder's tree looks new.
 struct Readied {
-    /// The tree is new to this run ([`ready_new_tree`]); when the preflight could not take the lock, it has no
-    /// `.git\HEAD` file, read with `HEAD` itself not followed (a link at `.git` is followed).
+    /// The work folder of a run of one repo has no plain file at `.git\HEAD`, so its tree is new to the run; false
+    /// for a pair, whose trees the run lays out itself.
     made: bool,
     /// The warm record's hash ([`warm_state`]).
     warm: Option<String>,
@@ -560,25 +563,18 @@ struct Readied {
 }
 
 /// The folder above `work`; the bare repository `bare`, or each of the pair `pair`'s ([`ready_bares`]), said as
-/// created; then, under the key's lock `lock` ([`run::take_lock`], unstamped), the key's records read and, for a run
-/// of one repo, the work folder's repository readied ([`ready_one_tree`]); the lock is let go before this returns. A
-/// lock another process holds, or one that cannot be opened (its line said on stderr), leaves the tree to the run,
-/// which is refused busy or fails on the same lock: nothing is written in the work folder.
-fn ready(bare: &str, work: &str, lock: &str, pair: Option<&Pair>, console: &mut Console) -> Result<Readied, Failed> {
+/// created; then the key's records read beside the work folder, which the preflight never writes in or changes. The
+/// work folder's tree is new when it is a run of one repo's and has no plain file at `.git\HEAD`; a pair's trees are
+/// always the run's to lay out. The key's work-folder lock `Lock` is not taken here: the run, inputs and LFS verbs
+/// take it for their own work under it.
+fn ready(bare: &str, work: &str, pair: Option<&Pair>, console: &mut Console) -> Result<Readied, Failed> {
     let git = Git::find();
     create_parent(work)?;
     match pair {
         None => create_bare(&git, bare, None, console)?,
         Some(pair) => ready_bares(&git, bare, pair, console)?,
     }
-    let held = match run::take_lock(lock, run::WORK_LOCK, Stamp::NoUse, console) {
-        Ok(held) => held,
-        Err(line) => {
-            stamping::err(console, &line);
-            None
-        }
-    };
-    // Read before the tree is readied, which would make a missing `.git` and so a stale record look current.
+    // Read once, for both the warm look and the layout check.
     let layout = layout_record(work);
     let warm = warm_state(work, &layout);
     // A command ended mid-run left the record: the run clears what it wrote, so the folder is cold again. A record
@@ -586,43 +582,17 @@ fn ready(bare: &str, work: &str, lock: &str, pair: Option<&Pair>, console: &mut 
     // clear the whole folder and lay its trees out again. Any entry at the record's name counts, a folder or a link
     // included, looked at as itself, never followed: the run takes one it cannot read as a record of no form.
     let interrupted = fs::symlink_metadata(run::command_record(work)).is_ok();
-    // Only a command started in the folder makes it warm: a tree laid out by a preflight whose run never came is new.
+    // Only a command started in the folder makes it warm: a tree laid out by a run whose command never started is new.
     // Only a plain file counts: a folder, a link or a junction there, or a name that cannot be looked at, is no record.
     let ran = fs::symlink_metadata(run::ran_record(work)).is_ok_and(|metadata| metadata.is_file());
     let wanted = layout_text_for(pair);
     let relaid = names_another_layout(&layout, &wanted);
-    let made = match (pair, &held) {
-        (Some(_), _) => false,
-        (None, Some(_)) => ready_one_tree(&git, bare, work, &layout, console)?,
-        (None, None) => !fs::symlink_metadata(Path::new(work).join(".git").join("HEAD")).is_ok_and(|metadata| metadata.is_file()),
-    };
-    drop(held);
+    let made = pair.is_none() && !head_is_plain(&Path::new(work).join(".git"));
     Ok(Readied {
         made,
         warm,
         cleared: interrupted || relaid,
         ran,
-    })
-}
-
-/// The work folder `work`'s repository ([`ready_tree`], which readies nothing through a link at its `.git`), unless
-/// the work folder is laid out for another layout ([`readies_single`] of its record `layout`), which a run of
-/// the key changes. The preflight's lock only guards its writes ([`TreeGit::holds_the_lock`] is false). Whether the
-/// work folder's tree is new to this run ([`ready_new_tree`]).
-fn ready_one_tree(git: &Git, bare: &str, work: &str, layout: &io::Result<Option<String>>, console: &mut Console) -> Result<bool, Failed> {
-    if !readies_single(layout) {
-        return Ok(false);
-    }
-    let (warm, ran) = (run::warm_record(work), run::ran_record(work));
-    let at = TreeAt {
-        tree: work,
-        bare,
-        warm: &warm,
-        ran: &ran,
-    };
-    ready_new_tree(git, &at, None, console).map_err(|unready| match unready {
-        Unready::Git(failed) => failed,
-        Unready::Folder(why) => Failed::without_status(format!("gate: remote {why}")),
     })
 }
 
@@ -773,18 +743,16 @@ pub(super) struct TreeAt<'a> {
     pub(super) ran: &'a str,
 }
 
-/// How [`ready_tree`] runs git: the preflight's [`Git`], or the run's, with its safety options and its output forwarded
-/// under the box's output lock.
+/// How [`ready_tree`] runs git: the run's, with its safety options and its output forwarded under the box's output
+/// lock.
 pub(super) trait TreeGit {
     /// Runs git with `args`; a non-zero status, or a git that cannot be started, fails `step`.
     fn run_step(&self, step: &str, args: &[&str], console: &mut Console) -> Result<(), Failed>;
     /// git's exit code for `args` as the short step `step`, its stdout discarded; else why it did not run to its end.
     fn run_code(&self, step: &str, args: &[&str], console: &mut Console) -> Result<i32, GitFailure>;
-    /// Whether the caller holds the work folder's lock, so a link where a folder should be may be removed and the
-    /// folder made again ([`write_alternates`]).
-    fn holds_the_lock(&self) -> bool;
 }
 
+#[cfg(test)]
 impl TreeGit for Git {
     fn run_step(&self, step: &str, args: &[&str], console: &mut Console) -> Result<(), Failed> {
         self.step(step, args, GitClass::Short, console)
@@ -803,72 +771,42 @@ impl TreeGit for Git {
         };
         self.alone(args, step, &streams, console).map(|ran| ran.code)
     }
-
-    /// The preflight's hold of the work folder's lock only guards its writes: it repairs nothing through a link.
-    fn holds_the_lock(&self) -> bool {
-        false
-    }
 }
 
-/// Readies the repository of the tree `tree`: created when nothing has the name `.git` there or its `.git` has no
-/// `HEAD`, read without following a
-/// link, its `origin` the bare repository `bare`, its line-ending config, and its alternates file pointing at `bare`'s
-/// objects ([`write_alternates`]). Without the lock, a link, a junction or a file at the tree's `.git`, `.git\objects`
-/// or `.git\objects\info`, or anything but a file at its `.git\config` ([`has_a_link_in_its_git`]), readies nothing:
-/// no git step runs and nothing is written, and the run repairs it under the lock. When `git` holds the work folder's
-/// lock, those are repaired before the first git step ([`repair_git`]). So each git call goes through `git` and names
-/// the tree's own `.git` folder, config and the tree, and no other repository's config, objects or work tree is
-/// reached. A step's line names the repo `name` when given, as a pair run's lines do ([`tree_step`]).
-/// A `.git` made anew is no warm tree and has run nothing: the work folder's warm and ran records go first, before
-/// `git init`. A record that
-/// cannot be removed readies nothing: the preflight leaves the tree to the run, whose own removal refuses it.
+/// Readies the repository of the tree `tree` under the work folder's lock: created when nothing has the name `.git`
+/// there or its `.git` has no plain file at `HEAD`, its `origin` the bare repository `bare`, its line-ending config,
+/// and its alternates file pointing at `bare`'s objects ([`write_alternates`]). A link, a junction or a file at the
+/// tree's `.git`, `.git\objects` or `.git\objects\info`, or anything but a file at its `.git\config`, is repaired
+/// before the first git step ([`repair_git`]), since every caller holds the work folder's lock. So each git call goes
+/// through `git` and names the tree's own `.git` folder, config and the tree, and no other repository's config,
+/// objects or work tree is reached. A step's line names the repo `name` when given, as a pair run's lines do
+/// ([`tree_step`]). A `.git` made anew is no warm tree and has run nothing: the work folder's warm and ran records go
+/// first, before `git init`; a record that cannot be removed readies nothing, failing the caller with
+/// [`Unready::Folder`].
 pub(super) fn ready_tree(git: &impl TreeGit, at: &TreeAt<'_>, name: Option<&str>, console: &mut Console) -> Result<(), Unready> {
-    ready_new_tree(git, at, name, console).map(|_| ())
-}
-
-/// [`ready_tree`], and whether the tree is new to this run: nothing had the name `.git` there, or its `.git` had no
-/// `HEAD`, so its repository is made now, or by the run when the preflight leaves it to the run.
-fn ready_new_tree(git: &impl TreeGit, at: &TreeAt<'_>, name: Option<&str>, console: &mut Console) -> Result<bool, Unready> {
     let (bare, tree) = (at.bare, at.tree);
-    if git.holds_the_lock() {
-        repair_git(tree).map_err(Unready::Folder)?;
-    } else if has_a_link_in_its_git(Path::new(tree)) {
-        return Ok(false);
-    }
+    repair_git(tree).map_err(Unready::Folder)?;
     // A run removes a link, a junction or a file named `.git` before it readies a tree (`plain_tree` in the run). A
     // `.git` with no `HEAD`, as an `init` cut short leaves it, is made again: `git init` over it keeps what is there.
-    let made = !fs::symlink_metadata(Path::new(tree).join(".git").join("HEAD")).is_ok_and(|metadata| metadata.is_file());
+    let made = !head_is_plain(&Path::new(tree).join(".git"));
     if made {
         for record in [at.warm, at.ran] {
-            if let Err(error) = remove_entry(Path::new(record)) {
-                if !git.holds_the_lock() {
-                    // The preflight leaves the tree to the run, which removes the record under the lock or is refused.
-                    stamping::err(
-                        console,
-                        &format!(
-                            "gate: remote could not remove {}: {}",
-                            gate_router::escaped(record),
-                            gate_router::escaped(&error.to_string())
-                        ),
-                    );
-                    return Ok(true);
-                }
-                return Err(Unready::Folder(format!("cannot remove {record}: {error}")));
-            }
+            remove_entry(Path::new(record)).map_err(|error| Unready::Folder(format!("cannot remove {record}: {error}")))?;
         }
         tree_step(git, "git init", name, &["init", "-q", "--", tree], console)?;
     }
     if !made || !fresh_config_written(bare, tree, name)? {
         configure(git, bare, tree, name, console)?;
     }
-    if let Some(line) = write_alternates(bare, tree, git.holds_the_lock()).map_err(Unready::Folder)? {
+    if let Some(line) = write_alternates(bare, tree).map_err(Unready::Folder)? {
         stamping::err(console, &line);
     }
-    Ok(made)
+    Ok(())
 }
 
-/// The tree `tree`'s `origin`, the bare repository `bare`, added unless it has one, and its line-ending config, each
-/// written by a git step through `git`, its line naming the repo `name` when given ([`tree_step`]).
+/// The tree `tree`'s `origin`, the bare repository `bare`, added when it has none and pointed at `bare` when it names
+/// another, and its line-ending config, each written by a git step through `git`, its line naming the repo `name` when
+/// given ([`tree_step`]).
 fn configure(git: &impl TreeGit, bare: &str, tree: &str, name: Option<&str>, console: &mut Console) -> Result<(), Unready> {
     let git_dir = format!(r"--git-dir={tree}\.git");
     let work_tree = format!("--work-tree={tree}");
@@ -881,7 +819,10 @@ fn configure(git: &impl TreeGit, bare: &str, tree: &str, name: Option<&str>, con
         &[git_dir, work_tree, "config", "--get", "remote.origin.url"],
         console,
     ) {
-        Ok(0) => {}
+        Ok(0) => {
+            let args = [git_dir, work_tree, "config", "--replace-all", "remote.origin.url", bare];
+            tree_step(git, "git config remote.origin.url", name, &args, console)?;
+        }
         Ok(_) | Err(GitFailure::NotStarted(_)) => {
             let args = [git_dir, work_tree, "remote", "add", "--", "origin", bare];
             tree_step(git, "git remote add", name, &args, console)?;
@@ -889,9 +830,9 @@ fn configure(git: &impl TreeGit, bare: &str, tree: &str, name: Option<&str>, con
         Err(failure) => return Err(Unready::Git(failed_for(failure.of_step(&for_repo(step, name)), step, name))),
     }
     // The tree's own config, so the checkout and the sync-back keep the snapshot's bytes whatever the builder's system
-    // and global git config say.
+    // and global git config say; `--replace-all` takes a key set more than once back to one value.
     for (setting, value) in [("core.autocrlf", "false"), ("core.eol", "lf")] {
-        let args = [git_dir, work_tree, "config", setting, value];
+        let args = [git_dir, work_tree, "config", "--replace-all", setting, value];
         tree_step(git, &format!("git config {setting}"), name, &args, console)?;
     }
     Ok(())
@@ -954,7 +895,7 @@ fn plain_config(folder: &File) -> io::Result<Option<String>> {
 /// Replaces the config beneath the held `.git` folder `folder` whole, in git's order: `config.lock` made new beneath
 /// the handle, then the config read as itself ([`plain_config`]) and its new text, with the `origin` remote `bare`
 /// ([`fresh_config`]), written into the lock by `fill`, and the lock renamed over the config by handle. `false`, with
-/// nothing written, when the lock is there already, a git or another preflight holding it, or when the config cannot
+/// nothing written, when the lock is there already, a git holding it, or when the config cannot
 /// be written once. Every way but the rename deletes the lock through its handle and leaves the config as it was;
 /// else why it failed.
 fn replace_config(folder: &File, bare: &str, fill: impl FnOnce(&mut File, &str) -> io::Result<()>) -> io::Result<bool> {
@@ -1094,13 +1035,10 @@ fn config_is_plain(config: &Path) -> bool {
     !fs::symlink_metadata(config).is_ok_and(|metadata| !metadata.is_file())
 }
 
-/// Whether any of the tree `tree`'s `.git`, `.git\objects` and `.git\objects\info` is there and is not a folder itself,
-/// or its `.git\config` is there and is not a file itself, read without following a link: a link, a junction or a
-/// file, through which git or the alternates file would reach another repository.
-fn has_a_link_in_its_git(tree: &Path) -> bool {
-    let [git, objects, info] = git_folders(tree);
-    let not_a_folder = |folder: &PathBuf| fs::symlink_metadata(folder).is_ok_and(|metadata| !metadata.is_dir());
-    [&git, &objects, &info].into_iter().any(not_a_folder) || !config_is_plain(&git.join("config"))
+/// Whether `git`'s `HEAD` is a plain file, read without following a link: a `.git` with none is no repository a git
+/// step can use, and one cut short before its `HEAD` is made again.
+fn head_is_plain(git: &Path) -> bool {
+    fs::symlink_metadata(git.join("HEAD")).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Whether the tree `tree`'s `.git`, `.git\objects` and `.git\objects\info` are each a folder itself
@@ -1108,6 +1046,205 @@ fn has_a_link_in_its_git(tree: &Path) -> bool {
 pub(super) fn git_is_plain(tree: &Path) -> bool {
     let folders = git_folders(tree);
     folders.iter().all(|folder| is_real_folder(folder)) && config_is_plain(&folders[0].join("config"))
+}
+
+/// Whether the tree `tree`'s repository is settled for the bare repository `bare`, read from its files alone and
+/// starting no git: its `.git\HEAD` is a plain file ([`head_is_plain`]) and no `.git\commondir` exists, its alternates
+/// file holds exactly what [`write_alternates`] writes for `bare`, and its config, read as itself ([`plain_config`] on
+/// the held `.git` folder), says `core.autocrlf = false`, `core.eol = lf` and `remote "origin"`'s `url` is `bare` spelled
+/// as [`config_value`] writes it, each key once ([`config_is_settled`]).
+pub(super) fn git_is_settled(tree: &Path, bare: &str) -> bool {
+    let [git, _objects, info] = git_folders(tree);
+    if !head_is_plain(&git) || fs::symlink_metadata(git.join("commondir")).is_ok() {
+        return false;
+    }
+    let Ok(Some(folder)) = held_folder_at(&git) else {
+        return false;
+    };
+    let Ok(Some(config)) = plain_config(&folder) else {
+        return false;
+    };
+    config_is_settled(&config, bare) && alternates_is_settled(&info, bare)
+}
+
+/// Whether the held folder `info`'s `alternates` file is a plain file holding exactly the bytes [`write_alternates`]
+/// writes for `bare`.
+fn alternates_is_settled(info: &Path, bare: &str) -> bool {
+    let Ok(Some(folder)) = held_folder_at(info) else {
+        return false;
+    };
+    let Some(bytes) = plain_bytes_beneath(&folder, "alternates") else {
+        return false;
+    };
+    bytes == alternates_text(bare).as_bytes()
+}
+
+/// The bytes of the plain file `name` beneath the held folder `folder`, opened as itself and never following a link;
+/// `None` when it is missing, is not a plain file, or cannot be read.
+fn plain_bytes_beneath(folder: &File, name: &str) -> Option<Vec<u8>> {
+    let mut file = gate_win32::open_beneath(folder, name, Share::All).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Which section a config header names, as far as [`config_is_settled`] reads config files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigSection {
+    Core,
+    Origin,
+    Extensions,
+    Include,
+    Other,
+}
+
+/// What [`config_is_settled`] has found of the three keys it needs.
+#[derive(Default)]
+struct SettledKeys {
+    autocrlf: u8,
+    eol: u8,
+    url: u8,
+}
+
+impl SettledKeys {
+    /// Whether each key appeared exactly once.
+    fn all_once(&self) -> bool {
+        (self.autocrlf, self.eol, self.url) == (1, 1, 1)
+    }
+}
+
+/// Whether the config text `text` says for git `core.autocrlf = false`, `core.eol = lf` and `remote "origin"`'s `url`
+/// is `bare`, each key present exactly once in the file. True only on what it fully understands: false for a U+FEFF,
+/// a last line without LF, a line ending in `\`, a key and a header on one line, a malformed line, an `include` or
+/// `includeIf` section, a dotted `remote.` header, a header holding `\`, or `extensions.worktreeConfig`.
+fn config_is_settled(text: &str, bare: &str) -> bool {
+    if text.contains('\u{feff}') || !text.ends_with('\n') {
+        return false;
+    }
+    let wanted_url = config_value(bare);
+    let mut seen = SettledKeys::default();
+    let mut section = None;
+    for line in text.lines() {
+        if git_trim(line).ends_with('\\') {
+            return false;
+        }
+        let trimmed = git_trim(line);
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            match config_header(trimmed) {
+                Some(ConfigSection::Include) | None => return false,
+                Some(found) => section = Some(found),
+            }
+            continue;
+        }
+        let Some(current) = section else {
+            return false;
+        };
+        if trimmed.contains('[') {
+            return false;
+        }
+        let Some((key, value)) = config_entry(trimmed) else {
+            return false;
+        };
+        if !settled_key(current, key, value, &wanted_url, &mut seen) {
+            return false;
+        }
+    }
+    seen.all_once()
+}
+
+/// `text` with only spaces, tabs and one trailing CR trimmed, never other Unicode whitespace: a vertical tab is kept,
+/// so a value holding one is not a value the config reader understands.
+fn git_trim(text: &str) -> &str {
+    let text = text.trim_matches([' ', '\t']);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    text.trim_matches([' ', '\t'])
+}
+
+/// Whether the entry `key = value` of `section` is understood and, when it is one of the three settled keys, holds the
+/// value this tree needs: `false` for `core.autocrlf`, `lf` for `core.eol`, `wanted_url` for `remote "origin"`'s `url`.
+fn settled_key(section: ConfigSection, key: &str, value: &str, wanted_url: &str, seen: &mut SettledKeys) -> bool {
+    match section {
+        ConfigSection::Extensions if key.eq_ignore_ascii_case("worktreeConfig") => false,
+        ConfigSection::Core if key.eq_ignore_ascii_case("autocrlf") => {
+            seen.autocrlf += 1;
+            value.eq_ignore_ascii_case("false")
+        }
+        ConfigSection::Core if key.eq_ignore_ascii_case("eol") => {
+            seen.eol += 1;
+            value.eq_ignore_ascii_case("lf")
+        }
+        ConfigSection::Origin if key.eq_ignore_ascii_case("url") => {
+            seen.url += 1;
+            value == wanted_url
+        }
+        _ => true,
+    }
+}
+
+/// The section `line`, a trimmed line starting with `[`, names, with only an optional comment after its closing `]`;
+/// `None` when the line is malformed or has a key or other text after the header.
+fn config_header(line: &str) -> Option<ConfigSection> {
+    let inside_and_after = line.strip_prefix('[')?;
+    let close = inside_and_after.find(']')?;
+    let (inside, after) = inside_and_after.split_at(close);
+    let after = git_trim(&after[1..]);
+    if !after.is_empty() && !after.starts_with(['#', ';']) {
+        return None;
+    }
+    config_section(git_trim(inside))
+}
+
+/// The section a config header's text `inside` (between its brackets) names: `[core]`, `[remote "origin"]`, an
+/// `[include]` or `[includeIf ...]`, `[extensions]` or anything else; the section name compares without ASCII case,
+/// and a section with a subsection is not `core`. `None` for a malformed name, a header holding `\`, or a dotted
+/// `remote.` section.
+fn config_section(inside: &str) -> Option<ConfigSection> {
+    if inside.contains('\\') {
+        return None;
+    }
+    let end = inside.find([' ', '\t', '"']).unwrap_or(inside.len());
+    let (name, rest) = inside.split_at(end);
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+        return None;
+    }
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("remote.") {
+        return None;
+    }
+    let rest = git_trim(rest);
+    Some(match name.as_str() {
+        "core" if rest.is_empty() => ConfigSection::Core,
+        "remote" if rest == "\"origin\"" => ConfigSection::Origin,
+        "include" | "includeif" => ConfigSection::Include,
+        "extensions" => ConfigSection::Extensions,
+        _ => ConfigSection::Other,
+    })
+}
+
+/// `line`, a trimmed non-comment config line, as its git key and value: the key as written (callers compare without
+/// ASCII case), and the value as written with surrounding spaces, tabs and one trailing CR trimmed, `true` for a key
+/// alone. `None` when the key is empty or holds a character no config key holds, or the rest of the line is neither
+/// `= value` nor empty.
+fn config_entry(line: &str) -> Option<(&str, &str)> {
+    let end = line.find(['=', ' ', '\t']).unwrap_or(line.len());
+    let (key, rest) = line.split_at(end);
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let value = match rest.strip_prefix('=') {
+        Some(after) => git_trim(after),
+        None if rest.is_empty() => "true",
+        None => return None,
+    };
+    Some((key, value))
 }
 
 /// Under the work folder's lock, before any git step: a `.git\config` that is not a file itself removed as itself,
@@ -1125,7 +1262,7 @@ fn repair_git(tree: &str) -> Result<(), String> {
     }
     let alternates = info.join("alternates");
     for folder in [&objects, &info] {
-        made_folder(folder, true).map_err(|why| format!("could not write {}: {why}", alternates.display()))?;
+        made_folder(folder).map_err(|why| format!("could not write {}: {why}", alternates.display()))?;
     }
     Ok(())
 }
@@ -1134,24 +1271,27 @@ fn repair_git(tree: &str) -> Result<(), String> {
 /// already holds exactly that, every name read without following a link. The folders `.git\objects` and
 /// `.git\objects\info` are made when missing ([`made_folder`]), and the file written ([`written`]), the line saying
 /// where a folder at its name was moved aside, if one was. Else why not: `could not write {file}: ` and the reason.
-fn write_alternates(bare: &str, tree: &str, repair: bool) -> Result<Option<String>, String> {
+fn write_alternates(bare: &str, tree: &str) -> Result<Option<String>, String> {
     let objects = Path::new(tree).join(".git").join("objects");
     let info = objects.join("info");
     let alternates = info.join("alternates");
     let cannot = |why: String| format!("could not write {}: {why}", alternates.display());
     for folder in [&objects, &info] {
-        made_folder(folder, repair).map_err(cannot)?;
+        made_folder(folder).map_err(cannot)?;
     }
-    let text = format!("{}/objects\n", bare.replace('\\', "/"));
-    written(&alternates, &text).map_err(cannot)
+    written(&alternates, &alternates_text(bare)).map_err(cannot)
+}
+
+/// The text [`write_alternates`] writes for the bare repository `bare`: `<bare with / separators>/objects` and LF.
+fn alternates_text(bare: &str) -> String {
+    format!("{}/objects\n", bare.replace('\\', "/"))
 }
 
 /// Makes the folder `folder` when nothing has its name, read without following a link; one that is a link, a junction
-/// or a file is removed as itself and made again when `repair`, else refused. Else why not.
-pub(super) fn made_folder(folder: &Path, repair: bool) -> Result<(), String> {
+/// or a file is removed as itself and made again. Else why not.
+pub(super) fn made_folder(folder: &Path) -> Result<(), String> {
     match fs::symlink_metadata(folder) {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
-        Ok(_) if !repair => return Err(format!("{} is a link, a junction or a file", folder.display())),
         Ok(_) => remove_entry(folder).map_err(|error| format!("cannot remove {}: {error}", folder.display()))?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
@@ -1335,7 +1475,7 @@ pub(super) fn held_folder_beneath(folder: &File, name: &str) -> io::Result<Optio
 /// Removes git's lock file `name` beneath the held folder `folder`, at `path`: opened beneath the handle as itself with
 /// `DELETE` and no sharing at all, and deleted through that handle, so a link or a junction of that name is deleted
 /// itself, never what it leads to. Nothing when nothing has the name, or when another handle holds it open: a live git
-/// or preflight writes through it, and git says so itself if it needs it. Else why not, a folder of its own at the
+/// writes through it, and git says so itself if it needs it. Else why not, a folder of its own at the
 /// name refused and left, as git could not have left it.
 pub(super) fn removed_lock(folder: &File, name: &str, path: &Path) -> Result<(), String> {
     let lock = match gate_win32::open_beneath_as(folder, name, FILE_GENERIC_READ | DELETE, Share::None, Make::Open) {
@@ -2046,9 +2186,9 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
     use super::{
-        Bound, DRAIN_GUARD, Git, GitClass, GitFailure, GitStep, NAMED_AT_BOUND, Shared, Streams, TreeAt, Turn, Waited, could_not_list, fresh_config,
-        fresh_config_written, git_failed, git_launch, git_ran, lock_waited, readers, ready_tree, refused_folders, replace_config, still_ran_lines,
-        waited,
+        Bound, DRAIN_GUARD, Git, GitClass, GitFailure, GitStep, NAMED_AT_BOUND, Shared, Streams, TreeAt, Turn, Waited, config_value, could_not_list,
+        fresh_config, fresh_config_written, git_failed, git_is_settled, git_launch, git_ran, lock_waited, readers, ready_tree, refused_folders,
+        replace_config, still_ran_lines, waited, write_alternates,
     };
     use crate::boxside::forward::{ClientGone, OutputLock};
     use crate::boxside::helper_trusted;
@@ -2393,7 +2533,7 @@ mod tests {
         (list, fs::read(tree.join(".git").join("config")).expect("the config file reads"))
     }
 
-    /// A tree the preflight makes has the config `git remote add` and `git config` would have given it, written once,
+    /// A tree [`ready_tree`] makes has the config `git remote add` and `git config` would have given it, written once,
     /// for a bare repository whose path holds a backslash and a space, and characters git escapes or quotes.
     #[test]
     #[expect(clippy::expect_used, reason = "a test whose git cannot start must fail loudly")]
@@ -2441,6 +2581,168 @@ mod tests {
         }
     }
 
+    /// A tree with `git init` run in it and the git steps [`configure`] runs for the bare repository `bare`: `remote
+    /// add origin`, `core.autocrlf = false`, `core.eol = lf`, and its alternates file written.
+    #[expect(clippy::expect_used, reason = "a test whose git cannot start must fail loudly")]
+    fn settled_tree(name: &str, bare: &str) -> PathBuf {
+        let git = Git::find();
+        let tree = crate::test_support::temp_dir().join(format!("gate-settled-{name}-{}", std::process::id()));
+        if tree.exists() {
+            fs::remove_dir_all(&tree).expect("an earlier run's tree can be removed");
+        }
+        fs::create_dir_all(&tree).expect("the tree can be made");
+        let text = tree.to_string_lossy().into_owned();
+        assert_eq!(quiet_code(&git, &["init", "-q", "--", &text]), Ok(0), "git init");
+        let git_dir = format!(r"--git-dir={}\.git", tree.display());
+        let work_tree = format!("--work-tree={}", tree.display());
+        for args in [
+            &[git_dir.as_str(), work_tree.as_str(), "remote", "add", "--", "origin", bare][..],
+            &[git_dir.as_str(), work_tree.as_str(), "config", "core.autocrlf", "false"],
+            &[git_dir.as_str(), work_tree.as_str(), "config", "core.eol", "lf"],
+        ] {
+            assert_eq!(quiet_code(&git, args), Ok(0), "git {args:?}");
+        }
+        write_alternates(bare, &text).expect("the alternates file is written");
+        tree
+    }
+
+    /// A tree as `git init` and the git steps leave it is settled.
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test that cannot remove its tree must fail loudly")]
+    fn git_is_settled_holds_for_a_tree_git_init_and_the_git_steps_settled() {
+        let bare = r"C:\Box Work\x.git";
+        let tree = settled_tree("git-steps", bare);
+
+        assert!(git_is_settled(&tree, bare));
+
+        fs::remove_dir_all(&tree).expect("the tree can be removed");
+    }
+
+    /// A tree as `fresh_config_written` leaves it, with its alternates file, is settled.
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test whose git cannot start must fail loudly")]
+    fn git_is_settled_holds_for_a_tree_fresh_config_written_settled() {
+        let git = Git::find();
+        let bare = r"C:\Box Work\x.git";
+        let tree = crate::test_support::temp_dir().join(format!("gate-settled-fresh-{}", std::process::id()));
+        if tree.exists() {
+            fs::remove_dir_all(&tree).expect("an earlier run's tree can be removed");
+        }
+        fs::create_dir_all(&tree).expect("the tree can be made");
+        let text = tree.to_string_lossy().into_owned();
+        assert_eq!(quiet_code(&git, &["init", "-q", "--", &text]), Ok(0), "git init");
+        assert!(
+            matches!(fresh_config_written(bare, &text, None), Ok(true)),
+            "the fresh config is written once"
+        );
+        write_alternates(bare, &text).expect("the alternates file is written");
+
+        assert!(git_is_settled(&tree, bare));
+
+        fs::remove_dir_all(&tree).expect("the tree can be removed");
+    }
+
+    /// A tree with a `.git\commondir`, a file or a folder, is not settled.
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test that cannot make its commondir must fail loudly")]
+    fn git_is_settled_refuses_a_tree_with_a_commondir() {
+        let bare = r"C:\Box Work\x.git";
+        let tree = settled_tree("commondir", bare);
+        let commondir = tree.join(".git").join("commondir");
+        fs::write(&commondir, "../main\n").expect("a commondir file can be written");
+        assert!(!git_is_settled(&tree, bare), "a commondir file");
+        fs::remove_file(&commondir).expect("the commondir file can be removed");
+        fs::create_dir(&commondir).expect("a commondir folder can be made");
+        assert!(!git_is_settled(&tree, bare), "a commondir folder");
+        fs::remove_dir_all(&tree).expect("the tree can be removed");
+    }
+
+    /// A value followed by a vertical tab is not trimmed as whitespace, so the tree is not settled.
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test that cannot edit its config must fail loudly")]
+    fn git_is_settled_refuses_a_vertical_tab_after_a_value() {
+        let bare = r"C:\Box Work\x.git";
+        let tree = settled_tree("vertical-tab", bare);
+        let config = tree.join(".git").join("config");
+        let base = fs::read_to_string(&config).expect("the config reads");
+        let text = base.replace("\tautocrlf = false\n", "\tautocrlf = false\u{0b}\n");
+        fs::write(&config, text).expect("the config can be written");
+
+        assert!(!git_is_settled(&tree, bare));
+
+        fs::remove_dir_all(&tree).expect("the tree can be removed");
+    }
+
+    /// The settled reader refuses any doubt in the config, the HEAD or the alternates, and allows an unrelated section
+    /// and extra keys in `[core]`.
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test that cannot edit its tree must fail loudly")]
+    fn git_is_settled_refuses_doubt_and_allows_an_unrelated_section_and_core_keys() {
+        let bare = r"C:\Box Work\x.git";
+        let tree = settled_tree("mutations", bare);
+        let config = tree.join(".git").join("config");
+        let base = fs::read_to_string(&config).expect("the config reads");
+        let other = r"C:\Box\y.git";
+        let refused: [(&str, String); 14] = [
+            ("autocrlf missing", base.replace("\tautocrlf = false\n", "")),
+            ("autocrlf true", base.replace("autocrlf = false", "autocrlf = true")),
+            ("autocrlf twice", base.replace("autocrlf = false", "autocrlf = false\n\tautocrlf = false")),
+            ("eol missing", base.replace("\teol = lf\n", "")),
+            (
+                "origin of another bare",
+                base.replacen(&format!("url = {}\n", config_value(bare)), &format!("url = {}\n", config_value(other)), 1),
+            ),
+            (
+                "origin missing",
+                base.split("[remote \"origin\"]").next().expect("the core section is first").to_owned(),
+            ),
+            ("an include section", format!("{base}[include]\n\tpath = x\n")),
+            ("an includeIf section", format!("{base}[includeIf \"gitdir:/\"]\n\tpath = x\n")),
+            ("a trailing backslash", format!("{base}\tcontinued = yes\\\n")),
+            ("a header and key on one line", format!("{base}[core] filemode = false\n")),
+            ("a byte order mark", format!("\u{feff}{base}")),
+            ("extensions.worktreeConfig", format!("{base}[extensions]\n\tworktreeConfig = true\n")),
+            (
+                "a dotted remote section",
+                format!("{base}[remote.origin]\n\turl = {}\n", config_value(other)),
+            ),
+            ("a header holding a backslash", format!("{base}[remote \"ori\\gin\"]\n\turl = x\n")),
+        ];
+        for (name, text) in &refused {
+            fs::write(&config, text).expect("the config can be written");
+            assert!(!git_is_settled(&tree, bare), "{name}");
+        }
+        for (name, text) in [
+            (
+                "an unrelated section",
+                format!("{base}[user]\n\tname = x\n[branch \"main\"]\n\tremote = origin\n"),
+            ),
+            (
+                "extra keys in [core]",
+                base.replacen("[core]\n", "[core]\n\tfilemode = false\n\tabbrev = 12\n", 1),
+            ),
+        ] {
+            fs::write(&config, &text).expect("the config can be written");
+            assert!(git_is_settled(&tree, bare), "{name}");
+        }
+        fs::write(&config, &base).expect("the config can be restored");
+        assert!(git_is_settled(&tree, bare), "the restored config settles");
+
+        let head = tree.join(".git").join("HEAD");
+        let head_bytes = fs::read(&head).expect("HEAD reads");
+        fs::remove_file(&head).expect("HEAD can be removed");
+        assert!(!git_is_settled(&tree, bare), "no HEAD");
+        fs::write(&head, head_bytes).expect("HEAD can be restored");
+
+        let alternates = tree.join(r".git\objects\info\alternates");
+        fs::remove_file(&alternates).expect("the alternates file can be removed");
+        assert!(!git_is_settled(&tree, bare), "alternates missing");
+        write_alternates(other, &tree.to_string_lossy()).expect("another bare's alternates are written");
+        assert!(!git_is_settled(&tree, bare), "alternates of another bare");
+
+        fs::remove_dir_all(&tree).expect("the tree can be removed");
+    }
+
     /// The config `git init` writes on this machine's git, for the tests that hand it to the one write.
     const INIT_CONFIG: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n";
 
@@ -2463,7 +2765,7 @@ mod tests {
     }
 
     /// The one write leaves to the git steps, writing nothing, a config it cannot take whole: one that is missing, one
-    /// that is not UTF-8, one that holds another section, and one whose `config.lock` a git or another preflight holds;
+    /// that is not UTF-8, one that holds another section, and one whose `config.lock` a git holds;
     /// a lock the write took itself is gone.
     #[test]
     #[expect(clippy::expect_used, reason = "a test whose tree cannot be read must fail loudly")]

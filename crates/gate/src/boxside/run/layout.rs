@@ -112,7 +112,7 @@ pub(super) fn layout_refused_alone(nonce: &str, repo: &str, why: &str, console: 
 /// way, from the work folder, its parent or the bare repository down, is opened as itself and held beneath its
 /// parent's handle, so no link or junction put there before or during the sweep leads it elsewhere: a folder on the
 /// way that is a link, a junction or missing has none of its locks looked at. Each lock is removed through a handle of
-/// its own that shares nothing ([`preflight::removed_lock`]): one another git, a preflight of the same key or the
+/// its own that shares nothing ([`preflight::removed_lock`]): one another git or the
 /// shared bare repository's `gc --auto` holds open is left to it. Else why not, a folder at a lock's name refused.
 pub(super) fn swept(laid: &Laid<'_>) -> Result<(), String> {
     let cannot = |path: &Path| {
@@ -345,8 +345,8 @@ pub(super) fn write_layout(record: &str, layout: &str) -> Result<(), NotLaidOut>
 /// The name the lines of [`take_lock`] give the work folder's lock.
 pub(in crate::boxside) const WORK_LOCK: &str = "work folder lock";
 
-/// Whether a take of the work folder's lock ([`take_lock`]) writes the lock's last-write time, which the prune reads as
-/// one sign of when the work folder was last used.
+/// Whether a take of a lock ([`take_lock`]) writes its last-write time: the work folder's lock's time is one sign of
+/// when the work folder was last used, which the prune reads; a bare repository's lock is left unstamped.
 pub(in crate::boxside) enum Stamp {
     /// The lock's last-write time is set to now when it is taken and again when it is let go.
     Use,

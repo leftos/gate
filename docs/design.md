@@ -4743,11 +4743,11 @@ Built verbs:
 - **`boot`** prints `gate: remote boot <UTC time>` on stdout (ISO 8601, 7 fractional digits, `Z`; the system time less the tick count since boot) and exits 0.
 
   When the time cannot be read it prints `gate: remote could not read the boot time: <message>` on stderr and exits 1, so the client's boot query after a lost connection says the call failed rather than taking a status 0 with no time. The preflight says the same line and goes on: an unreadable boot time fails no preflight, and the client then makes no boot query.
-- **`preflight`** first looks for the stuck-volume event of its work root (`volume`, below), before anything on the volume is touched. While the event stands it says `gate: remote version {v}` on stdout, then on stderr and unstamped `gate-remote-refused: {nonce} wedged` (when the payload has a `Nonce`) and `gate: remote work volume is stuck: a write begun by an earlier check has not returned`, and exits 75. A look that fails says `gate: remote cannot look for the event <name>: <error>` on stderr and the preflight goes on. It then judges and holds the builder's work root (Work root, above), then creates the bare repo at `Bare` when missing and the work folder at `Work` with `.git`, `origin` set to `Bare`, `core.autocrlf false` and `core.eol lf`, and writes `.git\objects\info\alternates` as `<Bare with />/objects` and a line feed, without a byte order mark, unless the file already holds exactly that.
+- **`preflight`** first looks for the stuck-volume event of its work root (`volume`, below), before anything on the volume is touched. While the event stands it says `gate: remote version {v}` on stdout, then on stderr and unstamped `gate-remote-refused: {nonce} wedged` (when the payload has a `Nonce`) and `gate: remote work volume is stuck: a write begun by an earlier check has not returned`, and exits 75.
 
-  On a tree it has just made with `git init`, the preflight writes the config itself: it takes `.git\config.lock` (as git does), reads `config` beneath the held `.git`, and when that config is `git init`'s own (a single `[core]` section, no `autocrlf` or `eol`, a plain UTF-8 file with no U+FEFF, last line not ending in `\`) it writes the `origin` remote (`url`, `fetch = +refs/heads/*:refs/remotes/origin/*`) with `core.autocrlf=false` and `core.eol=lf` into the lock in one write, quoted as git quotes values, and renames the lock over `config`.
+  A look that fails says `gate: remote cannot look for the event <name>: <error>` on stderr and the preflight goes on.
 
-  Any other config, or one it cannot take, gets its lock deleted and the git steps run as before (`config --get remote.origin.url`, `remote add`, two `config` calls).
+  It then judges and holds the builder's work root (Work root, above), then creates the bare repo at `Bare` when it is missing or not whole, and the folder above `Work`. It writes nothing in the work folder or in the records beside it, runs no git there and takes no work-folder lock: it reads the key's records and says its lines, and the run, `inputs` and `lfs` lay the tree out under the lock (`run`, below).
 
   Right after its drain admission and before anything else it does for the run, a preflight with a `Session` on a root that has a `slots.json` takes a builder-side slot for its session ([Builder-side slots](#slots)): a session that already holds one keeps it, else it takes the lowest free one with a session claim.
 
@@ -4755,27 +4755,21 @@ Built verbs:
 
   A preflight that fails after its take lets the slot go before it returns, as a run's end does (`gate: slot release failed: {why}` on stderr when the claim could not be removed); one that passes keeps it for the run. A preflight with no `Session`, or on a root with no `slots.json`, takes nothing.
 
-  The preflight takes the work-folder lock `{Work}.lock` (made when missing, its write time never stamped) around its reads of `.layout`, `.warm`, `.ran` and `.command` and its writes inside the work folder, and lets it go before its SDK and tool probes.
+  The preflight reads `.layout`, `.warm`, `.ran` and `.command` without the lock, so a lock another process holds, or one that cannot be opened, changes nothing it says: the run that follows is refused `busy`, or says why it cannot open the lock.
 
-  A lock another process holds leaves the work folder alone: it writes nothing there, exits 0 and still prints `gate: remote new work tree` when `.git\HEAD` is missing, and the run that follows is refused `busy`. A lock that cannot be opened (a folder, a link) prints `gate: remote could not open the work folder lock <path>: <error>` on stderr and exits 0, with nothing written there either.
+  With a `Pair` in the payload the preflight makes the folder above `Work` and one bare repo per repo, `Bare` for the main checkout and `{root}\{stem}.git` for each sibling (`{root}` is `Bare`'s folder, `{stem}` the sibling's name with every character but an ASCII letter, digit, `-` and `_` made `-`).
 
-  A link, a junction or a file at the tree's `.git`, `.git\objects` or `.git\objects\info`, or anything but a file at `.git\config`, is never followed: the preflight readies nothing there (no git step, nothing written) and the run repairs it under the lock.
-
-  It readies the work folder's repository only when the folder's layout record says a run of one repo or is missing; a record that says a pair, `changing`, or cannot be read leaves the folder to the run.
-
-  With a `Pair` in the payload the preflight makes the folder above `Work` and one bare repo per repo, `Bare` for the main checkout and `{root}\{stem}.git` for each sibling (`{root}` is `Bare`'s folder, `{stem}` the sibling's name with every character but an ASCII letter, digit, `-` and `_` made `-`), and touches nothing inside `Work`.
-
-  It prints on stdout, in order: `gate: remote created <Bare>` (only when it created the bare repo; the path escapes control characters, bidirectional marks and line separators, and the PC matches its own bare against the escaped spelling), `gate: remote version <gate version>` (the same text as `gate --version` after `gate `, build id included), `gate: remote warm <64-hex>` or `gate: remote warm none` (the hash in the work folder's warm record `{Work}.warm`, read before the folders are readied; `none` when the main tree's `.git` or the record is missing, or the record is not a plain file holding exactly 64 lower-case hex digits, a line end included), the boot line, the free-space line `gate: remote free <free_bytes> <total_bytes>` and under the floor's low mark the prune line (below), `gate: remote reboot pending` when a reboot is pending (below), `gate: remote sdks <v1,v2|none>` (escaped the same way), one `gate: remote tool <tool> ...` line for each tool of the payload's `Needs` (Tool probes, below), and last the box slots line `gate: remote box slots {json}` ([Formats](#builder-side-slots)) for a root with a `slots.json` or a `slots\` folder; git's own output passes through.
+  It prints on stdout, in order: `gate: remote created <Bare>` (only when it created the bare repo; the path escapes control characters, bidirectional marks and line separators, and the PC matches its own bare against the escaped spelling), `gate: remote version <gate version>` (the same text as `gate --version` after `gate `, build id included), `gate: remote warm <64-hex>` or `gate: remote warm none` (the hash in the work folder's warm record `{Work}.warm`, `none` when the main tree's `.git` or the record is missing, or the record is not a plain file holding exactly 64 lower-case hex digits, a line end included), the boot line, the free-space line `gate: remote free <free_bytes> <total_bytes>` and under the floor's low mark the prune line (below), `gate: remote reboot pending` when a reboot is pending (below), `gate: remote sdks <v1,v2|none>` (escaped the same way), one `gate: remote tool <tool> ...` line for each tool of the payload's `Needs` (Tool probes, below), and last the box slots line `gate: remote box slots {json}` ([Formats](#builder-side-slots)) for a root with a `slots.json` or a `slots\` folder; git's own output passes through.
 
   A payload without `Bare` or `Work` prints `gate: box payload lacks <key>` and exits 2.
 
   Right after the warm line it prints `gate: remote new work tree` when any of these holds, as the run then finds the folder cold.
 
-  First, it laid out the run's own single work tree now, that is when nothing had the name `.git` in the work folder. Second, any entry is at `{Work}.command` (the interrupted-command record below), looked at as itself and never opened or followed. Third, the layout record names another layout than the run's, a pair's first run having none yet, as the run then clears the whole folder.
+  First, the run is of one repo and its work folder has no plain file at `.git\HEAD`. Second, any entry is at `{Work}.command` (the interrupted-command record below), looked at as itself and never opened or followed. Third, the layout record names another layout than the run's, a pair's first run having none yet, as the run then clears the whole folder.
 
-  Fourth, `{Work}.ran` (the ran record, below) is not a plain file: missing, a folder, a link or unreadable, looked at as itself. So a folder a preflight laid out stays new until a command has started in it, however many runs ended before that (a version refusal, a push failure, Ctrl+C, a fallback), and every existing folder is new once after an upgrade.
+  Fourth, `{Work}.ran` (the ran record, below) is not a plain file: missing, a folder, a link or unreadable, looked at as itself. So a folder a run laid out stays new until a command has started in it, however many runs ended before that (a version refusal, a push failure, Ctrl+C, a fallback), and every existing folder is new once after an upgrade.
 
-  The layout comparison is read before the folders are readied, for a single layout and a pair alike, so a pair's first routed run is cold.
+  The layout comparison reads the record for a single layout and a pair alike, so a pair's first routed run is cold.
 
   After the boot line and before the SDK lines it prints `gate: remote path: Git's bin is not trusted here; bash resolves by the machine PATH` when the box finds no trusted Git `bin` for its commands' `PATH` (the command's environment, under the MSYS keeper below). The client relays preflight lines into the log only, so the line never reaches the console.
 
@@ -4796,7 +4790,9 @@ Built verbs:
   A `test-seams` build takes `--test-box-reboot-key <path>`, a key under `HKEY_CURRENT_USER` read in place of them; without it such a build reads no reboot key and says no reboot line.
 - A failing git step prints `gate: remote <step> failed (status <n>)` and exits with that status; a git that cannot start prints `gate: remote <step> failed: <OS message>` and exits 1.
 
-  The same `failed: <message>` form covers a config read or write the preflight made itself: `gate: remote git remote add failed: cannot write <config>: <why>`, `gate: remote git remote add failed: cannot open|read <path>: <why>` and `gate: remote git remote add failed: cannot write <config>: config.lock could not be removed: <why>`. The steps are `git init --bare`, `git init`, `git remote add`, `git config core.autocrlf` and `git config core.eol`.
+  The same `failed: <message>` form covers a config read or write the box made itself: `gate: remote git remote add failed: cannot write <config>: <why>`, `gate: remote git remote add failed: cannot open|read <path>: <why>` and `gate: remote git remote add failed: cannot write <config>: config.lock could not be removed: <why>`.
+
+  The steps are `git init --bare`, `git init`, `git config` (the read of `origin`), `git remote add`, `git remote set-url`, `git config core.autocrlf` and `git config core.eol`. The preflight runs only the first; the others ready a tree, in a run, `inputs` or `lfs` call.
 
   On a pair run a step's line names its repo after the step: `gate: remote git init --bare failed for <leaf|sibling>` (status `n` and message forms as above), `gate: remote git init failed for <name>`, `gate: remote git remote add failed for <name>`, `gate: remote git config core.autocrlf failed for <name> (status <n>)`; a run of one repo says them as above.
 
@@ -4816,7 +4812,9 @@ Built verbs:
 
   A lock another handle holds open is skipped, and the git that needs it reports it. A folder at a lock's name is left and refuses the run (75) with `<path> is a folder where git's lock file goes`.
 
-  A bare repository that is missing its `HEAD`, `objects` or `refs`, or a tree whose `.git` holds no `HEAD`, is initialised again, said as `gate: remote created <Bare>` (escaped as above). Before it re-initialises a bare with no `HEAD`, the box removes the bare's root `HEAD.lock` and `config.lock` the same way (the only names in a bare's root it removes); a folder at either fails the step `gate: remote git init --bare failed: <why>` with status 1.
+  A bare repository that is missing its `HEAD`, `objects` or `refs` is initialised again, said as `gate: remote created <Bare>` (escaped as above); a tree whose `.git` holds no plain file at `HEAD` is initialised again when it is laid out.
+
+  Before it re-initialises a bare with no `HEAD`, the box removes the bare's root `HEAD.lock` and `config.lock` the same way (the only names in a bare's root it removes); a folder at either fails the step `gate: remote git init --bare failed: <why>` with status 1.
 
   That repair runs under the bare's own lock `{root}\{repo}.git.lock`, a file beside the bare that the preflight opens with no sharing and never deletes, since every key of the repo shares the bare and the work-folder lock is the key's. The bare is checked whole before the lock, and again once it is taken (a preflight that held the lock may have made it), then the lock removal and `git init --bare` follow.
 
@@ -5009,7 +5007,7 @@ Built verbs:
 
   The lock `<Work>.lock` is opened with no sharing and without following links, must be a plain disk file, and is held for the run's life; a held lock prints `gate-remote-refused: <nonce> busy` then `gate: remote work folder <key> is busy` and exits 75. A lock that cannot be opened prints `gate: remote could not open the work folder lock <path>: <error>` and exits 1.
 
-  A run, `inputs` and `lfs` set the lock file's last-write time to now when they take it and again when they let it go, so the prune reads the last take or release as use; a stamp that fails at the take prints `gate: remote could not stamp the work folder lock <path>: <error>` and the run goes on. The preflight takes the lock without stamping it.
+  A run, `inputs` and `lfs` set the lock file's last-write time to now when they take it and again when they let it go, so the prune reads the last take or release as use; a stamp that fails at the take prints `gate: remote could not stamp the work folder lock <path>: <error>` and the run goes on. The preflight does not take it.
 
   `Work` must not end with a separator (`gate: box payload Work must not end with a separator: <work>`, exit 2). Every git call in a tree passes `-c core.hooksPath=<Lock>\hooks -c core.fsmonitor=false -c submodule.recurse=false`, a hooks path that cannot exist while the box holds the lock, so a repository's own hooks (one a build installed) never run in the box's git; fetch and push name the repo's bare repository by its path, never `origin`.
 
@@ -5031,7 +5029,7 @@ Built verbs:
 
   The ran record `<Work>.ran` holds one RFC 3339 UTC time (for example `2026-10-29T12:34:56.1234567Z`, no line end): when a command was first started in the folder. A run or a warm-up writes it once its command has started (after the launch succeeds, and after the resume in a desktop run's hand-off), only when no plain file is at the name already; a command that cannot start leaves none. A failed write says `gate: remote could not write <Work>.ran: <error>` and the command runs on.
 
-  It is removed with `.warm` when a tree is made anew (a missing `.git` or `.git\HEAD`) by a preflight or a run, when a run relays the folder for another layout, and when a run finds the folder missing; a folder at the name is removed rather than refusing the run. The interrupted-command clear leaves it, as a folder a command ran in is not new.
+  It is removed with `.warm` when a tree is made anew (a missing `.git` or `.git\HEAD`) by the lay-out of a run, `inputs` or `lfs`, when a run relays the folder for another layout, and when a run finds the folder missing; a folder at the name is removed rather than refusing the run. The interrupted-command clear leaves it, as a folder a command ran in is not new.
 
   The interrupted-command record `<Work>.command` holds `{UTC start, round-trip format} {job}`, the job being the run's `Local\gate-remote-{key}-{nonce}` name. The box writes it, flushed to the disk, just before it resumes a command, once the command is in its job, and removes it when the run was not cut. A run is cut when its client went away or its stop signal reads as set; an unreadable stop signal is not a cut.
 
@@ -5063,9 +5061,19 @@ Built verbs:
 
   Under the lock, before any checkout, the run makes `Work` when missing, opens it as itself and holds it (a link, a junction or a file there is refused, never followed), and, when the record names another layout than the run's, writes `changing`, removes every child of `Work` (each as itself, a link never followed), readies each tree and writes the run's layout.
 
-  A `changing` record left by a clear that did not finish clears again. A run of one repo in a folder already of that layout whose `.git`, `.git\objects` and `.git\objects\info` are each a folder of its own, and whose `.git\config` is a file when there is one, readies nothing here: the preflight readied the tree. A pair run readies its trees every time.
+  A `changing` record left by a clear that did not finish clears again. A run of one repo in a folder already of that layout whose `.git`, `.git\objects` and `.git\objects\info` are each a folder of its own, whose `.git\config` is a file when there is one, and whose tree is settled, readies nothing here: an earlier run readied it. A pair run readies its trees every time.
 
-  Readying a tree makes the tree and its `.git` folders of their own (a link, a junction or a file at either is removed as itself and the folder made again), then does what the preflight does for `Work`: `git init`, `origin` set to the repo's bare repository, `core.autocrlf false`, `core.eol lf`, and the alternates file naming that repo's own bare repository's objects, rewritten when it holds anything else.
+  A tree is settled when its `.git\HEAD` is a plain file, its alternates file holds exactly what the box writes for the repo's bare, and its `.git\config` says `core.autocrlf = false`, `core.eol = lf` and `origin`'s `url` as that bare, each once. The box reads these from the files and starts no git, and any doubt counts as not settled (an `include` or `includeIf` section, `extensions.worktreeConfig`, a line it does not fully understand).
+
+  Readying a tree makes the tree and its `.git` folders of their own (a link, a junction or a file at either is removed as itself and the folder made again).
+
+  It then readies its repository: `git init` when `.git` holds no plain file at `HEAD`; `origin` added, or pointed at the repo's bare repository when it names another; `core.autocrlf false` and `core.eol lf`; and `.git\objects\info\alternates` as `<Bare with />/objects` and a line feed, without a byte order mark, rewritten unless it already holds exactly that.
+
+  On a tree it has just made with `git init`, the box writes the config itself: it takes `.git\config.lock` (as git does), reads `config` beneath the held `.git`.
+
+  When that config is `git init`'s own (a single `[core]` section, no `autocrlf` or `eol`, a plain UTF-8 file with no U+FEFF, last line not ending in `\`) it writes the `origin` remote (`url`, `fetch = +refs/heads/*:refs/remotes/origin/*`) with `core.autocrlf=false` and `core.eol=lf` into the lock in one write, quoted as git quotes values, and renames the lock over `config`.
+
+  Any other config, or one it cannot take, gets its lock deleted and the git steps write it (`config --get remote.origin.url`, `remote add`, two `config` calls).
 
   A folder found at the alternates file's name is never walked, deleted or followed: it is renamed beneath its held parent to `alternates.gate-moved-<n>` (the first free `n` from 1 to 100, never replacing an entry) and the box says `gate: remote moved aside the folder <old> to <new>`; every other thing there is deleted as itself.
 
@@ -5125,7 +5133,7 @@ Built verbs:
 
   The clean is `git clean -fdq`, with no `-x`, so a work folder keeps its ignored files between runs; a Godot project's `.godot` folder is one, so it persists from one routed run to the next.
 
-  On a pair run the step is followed by the repo's name (`gate: remote fetch <name> failed (status <n>)`), while the steps that ready a tree say `failed for <name>` as the preflight's do.
+  On a pair run the step is followed by the repo's name (`gate: remote fetch <name> failed (status <n>)`), while the steps that ready a tree say `failed for <name>` as the preflight's `git init --bare` does.
 
   After the fetch of `refs/gate/<key>` from the repo's bare repository, the probe runs `git cat-file -e <sha>^{commit}` in its tree. A non-zero exit prints `gate: remote snapshot <sha> is not in the work folder's repository after the fetch` (on a pair run `gate: remote snapshot <sha> is not in the repository of <name> after the fetch`) and exits 1, and a git that cannot start prints `gate: remote cat-file failed: <message>` (`cat-file <name> failed` on a pair run) and exits 1.
 
@@ -5548,7 +5556,9 @@ Built verbs:
 
 - **`inflight`** counts the routed runs holding a lock in the payload's `Root`, for the cutover's drain. It reads only `Root`; a trailing separator is folded off.
 
-  For each `{Root}\work\*.lock` (any case) it opens the file for reading with read, write and delete sharing. A sharing violation means a routed run holds it, since the run and the PowerShell wrapper open the lock share-none. The probe's handle closes at once, so a run that starts after the probe can take the lock, while a run whose open lands during the probe is refused busy (exit 75) and its PC falls back locally.
+  For each `{Root}\work\*.lock` (any case) it opens the file for reading with read, write and delete sharing. A sharing violation means a routed run, or an `inputs` or `lfs` verb, holds it, since they and the PowerShell wrapper open the lock share-none.
+
+  A preflight takes no work-folder lock, so it does not count its key. The probe's handle closes at once, so a run that starts after the probe can take the lock, while a run whose open lands during the probe is refused busy (exit 75) and its PC falls back locally.
 
   It prints `gate: remote in flight <n>`, then `gate: remote in flight <key>` for each held lock, the keys escaped and sorted, and exits 0. A missing `Root` or work folder counts 0. A lock it cannot open for another reason counts as held and reads `gate: remote in flight <key> (cannot read: <error>)`.
 

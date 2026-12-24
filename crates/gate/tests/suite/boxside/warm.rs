@@ -301,22 +301,23 @@ fn box_lay_out_deletes_warm_when_the_layout_changes() {
     let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
     snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
     let record = work_warm(&payload);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the folder out");
     fs::write(&record, WARM_HASH).expect("the record can be written");
 
-    let kept = run_box(&case, &payload);
+    let kept = run_box(&case, &renamed(&payload, 1));
 
     assert_eq!(kept.code, Some(0), "{kept:?}");
     assert!(Path::new(&record).exists(), "a run of the same layout keeps the record: {kept:?}");
     fs::write(format!("{}.layout", field(&payload, "Work")), "changing").expect("the layout record can be written");
 
-    let changed = run_box(&case, &renamed(&payload, 1));
+    let changed = run_box(&case, &renamed(&payload, 2));
 
     assert_eq!(changed.code, Some(0), "{changed:?}");
     assert!(!Path::new(&record).exists(), "a layout change removes the record: {changed:?}");
     fs::write(&record, WARM_HASH).expect("the record can be written");
     fs::remove_dir_all(field(&payload, "Work")).expect("the work folder can be removed");
 
-    let made = run_box(&case, &renamed(&payload, 2));
+    let made = run_box(&case, &renamed(&payload, 3));
 
     assert_eq!(made.code, Some(0), "{made:?}");
     assert!(!Path::new(&record).exists(), "a work folder made again removes the record: {made:?}");
@@ -545,57 +546,63 @@ fn box_run_refuses_a_warm_up_without_a_timeout() {
     refused_before_the_lock(&case, payload, "gate: box payload lacks Timeout");
 }
 
+/// A work folder a run makes again is not warm, even with a warm record beside it: a preflight says warm none before
+/// the run makes the folder and after, and the run removes the stale record when it lays the folder out.
 #[test]
 fn box_preflight_says_warm_none_for_a_work_folder_made_again() {
     let case = Case::new("box_preflight_warm_made_again");
-    let folders = Folders::new(&case);
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
-    fs::write(warm_record(&folders), WARM_HASH).expect("the record can be written");
-    fs::remove_dir_all(&folders.work).expect("the work folder can be removed");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run lays the folder out");
+    let record = work_warm(&payload);
+    fs::write(&record, WARM_HASH).expect("the record can be written");
+    fs::remove_dir_all(field(&payload, "Work")).expect("the work folder can be removed");
 
-    let made = gate_box(&case, "preflight", &folders.payload(), None);
-    let again = gate_box(&case, "preflight", &folders.payload(), None);
+    let missing = gate_box(&case, "preflight", &super::payload(&payload), None);
+    let again = run_box(&case, &renamed(&payload, 1));
+    let after = gate_box(&case, "preflight", &super::payload(&payload), None);
 
-    assert_eq!(after_version(&made), "gate: remote warm none", "no work folder: {made:?}");
+    assert_eq!(after_version(&missing), "gate: remote warm none", "no work folder: {missing:?}");
+    assert_eq!(again.code, Some(0), "the run makes the work folder again: {again:?}");
+    assert!(!Path::new(&record).exists(), "the run removed the stale warm record: {again:?}");
     assert_eq!(
-        after_version(&again),
+        after_version(&after),
         "gate: remote warm none",
-        "a work folder made again is not warm: {again:?}"
+        "a work folder made again is not warm: {after:?}"
     );
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
+/// A run readies no tree whose warm record cannot be removed: with the work folder's `.git` gone and its warm record
+/// held so it cannot be removed, the next run is refused `layout`, naming the record, and leaves the tree alone.
 #[test]
-fn box_preflight_readies_no_tree_whose_warm_record_cannot_be_removed() {
-    let case = Case::new("box_preflight_warm_held");
-    let folders = Folders::new(&case);
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
-    let record = warm_record(&folders);
+fn box_run_readies_no_tree_whose_warm_record_cannot_be_removed() {
+    let case = Case::new("box_run_warm_held");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the first run passes");
+    let record = work_warm(&payload);
     fs::write(&record, WARM_HASH).expect("the record can be written");
-    fs::remove_dir_all(Path::new(&folders.work).join(".git")).expect("the work folder's .git can be removed");
-    // Held without delete sharing, so the preflight cannot remove it.
+    fs::remove_dir_all(Path::new(field(&payload, "Work")).join(".git")).expect("the work folder's .git can be removed");
+    // Held without delete sharing, so the run cannot remove it.
     let _held = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(&record)
         .expect("the record can be held");
 
-    let outcome = gate_box(&case, "preflight", &folders.payload(), None);
+    let outcome = run_box(&case, &renamed(&payload, 1));
 
-    assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    let said: Vec<&str> = outcome.stderr.lines().filter(|line| line.starts_with("gate: ")).collect();
-    assert_eq!(said.len(), 1, "one line says why: {outcome:?}");
-    assert!(said[0].starts_with(&format!("gate: remote could not remove {record}: ")), "{outcome:?}");
-    let printed: Vec<&str> = outcome.stdout.lines().collect();
-    let version = printed.iter().position(|line| line.starts_with("gate: remote version "));
-    assert_eq!(
-        version.and_then(|at| printed.get(at + 1)).copied(),
-        Some("gate: remote warm none"),
-        "{outcome:?}"
+    assert_eq!(outcome.code, Some(75), "{outcome:?}");
+    assert!(
+        outcome.stderr.contains(&format!("cannot remove {record}: ")),
+        "the layout refusal names the record: {outcome:?}"
     );
     assert!(
-        !Path::new(&folders.work).join(".git").exists(),
-        "the tree is left to the run: {outcome:?}"
+        !Path::new(field(&payload, "Work")).join(".git").exists(),
+        "the tree is left alone: {outcome:?}"
     );
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
 #[test]
@@ -792,15 +799,15 @@ fn box_preflight_says_warm_none_for_a_missing_folder() {
     let outcome = gate_box(&case, "preflight", &folders.payload(), None);
 
     assert_eq!(after_version(&outcome), "gate: remote warm none", "no work folder: {outcome:?}");
-    fs::remove_dir_all(Path::new(&folders.work).join(".git")).expect("the work folder's .git can be removed");
+    fs::create_dir_all(&folders.work).expect("an empty work folder can be made");
     fs::write(&record, WARM_HASH).expect("the record can be written");
 
     let outcome = gate_box(&case, "preflight", &folders.payload(), None);
 
     assert_eq!(after_version(&outcome), "gate: remote warm none", "no .git: {outcome:?}");
     assert!(
-        Path::new(&folders.work).join(".git").is_dir(),
-        "the preflight readied the tree after: {outcome:?}"
+        !Path::new(&folders.work).join(".git").exists(),
+        "the preflight readies no tree: {outcome:?}"
     );
 }
 
@@ -838,13 +845,15 @@ fn box_preflight_says_warm_none_for_a_malformed_record() {
 #[test]
 fn box_preflight_says_the_warm_hash_of_a_warm_folder() {
     let case = Case::new("box_preflight_warm_hash");
-    let folders = Folders::new(&case);
-    passed(&gate_box(&case, "preflight", &folders.payload(), None));
-    fs::write(warm_record(&folders), WARM_HASH).expect("the record can be written");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "exit", "0"]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    assert_eq!(run_box(&case, &payload).code, Some(0), "the run lays the tree out");
+    fs::write(work_warm(&payload), WARM_HASH).expect("the record can be written");
 
-    let outcome = gate_box(&case, "preflight", &folders.payload(), None);
+    let outcome = gate_box(&case, "preflight", &super::payload(&payload), None);
 
     assert_eq!(after_version(&outcome), format!("gate: remote warm {WARM_HASH}"), "{outcome:?}");
+    wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
 #[test]
