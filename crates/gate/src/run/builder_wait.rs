@@ -1,0 +1,594 @@
+//! The waits on a builder before or between calls: its drain, a pending push, a full pool.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+use gate_wire::build_version;
+
+use gate_args::RunRequest;
+use gate_state::{FallbackReason, v1};
+use gate_win32::Interrupt;
+use jiff::Timestamp;
+
+use crate::console::Console;
+use crate::installed;
+use crate::remote::drain::{self, Drain, utc_clock};
+use crate::remote::{RemoteCall, RemoteClient, RemoteOutcome};
+use crate::wait;
+
+use super::key_wait::{Beat, slept};
+
+/// The outcome a routed run of `request` goes on with once `first`, the outcome of its `call`, ended: `first` itself,
+/// unless the builder's drain refused it. Then the run waits behind the drain, its key and remote slot kept: it says
+/// the waiting line and the still-waiting line every heartbeat, and polls the builder ([`RemoteClient::poll_drain`])
+/// every drain poll, each poll's barrier the last one seen. An unreachable poll is still waiting, said in the log only,
+/// until that barrier lapses, and is the outcome after. Any other poll the drain does not refuse starts a fresh attempt,
+/// whose outcome it is, unless the drain refused that attempt too, which says the waiting line again and waits again
+/// from the poll; a poll whose preflight passed is the builder's admission, and says the run's admitted line first.
+/// While it waits it holds its drain marker ([`drain::Marker`]), let go once the wait ends. `run_called` is set once
+/// `first` or any attempt of the wait began its run call, a wait a Ctrl+C ends included. `None` for a Ctrl+C during
+/// the wait.
+pub(super) fn behind_drain(
+    client: &mut dyn RemoteClient,
+    call: &RemoteCall<'_>,
+    first: RemoteOutcome,
+    (request, run_called): (&RunRequest, &mut bool),
+    console: &mut Console,
+) -> Option<Behind> {
+    *run_called |= first.run_called;
+    let Some(mut drain) = first.draining else {
+        return Some(Behind {
+            outcome: first,
+            admitted: None,
+        });
+    };
+    let poll = request.test_seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis);
+    let mut beat = Beat::new(request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
+    loop {
+        console.err(&drain_waiting_line(drain));
+        let marker = held_marker(call, console);
+        let waited = waited_out(client, call, drain, (poll, &mut beat), console);
+        end_marker(marker, console);
+        let passed = match waited? {
+            WaitEnd::Polled { last, passed } => {
+                drain = last;
+                passed
+            }
+            WaitEnd::Ended(outcome) => {
+                return Some(Behind {
+                    outcome: *outcome,
+                    admitted: None,
+                });
+            }
+        };
+        if call.interrupt.is_some_and(Interrupt::is_raised) {
+            return None;
+        }
+        if passed {
+            console.err(&drain_admitted_line(drain, Timestamp::now().as_second()));
+        }
+        let admitted = Instant::now();
+        let ran = client.run(call);
+        *run_called |= ran.run_called;
+        match ran.draining {
+            Some(again) => drain = again,
+            None => {
+                return Some(Behind {
+                    outcome: ran,
+                    admitted: Some(admitted),
+                });
+            }
+        }
+    }
+}
+
+/// What a routed run's waits after its call may use: the run's request, whose seams set each wait's poll
+/// (`--test-drain-poll-ms`) and heartbeat (`--test-heartbeat-ms`), what is left of the run's remote budget for its waits
+/// for a builder slot, the time the run's slot waits have taken, which those waits add to (a wait for a push adds
+/// nothing), and the push-pending marker a version refusal waits on.
+pub(super) struct SlotWait<'w> {
+    pub(super) request: &'w RunRequest,
+    pub(super) left: Duration,
+    pub(super) waited: &'w mut Duration,
+    /// Set once any call of the attempt began its run call, however the waits end, a Ctrl+C included.
+    pub(super) run_called: &'w mut bool,
+    /// The push-pending marker ([`installed::push_pending_path`]) a run that the builder refused `version` waits on
+    /// ([`behind_push`]); `None` for a run that never waits for a push: a commit's stage and a rerouted held-back run.
+    pub(super) pending: Option<PathBuf>,
+}
+
+/// Whether a routed run may wait for a pending gate push after its builder refused it `version`: never a commit's
+/// stage (`commit_stage`), which holds the commit's slot, nor a rerouted held-back run (`rerouted`), which goes back to
+/// its local wait.
+pub(super) fn may_wait_for_push(commit_stage: bool, rerouted: bool) -> bool {
+    !commit_stage && !rerouted
+}
+
+/// How the push-pending marker of a routed run's wait for a gate push judged, read once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Pending {
+    /// A fresh marker naming this gate's own build, before its deadline: the run waits.
+    Mine,
+    /// Any other marker, or none: the run does not wait, for this reason.
+    NotMine(NotMine),
+}
+
+/// Why the push-pending marker is not a routed run's to wait on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NotMine {
+    /// No marker: the push ended.
+    Absent,
+    /// A marker naming another build, a later install's.
+    Other(String),
+    /// A marker past its life or its deadline, or dated ahead past the skew.
+    Stale,
+    /// A marker that cannot be read, or is malformed.
+    Unreadable,
+}
+
+impl NotMine {
+    /// Why a run stops waiting for the push, as its stopped line says it.
+    fn why(&self) -> String {
+        match self {
+            NotMine::Absent => "the push is no longer pending".to_owned(),
+            NotMine::Other(version) => format!("a later install is pending, gate {}", gate_router::escaped(version)),
+            NotMine::Stale => "the pending push is over 10 minutes old".to_owned(),
+            NotMine::Unreadable => "the push-pending marker cannot be read".to_owned(),
+        }
+    }
+}
+
+/// How long a pass of the wait for a push sleeps at `now`: the drain `poll`, cut short at the marker's `deadline`, and
+/// nothing once that deadline passed.
+pub(super) fn nap(poll: Duration, deadline: Option<Instant>, now: Instant) -> Duration {
+    deadline.map_or(poll, |deadline| poll.min(deadline.saturating_duration_since(now)))
+}
+
+/// What a routed run's waits for a gate push watch across its attempts: the push-pending marker's path; the identity
+/// last seen (the marker's version and last write) with its deadline, the time that identity was first seen plus what
+/// was left then of its life; and whether the run's log was told the marker cannot be read.
+pub(super) struct PushWatch {
+    path: PathBuf,
+    seen: Option<(installed::PushPending, Instant)>,
+    said_unreadable: bool,
+}
+
+impl PushWatch {
+    pub(super) fn new(path: PathBuf) -> PushWatch {
+        PushWatch {
+            path,
+            seen: None,
+            said_unreadable: false,
+        }
+    }
+
+    /// Whether the run waits for the push after `outcome`: the builder refused it `version`, with a build or none (a
+    /// Windows builder's gate.exe is missing for a moment while it is pushed), no Ctrl+C was raised, and the marker is
+    /// the run's ([`PushWatch::judged`]).
+    fn waits_on(&mut self, outcome: &RemoteOutcome, call: &RemoteCall<'_>, console: &mut Console) -> bool {
+        outcome.fallback() == Some(FallbackReason::Version)
+            && !call.interrupt.is_some_and(Interrupt::is_raised)
+            && self.judged(console) == Pending::Mine
+    }
+
+    /// The marker read once and judged now ([`PushWatch::judge`]).
+    fn judged(&mut self, console: &mut Console) -> Pending {
+        let read = installed::read_push_pending(&self.path);
+        self.judge(read, (SystemTime::now(), Instant::now()), console)
+    }
+
+    /// How the marker `read` judges at the wall time and the monotonic time of `now`: mine only when it names this
+    /// gate's own build ([`build_version`]), is fresh ([`installed::fresh`]) and its identity's deadline is ahead. A
+    /// marker of a new identity is given its deadline here. A marker that cannot be read is said to the run's log, once
+    /// for the watch.
+    pub(super) fn judge(
+        &mut self,
+        read: Result<Option<installed::PushPending>, String>,
+        (wall, now): (SystemTime, Instant),
+        console: &mut Console,
+    ) -> Pending {
+        let marker = match read {
+            Ok(Some(marker)) => marker,
+            Ok(None) => return Pending::NotMine(NotMine::Absent),
+            Err(line) => return self.unreadable(&line, console),
+        };
+        if marker.version != build_version() {
+            return Pending::NotMine(NotMine::Other(marker.version));
+        }
+        if !installed::fresh(&marker, wall) {
+            return Pending::NotMine(NotMine::Stale);
+        }
+        if now < self.deadline_of(marker, wall, now) {
+            Pending::Mine
+        } else {
+            Pending::NotMine(NotMine::Stale)
+        }
+    }
+
+    /// A marker that cannot be read, `line` saying why, said to the run's log the first time for the watch.
+    fn unreadable(&mut self, line: &str, console: &mut Console) -> Pending {
+        if !std::mem::replace(&mut self.said_unreadable, true) {
+            console.note(&format!("gate: {line}"));
+        }
+        Pending::NotMine(NotMine::Unreadable)
+    }
+
+    /// The deadline of `marker`'s identity: the one it was given when first seen, else, for a new identity, `now` plus
+    /// what is left of its life at `wall`, kept.
+    fn deadline_of(&mut self, marker: installed::PushPending, wall: SystemTime, now: Instant) -> Instant {
+        if let Some((seen, deadline)) = &self.seen
+            && *seen == marker
+        {
+            return *deadline;
+        }
+        let age = wall.duration_since(marker.written).unwrap_or(Duration::ZERO);
+        let deadline = now + installed::PUSH_PENDING_LIFE.saturating_sub(age);
+        self.seen = Some((marker, deadline));
+        deadline
+    }
+
+    /// The deadline of the identity last seen; `None` before any.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.seen.as_ref().map(|(_, deadline)| *deadline)
+    }
+}
+
+/// Waits for the pending gate push to bring the builder of `call`, which refused the run `version`, to this gate's own
+/// build, its key and remote slot kept and its drain marker ([`drain::Marker`]) held throughout, so runs queued behind
+/// it hold their bounds off; the poll and heartbeat read from the seams of `request` as [`SlotWait`] says. It says the
+/// waiting line, and each pass sleeps a drain poll, never past the marker's deadline, says the still-waiting line when
+/// a heartbeat is due, judges the marker of `watch` and, while it is still this build's and fresh, polls the builder's
+/// preflight alone ([`RemoteClient::poll_drain`]). A poll refused `version` keeps waiting; a poll the drain refused is
+/// [`PushEnd::Drained`]; any other poll, or a marker no longer this build's and fresh, said, is [`PushEnd::Recall`],
+/// and the run calls the builder again. Its time counts into no remote budget. `None` for a Ctrl+C during the wait.
+pub(super) fn behind_push(
+    client: &mut dyn RemoteClient,
+    call: &RemoteCall<'_>,
+    (request, watch): (&RunRequest, &mut PushWatch),
+    console: &mut Console,
+) -> Option<PushEnd> {
+    let alias = &call.builder.alias;
+    let own = build_version();
+    console.err(&format!(
+        "gate: waiting for the pending gate push to bring the builder {alias} to gate {own}"
+    ));
+    let marker = held_marker(call, console);
+    let ended = pushed_out(client, call, (request, watch), console);
+    end_marker(marker, console);
+    ended
+}
+
+/// The passes of [`behind_push`]'s wait, as it says.
+fn pushed_out(
+    client: &mut dyn RemoteClient,
+    call: &RemoteCall<'_>,
+    (request, watch): (&RunRequest, &mut PushWatch),
+    console: &mut Console,
+) -> Option<PushEnd> {
+    let alias = &call.builder.alias;
+    let own = build_version();
+    let poll = request.test_seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis);
+    let mut beat = Beat::new(request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
+    loop {
+        if !slept(nap(poll, watch.deadline(), Instant::now()), call.interrupt) {
+            return None;
+        }
+        if let Some(waited) = beat.due() {
+            console.err(&format!(
+                "gate: still waiting for the pending gate push to bring the builder {alias} to gate {own} ({} s)",
+                waited.as_secs()
+            ));
+        }
+        if let Pending::NotMine(why) = watch.judged(console) {
+            console.err(&format!("gate: stopped waiting for the builder {alias}: {}", why.why()));
+            return Some(PushEnd::Recall);
+        }
+        let polled = client.poll_drain(call);
+        if call.interrupt.is_some_and(Interrupt::is_raised) {
+            return None;
+        }
+        if polled.draining.is_some() {
+            return Some(PushEnd::Drained(Box::new(polled)));
+        }
+        if polled.fallback() != Some(FallbackReason::Version) {
+            return Some(PushEnd::Recall);
+        }
+    }
+}
+
+/// How a routed run's wait for a pending gate push ([`behind_push`]) ended, when no Ctrl+C ended it.
+pub(super) enum PushEnd {
+    /// A poll that was no `version` refusal, or a marker no longer the run's: the run calls the builder again.
+    Recall,
+    /// A poll the builder's drain refused, this one: the run waits behind the drain.
+    Drained(Box<RemoteOutcome>),
+}
+
+/// Waits for the pending gate push as [`behind_push`] does, then gives the outcome the run goes on with: the call made
+/// after the wait, admitted just before it, `run_called` set once that call began its run call; or the poll the drain
+/// refused, with no admission. `None` for a Ctrl+C during the wait.
+fn after_push(
+    client: &mut dyn RemoteClient,
+    call: &RemoteCall<'_>,
+    (request, watch, run_called): (&RunRequest, &mut PushWatch, &mut bool),
+    console: &mut Console,
+) -> Option<(RemoteOutcome, Option<Instant>)> {
+    match behind_push(client, call, (request, watch), console)? {
+        PushEnd::Drained(polled) => Some((*polled, None)),
+        PushEnd::Recall => {
+            let admitted = Instant::now();
+            let outcome = client.run(call);
+            *run_called |= outcome.run_called;
+            Some((outcome, Some(admitted)))
+        }
+    }
+}
+
+/// The outcome a routed run of `call` goes on with once `first`, the outcome of its call, ended. Each call of the
+/// attempt is judged in turn: one the builder's drain refused waits behind the drain ([`behind_drain`]), unbounded by
+/// the remote budget; one the builder refused `full` while some of the budget is `left` waits for a slot there
+/// ([`behind_full`]), whose own time alone counts into the `waited` of `wait`; one the builder refused `version` while
+/// the push-pending marker of `wait` is fresh and names this gate's build waits for the push ([`behind_push`]), its time
+/// counted into no budget; any other is the outcome. A slot or push wait a poll ends, or a push wait whose marker stops
+/// being this build's, calls the builder once more, and the builder admitted the run just before the last such call, or
+/// the drain wait's admitted one. `None` for a Ctrl+C during any wait.
+pub(super) fn after_waits(
+    client: &mut dyn RemoteClient,
+    call: &RemoteCall<'_>,
+    first: RemoteOutcome,
+    wait: SlotWait<'_>,
+    console: &mut Console,
+) -> Option<Behind> {
+    let SlotWait {
+        request,
+        left,
+        waited,
+        run_called,
+        pending,
+    } = wait;
+    let mut watch = pending.map(PushWatch::new);
+    let (mut outcome, mut admitted, mut spent) = (first, None, Duration::ZERO);
+    loop {
+        let behind = behind_drain(client, call, outcome, (request, &mut *run_called), console)?;
+        admitted = behind.admitted.or(admitted);
+        outcome = behind.outcome;
+        if let Some(watch) = watch.as_mut()
+            && watch.waits_on(&outcome, call, console)
+        {
+            let (next, at) = after_push(client, call, (request, watch, &mut *run_called), console)?;
+            outcome = next;
+            admitted = at.or(admitted);
+            continue;
+        }
+        let rest = left.saturating_sub(spent);
+        if !waits_for_slot(&outcome, rest, call) {
+            return Some(Behind { outcome, admitted });
+        }
+        let begun = Instant::now();
+        let ended = behind_full(client, call, outcome, (request, rest), console);
+        let took = begun.elapsed();
+        spent += took;
+        *waited += took;
+        match ended? {
+            // A run that falls back from its wait was never admitted, whatever call an earlier poll admitted.
+            SlotEnd::Spent(refused) => {
+                return Some(Behind {
+                    outcome: refused,
+                    admitted: None,
+                });
+            }
+            SlotEnd::Drained(polled) => outcome = polled,
+            SlotEnd::Polled => {
+                admitted = Some(Instant::now());
+                outcome = client.run(call);
+                *run_called |= outcome.run_called;
+            }
+        }
+    }
+}
+
+/// Whether the run of `call` waits for a slot on its builder after `outcome`: the builder refused it `full`, some of the
+/// run's remote budget is `left`, and no Ctrl+C was raised during the call, which then ends the run as it would end it.
+fn waits_for_slot(outcome: &RemoteOutcome, left: Duration, call: &RemoteCall<'_>) -> bool {
+    builder_full(outcome) && !left.is_zero() && !call.interrupt.is_some_and(Interrupt::is_raised)
+}
+
+/// How a routed run's wait for a slot on its builder ([`behind_full`]) ended, when no Ctrl+C ended it.
+pub(super) enum SlotEnd {
+    /// A poll neither the builder's pool nor its drain refused: the run calls the builder again.
+    Polled,
+    /// A poll the builder's drain refused, this one: the run waits behind the drain.
+    Drained(RemoteOutcome),
+    /// The budget was spent: the run is refused `full`, with the outcome of the call that started the wait.
+    Spent(RemoteOutcome),
+}
+
+/// Waits for a slot on the builder of `call`, which refused the run `full` in `first`, its own slots all held, for what
+/// is `left` of the run's remote budget, its remote slot here kept, the poll and the heartbeat read from the seams of
+/// `request` as [`SlotWait`] says. It says the waiting line, polls the builder's preflight alone
+/// ([`RemoteClient::poll_drain`]) every drain poll, and says the still-waiting line every heartbeat. A poll refused
+/// `full` keeps waiting; any other ends the wait as [`SlotEnd`] says. `None` for a Ctrl+C during the wait.
+pub(super) fn behind_full(
+    client: &mut dyn RemoteClient,
+    call: &RemoteCall<'_>,
+    first: RemoteOutcome,
+    (request, left): (&RunRequest, Duration),
+    console: &mut Console,
+) -> Option<SlotEnd> {
+    let alias = &call.builder.alias;
+    console.err(&format!("gate: waiting for a slot on the builder {alias} (its slots are all held)"));
+    let poll = request.test_seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis);
+    let mut beat = Beat::new(request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
+    let begun = Instant::now();
+    loop {
+        let rest = left.saturating_sub(begun.elapsed());
+        if rest.is_zero() {
+            return Some(SlotEnd::Spent(first));
+        }
+        if !slept(poll.min(rest), call.interrupt) {
+            return None;
+        }
+        if let Some(waited) = beat.due() {
+            console.err(&format!("gate: still waiting for a slot on the builder {alias} ({} s)", waited.as_secs()));
+        }
+        let polled = client.poll_drain(call);
+        if call.interrupt.is_some_and(Interrupt::is_raised) {
+            return None;
+        }
+        if polled.draining.is_some() {
+            return Some(SlotEnd::Drained(polled));
+        }
+        if !builder_full(&polled) {
+            return Some(SlotEnd::Polled);
+        }
+    }
+}
+
+/// Whether `outcome` is the builder's own `full` refusal: its slots were all held.
+fn builder_full(outcome: &RemoteOutcome) -> bool {
+    outcome.fallback() == Some(FallbackReason::Full)
+}
+
+/// How a routed run goes on after its call: the outcome of its last attempt, and when the builder admitted that
+/// attempt after a wait for a slot there or behind its drain, `None` for a run that never waited and for one that fell
+/// back from its wait.
+pub(super) struct Behind {
+    pub(super) outcome: RemoteOutcome,
+    pub(super) admitted: Option<Instant>,
+}
+
+/// How one stretch of a wait behind the builder drain ended, when no Ctrl+C ended it.
+enum WaitEnd {
+    /// A poll the drain did not refuse ended the wait, the last drain seen being `last`: the builder admitted the run
+    /// when the poll's preflight `passed`, and the run's attempt meets whatever else ended the poll on its own.
+    Polled { last: Drain, passed: bool },
+    /// The builder could not be reached, or was wedged, after the last barrier lapsed: the run falls back with this outcome.
+    Ended(Box<RemoteOutcome>),
+}
+
+/// Waits behind the builder drain from `drain`, the last one seen, until a poll admits the run of `call` or ends its
+/// wait: polls the builder every `poll` and says the still-waiting line whenever `beat` says it is due; `None` once a
+/// Ctrl+C ends the wait.
+fn waited_out(
+    client: &mut dyn RemoteClient,
+    call: &RemoteCall<'_>,
+    mut drain: Drain,
+    (poll, beat): (Duration, &mut Beat),
+    console: &mut Console,
+) -> Option<WaitEnd> {
+    loop {
+        if !slept(poll, call.interrupt) {
+            return None;
+        }
+        if let Some(waited) = beat.due() {
+            console.err(&drain_still_waiting_line(waited, drain.place));
+        }
+        match poll_answer(client.poll_drain(call), drain, console) {
+            Answer::Waiting(standing) => drain = standing,
+            Answer::Ended(outcome) => return Some(WaitEnd::Ended(outcome)),
+            Answer::Polled { passed } => return Some(WaitEnd::Polled { last: drain, passed }),
+        }
+    }
+}
+
+/// The drain marker of the wait of `call` behind its builder's drain, held; `None`, said, when it cannot be, and the
+/// run waits without one.
+fn held_marker(call: &RemoteCall<'_>, console: &mut Console) -> Option<drain::Marker> {
+    match drain::Marker::hold(call.state_dir, call.builder.id.as_deref(), call.session) {
+        Ok(marker) => Some(marker),
+        Err(error) => {
+            let folder = v1::drain_marker_dir(call.state_dir, call.builder.id.as_deref());
+            console.err(&format!(
+                "gate: cannot hold a drain marker in {}: {}; the run waits without one",
+                gate_router::escaped(&folder.to_string_lossy()),
+                gate_router::escaped(&error.to_string())
+            ));
+            None
+        }
+    }
+}
+
+/// Lets the drain marker `marker` go, saying why its file could not be removed.
+fn end_marker(marker: Option<drain::Marker>, console: &mut Console) {
+    let Some(marker) = marker else {
+        return;
+    };
+    let path = marker.path().to_owned();
+    if let Err(error) = marker.end() {
+        console.err(&format!(
+            "gate: cannot remove the drain marker {}: {}",
+            gate_router::escaped(&path.to_string_lossy()),
+            gate_router::escaped(&error.to_string())
+        ));
+    }
+}
+
+/// What one drain poll answered a run waiting behind the drain that last said `drain`.
+pub(super) enum Answer {
+    /// The drain still holds the run back, as this says.
+    Waiting(Drain),
+    /// The builder could not be reached, or was wedged, after the last barrier lapsed: the run falls back with this outcome.
+    Ended(Box<RemoteOutcome>),
+    /// The drain no longer refused the poll, whose preflight `passed` when the builder admitted the run.
+    Polled { passed: bool },
+}
+
+/// What the poll that ended `polled` answered a run whose last drain seen is `drain`: an unreachable or wedged
+/// builder, or a poll the client killed, is still waiting while that drain's barrier stands, noted in the log alone.
+pub(super) fn poll_answer(polled: RemoteOutcome, drain: Drain, console: &mut Console) -> Answer {
+    if let Some(standing) = polled.draining {
+        return Answer::Waiting(standing);
+    }
+    let fallback = polled.fallback();
+    let why = match fallback {
+        Some(FallbackReason::Unreachable) => "unreachable",
+        Some(FallbackReason::Wedged) => "wedged",
+        _ => {
+            return Answer::Polled {
+                passed: polled.status == 0 && fallback.is_none(),
+            };
+        }
+    };
+    if Timestamp::now().as_second() < drain.lapses {
+        console.note(&format!(
+            "gate: the builder is {why} while its drain stands (it lapses at {} UTC); still waiting",
+            utc_clock(drain.lapses)
+        ));
+        return Answer::Waiting(drain);
+    }
+    Answer::Ended(Box::new(polled))
+}
+
+/// The line a routed run says once as it starts to wait behind the builder's `drain`, the barrier's times left out when
+/// the box said none stands, and its place when the box gave it none.
+pub(super) fn drain_waiting_line(drain: Drain) -> String {
+    let head = match drain.times() {
+        Some(times) => format!("gate: waiting behind the builder drain ({times})"),
+        None => "gate: waiting behind the builder drain".to_owned(),
+    };
+    match drain.place {
+        Some(place) => format!("{head}; place {place} in line"),
+        None => head,
+    }
+}
+
+/// The line a routed run says every heartbeat of its wait behind the builder drain, `waited` into it, at `place`.
+fn drain_still_waiting_line(waited: Duration, place: Option<u32>) -> String {
+    let seconds = waited.as_secs();
+    match place {
+        Some(place) => format!("gate: still waiting behind the builder drain ({seconds} s; place {place})"),
+        None => format!("gate: still waiting behind the builder drain ({seconds} s)"),
+    }
+}
+
+/// The line a routed run says as the builder admits it at the Unix second `now`, the last drain seen being `drain`:
+/// the lapse line once that drain's barrier had lapsed by then, else the lift line.
+fn drain_admitted_line(drain: Drain, now: i64) -> String {
+    if drain.lapses > 0 && now >= drain.lapses {
+        return format!(
+            "gate: the builder drain lapsed at {} UTC without a lift; starting the routed run",
+            utc_clock(drain.lapses)
+        );
+    }
+    "gate: the builder drain lifted; starting the routed run".to_owned()
+}

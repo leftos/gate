@@ -1,0 +1,1161 @@
+//! The builder walk: the attempts, the call, the fallback and the pin refusals.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use std::{fs, io};
+
+use gate_wire::build_version;
+
+use gate_args::{Ceiling, RunRequest, Slot};
+use gate_router::warm::{RecordRead, RecordState};
+use gate_router::{LaterCandidate, RemoteRun};
+use gate_state::{Estimate, FallbackReason, JournalEvent, RemoteTag, v1};
+use gate_win32::Interrupt;
+
+use crate::console::Console;
+use crate::durations::{Resolved, Usual, resolve_ceiling};
+use crate::installed;
+use crate::log::Log;
+use crate::machine::Machine;
+use crate::remote::{self, LaneCall, RemoteCall, RemoteOutcome, git};
+use crate::resolve::ResolvedRoot;
+use crate::route;
+use crate::slots::{self, BuilderPool, Pool, Taken};
+use crate::wait::{self, Host, PoolNow};
+use crate::warm;
+use crate::worktree_record;
+
+use super::builder_wait::{Behind, SlotWait, after_waits, may_wait_for_push};
+use super::commit_stage::HandOver;
+use super::key_wait::{Figures, KeyTaken, Lane, Locks, desktop_run, locked_desktop_run, remote_left};
+use super::no_build_record::HereWords;
+use super::program::Plan;
+use super::restore_hints::{HintCheck, command_failed, restore_candidate, stale_lines};
+use super::take::{Attempt, Taking};
+use super::{BuilderCall, Ended, GATE_FAILED, Pass, Passing, Run, unicode_words};
+
+impl Figures {
+    /// The figures of a run that takes no slot of its own: its `ceiling`'s floor, and no p90.
+    pub(super) fn floor(ceiling: Ceiling) -> Figures {
+        Figures {
+            ceiling: ceiling.floor(),
+            usual: None,
+        }
+    }
+
+    /// The figures a take resolves for `ceiling` from the `estimate` of the slot it takes, with how it resolved the
+    /// ceiling.
+    pub(super) fn resolved(ceiling: Ceiling, estimate: Option<&Estimate>) -> (Figures, Resolved) {
+        let resolved = resolve_ceiling(ceiling, estimate);
+        let figures = Figures {
+            ceiling: resolved.seconds,
+            usual: estimate.and_then(Usual::of),
+        };
+        (figures, resolved)
+    }
+}
+
+/// The parts of a run its client's call is made of, borrowed apart from the run's client.
+#[derive(Clone, Copy)]
+pub(super) struct CallParts<'r> {
+    pub(super) request: &'r RunRequest,
+    /// The figures of the run's take.
+    pub(super) figures: Figures,
+    pub(super) log: &'r Log,
+    pub(super) host: &'r Host,
+    pub(super) root: &'r ResolvedRoot,
+    /// What the call knows of the work folder's warm-up, or asks of it.
+    pub(super) warmth: remote::Warmth<'r>,
+    /// The folders the box's clear after an interrupted command spares ([`Run::route`]).
+    pub(super) spare_folders: &'r [String],
+    /// The variables the call sends the builder ([`routed_env`]).
+    pub(super) env: &'r [(String, String)],
+    /// The run's drain session, made once before its first attempt.
+    pub(super) session: &'r str,
+    /// Whether the call is a commit's pre-commit stage ([`RemoteCall::commit_stage`]).
+    pub(super) commit_stage: bool,
+    /// What a run that may use its worktree's later work folders carries beside its key, whichever folder it took
+    /// ([`RemoteCall::lane`]).
+    pub(super) lane: Option<LaneCall<'r>>,
+}
+
+/// The variables a routed run sends the builder: the caller's pairs, then `SourceRevisionId` set to the worktree's
+/// `HEAD` sha, so any build the command runs there is pinned to it, unless a caller's pair names it, the letter case
+/// ignored, the route read no sha, or the pair would put the variables over the box's cap ([`gate_args::over_cap`]):
+/// such a run goes unpinned, saying nothing.
+pub(super) fn routed_env(pairs: &[(String, String)], source_revision: Option<&str>) -> Vec<(String, String)> {
+    let mut env = pairs.to_vec();
+    let named = pairs.iter().any(|(name, _)| name.eq_ignore_ascii_case(SOURCE_REVISION_VARIABLE));
+    let bytes: usize = pairs.iter().map(|(name, value)| name.len() + value.len()).sum();
+    let fits = |sha: &str| !gate_args::over_cap(pairs.len() + 1, bytes + SOURCE_REVISION_VARIABLE.len() + sha.len());
+    if let Some(sha) = source_revision.filter(|sha| !named && fits(sha)) {
+        env.push((SOURCE_REVISION_VARIABLE.to_owned(), sha.to_owned()));
+    }
+    env
+}
+
+/// The variable [`routed_env`] pins a routed run's builds with.
+const SOURCE_REVISION_VARIABLE: &str = "SourceRevisionId";
+
+/// Whether the warm-up record at `path` is current for the run: `warm` on `host`, the builder the run went to, for the
+/// warm-up file of `hash`. A record of another builder, hash or state, or one that cannot be read, is not, and is left
+/// alone.
+fn record_is_current(path: &Path, host: &str, hash: &str) -> bool {
+    matches!(
+        warm::read_warm_record(path),
+        RecordRead::Parsed(record) if record.state == RecordState::Warm && record.host == host && record.hash == hash
+    )
+}
+
+/// What a routed run's call knows of the work folder's warm-up: that the repo's warm-up is set up with the warm-up file
+/// of `warm_hash` when the route found one, else nothing.
+pub(super) fn warmth_of(warm_hash: Option<&str>) -> remote::Warmth<'_> {
+    warm_hash.map_or(remote::Warmth::Unasked, remote::Warmth::Consented)
+}
+
+/// The client's call for `remote`, with the run's log, limits and interrupt, made of the run's `parts` so the run's
+/// client can be borrowed apart from them.
+///
+/// # Errors
+///
+/// Why a sibling the route carries fails its check again ([`remote::carried`]); no call is made then.
+pub(super) fn call_of<'r>(parts: CallParts<'r>, remote: &'r RemoteRun) -> Result<RemoteCall<'r>, String> {
+    let siblings = remote::carried(&remote.root, &remote.siblings)?;
+    let CallParts {
+        request,
+        figures: Figures { ceiling, usual },
+        log,
+        host,
+        root,
+        warmth,
+        spare_folders,
+        env,
+        session,
+        commit_stage,
+        lane,
+    } = parts;
+    Ok(RemoteCall {
+        commit_stage,
+        builder: &remote.builder,
+        key: &remote.key,
+        lane,
+        session,
+        root: &remote.root,
+        root_id: remote.root_id,
+        leaf: &remote.leaf,
+        siblings,
+        repo: &remote.repo,
+        subfolder: &remote.subfolder,
+        words: &remote.words,
+        outputs: &remote.outputs,
+        outputs_withheld: remote.outputs_withheld,
+        bins_withheld: remote.bins_withheld,
+        failure_outputs: &remote.failure_outputs,
+        dropped_no_build: remote.dropped_no_build,
+        send: remote.send.as_ref(),
+        cross_build: remote.cross_build.as_ref(),
+        pre_restore: remote.pre_restore.as_deref(),
+        inputs: &remote.inputs,
+        user_tools: &remote.user_tools,
+        desktop: remote.desktop,
+        log: log.path(),
+        timeout: ceiling,
+        usual,
+        stall: request.stall,
+        tail: request.tail,
+        no_markers: request.no_markers,
+        bring_tracked: &request.bring_tracked,
+        lock: request.lock.as_deref(),
+        godot: request.godot.as_deref(),
+        env,
+        interrupt: host.interrupt,
+        state: &root.root,
+        state_dir: &root.path,
+        spare_folders,
+        warmth,
+    })
+}
+
+/// The slot a run holds, or the machine a critical run holds, once it has taken it, and when it took it.
+pub(super) struct Hold {
+    pub(super) taken: Option<Taken>,
+    pub(super) machine: Option<Machine>,
+    /// When the run took what it holds; `None` once a builder's refusal let the remote slot go, until the run takes
+    /// another, so a release journalled then counts no time held.
+    pub(super) took: Option<Instant>,
+}
+
+impl Hold {
+    /// A hold of nothing yet, its take counted from now until a slot or the machine is taken.
+    pub(super) fn nothing() -> Hold {
+        Hold {
+            taken: None,
+            machine: None,
+            took: Some(Instant::now()),
+        }
+    }
+
+    /// How long the run has held what it holds, in seconds: none once a refusal let the remote slot go
+    /// ([`Hold::took`]).
+    pub(super) fn held_seconds(&self) -> f64 {
+        self.took.map_or(0.0, |took| took.elapsed().as_secs_f64())
+    }
+}
+
+/// A builder's refusal of a routed run's attempt: the reason, the client's outcome and the remote slot still held.
+pub(super) struct Refusal {
+    pub(super) reason: FallbackReason,
+    pub(super) outcome: Box<RemoteOutcome>,
+    pub(super) held: Option<Taken>,
+}
+
+/// A routed run's walk over its builders ([`Run::try_builders`]).
+pub(super) struct Walk {
+    /// The time the run's remote waits took so far, which its remote budget is spent by.
+    pub(super) waited: Duration,
+    /// The drain session of every attempt and poll of the run.
+    session: String,
+    /// The aliases of the builders the run has tried, each at most once: one whose slot it took, one whose pool stayed
+    /// full, one skipped as it was built, and every builder a several-pool wait that ran out listed.
+    tried: HashSet<String>,
+    /// The runs of builders built for a several-pool wait or passed over for a free slot and not tried yet.
+    built: Vec<RemoteRun>,
+    /// The run of the builder the walk is on; `None` for the routed run's first builder.
+    current: Option<Box<RemoteRun>>,
+    /// The aliases of the builders a `replaced` refusal had the run try once more, each at most once.
+    replaced: HashSet<String>,
+    /// The figures of the remote slot the latest attempt took, which a `replaced` refusal's retry calls the builder
+    /// under again, its slot kept; `None` before any attempt took one.
+    figures: Option<Figures>,
+}
+
+/// The walk of a routed run of `request`, a `desktop` run or not, once it waited `queued` in this PC's desktop queue and
+/// `key_waited` for its work folder's key ([`Walk::after_key`]), judged by whether it never runs here
+/// ([`wait::never_runs_here`]).
+pub(super) fn key_walk(request: &RunRequest, desktop: bool, queued: Duration, key_waited: Duration) -> Walk {
+    Walk::after_key(queued, key_waited, wait::never_runs_here(request, desktop))
+}
+
+impl Walk {
+    /// The walk of a run that waited `queued` in this PC's desktop queue and `key_waited` for its work folder's key: the
+    /// queue and key waits of a run that `never_here` runs here ([`wait::never_runs_here`]) count as remote waits, so
+    /// they and the remote slot waits share its one budget, its ceiling; any other run has its remote budget start
+    /// whole. A new drain session, nothing tried yet.
+    pub(super) fn after_key(queued: Duration, key_waited: Duration, never_here: bool) -> Walk {
+        Walk {
+            waited: if never_here { queued + key_waited } else { Duration::ZERO },
+            session: remote::payload::run_nonce(),
+            tried: HashSet::new(),
+            built: Vec::new(),
+            current: None,
+            replaced: HashSet::new(),
+            figures: None,
+        }
+    }
+
+    /// The figures a `refusal` of the builder `current` has the run call that builder once more under, its remote slot
+    /// kept: a `replaced` refusal before the command started that kept the slot it took, from a builder no `replaced`
+    /// refusal had the run try again yet, which this counts; `None` for any other refusal.
+    fn tries_again(&mut self, current: &RemoteRun, refusal: &Refusal) -> Option<Figures> {
+        let again = refusal.reason == FallbackReason::Replaced && !refusal.outcome.lost_mid_run && refusal.held.is_some();
+        let figures = self.figures.filter(|_| again)?;
+        self.replaced.insert(current.builder.alias.clone()).then_some(figures)
+    }
+}
+
+/// Where a routed run goes after a builder's attempt fell back ([`Run::next_candidate`]).
+enum Next {
+    /// To this later builder.
+    Builder(Box<RemoteRun>),
+    /// Here.
+    Here,
+    /// Nowhere: a Ctrl+C ended the walk over the later builders.
+    Interrupted,
+}
+
+/// How a routed run's remote attempt ended.
+pub(super) enum Remotely {
+    /// The client ran the command to its end.
+    Ended(Ended),
+    /// A Ctrl+C ended the wait for the remote client to start or for a remote slot.
+    Interrupted,
+    /// The run falls back here.
+    Here,
+    /// A commit's pre-commit stage ran its command on the builder, and ended as the client's outcome says
+    /// ([`Run::stage`]).
+    Staged(Box<RemoteOutcome>),
+    /// This gate is stale: its own preflight refused a builder that runs the installed gate's build, so the run, its
+    /// attempt given up, goes to that installed gate ([`Run::hands_over`], [`Run::hand_over`]).
+    HandOver(HandOver),
+}
+
+/// `figures` with `spent` taken off the ceiling, whole seconds, at least one left: a commit's stage and the commit
+/// share the commit's one ceiling.
+pub(super) fn left_after(figures: Figures, spent: Duration) -> Figures {
+    Figures {
+        ceiling: figures.ceiling.saturating_sub(spent.as_secs()).max(1),
+        ..figures
+    }
+}
+
+impl<'r> Run<'r> {
+    /// Runs the routed command on the builder, and on the later builders of the route after a refusal for a reason
+    /// worth another builder ([`RETRIED`]): a locked desktop run first takes this PC's desktop queue, waiting up to its
+    /// ceiling behind another locked desktop run of this PC and ending `desktop` past it; then the run takes the
+    /// client's work-folder key lock once, the worktree's on every builder, both held until the remote attempt ends
+    /// ([`Run::take_locks`]), then tries each builder in turn ([`Run::attempt`]), its remote slot taken into `hold` and
+    /// freed when it falls back. A key lock another run of the worktree holds is waited for up to its bound, and one
+    /// that stays held, like a client not ready, falls back here before any remote slot is taken; a pinned, `--os`,
+    /// desktop, `--lock` or `--godot` run ends instead ([`Run::pin_ended`]). Each later candidate is built when it is tried
+    /// ([`Run::next_candidate`]) and says its route lines once the fallback line naming it is said; the run's remote tag
+    /// names it from its take on. A run whose last attempt fell back runs here, its local take counting from the run's
+    /// queue line only when that fallback was the full remote pool; one a Ctrl+C or the client ended ends as it did,
+    /// and an `--os`, desktop, `--lock` or `--godot` run whose walk found no builder left ends failed.
+    pub(super) fn routed(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> Remotely {
+        let (remotely, last) = self.try_builders(remote, hold, console);
+        // Only a run whose last fallback is the full remote pool counts its local take from its own queue line; the
+        // local take of every other fallback counts from the take itself, as a run that never fell back does.
+        if last != Some(FallbackReason::Full) {
+            self.queued_at = None;
+        }
+        remotely
+    }
+
+    /// The locks of the routed run `remote`'s remote attempt, taken in order, and the walk its attempts start from: a
+    /// locked desktop run first takes this PC's desktop queue ([`Run::take_desktop_queue`]), so while another locked
+    /// run is ahead of it it waits holding no key and no slot; then every run takes its work folder's key
+    /// ([`Run::take_key`]). The walk's remote budget is already spent by the queue and key waits of a run that never
+    /// runs here, a desktop, `--lock` or `--godot` run ([`key_walk`]). Else how
+    /// the run goes on, as the take that failed ended it; a queue it could not take holds nothing.
+    ///
+    /// A run that took a later work folder of its worktree goes on as the run in that folder ([`RemoteRun::for_lane`]),
+    /// returned with the locks; `None` for one in the worktree's own.
+    fn take_locks(&mut self, remote: &RemoteRun, console: &mut Console) -> Result<(Locks, Walk, Option<RemoteRun>), Remotely> {
+        self.lane = None;
+        let (queue, queued) = self.take_desktop_queue(remote, console)?;
+        // The key lock reads neither figure of the call; no take has resolved them yet. A sibling that fails its check
+        // again sends nothing: the run falls back here before it takes the lock or a slot.
+        let KeyTaken { held, waited } = self.take_key(remote, queued, console)?;
+        let in_lane = self.lane.as_ref().filter(|lane| lane.number > 1).map(|lane| remote.for_lane(lane.number));
+        let folder = in_lane.as_ref().unwrap_or(remote);
+        // Under the key lock, once a run: the key is the same for every builder the run tries.
+        worktree_record::leave(&self.root.path, &folder.root, &folder.repo, &folder.key, console);
+        // One drain session for every attempt and poll of the run.
+        let walk = key_walk(self.request, self.is_desktop(remote), queued, waited);
+        Ok((Locks { _key: held, _queue: queue }, walk, in_lane))
+    }
+
+    /// The attempts of [`Run::routed`], and the reason of the last builder's fallback when a builder's attempt fell back,
+    /// a walk over the later builders a Ctrl+C ended after it included, and `inputs` for a built-here record that cannot
+    /// be removed before an attempt ([`Run::clear_built_here`]); `None` when the run fell back before any attempt for
+    /// another reason, its locks not taken ([`Run::take_locks`]), or an attempt ended it.
+    pub(super) fn try_builders(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> (Remotely, Option<FallbackReason>) {
+        // Nothing is held until an attempt takes a remote slot: a pinned run that ends before then counts no time held,
+        // and a run that falls back here sets it again at its local take.
+        hold.took = None;
+        let pinned = self.request.builder.is_some();
+        if let Err(why) = self.client.ready() {
+            return (
+                self.fell_back(remote, FallbackReason::Client, &RemoteOutcome::not_started(why), console),
+                None,
+            );
+        }
+        // The locks are held until the whole remote attempt, every builder it hops to included, has ended.
+        let (_locks, mut walk, in_lane) = match self.take_locks(remote, console) {
+            Ok(taken) => taken,
+            Err(remotely) => return (remotely, None),
+        };
+        let remote = in_lane.as_ref().unwrap_or(remote);
+        loop {
+            // Before each attempt, whose builder may plan another drop, so a run killed on the builder leaves its
+            // entries cleared. A record that cannot be removed would outlast the build there: the run falls back here.
+            let goes = walk.current.as_deref().unwrap_or(remote);
+            if let Err(line) = self.clear_built_here(goes) {
+                console.err(&line);
+                let reason = FallbackReason::Inputs;
+                return (self.fell_back(goes, reason, &RemoteOutcome::not_started(line), console), Some(reason));
+            }
+            let refusal = match self.attempt_once_more(remote, &mut walk, hold, console) {
+                Attempt::Done(remotely) => return (remotely, None),
+                Attempt::Refused(refusal) => refusal,
+            };
+            // A stale gate whose own preflight refused a builder of the installed gate's build gives the attempt up as
+            // any version fallback does and hands the run to that gate; returning lets the key lock go.
+            if let Some(handover) = self.hands_over(&refusal.outcome) {
+                let Refusal { reason, outcome, held } = refusal;
+                hold.took = None;
+                self.give_up(reason, &outcome, held, console);
+                console.err(&format!(
+                    "gate: this gate is {}, the installed one is {}; handing the run to it",
+                    build_version(),
+                    handover.version
+                ));
+                return (Remotely::HandOver(handover), Some(reason));
+            }
+            // The builder whose attempt was refused: the one whose slot the attempt took, or whose pool stayed full.
+            let refused = walk.current.take();
+            let current = refused.as_deref().unwrap_or(remote);
+            if pinned {
+                // A pinned run ends on its builder's refusal, its slot kept in the hold its release lets go; one the
+                // full pool turned away took none, so its take is still unset.
+                let Refusal { reason, outcome, held } = refusal;
+                hold.taken = held;
+                let said = self.drop_warm_record(current, reason);
+                self.forget_builder(current, reason, console);
+                return (self.pin_ended(reason, &outcome, said.as_deref(), NotHere::Pinned, console), Some(reason));
+            }
+            let reason = refusal.reason;
+            match self.after_refusal(remote, current, refusal, (&mut walk, hold), console) {
+                Ok(next) => walk.current = Some(next),
+                Err(remotely) => return (remotely, Some(reason)),
+            }
+        }
+    }
+
+    /// Ends the attempt on `current` that the builder refused ([`Refusal`]): drops the warm-up record a `layout` refusal
+    /// leaves stale ([`Run::drop_warm_record`]), gives the attempt up ([`Run::give_up`]), its slot let go and its lines
+    /// noted before anything of the next builder is built, then looks for the next builder of the routed run `first`
+    /// ([`Run::next_candidate`]). The next builder's run, once the fallback line naming it and its route lines are said
+    /// and the run's remote tag names it; else how the run ends: here, saying so, or, when a Ctrl+C ended the walk, as
+    /// an interrupt before the command started, saying only why the builder did not run it. An `--os`, desktop, `--lock` or
+    /// `--godot` run never runs here ([`Run::never_here`]): its next builder is looked for before the attempt is given up, and a walk
+    /// with none left ends the run on `current` ([`Run::pin_ended`]), its slot kept in `hold` for the release to let go.
+    fn after_refusal(
+        &mut self,
+        first: &RemoteRun,
+        current: &RemoteRun,
+        refusal: Refusal,
+        (walk, hold): (&mut Walk, &mut Hold),
+        console: &mut Console,
+    ) -> Result<Box<RemoteRun>, Remotely> {
+        let Refusal { reason, outcome, held } = refusal;
+        let said = self.drop_warm_record(current, reason);
+        self.forget_builder(current, reason, console);
+        // A connection lost once the command started ends the walk: the command may have run once already.
+        let never_here = self.never_here(current);
+        let early = never_here.map(|_| {
+            if outcome.lost_mid_run {
+                Next::Here
+            } else {
+                self.next_candidate(first, reason, walk, console)
+            }
+        });
+        if let (Some(Next::Here), Some(not_here)) = (&early, never_here) {
+            hold.taken = held;
+            return Err(self.pin_ended(reason, &outcome, said.as_deref(), not_here, console));
+        }
+        // The refused attempt's slot is let go here: the run holds nothing until it takes another.
+        hold.took = None;
+        let host = self.give_up(reason, &outcome, held, console);
+        let found = match early {
+            Some(next) => next,
+            None => self.next_candidate(first, reason, walk, console),
+        };
+        let next = match found {
+            Next::Interrupted => {
+                console.err(&fallback_head(&host, reason, outcome.detail.as_deref()));
+                return Err(Remotely::Ended(self.interrupted_before_start(console)));
+            }
+            Next::Here => None,
+            Next::Builder(next) => Some(next),
+        };
+        let goes = next.as_ref().map(|next| next.builder.alias.as_str());
+        console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), goes));
+        if let Some(line) = &said {
+            console.err(line);
+        }
+        let next = next.ok_or(Remotely::Here)?;
+        next.lines().iter().for_each(|line| console.err(line));
+        self.tag = Some(RemoteTag {
+            host: next.builder.alias.clone(),
+            key: next.key.clone(),
+            critical_pid: self.rerouted_for,
+        });
+        Ok(next)
+    }
+
+    /// One attempt of the routed run `first` on the builder the `walk` goes to ([`Run::attempt`]), and, when the builder
+    /// refused it `replaced` ([`Walk::tries_again`]), as a helper of another build that a push left while the box waited
+    /// refuses, one more call of that same builder, pinned or not, under the slot the attempt took, which the run keeps,
+    /// so no waiter takes it and the retry reaches no other builder: the new box runs the installed build
+    /// ([`Run::try_again`]). A Ctrl+C raised by then ends the run as an interrupt before the command started, after
+    /// the attempt is given up and the fallback head said, as [`Run::after_refusal`] ends it.
+    fn attempt_once_more(&mut self, first: &RemoteRun, walk: &mut Walk, hold: &mut Hold, console: &mut Console) -> Attempt {
+        let attempt = self.attempt(first, walk, hold, console);
+        let current = walk.current.as_deref().unwrap_or(first).clone();
+        let (refusal, figures) = match attempt {
+            Attempt::Refused(refusal) => match walk.tries_again(&current, &refusal) {
+                Some(figures) => (refusal, figures),
+                None => return Attempt::Refused(refusal),
+            },
+            done @ Attempt::Done(_) => return done,
+        };
+        if self.host.interrupt.is_some_and(Interrupt::is_raised) {
+            let Refusal { reason, outcome, held } = refusal;
+            hold.took = None;
+            let host = self.give_up(reason, &outcome, held, console);
+            console.err(&fallback_head(&host, reason, outcome.detail.as_deref()));
+            return Attempt::Done(Remotely::Ended(self.interrupted_before_start(console)));
+        }
+        self.try_again(refusal, &current, hold, console);
+        self.call_builder(&current, hold, (figures, &walk.session, &mut walk.waited), console)
+    }
+
+    /// Ends the attempt on `current` that a `replaced` refusal ended before the run calls the same builder once more
+    /// under the remote slot the attempt took, which it keeps in `hold`: its claim stands, no waiter is woken and no
+    /// ticket queued. Journals the fallback, then a take of that slot under the same tag with no wait, so a journal
+    /// reader sees the run holding the builder's slot again; gathers the attempt's lines into the log's notes
+    /// ([`Run::note_attempt`]), and says `gate: remote <host> replaced; trying <host> again`. Its route lines, said at
+    /// its first attempt, are not said again.
+    fn try_again(&mut self, refusal: Refusal, current: &RemoteRun, hold: &mut Hold, console: &mut Console) {
+        let Refusal { reason, outcome, held } = refusal;
+        self.routing.fell_back.push(reason);
+        self.journal.write(&JournalEvent::Fallback { reason }, self.tag.as_ref(), console);
+        if let Some(taken) = &held {
+            let take = take_event(vec![taken.held.name().to_owned()], 0.0, Vec::new(), self.routing.parent_pid);
+            self.journal.write(&take, self.tag.as_ref(), console);
+        }
+        hold.taken = held;
+        self.note_attempt(&outcome, console);
+        let host = self.tag.as_ref().map_or_else(String::new, |tag| tag.host.clone());
+        let again = format!("{} again", current.builder.alias);
+        console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), Some(&again)));
+    }
+
+    /// Where the routed run `first` goes after a fallback for `reason`: the first builder in score order the `walk` has
+    /// not tried, each looked at counted as tried, at most once a builder ([`Walk::tried`]): `first` itself when a
+    /// several-pool wait took another builder's slot, else the first of its later candidates that is built
+    /// ([`route::later_run`]), or was built for that wait, one skipped for a reason noted in the log naming it; here
+    /// when the reason is not worth another builder ([`RETRIED`]) or no builder is left. A Ctrl+C raised before a
+    /// candidate is built, or by the time its build returned, built or skipped, ends the walk.
+    fn next_candidate(&self, first: &RemoteRun, reason: FallbackReason, walk: &mut Walk, console: &mut Console) -> Next {
+        if !RETRIED.contains(&reason) {
+            return Next::Here;
+        }
+        let Some(decision) = self.would.as_ref() else {
+            return Next::Here;
+        };
+        let interrupted = || self.host.interrupt.is_some_and(Interrupt::is_raised);
+        if walk.tried.insert(first.builder.alias.clone()) {
+            if interrupted() {
+                return Next::Interrupted;
+            }
+            return Next::Builder(Box::new(first.clone()));
+        }
+        for candidate in &first.later {
+            if !walk.tried.insert(candidate.alias.clone()) {
+                continue;
+            }
+            if interrupted() {
+                return Next::Interrupted;
+            }
+            if let Some(at) = walk.built.iter().position(|run| run.builder.alias == candidate.alias) {
+                return Next::Builder(Box::new(walk.built.remove(at)));
+            }
+            let built = self.build_candidate(decision, candidate, console);
+            if interrupted() {
+                return Next::Interrupted;
+            }
+            if let Some(run) = built {
+                return Next::Builder(Box::new(run));
+            }
+        }
+        Next::Here
+    }
+
+    /// The run of the later builder `candidate` ([`route::later_run`]) under the routing `decision`; `None` when it is
+    /// skipped, noting in the log why, naming it, when the skip says why.
+    fn build_candidate(&self, decision: &route::Decision, candidate: &LaterCandidate, console: &mut Console) -> Option<RemoteRun> {
+        let asked = if self.rerouted_for.is_some() { Slot::Heavy } else { self.request.slot };
+        let built = if self.staging.is_some() {
+            route::later_stage_run(self.request, decision, candidate, console)
+        } else {
+            route::later_run(self.request, decision, candidate, asked, console)
+        };
+        // The seam raises the console interrupt once the walk has built a candidate, before the run tries it.
+        if self.request.test_seams.interrupt_before_later
+            && let Some(interrupt) = self.host.interrupt
+        {
+            interrupt.raise();
+        }
+        match built {
+            Ok(run) => self.in_later_folder(run, console),
+            Err(why) => {
+                if let Some(why) = why {
+                    console.note(&format!("gate: not trying {}: {why}", candidate.alias));
+                }
+                None
+            }
+        }
+    }
+
+    /// The later builder's run `run` in the work folder the run took: a run in a later work folder tries every builder
+    /// in that folder ([`RemoteRun::for_lane`]), but never one whose run there keeps to the worktree's own
+    /// ([`Run::keeps_one_folder`]), such as one that brings outputs back: that builder is skipped, noted in the log.
+    fn in_later_folder(&self, run: RemoteRun, console: &mut Console) -> Option<RemoteRun> {
+        let Some(lane) = self.lane.as_ref().filter(|lane| lane.number > 1) else {
+            return Some(run);
+        };
+        if self.keeps_one_folder(&run) {
+            console.note(&format!(
+                "gate: {} not tried: its run there keeps the worktree's one work folder, and this run holds a later work folder of the worktree",
+                run.builder.alias
+            ));
+            return None;
+        }
+        Some(run.for_lane(lane.number))
+    }
+
+    /// One builder's attempt of the routed run `first`, on the builder the `walk` goes to now: takes a remote slot into
+    /// `hold`, waiting only for what is left of the run's remote budget ([`wait::remote_budget`]) after the time its
+    /// earlier attempts waited, which this wait adds to, then calls the client ([`Run::call_builder`]). When that
+    /// builder's pool has no room as the run queues, the wait lists every untried capable builder's pool at once
+    /// ([`Run::listed_runs`]), building their runs before the budget's clock starts, and the run goes to whichever
+    /// builder's slot frees first ([`Run::take_over`]). A full pool is a refusal; a several-pool wait that ran out leaves
+    /// every builder it listed tried. A Ctrl+C ends the run here, with the remote slot released: one raised before the
+    /// call, or during it over a refusal.
+    fn attempt(&mut self, first: &RemoteRun, walk: &mut Walk, hold: &mut Hold, console: &mut Console) -> Attempt {
+        // A light run a critical request sent here counts its remote take's wait from its first queue line.
+        let since = self.queued_at.filter(|_| self.rerouted_for.is_some());
+        let desktop = self.is_desktop(walk.current.as_deref().unwrap_or(first));
+        let Some(listed) = self.listed_runs(first, walk, self.remote_left(desktop, walk.waited), console) else {
+            return Attempt::Done(Remotely::Ended(self.interrupted_before_start(console)));
+        };
+        // The budget counts the wait alone, not the builds of the listed builders' runs.
+        let left = self.remote_left(desktop, walk.waited);
+        let begun = Instant::now();
+        let current = walk.current.as_deref().unwrap_or(first);
+        let pool = Pool::Remote(BuilderPool::of(&current.builder));
+        let current_alias = current.builder.alias.clone();
+        let also: Vec<&RemoteRun> = listed.iter().collect();
+        let (taking, taken) = self.take_listed((pool, &also), since, Some(left), &mut hold.taken, console);
+        walk.waited += begun.elapsed();
+        let figures = match taking {
+            Taking::Took(took, figures) => {
+                hold.took = Some(took);
+                figures
+            }
+            Taking::Lent(_) => unreachable!("only a local wait is lent a parent's slot"),
+            Taking::Interrupted => return Attempt::Done(Remotely::Interrupted),
+            Taking::Full => {
+                walk.tried.insert(current_alias);
+                walk.tried.extend(listed.into_iter().map(|run| run.builder.alias));
+                return Attempt::refused(FallbackReason::Full, RemoteOutcome::default(), None);
+            }
+            Taking::HeldBack { .. } => unreachable!("only a local light wait is held back to route"),
+        };
+        if let Err(line) = self.take_over(first, walk, (listed, taken)) {
+            return Attempt::refused(FallbackReason::Inputs, RemoteOutcome::not_started(line), hold.taken.take());
+        }
+        let run = walk.current.as_deref().unwrap_or(first);
+        // A Ctrl+C that came once the remote slot was held, before the client was called, ends the run as an
+        // interrupt before a command starts does here; the caller releases the slot with the run's tag.
+        if self.host.interrupt.is_some_and(Interrupt::is_raised) {
+            return Attempt::Done(Remotely::Ended(self.interrupted_before_start(console)));
+        }
+        // A commit's stage runs within the commit's own ceiling, not one of the builder's, and is never tried again.
+        let figures = self.staging.unwrap_or(figures);
+        walk.figures = self.staging.is_none().then_some(figures);
+        self.call_builder(run, hold, (figures, &walk.session, &mut walk.waited), console)
+    }
+
+    /// Makes the builder whose slot a take of `listed`'s pools took, `taken` counted from 0 for the builder the walk
+    /// was on, the one the `walk` is on and tried, the other listed builders' runs kept built for the walk. A run that
+    /// came to another builder, whose route lines its take said ([`Run::take_listed`]), clears the worktree's
+    /// built-here record for it ([`Run::clear_built_here`]).
+    ///
+    /// # Errors
+    ///
+    /// The line saying the record cannot be removed, so the attempt is not sent.
+    fn take_over(&self, first: &RemoteRun, walk: &mut Walk, (mut listed, taken): (Vec<RemoteRun>, usize)) -> Result<(), String> {
+        if let Some(index) = taken.checked_sub(1) {
+            let run = listed.remove(index);
+            if let Some(passed) = walk.current.replace(Box::new(run)) {
+                walk.built.push(*passed);
+            }
+        }
+        walk.built.extend(listed);
+        let run = walk.current.as_deref().unwrap_or(first);
+        walk.tried.insert(run.builder.alias.clone());
+        if taken == 0 {
+            return Ok(());
+        }
+        self.clear_built_here(run)
+    }
+
+    /// The other capable builders a several-pool wait of this attempt lists after the builder the `walk` goes to, in
+    /// score order, each one's run built: none for a pinned run, a light run a critical request sent here, a run with
+    /// nothing left of its remote budget `left`, and none when the pool of the builder it goes to, or of any of them,
+    /// has room as the run queues, probed now: more free slots than live tickets ahead in it ([`PoolNow::has_room`]).
+    /// The run then queues on the builder it goes to alone, whose score already counted its pool's wait; the runs built
+    /// stay built for the walk, none counted tried. The candidates are every untried builder of the routed run `first`
+    /// that builds ([`Run::untried_runs`]). `None` when a Ctrl+C ended the walk as they were built.
+    fn listed_runs(&mut self, first: &RemoteRun, walk: &mut Walk, left: Duration, console: &mut Console) -> Option<Vec<RemoteRun>> {
+        if left.is_zero() || self.request.builder.is_some() || self.rerouted_for.is_some() {
+            return Some(Vec::new());
+        }
+        let current = BuilderPool::of(&walk.current.as_deref().unwrap_or(first).builder);
+        if wait::pools_now(self.root, &[current], &mut self.survey, console)[0].has_room() {
+            return Some(Vec::new());
+        }
+        let mut runs = self.untried_runs(first, walk, console)?;
+        let pools: Vec<BuilderPool> = runs.iter().map(|run| BuilderPool::of(&run.builder)).collect();
+        if !pools.is_empty()
+            && wait::pools_now(self.root, &pools, &mut self.survey, console)
+                .iter()
+                .any(PoolNow::has_room)
+        {
+            walk.built.append(&mut runs);
+        }
+        Some(runs)
+    }
+
+    /// The run of every builder of the routed run `first` the `walk` has not tried, other than the one it goes to, in
+    /// score order: `first` itself, then its later candidates, each taken from those built before or built now
+    /// ([`Run::build_candidate`]); one skipped as it is built counts as tried. `None` when a Ctrl+C was raised before a
+    /// candidate is looked at, or by the time its build returned, built or skipped, which ends the walk.
+    fn untried_runs(&self, first: &RemoteRun, walk: &mut Walk, console: &mut Console) -> Option<Vec<RemoteRun>> {
+        let Some(decision) = self.would.as_ref() else {
+            return Some(Vec::new());
+        };
+        let interrupted = || self.host.interrupt.is_some_and(Interrupt::is_raised);
+        let goes = walk.current.as_deref().unwrap_or(first).builder.alias.clone();
+        let untried = |alias: &str, walk: &Walk| alias != goes && !walk.tried.contains(alias);
+        let mut runs = Vec::new();
+        if untried(&first.builder.alias, walk) {
+            runs.push(first.clone());
+        }
+        for candidate in &first.later {
+            if !untried(&candidate.alias, walk) {
+                continue;
+            }
+            if interrupted() {
+                return None;
+            }
+            if let Some(at) = walk.built.iter().position(|run| run.builder.alias == candidate.alias) {
+                runs.push(walk.built.remove(at));
+                continue;
+            }
+            let built = self.build_candidate(decision, candidate, console);
+            if interrupted() {
+                return None;
+            }
+            match built {
+                Some(run) => runs.push(run),
+                None => {
+                    walk.tried.insert(candidate.alias.clone());
+                }
+            }
+        }
+        Some(runs)
+    }
+
+    /// What is left of the run's remote budget ([`wait::remote_budget`]), a `desktop`, `--lock` or `--godot` run's
+    /// its ceiling, after `waited`, the time its remote waits took so far: none for a light run a critical request sent here, which
+    /// never waits for the remote.
+    fn remote_left(&self, desktop: bool, waited: Duration) -> Duration {
+        remote_left(self.request, desktop, self.rerouted_for.is_some(), waited)
+    }
+
+    /// Whether the routed run `run` is a desktop run, which never runs here ([`desktop_run`]).
+    pub(super) fn is_desktop(&self, run: &RemoteRun) -> bool {
+        desktop_run(run.desktop, self.staging.is_some(), self.rerouted_for.is_some())
+    }
+
+    /// Whether the routed run `run` is a locked desktop run, which waits in this PC's desktop queue
+    /// ([`locked_desktop_run`]).
+    pub(super) fn is_locked_desktop(&self, run: &RemoteRun) -> bool {
+        locked_desktop_run(run.desktop, self.staging.is_some(), self.rerouted_for.is_some())
+    }
+
+    /// Calls the client for the routed run `remote` under `figures`, the remote slot held in `hold`, and ends the run as
+    /// the client ended it. A refusal or a client that cannot start is a refusal, with the slot still held. A Ctrl+C
+    /// during the call over a refusal ends the run here, with the remote slot released. A call the builder refused
+    /// `full` waits for a slot there within what is left of the run's remote budget after `waited`, which the wait adds
+    /// to ([`behind_full`](super::builder_wait::behind_full)), a call the builder's drain refused waits behind the drain ([`behind_drain`](super::builder_wait::behind_drain)), and a call
+    /// the builder refused `version` while a fresh push-pending marker names this gate's build waits for the push
+    /// ([`behind_push`](super::builder_wait::behind_push)), unless the run is a commit's stage or a rerouted held-back run, each with the slot still held;
+    /// a Ctrl+C during any wait ends the run here as one before the command started. A client
+    /// that ended on its own keeps its own status, and the run writes or clears the worktree's nothing-back record
+    /// ([`Run::leave_nothing_back`]).
+    fn call_builder(
+        &mut self,
+        remote: &RemoteRun,
+        hold: &mut Hold,
+        (figures, session, waited): (Figures, &str, &mut Duration),
+        console: &mut Console,
+    ) -> Attempt {
+        let mut started = Instant::now();
+        let env = routed_env(&self.request.env, remote.source_revision.as_deref());
+        let parts = CallParts {
+            request: self.request,
+            figures,
+            log: &self.log,
+            host: &self.host,
+            root: self.root,
+            spare_folders: &self.spare_folders,
+            warmth: warmth_of(self.warm_hash.as_deref()),
+            env: &env,
+            session,
+            commit_stage: self.staging.is_some(),
+            // A run that keeps one folder on this builder waits the git limit for a worktree lock, as any such run.
+            lane: self
+                .lane
+                .as_ref()
+                .filter(|lane| lane.number > 1 || !self.keeps_one_folder(remote))
+                .map(Lane::call),
+        };
+        let call = match call_of(parts, remote) {
+            Ok(call) => call,
+            Err(why) => return Attempt::refused(FallbackReason::Client, RemoteOutcome::not_started(why), hold.taken.take()),
+        };
+        let first = self.client.run(&call);
+        let mut run_called = false;
+        let wait = SlotWait {
+            request: self.request,
+            left: self.remote_left(self.is_desktop(remote), *waited),
+            waited,
+            run_called: &mut run_called,
+            // A commit's stage holds the commit's slot, and a rerouted held-back run goes back to its local wait: neither
+            // waits for a push.
+            pending: if may_wait_for_push(self.staging.is_some(), self.rerouted_for.is_some()) {
+                installed::push_pending_path(self.environment)
+            } else {
+                None
+            },
+        };
+        // A full builder is waited for within the run's remote budget, a drain's refusal is no fallback, and neither is
+        // a version refusal while this build's push is pending: the run waits, and goes on with the outcome of its
+        // admitted attempt.
+        let behind = after_waits(self.client.as_mut(), &call, first, wait, console);
+        // Under the key lock the run holds: a run call that began, however the attempt ended, a Ctrl+C during a wait
+        // after it included, left the builder a work folder.
+        if run_called {
+            worktree_record::add_builder(&self.root.path, &remote.key, &remote.builder.alias, console);
+        }
+        let Some(Behind { outcome, admitted }) = behind else {
+            return Attempt::Done(Remotely::Ended(self.interrupted_before_start(console)));
+        };
+        // The last builder that said it is low on disk names the release's fact, a refused attempt's too.
+        self.routing.low_disk = outcome.low_disk.clone().or(self.routing.low_disk.take());
+        // A wait for a builder slot, behind the drain or for a pending push is no part of the run's time: its slot's hold
+        // and its wall time count from the admission.
+        if let Some(admitted) = admitted {
+            started = admitted;
+            hold.took = Some(admitted);
+        }
+        let interrupted = self.host.interrupt.is_some_and(Interrupt::is_raised);
+        // A Ctrl+C before the box started a stage's command ends the stage as an interrupt, never as a fallback.
+        if self.staging.is_some() && interrupted && !outcome.command_started {
+            return Attempt::Done(Remotely::Interrupted);
+        }
+        // A commit's stage hands its outcome back to the commit, which acts on it; only a refusal before the box started
+        // its command falls back, as any run's does, a refusal at the run call included.
+        if self.staging.is_some() && (outcome.command_started || outcome.fallback().is_none()) {
+            return Attempt::staged(outcome, hold);
+        }
+        // The path is read for every builder call that returned, a refused one that falls back here included, but for
+        // one a Ctrl+C ended.
+        if !interrupted {
+            self.tailscale_read = self.start_tailscale_read(remote, console);
+        }
+        let fallback = outcome.fallback();
+        // A Ctrl+C during the call wins over a refusal: the command never runs here.
+        if let Some(reason) = fallback.filter(|_| interrupted) {
+            // A `layout` refusal says the builder holds no usable work folder, whatever ended the run.
+            let said = self.drop_warm_record(remote, reason);
+            self.forget_builder(remote, reason, console);
+            let ended = self.interrupted_before_start(console);
+            if let Some(line) = said {
+                console.err(&line);
+            }
+            return Attempt::Done(Remotely::Ended(ended));
+        }
+        if let Some(reason) = fallback {
+            return Attempt::refused(reason, outcome, hold.taken.take());
+        }
+        let wall = started.elapsed();
+        self.cold = outcome.raised.is_some();
+        let words = unicode_words(&self.request.command);
+        self.leave_nothing_back(remote, &outcome, words.as_deref(), console);
+        // A cold run's line names the ceiling the box was given.
+        let ceiling = outcome.raised.unwrap_or(figures.ceiling);
+        self.restore_after = restore_candidate(remote, &outcome, words.as_deref(), ceiling, started);
+        let stale = stale_lines(remote, &outcome, words.as_deref());
+        // The hint's git call waits until the run has let its remote slot go ([`Run::restore_and_close`]).
+        self.hint_after = command_failed(&outcome, interrupted).then(|| HintCheck::of(remote, git::GitBounds::of(&self.request.test_seams)));
+        let passing = Passing {
+            pass: Pass::On(&remote.builder.alias, wall, outcome.split, outcome.adjusted),
+            ceiling,
+            stale: &stale,
+        };
+        self.builder_call = BuilderCall::Ended;
+        Attempt::Done(Remotely::Ended(self.remote_ended(&outcome, passing, wall, console)))
+    }
+
+    /// Drops the work folder's warm-up record after the client's refusal for `reason`, while the run still holds the
+    /// work folder's key: a `layout` refusal deletes it while it is current for the run, `warm` on the run's builder
+    /// for the warm-up file the route found ([`record_is_current`]), one already gone among them, and any other keeps
+    /// it. A run of a repo whose warm-up is not set up neither reads nor deletes anything under `remote\warm`.
+    /// The line to say once the run has fallen back, when the delete failed: why.
+    fn drop_warm_record(&self, remote: &RemoteRun, reason: FallbackReason) -> Option<String> {
+        if reason != FallbackReason::Layout {
+            return None;
+        }
+        let path = v1::warm_record_path(&self.root.path, &remote.key);
+        let current = self
+            .warm_hash
+            .as_deref()
+            .is_some_and(|hash| record_is_current(&path, &remote.builder.alias, hash));
+        match current.then(|| fs::remove_file(&path)) {
+            Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => Some(format!(
+                "gate: cannot remove the warm-up record {}: {}",
+                gate_router::escaped(&path.to_string_lossy()),
+                gate_router::escaped(&error.to_string())
+            )),
+            _ => None,
+        }
+    }
+
+    /// Gives up the remote attempt of the routed run `run` for `reason`, before it took a remote slot
+    /// ([`Run::give_up`]), and says the run goes on here; a run given `--builder` or `--os`, a desktop run and a `--lock`
+    /// or `--godot` run end instead ([`Run::pin_ended`]).
+    pub(super) fn fell_back(&mut self, run: &RemoteRun, reason: FallbackReason, outcome: &RemoteOutcome, console: &mut Console) -> Remotely {
+        if let Some(not_here) = self.not_here(run) {
+            return self.pin_ended(reason, outcome, None, not_here, console);
+        }
+        let host = self.give_up(reason, outcome, None, console);
+        console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), None));
+        Remotely::Here
+    }
+
+    /// Why the routed run `run` never runs here once its builder did not run it: pinned with `--builder`, which wins, or
+    /// not pinned and never here ([`Run::never_here`]); `None` for a run that falls back here.
+    pub(super) fn not_here(&self, run: &RemoteRun) -> Option<NotHere<'r>> {
+        if self.request.builder.is_some() {
+            Some(NotHere::Pinned)
+        } else {
+            self.never_here(run)
+        }
+    }
+
+    /// Why the routed run `run` ends rather than running here once no builder ran it: it was given `--os`, which wins, or an
+    /// option only a builder can do ([`RunRequest::builder_only`]), which names it before a desktop run does
+    /// ([`Run::is_desktop`]); `None` for a run that runs here.
+    fn never_here(&self, run: &RemoteRun) -> Option<NotHere<'r>> {
+        let request: &'r RunRequest = self.request;
+        if request.os.is_some() {
+            return Some(NotHere::Os);
+        }
+        match request.builder_only() {
+            Some((option, value)) => Some(NotHere::BuilderOnly { option, value }),
+            None => self.is_desktop(run).then_some(NotHere::Desktop),
+        }
+    }
+
+    /// Ends a run given `--builder` or `--os`, a desktop run or a `--lock` or `--godot` run, whose builder did not run it,
+    /// for `reason`, as `not_here` says: no other builder is tried, nothing runs here and no fallback is journaled. Says why after the
+    /// fallback head ([`not_here_line`]), then `said`, the line of a warm-up record the refusal dropped, and ends the
+    /// log; the run ends failed, its release journaled with the run's remote tag.
+    fn pin_ended(
+        &mut self,
+        reason: FallbackReason,
+        outcome: &RemoteOutcome,
+        said: Option<&str>,
+        not_here: NotHere<'_>,
+        console: &mut Console,
+    ) -> Remotely {
+        let host = self.tag.as_ref().map_or_else(String::new, |tag| tag.host.clone());
+        console.err(&not_here_line(&host, reason, outcome, not_here));
+        if let Some(line) = said {
+            console.err(line);
+        }
+        self.log_owed_end_load(None, console);
+        if let Err(error) = self.log.finish(console) {
+            console.err(&format!("gate: could not write to {}: {error}", self.log.path().display()));
+        }
+        Remotely::Ended(Ended {
+            status: GATE_FAILED,
+            facts: None,
+        })
+    }
+
+    /// Gives up the remote attempt for `reason`: journals the fallback, the attempt's last line with the remote tag,
+    /// while the remote slot `held` is still held, then deletes its claim, lets it go and wakes the waiters, removes the
+    /// log so the client's own bytes do not stand beside the notes that say them, and gathers the attempt's lines into
+    /// the log's notes unsaid, all but the cold note of an attempt whose ceiling was raised: neither the run here nor
+    /// the next builder runs under that raised ceiling, and a next builder that raises its own says its own note. The
+    /// host the tag named, which the fallback line names.
+    fn give_up(&mut self, reason: FallbackReason, outcome: &RemoteOutcome, held: Option<Taken>, console: &mut Console) -> String {
+        if self.staging.is_some() {
+            return self.stage_given_up(held, console);
+        }
+        self.routing.fell_back.push(reason);
+        let tag = self.tag.take();
+        self.journal.write(&JournalEvent::Fallback { reason }, tag.as_ref(), console);
+        if let Some(taken) = held {
+            slots::delete_claim(&taken.held, console);
+            drop(taken);
+            slots::wake_waiters(self.root, &mut self.survey, console);
+        }
+        self.note_attempt(outcome, console);
+        tag.map_or_else(String::new, |tag| tag.host)
+    }
+
+    /// Removes the log of an attempt given up, so the client's own bytes do not stand beside the notes that say them,
+    /// and gathers the attempt's `outcome` lines into the log's notes unsaid, all but the cold note of an attempt whose
+    /// ceiling was raised ([`Run::give_up`]).
+    fn note_attempt(&mut self, outcome: &RemoteOutcome, console: &mut Console) {
+        // A run here starts from a log holding none of what the client wrote: the notes below say its lines again.
+        if let Err(error) = self.log.discard() {
+            console.err(&format!(
+                "gate: cannot remove the log {} of the attempt: {error}",
+                self.log.path().display()
+            ));
+        }
+        let raised = outcome.raised.is_some();
+        for line in &outcome.lines {
+            if raised && line.starts_with(remote::COLD_NOTE_PREFIX) {
+                continue;
+            }
+            console.note(line);
+        }
+    }
+
+    /// Gives up a commit stage's attempt ([`Run::give_up`]), which is no remote run of the commit's: lets the remote
+    /// slot `held` go, its claim deleted and the waiters woken, with no line in the journal, no fallback among the
+    /// commit's routing facts, and the commit's log kept as the client left it, which holds the attempt's lines. The
+    /// host the stage's tag named, which the fallback line names.
+    fn stage_given_up(&mut self, held: Option<Taken>, console: &mut Console) -> String {
+        let tag = self.tag.take();
+        if let Some(taken) = held {
+            slots::delete_claim(&taken.held, console);
+            drop(taken);
+            slots::wake_waiters(self.root, &mut self.survey, console);
+        }
+        tag.map_or_else(String::new, |tag| tag.host)
+    }
+
+    /// The plan of the run here after a fallback of any reason, and the words it runs: the first plan, the command as
+    /// given, unless it is a dotnet `--no-build` command that would find no build here ([`Run::no_build_words`]), which
+    /// drops the word, says the line a run here that drops it says ([`Run::dropped_line`]), and plans the words it left.
+    /// A command with a word that is not valid Unicode is never routed ([`route`]), so the branch that keeps it as given
+    /// cannot be reached. A gate that routed beside a commit run is put back under it first ([`Run::back_under_commit`]).
+    /// Else how the run ended when the dropped command cannot be planned.
+    pub(super) fn plan_here(&mut self, remote: &RemoteRun, plan: Plan, console: &mut Console) -> Result<(Plan, Option<HereWords>), Ended> {
+        let Some(words) = unicode_words(&self.request.command) else {
+            self.back_under_commit(None, console);
+            return Ok((plan, None));
+        };
+        let (words, dropped) = self.no_build_words(words, |_| Some(remote.root.clone()), console);
+        self.back_under_commit(dropped.as_ref().map(|_| words.as_slice()), console);
+        let Some(reason) = dropped else {
+            return Ok((plan, Some(HereWords::routed(remote, words))));
+        };
+        console.err(&self.dropped_line(&reason));
+        let plan = self.replan(&words.iter().map(OsString::from).collect::<Vec<_>>(), console)?;
+        Ok((plan, Some(HereWords::routed(remote, words))))
+    }
+}
+
+/// The line a routed run says as it falls back for `reason` from the builder `host`: to the `next` builder it tries,
+/// `trying <next>`, else here, `running here`; a client that could not start says why, `detail`.
+fn fallback_line(host: &str, reason: FallbackReason, detail: Option<&str>, next: Option<&str>) -> String {
+    let goes = next.map_or_else(|| "running here".to_owned(), |next| format!("trying {next}"));
+    format!("{}; {goes}", fallback_head(host, reason, detail))
+}
+
+/// Why the builder `host` did not run the command, as a fallback line says it before where the run goes
+/// ([`fallback_line`]): `gate: remote <host> <reason>`, or for a client that could not start, why, `detail`; a failed
+/// snapshot push, `gate: the snapshot push to <host> failed`, with the hint `detail` carries, a partial clone's, in
+/// parentheses.
+fn fallback_head(host: &str, reason: FallbackReason, detail: Option<&str>) -> String {
+    match reason {
+        FallbackReason::Client => format!("gate: remote {host} client could not start: {}", detail.unwrap_or("no reason given")),
+        FallbackReason::Push => {
+            let hint = detail.map(|hint| format!(" ({hint})")).unwrap_or_default();
+            format!("gate: the snapshot push to {host} failed{hint}")
+        }
+        _ => format!("gate: remote {host} {}", reason.as_str()),
+    }
+}
+
+/// Whether a routed run of `request` waits out its work folder's other holders up to its own ceiling: a `desktop`,
+/// `--lock` or `--godot` run, which never runs here ([`wait::never_runs_here`]), and a heavy run, which here would take a heavy slot
+/// for its whole length and build again what the work folder already holds. A commit's stage (`staged`) and a light
+/// run keep the short wait.
+pub(super) fn waits_its_ceiling(request: &RunRequest, desktop: bool, staged: bool) -> bool {
+    wait::never_runs_here(request, desktop) || (request.slot == Slot::Heavy && !staged)
+}
+
+/// What a run pinned with `--builder` says after its builder's fallback head, in place of where the run goes.
+const PIN_NOT_HERE: &str = "--builder given, so not running here";
+/// What a run given `--os` says after its last builder's fallback head, in place of where the run goes.
+const OS_NOT_HERE: &str = "--os given, so not running here";
+/// What a desktop run says after its builder's fallback head, in place of where the run goes.
+const DESKTOP_NOT_HERE: &str = "a desktop run never runs here";
+
+/// Why a routed run whose builder did not run it ends instead of running here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NotHere<'a> {
+    /// The run was pinned with `--builder`.
+    Pinned,
+    /// The run was given `--os`, and no builder of that OS is left.
+    Os,
+    /// The run is a desktop run.
+    Desktop,
+    /// The run was given `option` with `value`, which only a builder can do ([`RunRequest::builder_only`]).
+    BuilderOnly { option: &'static str, value: &'a str },
+}
+
+/// The line a routed run says as it ends, not running here, for `reason` from the builder `host` ([`NotHere`]): the
+/// fallback head ([`fallback_head`]), then [`PIN_NOT_HERE`], [`OS_NOT_HERE`], [`DESKTOP_NOT_HERE`] or `a <option> <value> run never
+/// runs here`; a run whose `outcome` says the run call's connection was lost after the start says before it that the
+/// command may have run there.
+pub(super) fn not_here_line(host: &str, reason: FallbackReason, outcome: &RemoteOutcome, not_here: NotHere<'_>) -> String {
+    let head = fallback_head(host, reason, outcome.detail.as_deref());
+    let why = match not_here {
+        NotHere::Pinned => PIN_NOT_HERE.to_owned(),
+        NotHere::Os => OS_NOT_HERE.to_owned(),
+        NotHere::Desktop => DESKTOP_NOT_HERE.to_owned(),
+        NotHere::BuilderOnly { option, value } => format!("a {option} {value} run never runs here"),
+    };
+    if outcome.lost_mid_run {
+        format!("{head} after the command started; it may have run there; {why}")
+    } else {
+        format!("{head}; {why}")
+    }
+}
+
+/// The fallback reasons worth another builder: a builder that is full, busy, cannot be reached, is wedged, or lacks the version,
+/// parity, install, tools or `--lock` the run needs may be one another builder has. Every other reason runs here, and an
+/// `--os`, desktop, `--lock` or `--godot` run ends instead: the PC's own failures (`client`, a copy of a user tool this PC cannot read
+/// among them, `inputs`, `lfs`, and `push`, a snapshot push that failed other than as a connection fails) and those of
+/// the worktree, the desktop or a lost run.
+const RETRIED: [FallbackReason; 9] = [
+    FallbackReason::Full,
+    FallbackReason::Busy,
+    FallbackReason::Unreachable,
+    FallbackReason::Version,
+    FallbackReason::Parity,
+    FallbackReason::Install,
+    FallbackReason::Tools,
+    FallbackReason::Lock,
+    FallbackReason::Wedged,
+];
+
+/// A line holding a failure marker: its number, counted from 1, and its text as printed.
+pub(super) type Marker = (usize, String);
+
+/// The `take` of a slot of a pool, naming `parent_pid` when the gate runs under a parent whose slot did not cover it.
+pub(super) fn take_event(slots: Vec<String>, waited_seconds: f64, abandoned: Vec<String>, parent_pid: Option<u32>) -> JournalEvent {
+    JournalEvent::Take {
+        slots,
+        waited_seconds,
+        abandoned,
+        machine: None,
+        parent_pid,
+    }
+}

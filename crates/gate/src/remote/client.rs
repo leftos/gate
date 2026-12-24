@@ -14,7 +14,7 @@
 //! either value is no timestamp, falls back `unreachable`; else the run ends 255. No call holds more than 64 KiB of a
 //! line in memory, nor keeps more than a call's last 1,000 lines, totalling at most 1 MiB: a longer line ends any call
 //! but the run call, whose output is passed on whole. The run takes the work-folder key's lock ([`hold_key`], then
-//! [`hold_key_waiting`] in slices from `run.rs` up to its bound) before its remote slot.
+//! [`hold_key_waiting`] in slices from `run/key_wait.rs` up to its bound) before its remote slot.
 
 use std::borrow::Cow;
 use std::cell::Cell;
