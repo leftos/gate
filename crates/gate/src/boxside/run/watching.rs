@@ -1,0 +1,399 @@
+//! Watching a started command to its end: the wait on its process, its output readers and the job it left.
+
+use std::io;
+use std::sync::Arc;
+
+use gate_args::BoxSeams;
+use gate_watchdog::Kill;
+use gate_win32::{Job, Running};
+use gate_wire::stamp::Tag;
+
+use crate::boxside::ceiling::Ceiling;
+use crate::boxside::forward::{DRAIN, Forwarders};
+use crate::boxside::preflight;
+use crate::boxside::run::{Beat, CLOSED_STATUS, FAILED_STATUS, Launched, Of, StopSignal, WAIT_STEP, end_job, failed};
+use crate::boxside::stamping;
+use crate::boxside::stop::{Ending, terminate_and_wait};
+use crate::console::Console;
+use crate::remote::status_line;
+use crate::resolve::{self, Environment};
+use crate::run::end_leftovers;
+
+#[cfg(doc)]
+use crate::boxside::forward::ClientGone;
+
+#[cfg(doc)]
+use crate::boxside::run::{One, ended_whole, not_started};
+
+/// Forwards the running command's output, waits for its main process to exit, then drains the readers as
+/// [`Forwarders::drain`] does — up to [`DRAIN`], and past it up to its hang guard for a reader that is only behind;
+/// the command's exit code. A failed write to the box's own output means the client closed the connection,
+/// whenever it is noticed: the command's job is stopped then, before the readers drain or after them, and
+/// [`Ran::Gone`] answered for it instead. Should the box fail first, the job is terminated, so the command does
+/// not outlive a run that no longer watches it. The heartbeat watches the job once the readers drain its pipes, so no
+/// CPU read runs while the command's output is left unread, and stops watching it once the wait ends, however it ends.
+/// Once the command has exited, what it left in its job but the processes of `keep` is ended ([`end_what_it_left`])
+/// before the readers drain, so a leftover holding its output open costs no drain time, and before the outputs are
+/// listed. Under the box's ceiling, a command that passes it has its job ended, the readers drain, then the ceiling
+/// says the kill, and the run goes on as [`Ran::Killed`]; the ceiling's clock stops as the wait ends, and its adjusted
+/// line is said once the readers drained, but for a client gone or a wait that failed. A command that exited by itself
+/// has its whole exit code said in the status line after that, under a ceiling or not ([`status_line`]). The look that finds a kill
+/// hands over the ceiling with it, so a kill is always said by the ceiling that found it.
+pub(super) fn watch(started: Started<'_, '_>, console: &mut Console) -> Result<Ran, u32> {
+    watch_of(started, Of::Run, console)
+}
+
+/// [`watch`] for a command of `of`: a command that exited by itself has its whole exit code said in the status line once
+/// its readers drained, after any adjusted line; a stage preparation's says no adjusted line, no status line and no kill
+/// line or tag, since the run has not started for the PC and goes on to its hooks or to a refusal ([`killed`]).
+pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) -> Result<Ran, u32> {
+    let for_the_run = of != Of::StagePrep;
+    let Started {
+        job,
+        launched,
+        keep,
+        beat,
+        mut ceiling,
+        wsl,
+        nonce,
+    } = started;
+    let Launched { running, pipes } = launched;
+    let forwarders = match Forwarders::start(
+        pipes.stdout,
+        pipes.stderr,
+        crate::boxside::forward::Stamping::Tags(Tag::Out, Tag::Err),
+        crate::boxside::forward::Sink::Own {
+            lock: beat.lock,
+            gone: beat.gone,
+        },
+    ) {
+        Ok(forwarders) => forwarders,
+        Err(error) => {
+            let status = failed(console, &format!("cannot start reading the command's output: {error}"));
+            end_job(job, console);
+            return Err(status);
+        }
+    };
+    let watched = Watched {
+        job,
+        running: &running,
+        forwarders,
+        watching: Watching::Command,
+    };
+    beat.watch(job, wsl);
+    // No stop is looked for: a stop ends the command through its job, and the status it ends with passes.
+    let waited = watched.wait(
+        None,
+        |console| {
+            let kill = ceiling.as_mut()?.look(console)?;
+            ceiling.take().map(|ceiling| (kill, ceiling))
+        },
+        console,
+    );
+    beat.unwatch();
+    match waited {
+        WaitEnd::Exited { code, .. } => {
+            let ceiling = ceiling.map(Ceiling::closed);
+            beat.adjusted.set(ceiling.as_ref().and_then(Ceiling::adjusted_seconds));
+            end_what_it_left(job, keep, console);
+            // A write that found the client gone while the readers drained: its line said, the command still started.
+            if watched.drained(console).is_err() {
+                return Ok(Ran::Gone);
+            }
+            if let Some(ceiling) = ceiling.as_ref().filter(|_| for_the_run) {
+                ceiling.ended(console);
+            }
+            // ssh passes on only the low byte of the box's exit, so the whole code goes to the client as a line.
+            if for_the_run {
+                beat.say_protocol(console, &status_line(nonce, code));
+            }
+            Ok(Ran::Exited(code))
+        }
+        WaitEnd::Killed((kill, ceiling)) => {
+            let ceiling = ceiling.closed();
+            beat.adjusted.set(ceiling.adjusted_seconds());
+            Ok(killed(watched, kill, for_the_run.then_some(&ceiling), beat.seams, console))
+        }
+        WaitEnd::ClientGone => {
+            watched.client_gone(console);
+            Ok(Ran::Gone)
+        }
+        WaitEnd::Failed { status, .. } => Err(watched.wait_failed(status, console)),
+    }
+}
+
+/// How a command came to its end: it exited with its status, the box's ceiling killed it, its client went, or it never
+/// started.
+pub(in crate::boxside) enum Ran {
+    /// The command started and its client closed the connection before its end was told: its job is stopped and the
+    /// closed connection said, and the run ends with [`CLOSED_STATUS`] once its failed run's set is packed.
+    Gone,
+    /// The command ran and exited with its status.
+    Exited(u32),
+    /// The command never started: its program was not found, no shell could run it, its variables could not be built,
+    /// or the box could not create its process. `u32` is the start failure's status, as [`not_started`] gives it.
+    NotStarted(u32),
+    /// The box's ceiling or backstop killed the command, for the kill `Kill`: only a ceiling kill packs failure outputs.
+    Killed(Kill),
+}
+
+/// The box's ceiling found the command of `watched` past a limit for `kill`: its job is ended and the readers drain
+/// ([`Watched::killed`]), a client gone meanwhile answered as [`Ran::Gone`], with no kill said; a job that still
+/// holds processes, or could not be ended, is ended once more; then the ceiling says the kill, a note first when the
+/// job was still not ended, and the run goes on as [`Ran::Killed`], a kill whatever the ending left. With no `told`,
+/// a stage preparation's kill, nothing is said here: [`ended_whole`] says what the ending left.
+/// `--test-box-kill-leaves` stands in for what that last ending leaves.
+fn killed(watched: Watched<'_>, kill: Kill, told: Option<&Ceiling<'_>>, seams: &BoxSeams, console: &mut Console) -> Ran {
+    let job = watched.job;
+    let ending = match watched.killed(console) {
+        // The client went while the readers drained, before the kill was said: the closed connection is said instead.
+        Err(_) => return Ran::Gone,
+        Ok(Ok(ending)) if ending.left == 0 && seams.kill_leaves.is_none() => Ok(ending),
+        Ok(_) => terminate_and_wait(job),
+    };
+    let ending = match seams.kill_leaves {
+        Some(left) => Ok(Ending {
+            left: usize::try_from(left).unwrap_or(usize::MAX),
+            late: None,
+        }),
+        None => ending,
+    };
+    if let Some(ceiling) = told {
+        ceiling.killed(kill, &ending, console);
+    }
+    Ran::Killed(kill)
+}
+
+/// A command just started that [`watch`] sees to its end: its job, its main process and pipes, the processes of its
+/// job that outlive it by design, the run's output lock and heartbeat, the box's ceiling on it, `None` for none, and
+/// whether it is a WSL command ([`One::wsl`]), whose WSL VM's CPU the heartbeat counts too.
+pub(super) struct Started<'s, 'b> {
+    pub(super) job: &'s Arc<Job>,
+    pub(super) launched: Launched,
+    pub(super) keep: &'s [u32],
+    pub(super) beat: &'s Beat<'b>,
+    pub(super) ceiling: Option<Ceiling<'s>>,
+    pub(super) wsl: bool,
+    /// The run's nonce, which the status line of a command that exited names ([`status_line`]).
+    pub(super) nonce: &'s str,
+}
+
+/// Ends what the command that exited left in its `job` as a local run does ([`end_leftovers`]), its gates spared,
+/// under the box's own state root, resolved as `gate run` resolves it with no `--state-dir`, and the processes of
+/// `keep` spared too: the console's donor, which a spared gate may still be using, and which the box ends itself once
+/// the wait for the command is over. A root that cannot be resolved is said in a fixed line, naming no path, and the
+/// whole job terminated, so no build server outlives the run; the run's status stands.
+fn end_what_it_left(job: &Job, keep: &[u32], console: &mut Console) {
+    if let Ok(root) = resolve::root(None, &Environment::from_process()) {
+        end_leftovers(job, &root.root, keep, console);
+    } else {
+        stamping::err(
+            console,
+            "gate: cannot end the run's job: the box's state root cannot be resolved; ending the whole job",
+        );
+        end_job(job, console);
+    }
+}
+
+/// Which process the box watches, as its lines name it.
+#[derive(Clone, Copy)]
+pub(in crate::boxside) enum Watching {
+    Command,
+    Restore,
+    Packages,
+    /// A git step of the box's own ([`preflight::run_git`]), whose failed wait its step's own line says.
+    Git,
+}
+
+impl Watching {
+    /// Its name in the line of a wait that failed.
+    fn what(self) -> &'static str {
+        match self {
+            Watching::Command => "the command",
+            Watching::Restore => "the restore",
+            Watching::Packages => "the package restore",
+            Watching::Git => "git",
+        }
+    }
+
+    /// What the box does instead when it cannot read the stop signal while it waits.
+    pub(in crate::boxside) fn while_waiting(self) -> &'static str {
+        match self {
+            Watching::Command => "watching the command",
+            Watching::Restore => "watching the restore",
+            Watching::Packages => "watching the package restore",
+            Watching::Git => "watching git",
+        }
+    }
+
+    /// The line said when a leftover process still holds its output open once its main process exited.
+    pub(in crate::boxside) fn leftover(self) -> &'static str {
+        match self {
+            Watching::Command => "gate: remote command's output is still held open by a leftover process; stopped reading",
+            Watching::Restore => "gate: remote the restore's output is still held open by a leftover process; stopped reading",
+            Watching::Packages => "gate: remote the package restore's output is still held open by a leftover process; stopped reading",
+            Watching::Git => preflight::GIT_LEFTOVER,
+        }
+    }
+}
+
+/// A started process the box watches to its end: its job, its main process, the readers forwarding its output, and
+/// which process it is.
+pub(in crate::boxside) struct Watched<'a> {
+    pub(in crate::boxside) job: &'a Job,
+    pub(in crate::boxside) running: &'a Running,
+    pub(in crate::boxside) forwarders: Forwarders,
+    pub(in crate::boxside) watching: Watching,
+}
+
+/// How the wait for a watched process's main process ended, a look for a kill finding a `K`.
+pub(in crate::boxside) enum WaitEnd<K> {
+    /// It exited with `code`; `stopped` when a stop set the run's signal, looked at only when a signal was given.
+    Exited { code: u32, stopped: bool },
+    /// The look for a kill found this one first; the process still runs.
+    Killed(K),
+    /// The run's [`ClientGone`] was set first, by a forwarded line or a heartbeat line or probe whose write to the box's
+    /// own output found its reader gone: the client closed the connection.
+    ClientGone,
+    /// The box could not wait for it, for `why`: the status 1, its job terminated and its line said, but for git, whose
+    /// step says `why` in its own failure line.
+    Failed { status: u32, why: String },
+}
+
+impl Watched<'_> {
+    /// Waits for the main process to exit, looking every [`WAIT_STEP`] whether the client is still there and, when
+    /// `stop` is given, whether a stop came: a stop terminates the job, so the main process exits and the wait sees it,
+    /// and is looked at once more as it exits, so a stop that ended the job before the box looked counts too. Each look
+    /// while the process runs also asks `look` for a kill, which ends the wait.
+    pub(in crate::boxside) fn wait<K>(
+        &self,
+        stop: Option<&StopSignal<'_>>,
+        mut look: impl FnMut(&mut Console) -> Option<K>,
+        console: &mut Console,
+    ) -> WaitEnd<K> {
+        let mut stopped = false;
+        loop {
+            if let Some(end) = self.step(stopped, stop, &mut look, console) {
+                return end;
+            }
+            if !stopped && self.stop_seen(stop, console) {
+                stopped = true;
+                end_job(self.job, console);
+            }
+        }
+    }
+
+    /// One step of [`Watched::wait`]: its end when the main process exited, the client went, `look` found a kill or the
+    /// wait failed; `None` while the process runs on. `stopped` is whether a stop was already seen.
+    fn step<K>(
+        &self,
+        stopped: bool,
+        stop: Option<&StopSignal<'_>>,
+        look: &mut impl FnMut(&mut Console) -> Option<K>,
+        console: &mut Console,
+    ) -> Option<WaitEnd<K>> {
+        match self.running.wait(WAIT_STEP) {
+            // git's job is its own, which `gate box stop` cannot reach: a git that exited was stopped only when this
+            // wait ended its job.
+            Ok(Some(code)) => Some(WaitEnd::Exited {
+                code,
+                stopped: stopped || (!matches!(self.watching, Watching::Git) && self.stop_seen(stop, console)),
+            }),
+            Ok(None) if self.forwarders.client_gone() => Some(WaitEnd::ClientGone),
+            Ok(None) => look(console).map(WaitEnd::Killed),
+            Err(error) => {
+                let why = format!("cannot wait for {}: {error}", self.watching.what());
+                // git's step ends its own job and says a terminate that failed with its own line.
+                let status = match self.watching {
+                    Watching::Git => FAILED_STATUS,
+                    Watching::Command | Watching::Restore | Watching::Packages => {
+                        let status = failed(console, &why);
+                        end_job(self.job, console);
+                        status
+                    }
+                };
+                Some(WaitEnd::Failed { status, why })
+            }
+        }
+    }
+
+    /// Whether `stop`, when given, says a stop came, the line saying it cannot be read said the first time.
+    fn stop_seen(&self, stop: Option<&StopSignal<'_>>, console: &mut Console) -> bool {
+        stop.is_some_and(|stop| stop.seen(self.watching.while_waiting(), console))
+    }
+
+    /// Once the main process exited: drains the readers as [`Forwarders::drain`] does — up to [`DRAIN`], and past it
+    /// up to its hang guard for a reader that is only behind. A write to the box's own output that failed meanwhile
+    /// stops the job and answers [`CLOSED_STATUS`]; a leftover process still holding the output open is said, and the
+    /// run goes on.
+    pub(in crate::boxside) fn drained(self, console: &mut Console) -> Result<(), u32> {
+        let drained = self.forwarders.drain(DRAIN);
+        if drained.client_gone {
+            return Err(closed_connection(self.job, terminate_and_wait(self.job), console));
+        }
+        if !drained.all_ended {
+            stamping::err(console, self.watching.leftover());
+        }
+        Ok(())
+    }
+
+    /// The box's ceiling found the process past a limit: its job is ended first, then the readers drain as
+    /// [`Forwarders::drain`] does — up to [`DRAIN`], and past it up to its hang guard for a reader that is only
+    /// behind; how the ending went, which the ceiling says. A write to the box's own output that failed meanwhile
+    /// answers [`CLOSED_STATUS`], and a leftover process still holding the output open is said, as
+    /// [`Watched::drained`] does.
+    pub(in crate::boxside) fn killed(self, console: &mut Console) -> Result<io::Result<Ending>, u32> {
+        let ending = terminate_and_wait(self.job);
+        let drained = self.forwarders.drain(DRAIN);
+        if drained.client_gone {
+            return Err(closed_connection(self.job, ending, console));
+        }
+        if !drained.all_ended {
+            stamping::err(console, self.watching.leftover());
+        }
+        Ok(ending)
+    }
+
+    /// The client closed the connection: the job is stopped first, then the readers drain as [`Forwarders::drain`]
+    /// does — up to [`DRAIN`], and past it up to its hang guard for a reader that is only behind; [`CLOSED_STATUS`].
+    pub(in crate::boxside) fn client_gone(self, console: &mut Console) -> u32 {
+        let ending = terminate_and_wait(self.job);
+        self.forwarders.drain(DRAIN);
+        closed_connection(self.job, ending, console)
+    }
+
+    /// The wait for the main process failed, its line said: the job is ended and waited for, then the readers drain
+    /// as [`Forwarders::drain`] does — up to [`DRAIN`], and past it up to its hang guard for a reader that is only
+    /// behind — so no line of the process is forwarded after the box's next line; then what the ending left is said.
+    /// `status`, the wait's own.
+    pub(in crate::boxside) fn wait_failed(self, status: u32, console: &mut Console) -> u32 {
+        let ending = terminate_and_wait(self.job);
+        self.forwarders.drain(DRAIN);
+        match ending {
+            Ok(ending) => ending.say(self.job.name(), console),
+            Err(error) => stamping::err(console, &format!("gate: remote could not stop job {}: {error}", self.job.name())),
+        }
+        status
+    }
+}
+
+/// The answer to a run whose client closed the connection, its job's `ending` already decided and its readers already
+/// drained: says on stderr what became of the job — `stopped` with no process left, `stopping` before why it did not
+/// stop — best effort, since the stream that failed may be the one it is said on. [`CLOSED_STATUS`], which the box
+/// exits with.
+fn closed_connection(job: &Job, ending: io::Result<Ending>, console: &mut Console) -> u32 {
+    let said = if matches!(&ending, Ok(Ending { left: 0, .. })) {
+        "stopped"
+    } else {
+        "stopping"
+    };
+    stamping::err(
+        console,
+        &format!("gate: remote the client closed the connection; {said} job {}", job.name()),
+    );
+    match ending {
+        Ok(ending) => ending.say(job.name(), console),
+        Err(error) => stamping::err(console, &format!("gate: remote could not stop job {}: {error}", job.name())),
+    }
+    CLOSED_STATUS
+}
