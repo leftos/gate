@@ -4879,6 +4879,8 @@ Built verbs:
 
   The heartbeat: `gate box run` writes `gate-remote-heartbeat: <cpu ms>` on stderr every 5 s, on `gate-watchdog`'s `BeatClock` and `Pump`. Before the command starts (from just before the checkout) and after the command's wait ends it is not CPU-gated, so every period writes a beat, the first one period after it begins.
 
+  A beat vouches for the work volume: before each heartbeat line the box opens the work root and closes it, outside its output lock, so a volume that stops answering silences the box and the PC's stall watch ends the run. An open that fails changes nothing, and the look for a gone client goes on without it. The `outputs` call's wait for a run's archive beats the same way; its wait for the PC's ack does not touch the volume. A volume that holds an open for longer than the stall window therefore cuts the run.
+
   While the command runs it writes only when the CPU of the command's job since the last beat reaches 1% of the time since it. The command's build servers are its run's own and run in the job, so a build server outside the job counts for nothing.
 
   For a command whose first word is `wsl` or `wsl.exe` (`is_wsl_command`, the test the local watch uses), the WSL VM's CPU (process `vmmemWSL`, read as W6 reads it) also writes a beat when it reaches a tenth of one core over the beat period, since the work runs in the VM outside the job.

@@ -85,7 +85,7 @@ pub(super) fn in_work_folder(
         return Err(u32::from(USAGE_STATUS));
     };
     // A heartbeat that cannot start ends the heartbeats, never the run.
-    let pump = heartbeat::start(&lock, &gone, heartbeat::period(seams))
+    let pump = heartbeat::start(&lock, &gone, heartbeat::period(seams), heartbeat::touched_root(request.work))
         .inspect_err(|error| stamping::err(console, &gate_watchdog::start_failed_line(&error)))
         .ok();
     let beat = Beat {

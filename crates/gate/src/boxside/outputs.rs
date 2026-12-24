@@ -557,7 +557,7 @@ pub(super) fn outputs(payload: &Payload, seams: &BoxSeams, console: &mut Console
         }
     };
     let waits = match cut_waited(payload) {
-        Ok(waits) => waits,
+        Ok(waits) => waits.map(|(bound, job)| Waiting { bound, job, work }),
         Err(line) => {
             stamping::err(console, &line);
             return u32::from(USAGE_STATUS);
@@ -576,16 +576,26 @@ pub(super) fn outputs(payload: &Payload, seams: &BoxSeams, console: &mut Console
     }
 }
 
+/// A call's wait for its run: the bound it waits, the run's `job` for its stop event, and its work folder `work`, whose
+/// work root each beat touches before its line.
+struct Waiting<'a> {
+    bound: Duration,
+    job: &'a str,
+    /// The run's work folder, `<root>\work\<key>`; the beat touches its work root.
+    work: &'a str,
+}
+
 /// The archive `name` at `path` opened for sending: at once for a call that does not wait, else once the run that
 /// `waits` names, with its bound, is over ([`waited`]). Else the status the verb ends on, its line said: 0 for a run
 /// over that packed nothing, 1 for a run still going or an archive that cannot be opened, and 255, saying nothing, for
 /// a call whose own caller went while it waited, the archive left for the prune.
-fn archive_opened(path: &Path, name: &str, waits: Option<(Duration, &str)>, seams: &BoxSeams, console: &mut Console) -> Result<File, u32> {
-    let Some((bound, job)) = waits else {
+fn archive_opened(path: &Path, name: &str, waits: Option<Waiting<'_>>, seams: &BoxSeams, console: &mut Console) -> Result<File, u32> {
+    let Some(waiting) = waits else {
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         return opened(path, share).map_err(|unsent| failed_said(&unsent.line(name), console));
     };
-    match waited(path, &stop_event_name(job), bound, seams, console) {
+    let event = stop_event_name(waiting.job);
+    match waited(path, &event, &waiting, seams, console) {
         Ok(archive) => Ok(archive),
         Err(Unwaited::Nothing) => {
             stamping::protocol(console, NOTHING_PACKED);
@@ -593,7 +603,7 @@ fn archive_opened(path: &Path, name: &str, waits: Option<(Duration, &str)>, seam
         }
         // No one is left to tell: nothing is sent or said.
         Err(Unwaited::CallerGone) => Err(CLOSED_STATUS),
-        Err(Unwaited::Going) => Err(failed_said(&still_going_line(name, bound), console)),
+        Err(Unwaited::Going) => Err(failed_said(&still_going_line(name, waiting.bound), console)),
         Err(Unwaited::Unsent(unsent)) => Err(failed_said(&unsent.line(name), console)),
     }
 }
@@ -631,13 +641,14 @@ enum Unwaited {
 /// The archive at `path` opened once the run that packs it is over: once the run's stop event `event` no longer
 /// exists, as the run drops it only after its pack, and then only once no writer holds the archive open. Looks every
 /// [`CUT_WAIT_STEP`] for up to `bound`; meanwhile the heartbeat says `gate-remote-heartbeat: 0` on stderr every period
-/// ([`heartbeat::period`]), so the PC's watch of a silent call does not cut it. An event that cannot be looked at is a
-/// run still going: nothing half written is ever sent. A beat that finds the call's own caller gone ends the wait
-/// ([`Unwaited::CallerGone`]).
-fn waited(path: &Path, event: &str, bound: Duration, seams: &BoxSeams, console: &mut Console) -> Result<File, Unwaited> {
+/// ([`heartbeat::period`]), so the PC's watch of a silent call does not cut it. Each beat first opens and drops the work
+/// root of `waiting.work` ([`heartbeat::touched_root`]), so a volume that stops answering silences the beats and the
+/// PC's stall watch ends the call. An event that cannot be looked at is a run still going: nothing half written is ever
+/// sent. A beat that finds the call's own caller gone ends the wait ([`Unwaited::CallerGone`]).
+fn waited(path: &Path, event: &str, waiting: &Waiting<'_>, seams: &BoxSeams, console: &mut Console) -> Result<File, Unwaited> {
     let lock = OutputLock::default();
     let gone = ClientGone::default();
-    let pump = heartbeat::start(&lock, &gone, heartbeat::period(seams))
+    let pump = heartbeat::start(&lock, &gone, heartbeat::period(seams), heartbeat::touched_root(waiting.work))
         .inspect_err(|error| stamping::err(console, &gate_watchdog::start_failed_line(&error)))
         .ok();
     let began = Instant::now();
@@ -648,7 +659,7 @@ fn waited(path: &Path, event: &str, bound: Duration, seams: &BoxSeams, console: 
         if let Some(found) = run_over(path, event) {
             break found;
         }
-        if began.elapsed() >= bound {
+        if began.elapsed() >= waiting.bound {
             break Err(Unwaited::Going);
         }
         thread::sleep(CUT_WAIT_STEP);
@@ -777,7 +788,8 @@ fn acknowledged(
     let lock = OutputLock::default();
     let gone = ClientGone::default();
     let pump = beat.and_then(|period| {
-        heartbeat::start(&lock, &gone, period)
+        // The archive is sent; the volume no longer matters to this wait.
+        heartbeat::start(&lock, &gone, period, None)
             .inspect_err(|error| stamping::err(console, &gate_watchdog::start_failed_line(&error)))
             .ok()
     });

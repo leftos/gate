@@ -3,15 +3,19 @@
 //! period; while one is, only when the CPU its job used since the last beat reaches 1% of the time since it, as the
 //! PowerShell wrapper's heartbeat counts it, or, for a WSL command, the WSL VM's CPU reaches a tenth of it: the VM's
 //! work runs outside the job. The command's build servers are its run's own and run in its job, so the job's CPU counts
-//! them. Each line takes the box's output lock, so none lands inside a forwarded line. On a period with no line due the
-//! pump flushes, and the box's flush probes stderr with a zero-byte write under the same lock; a line or a probe that
-//! fails because stderr's reader has gone sets the run's [`ClientGone`], so the run sees a gone client within a period
-//! even while its command writes nothing. A probe that fails any other way ends the probing for the rest of the run and
-//! the lines go on; any other failed line or flush ends the heartbeats. Neither sets the flag. The heartbeat starts no
-//! process.
+//! them. Each line takes the box's output lock, so none lands inside a forwarded line. A beat's line is written only
+//! once the work root answered an open, so a volume that stops answering silences the box and the PC's stall watch ends
+//! the run; the look for a gone client goes on without it. On a period with no line due the pump flushes, and the box's
+//! flush probes stderr with a zero-byte write under the same lock; a line or a probe that fails because stderr's reader
+//! has gone sets the run's [`ClientGone`], so the run sees a gone client within a period even while its command writes
+//! nothing. A probe that fails any other way ends the probing for the rest of the run and the lines go on; any other
+//! failed line or flush ends the heartbeats. Neither sets the flag. The heartbeat starts no process.
 
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, RawHandle};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -19,8 +23,11 @@ use std::time::{Duration, Instant};
 use gate_args::BoxSeams;
 use gate_watchdog::{CpuSource, Pump, Ticker};
 use gate_win32::Job;
+use gate_wire::PathForm;
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Storage::FileSystem::WriteFile;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, WriteFile,
+};
 
 use crate::boxside::forward::{ClientGone, OutputLock};
 
@@ -35,20 +42,48 @@ pub(crate) fn period(seams: &BoxSeams) -> Duration {
     seams.heartbeat_ms.map_or(PERIOD, Duration::from_millis)
 }
 
+/// The folder a beat touches for the work folder `work`: the work root above it ([`gate_wire::work_root`]), never the
+/// key's own work folder, which the run clears and makes again and a handle open on it would leave delete-pending.
+/// `None` when `work` is not `<root>\work\<key>`: the run has refused such a payload before any heartbeat starts.
+pub(crate) fn touched_root(work: &str) -> Option<PathBuf> {
+    gate_wire::work_root(work, PathForm::Windows).map(PathBuf::from)
+}
+
 /// Starts the heartbeat on stderr, every line and probe under `lock`, looking every `period`; a line or a probe that
-/// fails sets `gone`.
+/// fails sets `gone`. Before each beat's line, `touched`, the work root ([`touched_root`]), is opened and dropped, so a
+/// beat vouches for its volume; `None` touches nothing.
 ///
 /// # Errors
 ///
 /// Why the heartbeat's thread could not be started.
-pub(crate) fn start(lock: &OutputLock, gone: &ClientGone, period: Duration) -> io::Result<Pump> {
+pub(crate) fn start(lock: &OutputLock, gone: &ClientGone, period: Duration, touched: Option<PathBuf>) -> io::Result<Pump> {
+    let touch: Box<dyn Fn() + Send> = match touched {
+        Some(folder) => Box::new(move || touch_work_root(&folder)),
+        None => Box::new(|| {}),
+    };
     let writer = Locked {
         lock: Arc::clone(lock),
         gone: Arc::clone(gone),
         sink: io::stderr(),
         probing: true,
+        touch,
     };
     Pump::start(writer, Arc::new(BoxClock { started: Instant::now() }), period)
+}
+
+/// Opens the folder `folder` with attribute access and shares it for reading, writing and deletion: the beat's touch.
+fn open_work_root(folder: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)
+}
+
+/// Opens `folder` with attribute access and drops the handle, so a beat waits for the work volume to answer an open.
+/// The result is ignored: only an open that does not return holds the beat, and a failed open leaves the beats alone.
+fn touch_work_root(folder: &Path) {
+    let _ = open_work_root(folder);
 }
 
 /// The CPU source of the command running in `job`: the job's own CPU, its processes that ended included, and for a
@@ -70,19 +105,23 @@ impl Ticker for BoxClock {
 
 /// A writer that holds the box's output lock for each write and gives `sink` the whole buffer in one `write_all`: on
 /// [`io::Stderr`], one write of the whole line on the locked stream, so a heartbeat never lands inside a line the forwarders
-/// write under the same lock. Its flush, under the same lock, flushes `sink` and then probes it. A write, a flush or a
-/// probe that fails because the reader has gone ([`reader_gone`]) sets `gone`: the client's connection is gone. A probe
-/// that fails any other way is the last: the flush passes and no later flush probes.
+/// write under the same lock. Before taking the lock, its write runs `touch`. Its flush, under the same lock, flushes
+/// `sink` and then probes it without touching. A write, a flush or a probe that fails because the reader has gone
+/// ([`reader_gone`]) sets `gone`: the client's connection is gone. A probe that fails any other way is the last: the
+/// flush passes and no later flush probes.
 struct Locked<W> {
     lock: OutputLock,
     gone: ClientGone,
     sink: W,
     /// Whether the flush still probes `sink`: true until a probe fails other than for a gone reader.
     probing: bool,
+    /// Run before each beat's line, before the output lock is taken: the work root's touch.
+    touch: Box<dyn Fn() + Send>,
 }
 
 impl<W: Probed> Write for Locked<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (self.touch)();
         let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.sink.write_all(buf).inspect_err(|error| mark_if_gone(&self.gone, error))?;
         Ok(buf.len())
@@ -216,7 +255,7 @@ mod tests {
     use std::io::{self, PipeWriter, Write};
     use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
@@ -226,7 +265,7 @@ mod tests {
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_DATA, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, PIPE_WAIT, SetNamedPipeHandleState};
 
-    use super::{Locked, Probed, job_cpu, probe, reader_gone};
+    use super::{Locked, Probed, job_cpu, open_work_root, probe, reader_gone, touch_work_root, touched_root};
     use crate::boxside::forward::{ClientGone, OutputLock};
 
     /// How many bytes the full-pipe case writes at a time while it fills the pipe, before it tops it up a byte at a time.
@@ -298,6 +337,7 @@ mod tests {
             gone: Arc::clone(&gone),
             sink: Piped(writer),
             probing: true,
+            touch: Box::new(|| {}),
         };
         (locked, gone)
     }
@@ -352,6 +392,7 @@ mod tests {
             gone: Arc::clone(&gone),
             sink,
             probing: true,
+            touch: Box::new(|| {}),
         };
         (locked, gone)
     }
@@ -533,6 +574,7 @@ mod tests {
             gone: Arc::default(),
             sink: Recording(Arc::clone(&writes)),
             probing: true,
+            touch: Box::new(|| {}),
         };
         let held = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (done, finished) = channel();
@@ -558,5 +600,119 @@ mod tests {
             [b"gate-remote-heartbeat: 12\n".to_vec()],
             "one write, the whole line"
         );
+    }
+
+    #[test]
+    fn a_beat_waits_for_the_work_root_s_answer_and_leaves_the_output_lock_free() {
+        let lock = OutputLock::default();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (entered, touch_began) = channel();
+        let (release, released) = channel::<()>();
+        let writer = Locked {
+            lock: Arc::clone(&lock),
+            gone: Arc::default(),
+            sink: Recording(Arc::clone(&writes)),
+            probing: true,
+            touch: Box::new(move || {
+                let _ = entered.send(());
+                let _ = released.recv();
+            }),
+        };
+        let (done, finished) = channel();
+        let thread = thread::spawn(move || {
+            let mut writer = writer;
+            let written = writer.write_all(b"gate-remote-heartbeat: 12\n");
+            let _ = done.send(written.is_ok());
+        });
+
+        assert_eq!(touch_began.recv_timeout(GUARD), Ok(()), "the beat reaches its touch");
+        assert!(
+            writes.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+            "nothing is written before the work root answers"
+        );
+        assert!(lock.try_lock().is_ok(), "the output lock is free while the work root is asked");
+        drop(release);
+
+        assert_eq!(finished.recv_timeout(GUARD), Ok(true), "the beat goes through once the work root answers");
+        assert!(thread.join().is_ok());
+        assert_eq!(
+            *writes.lock().unwrap_or_else(PoisonError::into_inner),
+            [b"gate-remote-heartbeat: 12\n".to_vec()],
+            "the sink holds exactly the beat's line"
+        );
+    }
+
+    #[test]
+    fn a_flush_looks_for_a_gone_client_without_touching_the_work_root() {
+        let touches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&touches);
+        let mut locked = Locked {
+            lock: OutputLock::default(),
+            gone: ClientGone::default(),
+            sink: Recording(Arc::default()),
+            probing: true,
+            touch: Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+
+        let flushed = locked.flush();
+
+        assert!(flushed.is_ok(), "the flush passes: {flushed:?}");
+        assert_eq!(touches.load(Ordering::SeqCst), 0, "the flush never touches the work root");
+    }
+
+    #[test]
+    fn a_work_root_that_is_not_there_leaves_the_beats_alone() {
+        let missing = std::env::temp_dir().join(format!("gate-heartbeat-not-there-{}", std::process::id()));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = Locked {
+            lock: OutputLock::default(),
+            gone: ClientGone::default(),
+            sink: Recording(Arc::clone(&writes)),
+            probing: true,
+            touch: Box::new(move || touch_work_root(&missing)),
+        };
+
+        let written = writer.write_all(b"gate-remote-heartbeat: 12\n");
+
+        assert!(written.is_ok(), "a missing work root is no failure: {written:?}");
+        assert_eq!(
+            *writes.lock().unwrap_or_else(PoisonError::into_inner),
+            [b"gate-remote-heartbeat: 12\n".to_vec()],
+            "the beat's line is still written"
+        );
+    }
+
+    #[test]
+    fn the_folder_a_beat_touches_is_the_work_root_not_the_key_s_folder() {
+        assert_eq!(
+            touched_root(r"D:\root\work\key"),
+            Some(PathBuf::from(r"D:\root")),
+            "the beat touches the work root above the key's work folder"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test that cannot make its scratch work folder must fail loudly")]
+    fn a_handle_on_the_work_root_leaves_the_key_s_work_folder_free_to_be_remade() {
+        let root = std::env::temp_dir().join(format!("gate-heartbeat-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work").join("key");
+        std::fs::create_dir_all(&work).expect("the scratch work folder is made");
+        let folder = touched_root(&work.to_string_lossy()).expect("the scratch work folder has a work root");
+        assert_eq!(folder, root, "the beat touches the work root, not the key's folder");
+        let held = open_work_root(&folder).expect("the work root opens as the beat opens it");
+
+        let removed = std::fs::remove_dir(&work);
+        let made = std::fs::create_dir(&work);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            removed.is_ok(),
+            "the key's work folder can be removed under the beat's handle: {removed:?}"
+        );
+        assert!(made.is_ok(), "the key's work folder can be made again under the beat's handle: {made:?}");
     }
 }
