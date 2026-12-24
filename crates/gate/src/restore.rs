@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use gate_router::{DotnetTarget, dotnet_target, escaped, names_program};
 use gate_win32::{Interrupt, Job, Launch, Running};
 
+use crate::dotnet_projects;
 use crate::remote::git::spelled_limit;
 
 /// How long a restore here may take before its process tree is ended, unless the routed command's ceiling leaves less.
@@ -90,11 +91,13 @@ const SELF_CONTAINED_VALUES: [&str; 2] = ["true", "false"];
 const RESTORABLE_EXTENSIONS: [&str; 5] = ["csproj", "fsproj", "vbproj", "sln", "slnx"];
 
 /// The `dotnet restore` of a dotnet command: the command's own dotnet word, the target word as given, the target the
-/// assets check reads, and the restore's other words.
+/// assets check reads, whether that target is a folder resolved to its one project or solution file, and the restore's
+/// other words.
 pub(crate) struct RestorePlan {
     program: String,
     target: String,
     check: DotnetTarget,
+    folder_resolved: bool,
     args: Vec<String>,
 }
 
@@ -111,9 +114,16 @@ impl RestorePlan {
         &self.target
     }
 
-    /// The project, solution or folder the assets check reads ([`crate::no_build::named_without_assets`]).
+    /// The project, solution or folder the assets check reads ([`crate::no_build::named_without_assets`]): a folder
+    /// target that resolved to its one project or solution file.
     pub(crate) fn check(&self) -> &DotnetTarget {
         &self.check
+    }
+
+    /// Whether the restore's target may be restored here: it names a project or solution file
+    /// ([`names_restorable`]), or it is a folder that resolved to one ([`resolved_folder`]).
+    pub(crate) fn may_restore_here(&self) -> bool {
+        self.folder_resolved || names_restorable(&self.target)
     }
 }
 
@@ -122,9 +132,11 @@ impl RestorePlan {
 /// whose own words name a response file, and for one that names no target. Its program is the command's own dotnet
 /// word; its target the project or solution the command names ([`dotnet_target`]), else the first of its own words
 /// after the verb that starts with neither `-` nor `/`, is no value of an option the gate knows and names a file or
-/// folder that exists, read against `folder`. It carries the runtime (`-r`, `--runtime`, `--use-current-runtime`), the
-/// long `--source`, and every property the command sets, its configuration as `-p:Configuration=X`, and never its
-/// framework (`-f` is `--force` to a restore) or a word after its own `--`; `--disable-build-servers` ends it.
+/// folder that exists, read against `folder`; a target word that names a folder resolves ([`resolved_folder`]) to its
+/// one project or solution file for the assets check, and keeps the target word as given. It carries the runtime
+/// (`-r`, `--runtime`, `--use-current-runtime`), the long `--source`, and every property the command sets, its
+/// configuration as `-p:Configuration=X`, and never its framework (`-f` is `--force` to a restore) or a word after its
+/// own `--`; `--disable-build-servers` ends it.
 pub(crate) fn restore_words(words: &[String], folder: &Path) -> Option<RestorePlan> {
     let own = direct_dotnet_own(words)?;
     let verb = 1 + own[1..].iter().position(|word| !word.is_empty())?;
@@ -135,12 +147,25 @@ pub(crate) fn restore_words(words: &[String], folder: &Path) -> Option<RestorePl
         Some(DotnetTarget::Solution(target)) if !target.is_empty() => (target.clone(), DotnetTarget::Solution(target)),
         _ => positional.map(|target| (target.clone(), DotnetTarget::Project(target)))?,
     };
+    let (check, folder_resolved) = match resolved_folder(&target, folder) {
+        Some(resolved) => (resolved, true),
+        None => (check, false),
+    };
     Some(RestorePlan {
         program: own[0].clone(),
         target,
         check,
+        folder_resolved,
         args,
     })
+}
+
+/// The target the folder `target` names, read against `folder`: the one project or solution file `dotnet` picks in it
+/// ([`dotnet_projects::folder_target`], a `.slnf` set aside); `None` when `target` is no folder, or its folder resolves
+/// to none.
+fn resolved_folder(target: &str, folder: &Path) -> Option<DotnetTarget> {
+    let named = folder.join(target);
+    if named.is_dir() { dotnet_projects::folder_target(&named) } else { None }
 }
 
 /// The own words of a dotnet command run directly: from its first word, which names `dotnet`, up to, not including,
@@ -458,7 +483,8 @@ pub(crate) fn names_restorable(target: &str) -> bool {
 
 /// Why a restore here that is due does not start, as [`not_restoring`] says it.
 pub(crate) enum NotRestoring {
-    /// Its target is a folder or a file other than a project or solution file ([`names_restorable`]).
+    /// Its target is a file other than a project or solution file ([`names_restorable`]), or a folder that resolves to
+    /// no one project or solution file ([`dotnet_projects::folder_target`]).
     NotProjectOrSolution,
     /// The console interrupt was raised before it started.
     Interrupted,
@@ -487,7 +513,9 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{Restored, exit_ended, restore_words};
+    use gate_router::DotnetTarget;
+
+    use super::{RestorePlan, Restored, exit_ended, restore_words};
 
     /// A folder of this test process's own named `name`, holding the folder `tests/X`.
     fn folder(name: &str) -> PathBuf {
@@ -660,6 +688,50 @@ mod tests {
                 "dotnet restore tests/X --disable-build-servers",
             );
         }
+    }
+
+    /// The restore plan of `command`, split on spaces, run in `folder`.
+    fn plan_of(command: &str, folder: &Path) -> RestorePlan {
+        let words: Vec<String> = command.split(' ').map(str::to_owned).collect();
+        restore_words(&words, folder).expect("the command restores")
+    }
+
+    #[test]
+    fn a_folder_with_one_project_may_be_restored_here_and_keeps_its_target_word() {
+        let folder = folder("folder-one-project");
+        fs::write(folder.join("tests").join("X").join("X.csproj"), "<Project />").expect("the project can be written");
+        let plan = plan_of("dotnet build tests/X", &folder);
+        assert_eq!(plan.words().join(" "), "dotnet restore tests/X --disable-build-servers");
+        assert_eq!(plan.target(), "tests/X");
+        assert!(plan.may_restore_here());
+        let expected = folder.join("tests/X").join("X.csproj").to_string_lossy().into_owned();
+        assert_eq!(plan.check(), &DotnetTarget::Project(expected));
+        fs::remove_dir_all(&folder).expect("the test folder can be removed");
+    }
+
+    #[test]
+    fn a_folder_with_two_projects_may_not_be_restored_here() {
+        let folder = folder("folder-two-projects");
+        for project in ["X.csproj", "Y.csproj"] {
+            fs::write(folder.join("tests").join("X").join(project), "<Project />").expect("the project can be written");
+        }
+        let plan = plan_of("dotnet build tests/X", &folder);
+        assert_eq!(plan.words().join(" "), "dotnet restore tests/X --disable-build-servers");
+        assert_eq!(plan.target(), "tests/X");
+        assert!(!plan.may_restore_here());
+        assert_eq!(plan.check(), &DotnetTarget::Project("tests/X".to_owned()));
+        fs::remove_dir_all(&folder).expect("the test folder can be removed");
+    }
+
+    #[test]
+    fn a_project_option_naming_a_folder_with_one_project_may_be_restored_here() {
+        let folder = folder("folder-project-option");
+        fs::write(folder.join("tests").join("X").join("X.csproj"), "<Project />").expect("the project can be written");
+        let plan = plan_of("dotnet test --project tests/X", &folder);
+        assert_eq!(plan.words().join(" "), "dotnet restore tests/X --disable-build-servers");
+        assert_eq!(plan.target(), "tests/X");
+        assert!(plan.may_restore_here());
+        fs::remove_dir_all(&folder).expect("the test folder can be removed");
     }
 
     #[test]

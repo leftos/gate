@@ -4880,6 +4880,50 @@ fn a_no_build_here_is_dropped_while_a_tracked_project_has_no_assets_file() {
 }
 
 #[test]
+fn a_no_build_run_of_a_folder_is_judged_by_that_folder_s_project_alone() {
+    let case = Case::new("routing-no-build-folder-assets");
+    git_init(&case);
+    dotnet_cmd(&case);
+    tracked_project(&case, "tests/X/X.csproj", true);
+    tracked_project(&case, "app/App.csproj", false);
+
+    let outcome = finish(case.gate(&run_words("folder.log", &[], &[r".\dotnet.cmd", "test", "tests/X", "--no-build"])));
+
+    assert!(!outcome.stderr.contains(DROPPED), "the folder's project has its assets file: {outcome:?}");
+    assert_eq!(command_lines(&outcome.stdout), ["test tests/X --no-build"], "{outcome:?}");
+}
+
+#[test]
+fn a_no_build_run_of_a_folder_whose_project_has_no_assets_file_drops_the_word_naming_it() {
+    let case = Case::new("routing-no-build-folder-missing-assets");
+    git_init(&case);
+    dotnet_cmd(&case);
+    tracked_project(&case, "tests/X/X.csproj", false);
+    tracked_project(&case, "app/App.csproj", false);
+
+    let outcome = finish(case.gate(&run_words("folder.log", &[], &[r".\dotnet.cmd", "test", "tests/X", "--no-build"])));
+
+    let line = r"gate: dropped --no-build: tests/X/X.csproj has no obj\project.assets.json here; building on a heavy slot";
+    assert!(outcome.stderr.contains(line), "{outcome:?}");
+    assert_eq!(command_lines(&outcome.stdout), ["test tests/X"], "{outcome:?}");
+}
+
+#[test]
+fn a_no_build_run_of_a_folder_with_two_projects_is_dropped_as_a_whole_run_is() {
+    let case = Case::new("routing-no-build-folder-two-projects");
+    git_init(&case);
+    dotnet_cmd(&case);
+    tracked_project(&case, "tests/X/X.csproj", false);
+    tracked_project(&case, "tests/X/Y.csproj", false);
+    tracked_project(&case, "app/App.csproj", false);
+
+    let outcome = finish(case.gate(&run_words("folder.log", &[], &[r".\dotnet.cmd", "test", "tests/X", "--no-build"])));
+
+    assert!(outcome.stderr.contains(DROPPED), "{outcome:?}");
+    assert_eq!(command_lines(&outcome.stdout), ["test tests/X"], "{outcome:?}");
+}
+
+#[test]
 fn a_named_project_or_solution_alone_is_checked_for_its_assets_file() {
     let case = Case::new("routing-no-build-named");
     git_init(&case);

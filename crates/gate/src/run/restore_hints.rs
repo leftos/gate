@@ -70,14 +70,14 @@ impl Run<'_> {
     }
 
     /// The restore here of `build` ([`Run::restore_and_close`]), when its target needs one ([`restore_due`]), which says
-    /// nothing otherwise. A target that needs one but is no project or solution file ([`restore::names_restorable`]),
-    /// a Ctrl+C already pressed, or under [`restore::RESTORE_LEAST_LEFT`] of the routed command's ceiling left, in that
+    /// nothing otherwise. A target that needs one but may not be restored here ([`RestorePlan::may_restore_here`]), a
+    /// Ctrl+C already pressed, or under [`restore::RESTORE_LEAST_LEFT`] of the routed command's ceiling left, in that
     /// order, skips it with a line saying why ([`restore::not_restoring`]).
     fn restore_here(&self, build: &RoutedBuild, console: &mut Console) {
         let Some(plan) = restore_due(build, console) else {
             return;
         };
-        let limit = if !restore::names_restorable(plan.target()) {
+        let limit = if !plan.may_restore_here() {
             Err(NotRestoring::NotProjectOrSolution)
         } else if self.host.interrupt.is_some_and(Interrupt::is_raised) {
             Err(NotRestoring::Interrupted)

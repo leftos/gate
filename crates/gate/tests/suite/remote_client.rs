@@ -11552,9 +11552,31 @@ fn a_routed_build_with_an_artifacts_path_restores_nothing_here() {
 }
 
 #[test]
-fn a_routed_build_of_a_folder_says_it_is_not_restored_here() {
+fn a_routed_build_of_a_folder_with_one_project_restores_it_here() {
     let case = restore_case("client-restore-here-folder", false);
     write(&case, r"tests\X\X.csproj", "<Project />\n");
+
+    let outcome = passing_build(&case, &["ok", "ok", "ok"], &direct_build("tests/X"));
+
+    let line = "gate: restored tests/X here in ";
+    let said = outcome.stderr.lines().find(|said| said.starts_with(line));
+    assert!(said.is_some_and(|said| said.ends_with(RESTORED_END)), "{outcome:?}");
+    let lines: Vec<&str> = outcome.stderr.lines().collect();
+    let restoring = lines.iter().position(|said| *said == "gate: restoring here");
+    let restored = lines.iter().position(|said| said.starts_with(line));
+    assert!(
+        matches!((restoring, restored), (Some(restoring), Some(restored)) if restoring < restored),
+        "the restore says its start before it ends: {outcome:?}"
+    );
+    assert!(restore_log(&case).is_file(), "{outcome:?}");
+    assert!(case.folder().join(r"tests\X\obj\project.assets.json").is_file(), "{outcome:?}");
+}
+
+#[test]
+fn a_routed_build_of_a_folder_with_two_projects_says_it_is_not_restored_here() {
+    let case = restore_case("client-restore-here-folder-two", false);
+    write(&case, r"tests\X\X.csproj", "<Project />\n");
+    write(&case, r"tests\X\Y.csproj", "<Project />\n");
 
     let outcome = passing_build(&case, &["ok", "ok", "ok"], &direct_build("tests/X"));
 
@@ -11566,6 +11588,32 @@ fn a_routed_build_of_a_folder_says_it_is_not_restored_here() {
     );
     assert!(!restore_log(&case).exists(), "{outcome:?}");
     assert!(!case.folder().join(r"tests\X\obj\project.assets.json").exists(), "{outcome:?}");
+}
+
+#[test]
+fn a_routed_build_of_a_folder_with_one_solution_restores_it_here() {
+    let case = restore_case("client-restore-here-folder-solution", false);
+    write(&case, r"all\app\App.csproj", "<Project />\n");
+    write(&case, r"all\All.slnx", "<Solution><Project Path=\"app/App.csproj\" /></Solution>");
+
+    let outcome = passing_build(&case, &["ok", "ok", "ok"], &direct_build("all"));
+
+    let line = "gate: restored all here in ";
+    let said = outcome.stderr.lines().find(|said| said.starts_with(line));
+    assert!(said.is_some_and(|said| said.ends_with(RESTORED_END)), "{outcome:?}");
+}
+
+#[test]
+fn no_restore_here_for_a_folder_whose_solution_projects_have_their_assets_file() {
+    let case = restore_case("client-restore-here-folder-solution-restored", false);
+    write(&case, r"all\app\App.csproj", "<Project />\n");
+    write(&case, r"all\app\obj\project.assets.json", "{}\n");
+    write(&case, r"all\All.slnx", "<Solution><Project Path=\"app/App.csproj\" /></Solution>");
+
+    let outcome = passing_build(&case, &["ok", "ok", "ok"], &direct_build("all"));
+
+    assert!(!says_a_restore(&outcome), "{outcome:?}");
+    assert!(!restore_log(&case).exists(), "{outcome:?}");
 }
 
 /// One cold routed build makes the key, `seed_warm` making its five warm samples a load-adjusted 100 s, so `auto:10`

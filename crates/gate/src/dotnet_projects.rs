@@ -23,6 +23,9 @@ const SLN_HEADER: &str = "Microsoft Visual Studio Solution File";
 const SLNX_ROOT: &str = "<solution";
 /// The file extensions of a solution file, without the dot, compared ignoring letter case.
 const SOLUTION_EXTENSIONS: [&str; 3] = ["sln", "slnx", "slnf"];
+/// The file extensions of a solution file a folder target counts, without the dot, compared ignoring letter case: a
+/// `.slnf` is never one.
+const FOLDER_SOLUTION_EXTENSIONS: [&str; 2] = ["sln", "slnx"];
 /// The texts any of which, ignoring letter case, makes a solution's member a test project.
 const TEST_MARKERS: [&str; 7] = [
     "Microsoft.NET.Test.Sdk",
@@ -139,6 +142,13 @@ fn one_in_folder(folder: &Path) -> Result<PathBuf, CrossTarget> {
 fn is_solution_file(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| SOLUTION_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known)))
+}
+
+/// Whether `path` ends in a solution extension a folder target counts ([`FOLDER_SOLUTION_EXTENSIONS`]), ignoring letter
+/// case.
+fn is_folder_solution(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| FOLDER_SOLUTION_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known)))
 }
 
 /// What the words run, read against `folder`.
@@ -479,6 +489,21 @@ fn solution_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// The project or solution file `dotnet` picks in the folder `folder` ([`project_files`], [`solution_files`]), as the
+/// path the folder joins with the file's name: its one `.sln` or `.slnx` file when that is all it holds, else its one
+/// project file when it holds no `.sln` or `.slnx` file; `None` for a folder holding a project beside a solution file,
+/// more than one project or solution file, no project or `.sln`/`.slnx` file, or one that cannot be listed. `.slnf`
+/// files are set aside, as `MSBuild` sets them aside whenever a project or a solution is there.
+pub(crate) fn folder_target(folder: &Path) -> Option<DotnetTarget> {
+    let projects = project_files(folder).ok()?;
+    let solutions: Vec<PathBuf> = solution_files(folder).ok()?.into_iter().filter(|path| is_folder_solution(path)).collect();
+    match (projects.as_slice(), solutions.as_slice()) {
+        ([project], []) => Some(DotnetTarget::Project(project.to_string_lossy().into_owned())),
+        ([], [solution]) => Some(DotnetTarget::Solution(solution.to_string_lossy().into_owned())),
+        _ => None,
+    }
+}
+
 /// Whether a member of the solution at `solution` in the worktree at `root` ([`members`]) is a test project
 /// ([`is_test_project`]) that is Windows-only ([`windows_only`]).
 fn solution_windows_only(root: &Path, solution: &Path) -> Result<bool, String> {
@@ -714,9 +739,9 @@ mod tests {
     use gate_router::CrossTarget;
 
     use gate_router::windows::read_windows;
-    use gate_router::{Pattern, SiblingRoot};
+    use gate_router::{DotnetTarget, Pattern, SiblingRoot};
 
-    use super::{closure_clear, is_test_project, one_project, tested_project, windows_only, windows_only_tests};
+    use super::{closure_clear, folder_target, is_test_project, one_project, tested_project, windows_only, windows_only_tests};
     use crate::no_build::FILE_CAP;
 
     /// Whether the `dotnet test` of `words` from `prefix` tests one project ([`tested_project`]) whose closure is clear
@@ -935,6 +960,93 @@ mod tests {
             let resolved = one_project(&root, "", target);
             assert!(not_one(&resolved, "holds a project and a solution file"), "{target:?}: {resolved:?}");
         }
+    }
+
+    /// The folder target of `root`'s folder `folder`.
+    fn folder_target_of(root: &Path, folder: &str) -> Option<DotnetTarget> {
+        folder_target(&root.join(folder))
+    }
+
+    #[test]
+    fn a_folder_target_is_its_one_project_of_each_kind_when_it_holds_no_solution() {
+        let root = scratch("folder-target-projects");
+        for (folder, file) in [("cs", "Cs.csproj"), ("fs", "Fs.fsproj"), ("vb", "Vb.vbproj")] {
+            write(&root, &format!("{folder}/{file}"), CROSS_TEST);
+            let target = folder_target_of(&root, folder);
+            let expected = root.join(folder).join(file).to_string_lossy().into_owned();
+            assert_eq!(target, Some(DotnetTarget::Project(expected)), "{folder}");
+        }
+    }
+
+    #[test]
+    fn a_folder_target_is_its_one_solution_of_either_kind_when_it_holds_no_project() {
+        let root = scratch("folder-target-solutions");
+        write(&root, "sln/All.sln", &sln(&["app/App.csproj"]));
+        write(&root, "slnx/All.slnx", "<Solution><Project Path=\"app/App.csproj\" /></Solution>");
+        for (folder, file) in [("sln", "All.sln"), ("slnx", "All.slnx")] {
+            let target = folder_target_of(&root, folder);
+            let expected = root.join(folder).join(file).to_string_lossy().into_owned();
+            assert_eq!(target, Some(DotnetTarget::Solution(expected)), "{folder}");
+        }
+    }
+
+    #[test]
+    fn a_folder_target_with_a_project_beside_a_solution_is_none_and_one_beside_a_filter_is_the_project() {
+        let root = scratch("folder-target-both");
+        write(&root, "sln/App.csproj", CROSS_TEST);
+        write(&root, "sln/App.sln", &sln(&["App.csproj"]));
+        write(&root, "slnx/App.csproj", CROSS_TEST);
+        write(&root, "slnx/All.slnx", "<Solution><Project Path=\"App.csproj\" /></Solution>");
+        write(&root, "filtered/App.csproj", CROSS_TEST);
+        write(&root, "filtered/All.slnf", "{}");
+        for folder in ["sln", "slnx"] {
+            assert_eq!(folder_target_of(&root, folder), None, "{folder}");
+        }
+        let project = root.join("filtered").join("App.csproj").to_string_lossy().into_owned();
+        assert_eq!(
+            folder_target_of(&root, "filtered"),
+            Some(DotnetTarget::Project(project)),
+            "a filter is set aside"
+        );
+    }
+
+    #[test]
+    fn a_folder_target_with_two_projects_is_none() {
+        let root = scratch("folder-target-two-projects");
+        write(&root, "two/X.csproj", CROSS_TEST);
+        write(&root, "two/Y.csproj", CROSS_TEST);
+        assert_eq!(folder_target_of(&root, "two"), None);
+    }
+
+    #[test]
+    fn a_folder_target_counts_only_solutions_of_either_kind_and_sets_a_filter_aside() {
+        let root = scratch("folder-target-two-solutions");
+        write(&root, "two/All.sln", &sln(&[]));
+        write(&root, "two/Other.slnx", "<Solution />");
+        write(&root, "mixed/All.sln", &sln(&[]));
+        write(&root, "mixed/All.slnf", "{}");
+        write(&root, "filtered/All.slnx", "<Solution />");
+        write(&root, "filtered/All.slnf", "{}");
+        assert_eq!(folder_target_of(&root, "two"), None);
+        for (folder, file) in [("mixed", "All.sln"), ("filtered", "All.slnx")] {
+            let expected = root.join(folder).join(file).to_string_lossy().into_owned();
+            assert_eq!(folder_target_of(&root, folder), Some(DotnetTarget::Solution(expected)), "{folder}");
+        }
+    }
+
+    #[test]
+    fn a_folder_target_with_one_slnf_alone_is_none() {
+        let root = scratch("folder-target-slnf");
+        write(&root, "filter/All.slnf", "{}");
+        assert_eq!(folder_target_of(&root, "filter"), None);
+    }
+
+    #[test]
+    fn a_folder_target_with_no_project_or_solution_file_is_none() {
+        let root = scratch("folder-target-none");
+        write(&root, "notes/a.txt", "a");
+        write(&root, "notes/Other.proj", "<Project />");
+        assert_eq!(folder_target_of(&root, "notes"), None);
     }
 
     #[test]

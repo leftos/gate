@@ -6,13 +6,14 @@ use std::{fs, io};
 
 use gate_args::{RunRequest, Slot};
 use gate_router::{
-    BuildSettings, BuildTarget, Place, RemoteRun, Route, build_settings, builds_in_place, dotnet_builds, dotnet_target, sdk_build_target,
-    without_no_build, work_folder_key,
+    BuildSettings, BuildTarget, DotnetTarget, Place, RemoteRun, Route, build_settings, builds_in_place, dotnet_builds, dotnet_target,
+    positional_target, sdk_build_target, without_no_build, work_folder_key,
 };
 use gate_state::{FallbackReason, StateRoot, v1};
 use gate_win32::OwnedMutexGuard;
 
 use crate::console::Console;
+use crate::dotnet_projects;
 use crate::nesting::{Nesting, enclosing_of};
 use crate::no_build::{self, NothingBack, Unfound, Worktree};
 use crate::remote::{RemoteOutcome, git, hold_records};
@@ -20,6 +21,14 @@ use crate::worktree_record;
 
 use super::report::dropped_line;
 use super::{KeyTake, Run, Untaken, unicode_words};
+
+/// The target the dotnet command `words` names by a folder on disk: its first positional word ([`positional_target`])
+/// read against the working folder `folder` when that is a folder, resolved by [`dotnet_projects::folder_target`];
+/// `None` when the command names none, or its folder resolves to no one project or solution file.
+fn folder_target_of(words: &[String], folder: &Path) -> Option<DotnetTarget> {
+    let word = positional_target(words).filter(|word| folder.join(word).is_dir())?;
+    dotnet_projects::folder_target(Path::new(&word))
+}
 
 /// Has `run` run the words `local` left when it dropped its `--no-build` ([`Run::local_words`]), and says the line saying
 /// so: a critical run on its own critical slot ([`Run::run_as_critical`]), any other as a run here that asks for a heavy
@@ -223,10 +232,11 @@ impl Run<'_> {
     }
 
     /// The first project of the worktree at `root` the dotnet command `words` builds with no `obj\project.assets.json`:
-    /// of the project or solution it names ([`no_build::named_without_assets`]), else of the worktree's tracked projects
-    /// ([`no_build::first_without_assets`]). `None` when each has it, when the worktree's build files may move it
-    /// ([`no_build::moves_intermediates`]), and when the projects cannot be listed or the build files read, which is
-    /// said.
+    /// of the project or solution it names ([`no_build::named_without_assets`]), also of the one project or solution a
+    /// folder its first positional word names resolves to ([`folder_target_of`]), else of the worktree's tracked
+    /// projects ([`no_build::first_without_assets`]). `None` when each has it, when the worktree's build files may move
+    /// it ([`no_build::moves_intermediates`]), and when the projects cannot be listed or the build files read, which
+    /// is said.
     fn without_assets(&self, root: &Path, words: &[String], console: &mut Console) -> Option<String> {
         let cannot = |console: &mut Console, line: String| {
             console.err(&line);
@@ -237,7 +247,11 @@ impl Run<'_> {
             Ok(false) => {}
             Err(error) => return cannot(console, format!("gate: {error}")),
         }
-        if let Some(target) = dotnet_target(words) {
+        let target = dotnet_target(words).or_else(|| {
+            let folder = std::env::current_dir().ok()?;
+            folder_target_of(words, &folder)
+        });
+        if let Some(target) = target {
             return no_build::named_without_assets(&target, root).unwrap_or_else(|error| cannot(console, format!("gate: {error}")));
         }
         match no_build::project_listing(root, git::limit(&self.request.test_seams)) {
