@@ -1,0 +1,23 @@
+[package]
+name = "ssh-shell"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_SystemInformation",
+] }
+
+[dev-dependencies]
+# Reads the built exe's load config directory: parsing it by hand is error-prone, and the crate is test-only.
+object = { version = "0.40.0", default-features = false, features = ["read_core", "pe", "std"] }

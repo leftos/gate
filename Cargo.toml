@@ -12,6 +12,7 @@ members = [
     "crates/gate-win32",
     "crates/gate-wire",
     "crates/proc-table",
+    "crates/ssh-shell",
 ]
 
 [workspace.package]

@@ -334,6 +334,7 @@ Always add `checkout` to any change that touches a suite file or adds a seam.
 | gate-win32 thread | `-E 'package(gate-win32) or (U and test(/^boxside::forward::/))'` |
 | gate-win32 thread_start | `-E 'package(gate-win32) or (binary(suite) and test(/^stall::/))'` |
 | gate-win32 times/memory | `-E 'package(gate-win32) or (binary(suite) and test(/^(stall\|ceiling\|cores\|pause)::/))'` |
+| ssh-shell | `-E 'package(ssh-shell)'` |
 | proc-table | `-E 'package(proc-table) or (binary(suite) and test(/^(stop_tree\|stall\|cutover\|diagnostics\|cores\|critical)::/)) or (U and test(/^load::/))'` (`rdeps(proc-table)` would pull gate-state and all of gate) |
 | docs only | no tests |
 
