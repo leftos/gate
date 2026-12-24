@@ -353,6 +353,10 @@
 - [/] GATE-1315 Cap the suite's threads on the builder so other repos' runs keep their speed (sub-issue of GATE-1293)
 - [ ] GATE-1330 Keep a whole-solution build here from clearing a nothing-back record a routed run just wrote
 - [ ] GATE-1331 Ask the other .NET repos to keep the commit sha out of their assemblies
+- [!] GATE-1334 Give the Test-capable Unreal 5.9 a place on the Windows builder that a routed run can choose
+- [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
+- [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
+- [!] GATE-1338 Route career-driver's Godot exports once its own export template is on the builder
 
 ## Cutover sweep
 
