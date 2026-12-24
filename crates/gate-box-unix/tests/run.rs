@@ -3751,11 +3751,13 @@ mod unix {
     fn a_preflight_under_a_barrier_refuses_75_after_its_version_line() {
         let case = Case::new("drain-preflight");
         let root = case.root();
+        fs::remove_dir_all(case.bare()).expect("the bare repository is removed");
         raised(&root);
 
         let ended = preflighted(&case, &session_keys("s1"));
 
         assert_eq!(ended.status, Some(75), "{:?}", ended.err);
+        assert!(!Path::new(&case.bare()).exists(), "a refused preflight makes no bare repository");
         assert_eq!(ended.out.len(), 1, "only the version line: {:?}", ended.out);
         assert!(ended.out[0].starts_with("gate: remote version "), "{:?}", ended.out);
         assert_eq!(ended.err, drain_refusal("1"));
@@ -3764,7 +3766,6 @@ mod unix {
             json!({ "Session": "s1", "Polled": DRAIN_NOW }),
             "the refused session takes ticket 1"
         );
-        assert!(!Path::new(&case.work()).exists(), "a refused preflight makes no work folder");
     }
 
     #[test]
@@ -4387,19 +4388,30 @@ mod unix {
 
     #[test]
     fn a_preflight_that_fails_after_its_slot_take_leaves_no_claim() {
+        use std::os::unix::fs::PermissionsExt;
+
         let case = Case::new("slots-failed-preflight");
         let root = case.root();
         counted(&root, 1);
-        // A `.git` folder holding nothing is no repository, so the preflight's first git step in it fails.
-        std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
-            .create(format!("{}/.git", case.work()))
-            .expect("an empty .git folder is made");
+        // The folders the admission and the slot take write in are there, and the root itself takes no new entry, so the
+        // missing bare repository cannot be made.
+        for folder in ["drain/tickets", "drain/sessions", "slots"] {
+            std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+                .create(format!("{root}/{folder}"))
+                .expect("the root's folder is made");
+        }
+        fs::remove_dir_all(case.bare()).expect("the bare repository is removed");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).expect("the root is made read-only");
 
         let failed = preflighted(&case, &session_keys("s1"));
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("the root is made writable again");
 
         assert!(failed.status.is_some_and(|status| status != 0 && status != 75), "{:?}", failed.err);
         assert!(
-            failed.err.last().is_some_and(|line| line.starts_with("gate: remote git ")),
+            failed
+                .err
+                .last()
+                .is_some_and(|line| line.starts_with("gate: remote git init --bare failed")),
             "the git step's line: {:?}",
             failed.err
         );
@@ -4981,6 +4993,24 @@ mod unix {
         fs::write(&go, "").expect("the run's command is let go");
         let run = holder.ended();
         assert_eq!(run.status, Some(0), "{:?}", run.err);
+    }
+
+    #[test]
+    fn a_run_after_a_killed_git_config_sweeps_its_lock_and_passes() {
+        let case = Case::new("killed-git-config");
+        let commit = case.snapshot();
+        let request = case.request(&commit, &json!({}));
+        let first = ran(&[], &request, Reading::All, &case.base.join("beaten"));
+        assert_eq!(first.status, Some(0), "{:?}", first.err);
+        let config_lock = format!("{}/.git/config.lock", case.work());
+        fs::write(&config_lock, "").expect("a lock file takes the config's lock name");
+
+        let preflight = preflighted(&case, &json!({}));
+        let second = ran(&[], &request, Reading::All, &case.base.join("beaten-again"));
+
+        assert_eq!(preflight.status, Some(0), "{:?}", preflight.err);
+        assert_eq!(second.status, Some(0), "{:?}", second.err);
+        assert!(!Path::new(&config_lock).exists(), "the run sweeps the stale lock file");
     }
 
     /// A probe run of the work folder [`LOCK_OTHER_KEY`] on the lock, waiting 300 ms for it: refused `lock` with 75,

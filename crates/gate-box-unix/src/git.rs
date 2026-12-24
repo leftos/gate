@@ -261,13 +261,7 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// The repository of the tree at `work`, a run of one repo's.
-    #[must_use]
-    pub fn at(work: &str) -> Tree {
-        Tree::named(work, None)
-    }
-
-    /// The repository of the tree at `tree`, of the repo `name` on a pair run.
+    /// The repository of the tree at `tree`: of the repo `name` on a pair run, `None` on a run of one repo.
     #[must_use]
     pub fn named(tree: &str, name: Option<&str>) -> Tree {
         Tree {

@@ -343,8 +343,8 @@ pub(crate) fn locked<T>(
 /// Lays the work folder of `asked` out as a run of its repos does, under its lock: one repo's tree in the work folder
 /// itself, or a pair's leaf and each sibling in `<work>/<name>`, each sibling from its own bare repository
 /// ([`gate_wire::trees`]); an earlier run's live group refused `busy` before git's lock files are swept
-/// ([`run::earlier_group_cleared`], [`run::swept`]), the layout checked and the trees laid out with the preflight's
-/// plain git ([`run::layout_checked`], [`run::trees_laid_out`]); then the work folder held beneath its judged root, and
+/// ([`run::earlier_group_cleared`], [`run::swept`]), the layout checked and the trees laid out with plain
+/// [`Git`] ([`run::layout_checked`], [`run::trees_laid_out`]); then the work folder held beneath its judged root, and
 /// each of a pair's trees with it ([`Work::held`]). No back ref is cleared: as on the Windows box, only a run does.
 /// Else why not.
 fn laid_out(asked: &Asked<'_>) -> Result<Work, NotLaidOut> {

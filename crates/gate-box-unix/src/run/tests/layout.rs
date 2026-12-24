@@ -18,7 +18,7 @@ use crate::run::layout::work_cleared;
 use crate::run::readying::prepare;
 use crate::run::{NotLaidOut, REFUSED_STATUS, Ready};
 
-use super::{Case, KEY, NONCE, after_checkout, decoded, git, layout_refusal, own_path, quiet_periods, ran, stderr_of, tmp_cleared};
+use super::{Case, KEY, NONCE, after_checkout, decoded, git, git_said, layout_refusal, own_path, quiet_periods, ran, stderr_of, tmp_cleared};
 
 /// `said`, stderr lines of a run of [`NONCE`] whose checkout failed, past the box's checkout start line they start
 /// with, which no done line follows.
@@ -57,6 +57,36 @@ fn a_first_run_lays_the_tree_out_checks_the_snapshot_out_and_is_ready_holding_th
     );
     drop(ready);
     assert!(matches!(take_lock(Path::new(&case.lock())), Ok(Locked::Held(_))), "let go once dropped");
+}
+
+#[test]
+fn a_tree_without_the_line_end_config_gets_it_on_its_next_layout() {
+    let case = Case::new("line-ends-again");
+    let commit = case.snapshot(&[("a.txt", "a\n")]);
+    case.laid_out(&commit);
+    let work = case.work();
+    for setting in ["core.autocrlf", "core.eol"] {
+        git(&["-C", &work, "config", "--local", "--unset", setting]);
+    }
+
+    case.laid_out(&commit);
+
+    for (setting, value) in [("core.autocrlf", "false"), ("core.eol", "lf")] {
+        let (held, _) = git_said(&["-C", &work, "config", "--local", "--get", setting]);
+        assert_eq!(held, value, "{setting}");
+    }
+}
+
+#[test]
+fn a_tree_made_anew_drops_its_stale_warm_record() {
+    let case = Case::new("made-anew-warm");
+    let commit = case.snapshot(&[("a.txt", "a\n")]);
+    let warm = format!("{}.warm", case.work());
+    fs::write(&warm, "a".repeat(64)).expect("a warm record is written");
+
+    case.laid_out(&commit);
+
+    assert!(!Path::new(&warm).exists(), "the record of a tree that was gone is removed");
 }
 
 #[test]

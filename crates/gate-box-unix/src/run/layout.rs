@@ -304,9 +304,8 @@ pub(crate) fn layout_checked(laying: &Laying<'_>) -> Result<Checked, NotLaidOut>
     Ok(Checked { fresh, relaid })
 }
 
-/// [`layout_checked`] for the tree `tree`, a pair's when `paired`: whether it is made anew. No git step runs, so the
-/// preflight judges a tree by it before readying it.
-pub(crate) fn tree_checked(tree: &Path, paired: bool) -> Result<bool, NotLaidOut> {
+/// [`layout_checked`] for the tree `tree`, a pair's when `paired`: whether it is made anew. No git step runs.
+fn tree_checked(tree: &Path, paired: bool) -> Result<bool, NotLaidOut> {
     // A pair's tree sits in the work folder; a run of one repo's is the work folder, checked before.
     if paired {
         plain_or_missing(tree, true)?;

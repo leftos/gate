@@ -424,7 +424,7 @@ pub fn command_record(work: &str) -> String {
 /// The ran record of the work folder `work`, `<work>.ran`: the UTC start of the first command started in the folder
 /// since it was laid out, written once it started and removed when a run clears the folder for another layout or a
 /// tree in it is made anew ([`ran_removed`]). The preflight says the folder new unless a plain file is there, so a
-/// folder a preflight laid out for a run that never came stays new until a command starts in it.
+/// folder `inputs` laid out for a run that never came stays new until a command starts in it.
 #[must_use]
 pub fn ran_record(work: &str) -> String {
     format!("{work}.ran")

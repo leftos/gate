@@ -36,7 +36,7 @@ pub(crate) use checkout::{back_ref_cleared, names_lfs};
 use commanded::run_reading;
 pub(crate) use layout::{
     NotLaidOut, earlier_group_cleared, group_record, layout_checked, lock_untaken, marker_text, run_stopped, stop_marked, stop_marker, swept,
-    tree_checked, trees_laid_out,
+    trees_laid_out,
 };
 pub(crate) use readying::{Laying, Unready, run_git};
 pub use readying::{LoginShell, Ready};

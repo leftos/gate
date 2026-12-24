@@ -362,17 +362,6 @@ pub fn write_failure(path: &str, error: &str) -> String {
     format!("gate: remote could not write {}: {}", escaped(path), escaped(error))
 }
 
-/// `gate: remote <path> was written but its folder could not be synced: <error>`, both escaped: the new text is in
-/// place, its rename not yet on the drive.
-#[must_use]
-pub fn unsynced_failure(path: &str, error: &str) -> String {
-    format!(
-        "gate: remote {} was written but its folder could not be synced: {}",
-        escaped(path),
-        escaped(error)
-    )
-}
-
 /// `gate: remote <step> failed: <why>`, the line of a git step that did not run to an exit, `why` escaped.
 #[must_use]
 pub fn step_unran(step: &str, why: &str) -> String {
