@@ -15,6 +15,7 @@
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
+- [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
@@ -357,6 +358,8 @@
 - [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
 - [!] GATE-1338 Route career-driver's Godot exports once its own export template is on the builder
+- [ ] GATE-1340 Say in a run's log that it waits behind a builder's drain, instead of repeating the version line
+- [ ] GATE-1351 Keep a drain record another run is removing from failing a routed run's slot step
 
 ## Cutover sweep
 
@@ -395,7 +398,6 @@
 - [ ] GATE-222 Run end misses a nested gate's job under a state root of its own when the ender is on the default root
 - [ ] GATE-236 gate.exe can exit non-zero after writing a passed verdict (seen once)
 - [ ] GATE-243 Suite: launch nested-launcher case reads spawn-pid's file without waiting for it
-- [ ] GATE-244 Share compiled Rust dependencies across repos and worktrees (sccache on the builder and this PC)
 - [ ] GATE-245 gate check: quote the repo root and sibling paths in its lines
 - [ ] GATE-254 gate check: install hints that install what it accepts; keep git's reason; build the filtered PATH once
 - [ ] GATE-266 Check the builder's Git for Windows version before routing
