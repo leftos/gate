@@ -4265,7 +4265,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The unpack also makes each copy the archive lists in the stage, from the first earlier member with that content, else from the first path of the run's manifest whose file still hashes to it (the stamp is not checked; a source whose final path lies outside the PC worktree root, through a junction for one, is passed over), so the stage holds every listed file and the checks and moves below treat a copy as any other member.
 
-    Each copy's bytes count against the 50 GiB limit and the 50,000-file limit and add to the disk peak.
+    Each copy's bytes count against the 50 GiB limit, each copy counts in the 200,000-file limit, and both add to the disk peak.
 
     A copy that no member and no PC file can supply refuses the install (`no PC file still holds the content of <path>, SHA-256 <hex>: tried <p1> (<why>), … and <n> more`, at most 5 paths named, each why being missing, not a plain file, outside the root, `unreadable: <OS message>` or other content), which keeps the pending marker. Ctrl+C is honoured between 64 KiB buffers of a copy, and says `the unpack was stopped while its copies were made`.
 
@@ -5954,9 +5954,9 @@ The packer (`Packer`: `add` a member, `copy` an item with no member, `finish` th
 
   The rule is `is_plain_path` in `gate-inputs`'s `names`. The globs and the walk apply it too, so the box never packs such a name; the pack still refuses one (`the output '<path>' has a name the outputs archive's reader refuses`), a backstop the walk leaves unreachable.
 - A GNU long name over 4096 bytes, a listed path of more than 4096 bytes (`the outputs archive lists a path of more than 4096 bytes: '<first 200 chars>…'`), and any pax, `g`, `K` or `S` entry.
-- More than 50,000 files or folders.
-- A list member of more than 32 MiB (`the outputs archive's list is longer than 33554432 bytes`).
-- A member over the bytes left of the caller's limit (and over 16 GiB). Each copy counts against that limit by its listed size, and in the 50,000-file limit above.
+- More files or folders than the caller's limit: 200,000 for a run's outputs on the PC, which a pair of .NET solutions built from cold passes 50,000 with, and 50,000 for an `inputs` or `lfs` put on a builder.
+- A list member of more than 128 MiB (`the outputs archive's list is longer than 134217728 bytes`).
+- A member over the bytes left of the caller's limit (and over 16 GiB). Each copy counts against that limit by its listed size, and in the file limit above.
 - Input as sent past the limit plus limit/64 plus 1 MiB, zstd's worst case for the limit, or a zstd window over 2^27.
 - A last write in base-256 form, before 1970 or more than a day ahead of the machine's clock; a copy's `modified` is held to the same day (`the outputs archive copy '<path>' has a last write <reason>`).
 - A member that would be written through a link or a junction, or a member that is itself not a plain file.

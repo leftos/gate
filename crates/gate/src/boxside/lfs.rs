@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gate_args::BoxSeams;
-use gate_inputs::archive::sent_limit;
+use gate_inputs::archive::{Limits, MEMBER_LIMIT, sent_limit};
 use gate_inputs::lfs::{
     CHECKOUT_PINS, LFS_BUDGET, Listed, Object, POINTER_MOST, Pointer, SKIP_PINS, Wanted, checked, is_wrong_file, manifest_digest, parsed_manifest,
 };
@@ -473,6 +473,10 @@ fn staged(asked: &Asked<'_>, wanted: &[Wanted], seams: &BoxSeams, stage: &Stage,
         return Ok(Err(why));
     }
     let budget = seams.lfs_budget_bytes.unwrap_or(LFS_BUDGET);
+    let limits = Limits {
+        bytes: budget,
+        files: MEMBER_LIMIT,
+    };
     let none = Manifest::default();
     let go_on = || true;
     // Copies come from the archive's own members only: no file of the box's is a copy's source.
@@ -483,7 +487,7 @@ fn staged(asked: &Asked<'_>, wanted: &[Wanted], seams: &BoxSeams, stage: &Stage,
     };
     let into = stage.path.join(STAGED_FILES);
     let unpacked = match &asked.channel {
-        None => unpack(io::stdin().lock(), &into, budget, &pc),
+        None => unpack(io::stdin().lock(), &into, limits, &pc),
         // A put declaring more bytes than a sent stream may carry is refused before any listener, in the step's own
         // words, as the stdin path refuses one.
         Some(put) if put.length > sent_limit(budget).get() => {
@@ -493,7 +497,7 @@ fn staged(asked: &Asked<'_>, wanted: &[Wanted], seams: &BoxSeams, stage: &Stage,
                 sent_limit(budget)
             )));
         }
-        Some(put) => channel::received(put, asked.nonce, seams, console, |source| unpack(source, &into, budget, &pc)).map_err(Unstaged::Channel)?,
+        Some(put) => channel::received(put, asked.nonce, seams, console, |source| unpack(source, &into, limits, &pc)).map_err(Unstaged::Channel)?,
     };
     let entries: Vec<_> = match unpacked {
         Ok(items) => items.into_iter().map(|item| item.entry).collect(),

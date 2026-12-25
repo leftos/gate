@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use gate_args::BoxSeams;
+use gate_inputs::archive::{Limits, MEMBER_LIMIT};
 use gate_inputs::manifest::{read_sent, refused_path, tree_split};
 use gate_router::escaped;
 use gate_win32::{Descriptor, Make, Share};
@@ -990,6 +991,10 @@ fn staged(asked: &Asked<'_>, sent: &Sent, seams: &BoxSeams, stage: &Stage, conso
         return Ok(Err(why));
     }
     let budget = seams.inputs_budget_bytes.unwrap_or(INPUTS_BUDGET);
+    let limits = Limits {
+        bytes: budget,
+        files: MEMBER_LIMIT,
+    };
     let none = Manifest::default();
     let go_on = || true;
     // Copies come from the archive's own members only: no file of the box's is a copy's source.
@@ -1000,13 +1005,13 @@ fn staged(asked: &Asked<'_>, sent: &Sent, seams: &BoxSeams, stage: &Stage, conso
     };
     let into = stage.path.join(STAGED_FILES);
     let unpacked = match &asked.channel {
-        None => unpack(io::stdin().lock(), &into, budget, &pc),
+        None => unpack(io::stdin().lock(), &into, limits, &pc),
         // An archive longer than the stdin path's cap on a sent stream is refused before any listener, as the same put
         // over stdin would fail, in the stdin path's words.
         Some(put) if put.length > sent_limit(budget).get() => {
             return Ok(Err(format!("the outputs archive holds more than {} bytes as sent", sent_limit(budget))));
         }
-        Some(put) => channel::received(put, asked.nonce, seams, console, |source| unpack(source, &into, budget, &pc)).map_err(Unstaged::Channel)?,
+        Some(put) => channel::received(put, asked.nonce, seams, console, |source| unpack(source, &into, limits, &pc)).map_err(Unstaged::Channel)?,
     };
     let entries: Vec<_> = match unpacked {
         Ok(items) => items.into_iter().map(|item| item.entry).collect(),

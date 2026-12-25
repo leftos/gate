@@ -28,7 +28,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use gate_inputs::archive::Item;
+use gate_inputs::archive::{Item, Limits};
 use gate_router::{escaped, is_layout_char};
 use gate_state::v1;
 use gate_wire::ordinal_upper;
@@ -63,6 +63,9 @@ const UTF16_BE_BOM: &[u8] = b"\xFE\xFF";
 const UTF32_LE_BOM: &[u8] = b"\xFF\xFE\x00\x00";
 /// The largest file the install rewrites, 16 MiB: a larger one is skipped before it is read.
 const REWRITE_LIMIT: u64 = 16 * 1024 * 1024;
+/// The most files, members and copies together, and the most folders a run's outputs archive may bring back: well past
+/// what a pair of .NET solutions builds from cold, which passes the inputs' [`gate_inputs::archive::MEMBER_LIMIT`].
+const OUTPUT_FILES: usize = 200_000;
 /// The bytes in a megabyte, as the success line counts them.
 pub(super) const MB: f64 = 1024.0 * 1024.0;
 /// The seam's name for the install, to `--test-remote-interrupt-at`: the interrupt is raised before the second file's
@@ -718,10 +721,11 @@ fn stage_made<T>(unpacking: &Result<T, UnpackError>) -> bool {
     !matches!(unpacking, Err(error) if error.is_fault(io::ErrorKind::AlreadyExists))
 }
 
-/// Unpacks the archive `source` into the folder `stage`, which must not exist yet, to at most `limit` bytes, each copy
-/// it lists made from its member or from a file of `pc` whose bytes still hash to it, asking `pc`'s `go_on` before each
-/// read of the archive, before each copy and after each buffer a copy writes, and marking `stopped` once it says no.
-/// The list's item of every path, which says whether the run wrote it, else why not.
+/// Unpacks the archive `source` into the folder `stage`, which must not exist yet, to at most `limit` bytes and
+/// [`OUTPUT_FILES`] files, each copy it lists made from its member or from a file of `pc` whose bytes still hash to it,
+/// asking `pc`'s `go_on` before each read of the archive, before each copy and after each buffer a copy writes, and
+/// marking `stopped` once it says no. The list's item of every path, which says whether the run wrote it, else why
+/// not.
 fn unpacked(source: impl Read, stage: &Path, limit: u64, pc: &PcFiles<'_>, stopped: &Cell<bool>) -> Result<Vec<Item>, UnpackError> {
     let go_on = || {
         let on = (pc.go_on)();
@@ -737,7 +741,10 @@ fn unpacked(source: impl Read, stage: &Path, limit: u64, pc: &PcFiles<'_>, stopp
             stopped,
         },
         stage,
-        limit,
+        Limits {
+            bytes: limit,
+            files: OUTPUT_FILES,
+        },
         &PcFiles {
             root: pc.root,
             manifest: pc.manifest,
@@ -1265,7 +1272,7 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use gate_inputs::archive::{Item, WINDOW_LOG_MAX};
+    use gate_inputs::archive::{Item, MEMBER_LIMIT, WINDOW_LOG_MAX};
     use gate_inputs::pack::Packer;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
@@ -3582,6 +3589,45 @@ mod tests {
 
         assert!(unpacked.is_err() && stopped.get(), "{unpacked:?}");
         assert!(!folder.join("stage").exists(), "the stage is removed");
+    }
+
+    /// An outputs archive of more paths than an inputs put may hold is refused only for its last copy's size: the list
+    /// is judged before any copy is made, so nothing is written.
+    #[test]
+    fn an_outputs_archive_of_more_files_than_an_inputs_put_may_hold_is_not_refused_for_its_count() {
+        let folder = scratch("outputs-files");
+        let (sha256, size) = sha256_of(&b"a"[..]).expect("bytes hash");
+        let mut archive = Vec::new();
+        let mut packer = Packer::new(&mut archive, WINDOW_LOG_MAX).expect("a packer");
+        packer.add("a", size, BOX_WRITTEN, &b"a"[..], Wrote::ThisRun).expect("a packs");
+        for index in 0..MEMBER_LIMIT {
+            let path = format!("c{index}");
+            packer.copy(&path, size, BOX_WRITTEN, &sha256, Wrote::ThisRun).expect("a copy is listed");
+        }
+        let (other, _) = sha256_of(&b"another content"[..]).expect("bytes hash");
+        let mut manifest = Manifest::default();
+        manifest.insert(
+            "bin/other.bin".to_owned(),
+            Held {
+                stamp: Stamp {
+                    size: u64::MAX / 2,
+                    modified: 1,
+                },
+                sha256: other.clone(),
+            },
+        );
+        packer
+            .copy("last", u64::MAX / 2, BOX_WRITTEN, &other, Wrote::ThisRun)
+            .expect("the last copy is listed");
+        packer.finish().expect("the archive ends");
+        let stage = folder.join("stage");
+
+        let reason = unpacked_from(&archive[..], &stage, &folder, &manifest)
+            .expect_err("the last copy is too large")
+            .to_string();
+
+        assert!(reason.starts_with("the outputs archive copy 'last' is "), "{reason}");
+        assert!(!stage.exists(), "the stage is removed");
     }
 
     /// `unpacked` of `source` into `stage` under the box's budget, never stopped, each copy from its member or from

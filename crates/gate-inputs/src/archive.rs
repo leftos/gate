@@ -27,10 +27,10 @@ use crate::names::is_plain_path;
 
 /// The name of the archive's last member, the list of every path the archive brings back.
 pub const LIST_NAME: &str = ".gate-outputs.json";
-/// The most bytes the list member is read to: room for a list naming `MEMBER_LIMIT` files at typical path lengths, as
-/// a .NET build tree whose every output differs from the PC's brings back.
-const LIST_LIMIT: u64 = 32 * 1024 * 1024;
-/// The most files an archive may hold, members and copies together.
+/// The most bytes the list member is read to: room for a list naming 200,000 files at typical path lengths, as a pair
+/// of .NET build trees brings back.
+const LIST_LIMIT: u64 = 128 * 1024 * 1024;
+/// The most files an archive may hold, members and copies together: the file limit of an inputs or LFS put.
 pub const MEMBER_LIMIT: usize = 50_000;
 /// The most bytes one member may hold.
 pub const MEMBER_SIZE_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
@@ -1242,7 +1242,7 @@ pub(crate) mod tests {
     fn a_list_past_the_limit_is_refused_naming_it() {
         let mut data = io::repeat(b' ').take(LIST_LIMIT + 1);
         let error = read_list(&mut data, SystemTime::now()).expect_err("a list past the limit");
-        assert_members(&error, "the outputs archive's list is longer than 33554432 bytes");
+        assert_members(&error, &format!("the outputs archive's list is longer than {LIST_LIMIT} bytes"));
     }
 
     #[test]

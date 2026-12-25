@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gate_inputs::archive::{
-    CopyFrom, FolderBudget, Item, Limits, MEMBER_LIMIT, Place, copy_mismatch, extract, held_size, no_pc_file, outside_destination, refused, stopped,
+    CopyFrom, FolderBudget, Item, Limits, Place, copy_mismatch, extract, held_size, no_pc_file, outside_destination, refused, stopped,
 };
 use gate_inputs::pack::{Packed, Packer, window_log};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -194,12 +194,13 @@ fn pack_file<W: Write>(packer: &mut Packer<W>, file: &Found, opened: &File, data
 ///
 /// A member whose path is not a plain relative path inside the destination (see
 /// [`gate_inputs::names::is_plain_path`]), that is not a plain file, that is larger than
-/// [`gate_inputs::archive::MEMBER_SIZE_LIMIT`] or than what is left of `limit`, whose last write is before 1970 or
-/// more than a day past this machine's clock, that would be written through a link or a junction, or that would make
-/// the archive's folders more than [`MEMBER_LIMIT`], is refused before anything of it is written. An archive of more
-/// than [`MEMBER_LIMIT`] files, that decompresses to more than `limit` bytes, or whose stream as sent passes zstd's
-/// worst case for `limit` bytes, is refused as it passes the limit; a member whose size or SHA-256 differs from the
-/// list's, a member the list lacks or one it holds that the archive lacks is refused after extraction.
+/// [`gate_inputs::archive::MEMBER_SIZE_LIMIT`] or than what is left of `limits.bytes`, whose last write is before 1970
+/// or more than a day past this machine's clock, that would be written through a link or a junction, or that would
+/// make the archive's folders more than `limits.files`, is refused before anything of it is written. An archive of
+/// more than `limits.files` files, that decompresses to more than `limits.bytes` bytes, or whose stream as sent passes
+/// zstd's worst case for `limits.bytes` bytes, is refused as it passes the limit; a member whose size or SHA-256
+/// differs from the list's, a member the list lacks or one it holds that the archive lacks is refused after
+/// extraction.
 ///
 /// Each copy the list holds is then made in the destination, with the last write its item lists: from the first member
 /// holding its SHA-256, else from a file below `pc`'s root that its manifest holds with that SHA-256, found inside the
@@ -213,17 +214,17 @@ fn pack_file<W: Write>(packer: &mut Packer<W>, file: &Found, opened: &File, data
 /// Nothing is written outside the destination, and on a refusal `unpack` removes the destination it made, and all it
 /// extracted there; when that removal fails too, the refusal says so. The error says whether a member of the archive is
 /// refused for what it is ([`UnpackError::Members`]) or the stream could not be read ([`UnpackError::Fault`]).
-pub(crate) fn unpack(source: impl Read, destination: &Path, limit: u64, pc: &PcFiles<'_>) -> Result<Vec<Item>, UnpackError> {
+pub(crate) fn unpack(source: impl Read, destination: &Path, limits: Limits, pc: &PcFiles<'_>) -> Result<Vec<Item>, UnpackError> {
     fs::create_dir(destination).map_err(|error| in_context(destination, &error))?;
-    extract_into(source, destination, limit, MEMBER_LIMIT, pc).map_err(|error| match fs::remove_dir_all(destination) {
+    extract_into(source, destination, limits, limits.files, pc).map_err(|error| match fs::remove_dir_all(destination) {
         Ok(()) => error,
         Err(removal) => error.with_removal(destination, &removal),
     })
 }
 
-/// Extracts `source` into the folder `destination`, which exists, as [`unpack`] does, making at most `folder_limit`
-/// folders; the list's items.
-fn extract_into(source: impl Read, destination: &Path, limit: u64, folder_limit: usize, pc: &PcFiles<'_>) -> Result<Vec<Item>, UnpackError> {
+/// Extracts `source` into the folder `destination`, which exists, as [`unpack`] does, within `limits` and making at
+/// most `folder_limit` folders; the list's items.
+fn extract_into(source: impl Read, destination: &Path, limits: Limits, folder_limit: usize, pc: &PcFiles<'_>) -> Result<Vec<Item>, UnpackError> {
     let root = std::path::absolute(destination).map_err(|error| in_context(destination, &error))?;
     check_folder(&root)?;
     let held = pc.manifest.by_hash(&[]);
@@ -234,10 +235,6 @@ fn extract_into(source: impl Read, destination: &Path, limit: u64, folder_limit:
         },
         pc,
         held: &held,
-    };
-    let limits = Limits {
-        bytes: limit,
-        files: MEMBER_LIMIT,
     };
     extract(source, limits, &held, pc.go_on, &mut place)
 }
@@ -431,7 +428,7 @@ mod tests {
     use tar::{EntryType, Header};
 
     use gate_inputs::archive::{
-        Entry, Item, LIST_NAME, LONG_NAME_LIMIT, MEMBER_LIMIT, UnpackError, WINDOW_LOG_MAX, list_json, read_members, sent_limit,
+        Entry, Item, LIST_NAME, LONG_NAME_LIMIT, Limits, MEMBER_LIMIT, UnpackError, WINDOW_LOG_MAX, list_json, read_members, sent_limit,
     };
 
     use super::{Packer, PcFiles, extract_into, pack, pack_file, unpack};
@@ -445,13 +442,17 @@ mod tests {
     /// The byte limit the cases unpack under, far above what any of them holds.
     const LIMIT: u64 = 1 << 30;
 
-    /// `unpack` of `source` into `destination` under `limit`, with no file of the PC's to make a copy from.
+    /// `unpack` of `source` into `destination` under `limit` bytes and the archive's own file limit, with no file of
+    /// the PC's to make a copy from.
     fn unpack_alone(source: impl Read, destination: &Path, limit: u64) -> Result<Vec<Entry>, UnpackError> {
         let manifest = Manifest::default();
         unpack(
             source,
             destination,
-            limit,
+            Limits {
+                bytes: limit,
+                files: MEMBER_LIMIT,
+            },
             &PcFiles {
                 root: Path::new(r"C:\no-pc-files"),
                 manifest: &manifest,
@@ -461,14 +462,17 @@ mod tests {
         .map(|items| items.into_iter().map(|item| item.entry).collect())
     }
 
-    /// `extract_into` of `source` into `destination` under `limit`, making at most `folders` folders, with no file of
-    /// the PC's to make a copy from.
+    /// `extract_into` of `source` into `destination` under `limit` bytes and the archive's own file limit, making at
+    /// most `folders` folders, with no file of the PC's to make a copy from.
     fn extract_alone(source: impl Read, destination: &Path, limit: u64, folders: usize) -> Result<Vec<Entry>, UnpackError> {
         let manifest = Manifest::default();
         extract_into(
             source,
             destination,
-            limit,
+            Limits {
+                bytes: limit,
+                files: MEMBER_LIMIT,
+            },
             folders,
             &PcFiles {
                 root: Path::new(r"C:\no-pc-files"),
@@ -928,6 +932,23 @@ mod tests {
         assert_eq!(read(3).expect("three paths fit a limit of three").len(), 3);
     }
 
+    #[test]
+    fn a_list_of_more_files_than_the_limits_name_is_refused_before_any_copy() {
+        let data = b"a";
+        let copies: Vec<Item> = (0..MEMBER_LIMIT).map(|index| copy_of(&format!("c{index}"), data)).collect();
+        let mut listed = vec![member("a", data)];
+        listed.extend(copies);
+        let archive = raw_items(&[(b"a", EntryType::Regular, data)], &listed);
+        let destination = scratch("list-files-limit");
+
+        let reason = unpack_alone(&archive[..], &destination, LIMIT)
+            .expect_err("more paths than the limit names")
+            .to_string();
+
+        assert_eq!(reason, format!("the outputs archive holds more than {MEMBER_LIMIT} files"));
+        assert!(!destination.exists(), "the destination is removed");
+    }
+
     /// A `.tar.zst` stream of the one file `a` and its list, compressed with long-distance matching over a window of
     /// `2^window_log` bytes.
     fn windowed(window_log: u32) -> Vec<u8> {
@@ -987,7 +1008,10 @@ mod tests {
         unpack(
             source,
             destination,
-            LIMIT,
+            Limits {
+                bytes: LIMIT,
+                files: MEMBER_LIMIT,
+            },
             &PcFiles {
                 root,
                 manifest,
@@ -1253,7 +1277,16 @@ mod tests {
             go_on: &go_on,
         };
 
-        let error = unpack(&archive[..], &destination, LIMIT, &pc).expect_err("the stop ends the copy");
+        let error = unpack(
+            &archive[..],
+            &destination,
+            Limits {
+                bytes: LIMIT,
+                files: MEMBER_LIMIT,
+            },
+            &pc,
+        )
+        .expect_err("the stop ends the copy");
 
         assert!(error.is_fault(io::ErrorKind::Interrupted), "{error}");
         assert_eq!(asked.get(), 2, "nothing more is asked once it said no");
