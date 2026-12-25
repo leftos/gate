@@ -6,10 +6,11 @@
 # admin or can ever run a step on this PC. It also pins the step list the script reads from its own AST against a plain
 # regex over the file. The gate work root checks (its owner, DACL, mandatory label and link refusal) run on their
 # function definitions taken from the AST, fed SDDL strings, icacls lines and a scratch junction, and the sccache server
-# log's assignment is read from the AST. The Smart App Control step's block runs against a stubbed registry read and
-# write, and the AMD graphics step's block against stubbed PnP devices and a stubbed pnputil.exe. The Godot export
-# template cases run the installer's function under Windows PowerShell 5.1 on a small fake archive with a scratch
-# APPDATA. The ssh shell cases run Install-SshShell, Remove-SshShellOldFile, Test-SshShell and Set-SshDefaultShell under
+# log's assignment is read from the AST. The sccache step's user variables are set on the Process scope from the AST's
+# assignment and function, and its call is checked at User scope. The Smart App Control step's block runs against a
+# stubbed registry read and write, and the AMD graphics step's block against stubbed PnP devices and a stubbed pnputil.exe.
+# The Godot export template cases run the installer's function under Windows PowerShell 5.1 on a small fake archive with
+# a scratch APPDATA. The ssh shell cases run Install-SshShell, Remove-SshShellOldFile, Test-SshShell and Set-SshDefaultShell under
 # Windows PowerShell 5.1 on scratch folders, a compiled C# stand-in and a scratch HKCU key, and run the step's block
 # against stubs. Prints ok/FAIL per case and exits with the failure count.
 #
@@ -418,6 +419,36 @@ function Invoke-SccacheWait {
     function Get-SccacheLogLength { if ($ExitsAt -and $clock.Poll -ge $ExitsAt) { 200 } else { 100 } }
     try { return "$(Wait-SccacheServer 'C:\x\sccache.exe' 'C:\x\server.log' 100)" }
     catch { return "threw: $($_.Exception.Message)" }
+}
+
+# Runs Set-SccacheUserVariable, taken from install-toolchains.ps1's AST, on the Process scope with the top-level
+# $sccacheUserVariables, puts the four process variables back in a finally, and returns the values read before the restore
+# and the log lines Write-InstallLog recorded.
+function Invoke-SccacheVariableSet {
+    $names = 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CLIENT_SIDE', 'SCCACHE_BASEDIRS_GIT_ROOT',
+    'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS'
+    $saved = @{}
+    foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+    $log = [System.Collections.Generic.List[string]]::new()
+    function Write-InstallLog([string]$Message) { [void]$log.Add($Message) }
+    $assignment = $sourceAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            $node.Left.VariablePath.UserPath -eq 'sccacheUserVariables'
+        }, $true)
+    if (-not $assignment) { throw 'install-toolchains.ps1 assigns no $sccacheUserVariables' }
+    try {
+        . ([scriptblock]::Create($assignment.Extent.Text))
+        . ([scriptblock]::Create((Get-InstallerFunctionText 'Set-SccacheUserVariable')))
+        Set-SccacheUserVariable 'Process'
+        $values = [ordered]@{}
+        foreach ($name in $names) { $values[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+        return [pscustomobject]@{ Values = $values; Log = @($log) }
+    }
+    finally {
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, ($saved[$name] ?? [NullString]::Value), 'Process') }
+    }
 }
 
 function Invoke-SmartAppControlStep {
@@ -1901,6 +1932,34 @@ try {
         $text = $block.Extent.Text
         if (-not $text.Contains('Merge-CargoBuildConfig $lines $exe')) { return 'the step does not call Merge-CargoBuildConfig' }
         if (-not $text.Contains('[build] rustc-wrapper -> $exe, incremental = false"')) { return 'the log line does not name both keys' }
+        return ''
+    }
+
+    Test-Case 'the sccache step sets each user variable to its own value' {
+        $r = Invoke-SccacheVariableSet
+        $want = [ordered]@{
+            'SCCACHE_IGNORE_SERVER_IO_ERROR' = '1'
+            'SCCACHE_CLIENT_SIDE' = '1'
+            'SCCACHE_BASEDIRS_GIT_ROOT' = 'true'
+            'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS' = 'CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH'
+        }
+        foreach ($name in $want.Keys) {
+            if ($r.Values[$name] -cne $want[$name]) { return "$name reads '$($r.Values[$name])'; expected $($want[$name])" }
+        }
+        if ($r.Log -ccontains 'process SCCACHE_BASEDIRS_GIT_ROOT -> true') { return '' }
+        return "the log does not hold 'process SCCACHE_BASEDIRS_GIT_ROOT -> true': [$($r.Log -join ' | ')]"
+    }
+
+    Test-Case 'the sccache step sets the user variables at User scope' {
+        $block = Get-StepBlock 'sccache 0.23.0'
+        if (-not $block) { return 'install-toolchains.ps1 has no sccache 0.23.0 step' }
+        $calls = Get-BlockCommand $block 'Set-SccacheUserVariable'
+        if ($calls.Count -ne 1) { return "the step has $($calls.Count) Set-SccacheUserVariable commands" }
+        $elements = $calls[0].CommandElements
+        if ($elements.Count -ne 2 -or $elements[1] -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
+            $elements[1].Value -cne 'User') {
+            return "Set-SccacheUserVariable arguments: $($calls[0].Extent.Text)"
+        }
         return ''
     }
 

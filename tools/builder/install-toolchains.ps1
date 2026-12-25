@@ -543,7 +543,12 @@ $displayModeTaskName = 'gate-display-mode'
 $virtualDisplayScript = 'C:\Program Files\gate-maintenance\virtual-display.ps1'
 $windowsPowerShell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $sccacheServerScript = Join-Path $scriptFiles 'sccache-server.ps1'
-$sccacheUserVariables = 'SCCACHE_IGNORE_SERVER_IO_ERROR', 'SCCACHE_CLIENT_SIDE'
+$sccacheUserVariables = [ordered]@{
+    'SCCACHE_IGNORE_SERVER_IO_ERROR' = '1'
+    'SCCACHE_CLIENT_SIDE' = '1'
+    'SCCACHE_BASEDIRS_GIT_ROOT' = 'true'
+    'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS' = 'CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH'
+}
 function Get-SccacheServerTask { return Get-ScheduledTask -TaskPath $sccacheTaskPath -TaskName $sccacheTaskName -ErrorAction SilentlyContinue }
 function Get-SccacheProcess([string]$Exe) { return @(Get-Process sccache -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }) }
 # The most one-second polls a server is given to start or to end: a hang guard, not an expected time. On a busy machine a
@@ -617,6 +622,16 @@ function Start-SccacheServerTask([string]$Exe, [string]$Log) {
     $ids = @(Wait-SccacheServer $Exe $Log $logLength) -join ','
     Write-InstallLog "task $sccacheTaskPath$sccacheTaskName running: $sccacheServerScript as $User (S4U, Limited); sccache pid $ids"
 }
+# Sets each variable of $sccacheUserVariables at $Target ('User' in the step) and reads it back.
+function Set-SccacheUserVariable([string]$Target) {
+    foreach ($name in $sccacheUserVariables.Keys) {
+        $want = $sccacheUserVariables[$name]
+        [Environment]::SetEnvironmentVariable($name, $want, $Target)
+        $value = [Environment]::GetEnvironmentVariable($name, $Target)
+        if ($value -cne $want) { throw "$Target variable $name reads '$value' after setting it; expected $want" }
+        Write-InstallLog "$($Target.ToLowerInvariant()) $name -> $want"
+    }
+}
 Invoke-Step 'sccache 0.23.0' {
     # The task runs as the builder user, who cannot write C:\build-box, so its log sits in that user's own profile; -User
     # is the running account, so this LOCALAPPDATA is its. Set here, an unset LOCALAPPDATA fails only this step, and
@@ -668,12 +683,11 @@ Invoke-Step 'sccache 0.23.0' {
     # SCCACHE_IGNORE_SERVER_IO_ERROR=1." (https://github.com/mozilla/sccache/blob/v0.23.0/README.md)
     # "SCCACHE_CLIENT_SIDE set to 1 to run the compile in the client process and use the daemon only as a gateway to the
     # cache storage" (docs/Configuration.md): rustc and a repo's proc macros then run inside the gate run's job and token.
-    foreach ($name in $sccacheUserVariables) {
-        [Environment]::SetEnvironmentVariable($name, '1', 'User')
-        $value = [Environment]::GetEnvironmentVariable($name, 'User')
-        if ($value -ne '1') { throw "user variable $name reads '$value' after setting it; expected 1" }
-        Write-InstallLog "user $name -> 1"
-    }
+    # "SCCACHE_BASEDIRS_GIT_ROOT set to true, on or 1 to also strip the root of the git working tree each compile belongs
+    # to" (docs/Configuration.md): a crate built in one work folder is then a hit in another. SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS
+    # keeps a crate that reads its own folder with env!("CARGO_MANIFEST_DIR") cached per checkout, so that path is never
+    # another checkout's. Other paths a crate bakes in can be (docs/Rust.md; docs/routing-a-repo.md, "Compiler cache").
+    Set-SccacheUserVariable 'User'
     New-Item -ItemType Directory -Force (Split-Path -Parent $sccacheServerLog) | Out-Null
     Start-SccacheServerTask -Exe $exe -Log $sccacheServerLog
 }
@@ -1657,7 +1671,7 @@ $out = try {
 }
 catch { "error: $($_.Exception.Message)" }
 Write-InstallLog "virtual display -> $out"
-foreach ($name in $sccacheUserVariables) {
+foreach ($name in $sccacheUserVariables.Keys) {
     $out = try { [Environment]::GetEnvironmentVariable($name, 'User') } catch { "error: $($_.Exception.Message)" }
     Write-InstallLog "user $name -> $out"
 }
