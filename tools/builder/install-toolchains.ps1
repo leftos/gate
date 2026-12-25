@@ -938,6 +938,33 @@ Invoke-Step 'pnpm 12.5.1' {
     & npm.cmd install -g pnpm@12.5.1
     if ($LASTEXITCODE) { throw "npm install -g pnpm exited $LASTEXITCODE" }
 }
+# The routed repos' PowerShell hooks run Invoke-ScriptAnalyzer in pwsh, which finds its modules for every user below
+# this folder. The hash is of the PowerShell Gallery's package, checked against the SHA-512 the gallery publishes.
+Invoke-Step 'PSScriptAnalyzer 1.25.0' {
+    $module = Join-Path $env:ProgramFiles 'PowerShell\Modules\PSScriptAnalyzer\1.25.0'
+    if (Test-Path (Join-Path $module 'PSScriptAnalyzer.psd1')) { Write-InstallLog 'PSScriptAnalyzer: 1.25.0 already installed'; return }
+    $sha = '14E634C828EB98EFB9F40B2918BA90F139ED5ECCDF663A2A747736D996995D60'
+    # Expand-Archive takes only a file named .zip.
+    $f = Join-Path $dl 'psscriptanalyzer.1.25.0.zip'
+    & curl.exe -sSfL -o $f 'https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.25.0'
+    if ($LASTEXITCODE) { throw "curl.exe exited $LASTEXITCODE downloading PSScriptAnalyzer 1.25.0" }
+    $got = (Get-FileHash -Path $f -Algorithm SHA256).Hash
+    if ($got -ne $sha) { throw "PSScriptAnalyzer 1.25.0 SHA-256 is $got, expected $sha" }
+    $tmp = Join-Path $dl 'psscriptanalyzer-extract'
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+    Expand-Archive -Path $f -DestinationPath $tmp -Force
+    # The package's own records, which no installed module holds.
+    foreach ($record in '_rels', 'package', '[Content_Types].xml', 'PSScriptAnalyzer.nuspec') {
+        Remove-Item -LiteralPath (Join-Path $tmp $record) -Recurse -Force
+    }
+    # Copied beside its place and renamed once whole, so an interrupted copy is never taken for an installed module.
+    $partial = "$module.partial"
+    foreach ($old in $partial, $module) { if (Test-Path $old) { Remove-Item $old -Recurse -Force } }
+    New-Item -ItemType Directory -Force $partial | Out-Null
+    Copy-Item (Join-Path $tmp '*') -Destination $partial -Recurse -Force
+    Rename-Item $partial (Split-Path $module -Leaf)
+    Remove-Item $tmp -Recurse -Force
+}
 # A routed repo pins @playwright/test 1.63.0.
 Invoke-Step 'Playwright 1.63.0 browsers' { Install-PlaywrightBrowser @('npx.cmd', '-y', 'playwright@1.63.0') @('chromium', 'webkit') }
 # A user tool gate push syncs from claude-config pins playwright 1.64.1.
