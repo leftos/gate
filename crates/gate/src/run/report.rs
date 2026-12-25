@@ -236,41 +236,57 @@ struct Part {
     journalled: &'static str,
     /// How long it took.
     took: Duration,
+    /// Whether the passed line names it however long it took; one it does not is named once it took a second or more.
+    always: bool,
 }
 
-/// The parts of a routed run's time, `split`, in the order they ran: the command's own time, then each transfer the run
-/// made, the push always. The one list the passed line ([`split_said`]) and the release ([`phases`]) both read.
+/// The parts of a routed run's time, `split`: the command and the push come first, then the other parts in the order
+/// they ran: the snapshot, the preflight, the inputs, the LFS content and the sent build, the back check, the
+/// sync-back, the outputs and the install. The one list the passed line ([`split_said`]) and the release ([`phases`])
+/// both read.
 fn split_parts(split: Split) -> Vec<Part> {
-    let part = |said, journalled, took| Part { said, journalled, took };
+    let part = |said, journalled, took, always| Part {
+        said,
+        journalled,
+        took,
+        always,
+    };
     let optional = [
-        ("inputs", "inputs", split.inputs),
-        ("lfs", "lfs", split.lfs),
-        ("sent build", "sentBuild", split.sent_build),
-        ("sync-back", "syncBack", split.sync_back),
-        ("outputs", "outputs", split.outputs),
+        ("snapshot", "snapshot", split.snapshot, false),
+        ("preflight", "preflight", split.preflight, false),
+        ("inputs", "inputs", split.inputs, true),
+        ("lfs", "lfs", split.lfs, true),
+        ("sent build", "sentBuild", split.sent_build, true),
+        ("back check", "backCheck", split.back_check, false),
+        ("sync-back", "syncBack", split.sync_back, true),
+        ("outputs", "outputs", split.outputs, true),
+        ("install", "install", split.install, false),
     ];
-    let mut parts = vec![part("command", "command", split.command), part("push", "push", split.push)];
+    let mut parts = vec![part("command", "command", split.command, true), part("push", "push", split.push, true)];
     parts.extend(
         optional
             .into_iter()
-            .filter_map(|(said, journalled, took)| took.map(|took| part(said, journalled, took))),
+            .filter_map(|(said, journalled, took, always)| took.map(|took| part(said, journalled, took, always))),
     );
     parts
 }
 
-/// What a routed run's passed line says of its parts, `split` ([`split_parts`]), each in whole seconds.
+/// What a routed run's passed line says of its parts, `split` ([`split_parts`]), each in whole seconds: every part the
+/// line always names, and each other one that took a second or more.
 fn split_said(split: Split) -> String {
     let parts: Vec<String> = split_parts(split)
         .into_iter()
+        .filter(|part| part.always || part.took >= Duration::from_secs(1))
         .map(|part| format!("{} {} s", part.said, whole_seconds(part.took.as_secs_f64())))
         .collect();
     parts.join(", ")
 }
 
-/// The `phases` a routed run's release gives of its parts, `split`: the parts its passed line says ([`split_parts`]),
-/// in its order, by their journal names, in seconds; none for a client that timed none of them.
-fn phases(split: &Split) -> Vec<(&'static str, f64)> {
-    if *split == Split::default() {
+/// The `phases` a routed run's release gives of its parts, `split`: every part it reached ([`split_parts`]), in their
+/// order, by their journal names, in seconds, whatever it took; none for a client that reached neither the push nor the
+/// run call, `command` and `push` both zero.
+pub(super) fn phases(split: &Split) -> Vec<(&'static str, f64)> {
+    if split.command.is_zero() && split.push.is_zero() {
         return Vec::new();
     }
     split_parts(*split)

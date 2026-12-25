@@ -467,8 +467,9 @@ pub struct RunTrace {
     pub load_free_share: Option<f64>,
     /// The job's processes that used the most CPU among those worth naming, most CPU first (`children`).
     pub children: Vec<TracedChild>,
-    /// How long a routed run's parts took, by the names the passed line gives them, in its order (`phases`, seconds
-    /// to three decimals).
+    /// How long a routed run's parts took, by their journal names (`phases`, seconds to three decimals): the
+    /// command and the push first, then every other part the run reached, in the order they ran; the passed line leaves
+    /// out the short ones.
     pub phases: Vec<(&'static str, f64)>,
 }
 

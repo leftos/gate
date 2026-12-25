@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gate_inputs::failure::Caps;
 use gate_inputs::manifest::{Listing, Manifest};
-use gate_wire::{BACK_COMMIT_NONE, BACK_COMMITS_FAILED, BoxKill, back_commits_line, escaped};
+use gate_wire::{BACK_COMMITS_FAILED, BoxKill, back_commits_line, back_none_line, escaped};
 
 use crate::back::{self, BackFailed};
 use crate::command::Launch;
@@ -249,8 +249,8 @@ fn back_committed<S: LineSink + 'static>(
     }
 }
 
-/// Says the back commits `commits` of `request`: a pair run's on one line ([`back_commits_line`]), and
-/// [`BACK_COMMIT_NONE`] for a run of one repo whose command left the tree as the snapshot had it.
+/// Says the back commits `commits` of `request`: a pair run's on one line ([`back_commits_line`]), and the line
+/// [`back_none_line`] names, bare, for a run of one repo whose command left the tree as the snapshot had it.
 fn commits_said<S: LineSink>(request: &Request<'_>, commits: &[Option<String>], output: &Output<S>, status: u8) {
     if !request.siblings.is_empty() {
         let named: Vec<(&str, Option<&str>)> = request
@@ -261,7 +261,8 @@ fn commits_said<S: LineSink>(request: &Request<'_>, commits: &[Option<String>], 
         said(output, &[&back_commits_line(&named)], status);
     } else if commits.first().is_none_or(Option::is_none) {
         // Nothing for the PC to bring back.
-        said(output, &[BACK_COMMIT_NONE], status);
+        let line = back_none_line(request.nonce);
+        said_as(output, &[(Stamp::Bare, &line)], status);
     }
 }
 

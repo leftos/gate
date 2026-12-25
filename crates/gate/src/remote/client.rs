@@ -48,8 +48,8 @@ use regex::Regex;
 
 use gate_router::{BuilderOs, Config, DROPPED_NO_BUILD_LINE, SendPlan, UsedTool, build_settings, escaped, repo_name};
 use gate_wire::{
-    BACK_COMMIT_NONE, CREATED_PREFIX, NEW_WORK_TREE, PairRefused, Payload, SDKS_PREFIX, SHA256_DIGITS, USER_TOOL_PREFIX, VERSION_PREFIX,
-    VOLUME_ANSWERS, VOLUME_STUCK, WARM_PREFIX, channel_prefix, checkout_prefix, is_cross_not_brought_back, is_lower_hex, warm_line,
+    CREATED_PREFIX, NEW_WORK_TREE, PairRefused, Payload, SDKS_PREFIX, SHA256_DIGITS, USER_TOOL_PREFIX, VERSION_PREFIX, VOLUME_ANSWERS, VOLUME_STUCK,
+    WARM_PREFIX, back_none_line, channel_prefix, checkout_prefix, is_cross_not_brought_back, is_lower_hex, warm_line,
 };
 
 use super::channel;
@@ -1380,8 +1380,8 @@ pub(super) struct Called {
     pub(super) outputs: Option<outputs::OutputsLines>,
     /// Its last standard error line that is the box's back commits line, however many lines came after it.
     back_commits: Option<String>,
-    /// Whether it said on standard error, stamped as the box's own line, that the run's command left its tree as the
-    /// snapshot had it ([`BACK_COMMIT_NONE`]).
+    /// Whether it said on standard error, as this run's own unstamped protocol line ([`gate_wire::back_none_line`]),
+    /// that the run's command left its tree as the snapshot had it.
     back_commit_none: bool,
     /// Whether it said on standard error that the box skipped outputs for names this PC cannot take.
     names_skipped: bool,
@@ -1644,7 +1644,8 @@ pub(super) struct Attempt<'c, 'a> {
     /// The builder low on disk the last preflight of the attempt that said a prune line found
     /// ([`RemoteOutcome::low_disk`]).
     low_disk: Option<LowDiskFacts>,
-    /// How long the run call and each transfer took, as far as the attempt got.
+    /// How long the run call and each transfer took, as far as the attempt got: `phases` holds every part the run
+    /// reached; the passed line leaves out the short ones.
     pub(super) split: Split,
     lines: Vec<String>,
     problem: Option<String>,
@@ -1841,6 +1842,7 @@ impl Attempt<'_, '_> {
         #[cfg(feature = "test-seams")]
         tamper::at(self.tamper, tamper::BEFORE_HOLD, self.call)?;
         self.hold_run()?;
+        let begun = Instant::now();
         let mut repos = self.repos();
         let snapshots = self.snapshots(&repos)?;
         let location = self.location(&mut repos)?;
@@ -1855,7 +1857,7 @@ impl Attempt<'_, '_> {
         let lfs = self.lfs_sending(&repos, &snapshots, &trees)?;
         let mut needs = self.preflight_needs(&trees);
         let git_lfs = self.git_lfs_needed(!lfs.is_empty(), &repos, &trees, &mut needs)?;
-        let prepared = self.preflighted(&location, &needs)?;
+        let prepared = self.preflighted(&location, &needs, begun)?;
         let chosen = self.parity(&repos, &snapshots, &trees, &prepared, git_lfs)?;
         let raised = self.cold_ceiling(self.carried.new_tree);
         let created = self.carried.created.clone();
@@ -2782,8 +2784,18 @@ impl Attempt<'_, '_> {
 
     /// The run's preflight ([`Attempt::preflight`]), sent the user tools the route matched, the bare repositories it
     /// created kept; before it, this PC's fingerprint of each of those tools ([`Attempt::user_tool_prints`]), and after
-    /// it the check that the builder's copy of each is this PC's ([`Attempt::user_tools_current`]).
-    fn preflighted(&mut self, location: &Location, needs: &[(String, String)]) -> Result<Prepared, End> {
+    /// it the check that the builder's copy of each is this PC's ([`Attempt::user_tools_current`]). The time from
+    /// `begun` is the run's snapshot, and the preflight's own time is timed however it ends.
+    fn preflighted(&mut self, location: &Location, needs: &[(String, String)], begun: Instant) -> Result<Prepared, End> {
+        self.split.snapshot = Some(begun.elapsed());
+        let started = Instant::now();
+        let ended = self.preflight_step(location, needs);
+        self.split.preflight = Some(started.elapsed());
+        ended
+    }
+
+    /// The preflight [`Attempt::preflighted`] times, however it ends.
+    fn preflight_step(&mut self, location: &Location, needs: &[(String, String)]) -> Result<Prepared, End> {
         let prints = self.user_tool_prints()?;
         let paths: Vec<String> = prints.iter().map(|(path, _)| path.clone()).collect();
         let prepared = self.preflight(location, needs, &paths)?;
@@ -5371,8 +5383,8 @@ fn git_end(error: GitError) -> End {
 
 /// What one call's two streams said so far, kept for the call's end, each line cut to the cap: whether it wrote on
 /// standard output, its first and last standard error lines, its last standard error lines that are the box's outputs
-/// line and its back commits line, whether a standard error line said the box's run left its tree as the snapshot had
-/// it, whether a standard error line said the box skipped outputs for names
+/// line and its back commits line, whether a standard error line was the box's no-back-commit protocol line for the
+/// run, whether a standard error line said the box skipped outputs for names
 /// ([`NAMES_SKIPPED`]), whether the box said the run's start marker and the refusal its first tag named, its last
 /// lines, and the first problem reading them.
 #[derive(Default)]
@@ -5409,9 +5421,10 @@ struct Heard {
 
 impl Heard {
     /// Keeps one `line` of standard error when `error`, else of standard output, cut to the cap: a heartbeat, and the
-    /// box's start marker, refusal tag, kill tag, adjusted line or status line its reader read the line as, `protocol`,
-    /// only mark the first error line, the latter five also marking the run started, refused or killed by the box, the
-    /// load-adjusted seconds it counted, or the command's whole exit code ([`Heard::marked`]).
+    /// box's start marker, refusal tag, kill tag, adjusted line, status line or no-back-commit line its reader read the
+    /// line as, `protocol`, only mark the first error line, the latter marking the run started, refused, killed by the
+    /// box, its load-adjusted seconds, its whole exit code, or that its command left the tree as the snapshot had it
+    /// ([`Heard::marked`]).
     fn record(&mut self, line: &str, error: bool, protocol: Option<Protocol>) {
         let line = watchdog::truncated(line);
         if error {
@@ -5460,6 +5473,7 @@ impl Heard {
             }
             Protocol::Adjusted(seconds) => self.adjusted = Some(seconds),
             Protocol::Status(code) => self.whole = Some(code),
+            Protocol::BackNone => self.back_commit_none = true,
             Protocol::Channel(port) => {
                 self.channel_port.get_or_insert(port);
             }
@@ -5779,8 +5793,9 @@ struct Reading {
 }
 
 impl Reading {
-    /// The box's start marker, refusal tag, kill tag, adjusted line or status line for the run that `line` is, of
-    /// standard error when `error`; `None` for a line of standard output, any line of a call that is no run call, and any other line.
+    /// The box's start marker, refusal tag, kill tag, adjusted line, status line or no-back-commit line for the run
+    /// that `line` is, of standard error when `error`; `None` for a line of standard output, any line of a call that is
+    /// no run call, and any other line.
     fn protocol(&self, line: &str, error: bool) -> Option<Protocol> {
         self.lines.as_deref().filter(|_| error).and_then(|lines| lines.of(line))
     }
@@ -5920,11 +5935,11 @@ impl Reader {
     }
 
     /// A whole line, `bytes`, came: it is passed on and kept, unless it is past the cap of a capped reading, which
-    /// stops, `false`. The box's heartbeat, start marker and refusal tag, matched on the line as it came, are kept but
-    /// never passed on. Every other line is read once without its stamp: the log gets it as it came, stamped `gat` now
-    /// when it came with none, and the console and what is kept get its text. A process line is logged alone: it is
-    /// neither echoed nor kept, and marks no progress. So is the box's line saying its command left the tree unchanged,
-    /// whose text it keeps as the fact the PC's own line for it waits on.
+    /// stops, `false`. The box's heartbeat, start marker, refusal tag, kill tag, adjusted line, status line and
+    /// no-back-commit line, matched on the line as it came, are kept but never passed on. Every other line is read
+    /// once without its stamp: the log gets it as it came, stamped `gat` now when it came with none, and the console
+    /// and what is kept get its text. A process line is logged alone: it is neither echoed nor kept, and marks no
+    /// progress.
     fn line_ended(&mut self, bytes: &[u8], shared: &Shared) -> bool {
         if self.reading.capped && watchdog::too_long(bytes) {
             shared.progress.cut_too_long();
@@ -5951,12 +5966,6 @@ impl Reader {
         let read = stamp::unstamped(&line);
         if read.tag == Some(Tag::Gat) && stamp::is_process_line(read.text) {
             self.passed(&line, None, true, shared);
-            return true;
-        }
-        // The box's line saying its command left the tree unchanged is the log's alone: the PC says its own line for it.
-        if self.error && read.tag == Some(Tag::Gat) && read.text == BACK_COMMIT_NONE {
-            self.passed(&line, None, true, shared);
-            held(&shared.heard).back_commit_none = true;
             return true;
         }
         self.mark_line(shared);
@@ -6842,8 +6851,8 @@ pub(super) fn watchdog_line(cut: Cut, doing: &str) -> Option<String> {
 
 /// A line the box says on a run call's standard error for the client alone, besides its heartbeat: the start marker
 /// said just before the command starts, a refusal tag and the fallback reason it names, the `sent` refusal tag, a kill
-/// tag and the kill it names, the adjusted line and the load-adjusted seconds it carries, or the status line and the
-/// command's whole exit code it carries.
+/// tag and the kill it names, the adjusted line and the load-adjusted seconds it carries, the status line and the
+/// command's whole exit code it carries, or the no-back-commit line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Protocol {
     Started,
@@ -6862,6 +6871,9 @@ enum Protocol {
     /// The box's status line, said once a command that exited by itself had its readers drained, and the command's
     /// whole exit code it carries ([`gate_wire::status_line`]).
     Status(u32),
+    /// The box's no-back-commit line, said once a single-repository run's command left the tree as the snapshot had
+    /// it and no back commit was made ([`gate_wire::back_none_line`]).
+    BackNone,
     /// The box's data channel line for the call, and the port it names ([`gate_wire::channel_line`]).
     Channel(u16),
     /// The box's `channel` refusal tag: its data channel did not complete.
@@ -6893,8 +6905,8 @@ impl CheckoutSaid {
 /// What starts the box's line saying what it sent over a data channel ([`gate_wire::channel_sent_line`]).
 const CHANNEL_SENT: &str = "gate: data channel sent ";
 
-/// The start marker, the thirteen refusal tags, the two kill tags, the adjusted line's prefix and the status line's prefix
-/// of one call, made once for its readers, and the run call's checkout lines.
+/// The start marker, the thirteen refusal tags, the two kill tags, the adjusted line's prefix, the status line's prefix
+/// and the no-back-commit line of one call, made once for its readers, and the run call's checkout lines.
 struct ProtocolLines {
     drain: String,
     started: String,
@@ -6915,6 +6927,8 @@ struct ProtocolLines {
     adjusted: String,
     /// The prefix of the box's status line, the command's whole exit code after it ([`gate_wire::status_prefix`]).
     status: String,
+    /// The box's no-back-commit line for this run ([`gate_wire::back_none_line`]).
+    back_none: String,
     channel: String,
     channel_refused: String,
     /// The run call's checkout lines and how its readers say the PC's for them; `None` for every other call.
@@ -6954,6 +6968,7 @@ impl ProtocolLines {
             backstop: killed_line(nonce, BoxKill::Backstop),
             adjusted: adjusted_prefix(nonce),
             status: status_prefix(nonce),
+            back_none: back_none_line(nonce),
             channel: channel_prefix(nonce),
             channel_refused: refused_line(nonce, Refusal::Channel),
             checkout: None,
@@ -6976,9 +6991,9 @@ impl ProtocolLines {
     }
 
     /// What `line`, compared as a whole line, is of the run: its start marker, one of its refusal tags, one of its kill
-    /// tags, its adjusted line with seconds the line may carry ([`adjusted_seconds`]) or its status line with a code the
-    /// line may carry ([`whole_code`]); `None` for any other line, another run's marker, tag, adjusted or status line
-    /// included, as for a command's own line.
+    /// tags, its adjusted line with seconds the line may carry ([`adjusted_seconds`]), its status line with a code the
+    /// line may carry ([`whole_code`]) or its no-back-commit line; `None` for any other line, another run's marker, tag,
+    /// adjusted, status or no-back-commit line included, as for a command's own line.
     fn of(&self, line: &str) -> Option<Protocol> {
         [
             (&self.started, Protocol::Started),
@@ -6998,6 +7013,7 @@ impl ProtocolLines {
             (&self.timed_out, Protocol::Killed(BoxKill::TimedOut)),
             (&self.backstop, Protocol::Killed(BoxKill::Backstop)),
             (&self.channel_refused, Protocol::ChannelRefused),
+            (&self.back_none, Protocol::BackNone),
         ]
         .into_iter()
         .find_map(|(tag, protocol)| (line == tag.as_str()).then_some(protocol))
@@ -12049,7 +12065,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         use gate_wire::stamp::{self, Tag};
-        use gate_wire::{BACK_COMMIT_NONE, CROSS_BUILD_START, CROSS_NOT_BROUGHT_BACK};
+        use gate_wire::{CROSS_BUILD_START, CROSS_NOT_BROUGHT_BACK, back_none_line};
 
         use super::super::{BoxKill, Echo, End, ProtocolLines, Reader, Reading, Shared, held, killed_line, relay};
         use super::{Chunks, Step, UNMARKED, outputs_worktree, passed, said_after};
@@ -12145,21 +12161,29 @@ mod tests {
         }
 
         #[test]
-        fn only_the_box_s_own_stamped_none_back_commit_line_is_heard() {
+        fn only_this_run_s_bare_no_back_commit_line_is_heard() {
             let at = stamp::now();
+            let line = back_none_line(NONCE);
+            assert!(heard_back_commit_none(true, &line), "the box's own bare line");
+            for (tag, name) in [(Tag::Gat, "gat"), (Tag::Err, "err"), (Tag::Out, "out")] {
+                assert!(
+                    !heard_back_commit_none(true, &stamp::stamped(&at, tag, &line)),
+                    "the same line stamped {name}"
+                );
+            }
             assert!(
-                heard_back_commit_none(true, &stamp::stamped(&at, Tag::Gat, BACK_COMMIT_NONE)),
-                "the box's own line"
+                !heard_back_commit_none(true, &back_none_line("fedcba9876543210fedcba9876543210")),
+                "another nonce"
             );
+            assert!(!heard_back_commit_none(true, &format!("x{line}")), "text before it");
+            assert!(!heard_back_commit_none(true, &format!("{line}x")), "text after it");
+            assert!(!heard_back_commit_none(false, &line), "a line on standard output is the command's own");
+            let old = "gate: remote back commit: none";
             assert!(
-                !heard_back_commit_none(true, &stamp::stamped(&at, Tag::Err, BACK_COMMIT_NONE)),
-                "the command's copy"
+                !heard_back_commit_none(true, &stamp::stamped(&at, Tag::Gat, old)),
+                "the old line, stamped as the box's own"
             );
-            assert!(!heard_back_commit_none(true, BACK_COMMIT_NONE), "an unstamped copy");
-            assert!(
-                !heard_back_commit_none(false, &stamp::stamped(&at, Tag::Gat, BACK_COMMIT_NONE)),
-                "a line on standard output is the command's own"
-            );
+            assert!(!heard_back_commit_none(true, old), "the old line, bare");
         }
 
         #[test]

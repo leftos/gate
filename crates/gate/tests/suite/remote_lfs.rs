@@ -860,7 +860,8 @@ fn the_passed_line_splits_out_lfs_time() {
     // The case's first run meets a new work folder: its 3600 s ceiling is raised to 5400 s.
     let line = Regex::new(concat!(
         r"(?m)^gate: passed in \d+ s on builder ",
-        r"\(load-adjusted \d+ s, ceiling 5400 s; command \d+ s, push \d+ s, lfs \d+ s\)\. ",
+        r"\(load-adjusted \d+ s, ceiling 5400 s; command \d+ s, push \d+ s",
+        r"(?:, snapshot \d+ s)?(?:, preflight \d+ s)?, lfs \d+ s\)\. ",
         r"Full output: .*out\.log\r?$",
     ))
     .expect("the pattern is valid");

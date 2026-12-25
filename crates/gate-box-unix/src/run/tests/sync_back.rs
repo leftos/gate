@@ -152,13 +152,14 @@ fn a_push_that_fails_says_the_sync_back_line_and_fails_a_command_that_exited_0()
         .map(|(_, line)| line)
         .collect();
     assert_eq!(status, 1, "{err:?}");
+    let none = gate_wire::back_none_line(NONCE);
     assert!(
         err.last()
             .is_some_and(|line| line.starts_with("gate: remote sync-back failed: push failed")),
         "{err:?}"
     );
     assert!(
-        !err.iter().any(|line| line.as_str() == gate_wire::BACK_COMMIT_NONE),
+        !err.iter().any(|line| line.as_str() == none.as_str()),
         "a back commit that failed says nothing of a command that changed nothing: {err:?}"
     );
 }
@@ -190,13 +191,14 @@ fn a_run_whose_command_changes_nothing_says_its_back_commit_was_not_made() {
     let (status, said) = whole_run(&case.commanded(&commit, &["/bin/sh", "-c", "true"]));
 
     assert_eq!(status, 0, "{said:?}");
+    let none = gate_wire::back_none_line(NONCE);
     let err: Vec<&str> = said
         .iter()
         .filter(|(stream, _)| *stream == Stream::Err)
         .map(|(_, line)| line.as_str())
         .collect();
     assert_eq!(
-        err.iter().filter(|line| **line == gate_wire::BACK_COMMIT_NONE).count(),
+        err.iter().filter(|line| **line == none.as_str()).count(),
         1,
         "one line says the back commit was not made: {said:?}"
     );
@@ -212,7 +214,8 @@ fn a_run_whose_command_changes_a_file_says_no_back_commit_none_line() {
 
     assert_eq!(status, 0, "{said:?}");
     assert!(case.back_commit().is_some(), "the back ref is pushed");
-    assert!(!said.iter().any(|(_, line)| line.as_str() == gate_wire::BACK_COMMIT_NONE), "{said:?}");
+    let none = gate_wire::back_none_line(NONCE);
+    assert!(!said.iter().any(|(_, line)| line.as_str() == none.as_str()), "{said:?}");
 }
 
 #[test]
@@ -222,8 +225,9 @@ fn a_pair_run_says_no_back_commit_none_line() {
     let (_, _, status, said) = case.pair_ran("true");
 
     assert_eq!(status, 0, "{said:?}");
+    let none = gate_wire::back_none_line(NONCE);
     assert!(
-        !said.iter().any(|line| line.as_str() == gate_wire::BACK_COMMIT_NONE),
+        !said.iter().any(|line| line.as_str() == none.as_str()),
         "a pair says its own line: {said:?}"
     );
 }

@@ -303,8 +303,16 @@ pub(super) fn pc_spelling(root: &str) -> io::Result<PathBuf> {
 /// run's builder as the work folder's last complete outputs pull ([`outputs::recorded`]) before clearing the marker.
 ///
 /// A failed run's test reports ([`Bringing::Reports`]) are installed the same way, each line naming them, but no end
-/// clears the pending marker.
+/// clears the pending marker. Its time is the run's install phase, however it ends.
 pub(super) fn installed(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>) -> (End, bool) {
+    let started = Instant::now();
+    let ended = installing(attempt, fetched);
+    attempt.split.install = Some(started.elapsed());
+    ended
+}
+
+/// The install [`installed`] times: what writes the fetched files into the worktree and says how it ended.
+fn installing(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>) -> (End, bool) {
     let staged = Cell::new(false);
     let bringing = fetched.bringing();
     attempt.say(match fetched.count {

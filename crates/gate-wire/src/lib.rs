@@ -2308,9 +2308,15 @@ pub const BACK_COMMITS_PREFIX: &str = "gate: remote back commits: ";
 /// them: the PC applies nothing.
 pub const BACK_COMMITS_FAILED: &str = "gate: remote back commits: failed";
 
-/// What a single repository's run says once its command ended and its back commit was not made because the command
-/// left the tree as the snapshot had it: there is nothing for the PC to bring back.
-pub const BACK_COMMIT_NONE: &str = "gate: remote back commit: none";
+/// The line a box says on stderr once a single repository's run command ended and its back commit was not made
+/// because the command left the tree as the snapshot had it: there is nothing for the PC to bring back,
+/// `gate-remote-back-none: <nonce>`. It is unstamped, and the client matches the whole line as it came, so no output
+/// of a command, a git filter or a restore, which the box stamps, and no login script, which does not know the nonce,
+/// reads as one.
+#[must_use]
+pub fn back_none_line(nonce: &str) -> String {
+    format!("gate-remote-back-none: {nonce}")
+}
 
 /// The line a pair run says once every back commit is pushed: [`BACK_COMMITS_PREFIX`] and, for each repo of `commits`,
 /// the main one first, its name and its back commit, or `none` for a repo whose tree is unchanged, comma-separated.
@@ -2330,8 +2336,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        BACK_COMMIT_NONE, BACK_COMMITS_FAILED, CROSS_BUILD_START, CROSS_NOT_BROUGHT_BACK, CROSS_STEP_START, CrossBuild, EngineKind, NEW_WORK_TREE,
-        PathForm, Payload, Probed, back_commits_line, blender_folder_version, created_line, escaped, first_version, is_cross_not_brought_back,
+        BACK_COMMITS_FAILED, CROSS_BUILD_START, CROSS_NOT_BROUGHT_BACK, CROSS_STEP_START, CrossBuild, EngineKind, NEW_WORK_TREE, PathForm, Payload,
+        Probed, back_commits_line, back_none_line, blender_folder_version, created_line, escaped, first_version, is_cross_not_brought_back,
         is_cross_step_start, probed, root_busy_line, root_unsafe_line, runs_probe, sdk_list, sdks_line, tool_line, version_line, version_meets,
         version_of, version_text, warm_line, work_root,
     };
@@ -4991,7 +4997,7 @@ mod tests {
             "gate: remote back commits: app none, lib none"
         );
         assert_eq!(BACK_COMMITS_FAILED, "gate: remote back commits: failed");
-        assert_eq!(BACK_COMMIT_NONE, "gate: remote back commit: none");
+        assert_eq!(back_none_line("0123456789abcdef"), "gate-remote-back-none: 0123456789abcdef");
     }
 
     #[test]

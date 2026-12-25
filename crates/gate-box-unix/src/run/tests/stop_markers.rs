@@ -227,7 +227,8 @@ fn a_cross_build_under_the_marker_is_refused_at_its_spawn() {
 
 #[test]
 fn a_stop_between_the_back_commit_and_the_cross_build_starts_none() {
-    let said = cross_refused("cross-unstarted", gate_wire::BACK_COMMIT_NONE);
+    let none = gate_wire::back_none_line(NONCE);
+    let said = cross_refused("cross-unstarted", &none);
     assert!(!says(&said, gate_wire::CROSS_STEP_START), "no cross build is started: {said:?}");
 }
 

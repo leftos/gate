@@ -1183,9 +1183,11 @@ The lines of a run that starts its command:
 
   A warm-up lock that cannot be probed says `gate: cannot probe the warm-up lock <path>: <error>` once (path and error escaped) and the wait goes on. A Ctrl+C during that wait, or raised at the key take, says `gate: interrupted while waiting for this worktree's work folder on <host>` and ends the gate with 0xC000013A, never a `busy` fallback.
 
-  A routed run that passed says `gate: passed in <w> s on <host> (load-adjusted <a> s, ceiling <n> s; command <c> s, push <p> s[, inputs <i> s][, lfs <l> s][, sent build <b> s][, sync-back <s> s][, outputs <o> s]). Full output: <log>`, with `past its ceiling of <n> s` in place of `ceiling <n> s` as the local line has it.
+  A routed run that passed says `gate: passed in <w> s on <host> (load-adjusted <a> s, ceiling <n> s; command <c> s, push <p> s[, snapshot <h> s][, preflight <f> s][, inputs <i> s][, lfs <l> s][, sent build <b> s][, back check <k> s][, sync-back <s> s][, outputs <o> s][, install <t> s]). Full output: <log>`, with `past its ceiling of <n> s` in place of `ceiling <n> s` as the local line has it.
 
-  In it `<w>` is the attempt's whole wall time; `<a>` is the load-adjusted time the builder counted for the command, the clock `--timeout` bounds; `<c>` is the run call's own wall time; the push is always named, the inputs calls and the LFS calls (diff and put together), the sync-back and the outputs fetch only when they ran, in the order they ran, each in whole seconds rounded half to even.
+  In it `<w>` is the attempt's whole wall time; `<a>` is the load-adjusted time the builder counted for the command, the clock `--timeout` bounds; `<c>` is the run call's own wall time; the push is always named; the inputs calls and the LFS calls (diff and put together), the sent build, the sync-back's fetch and the outputs pull are named whenever they ran; each part is in whole seconds rounded half to even.
+
+  The snapshot (from after the worktree hold to the preflight), the preflight, the back check (the sync-back's `ls-remote`) and the install (the outputs' unpack, check and move) are named only when they took 1 s or more. The command and the push come first, then the other parts in the order they ran.
 
   With no figure from the builder (its sampler failed) the clause reads `load-adjusted unknown: the sampler failed` and the past-ceiling check uses `<c>`. The client's status is the gate's own, passed through as `N`.
 - The stale line, on stderr and in the log, before the passed line, when a routed dotnet build (verb `build`, `test`, `publish`, `pack`, `run` or `msbuild`, with no `--no-build` of its own) passed and did not bring everything back: `gate: routed build left stale: <folders>`.
@@ -1719,7 +1721,7 @@ Fields beyond J1's:
     Each is `{cmd, image, start, end, cpu}`: `cmd` the process's own command line, redacted, with control and direction characters made spaces and cut to 200 characters, or its program's file name when the line could not be read; `image` the program's full path cut to its last 1024 characters, left out when it could not be read; `start` and `end` seconds of one decimal after the command started, `end` null for a process still running at the release; `cpu` its CPU seconds of one decimal.
 
     The list is read when the command ends.
-  - `phases`: for a routed run, an object of seconds to three decimals, in the order the parts ran, named `command`, `push`, then each of `inputs`, `lfs`, `sentBuild`, `syncBack`, `outputs` the run made: the same parts the routed passed line gives. Left out for a client that timed none.
+  - `phases`: for a routed run, an object of seconds to three decimals, named `command`, `push`, then each of `snapshot`, `preflight`, `inputs`, `lfs`, `sentBuild`, `backCheck`, `syncBack`, `outputs`, `install` the run reached, in the order they ran, whatever each took; the routed passed line leaves some out when short ([Output lines](#output-lines)). Left out for a client that reached neither the push nor the run call.
 
   The redaction of `cmd` is best-effort and hides what looks like a secret with `***`: credentials in a URL, the argument after a secret flag such as `--token` or `--password`, `Authorization` and `Bearer` values, the value of a `key=value` pair whose key names a secret, and words that begin like a known kind of token, also inside a quoted argument or a `cmd /c` line.
 
@@ -3858,7 +3860,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The box's output passes through to the log and the console, except the box's heartbeats and its machine lines, which the client hides from both and keeps out of the lines it holds.
 
-    The machine lines are the start marker `gate-remote-started: <nonce>` and the refusal tag `gate-remote-refused: <nonce> busy|tools|layout|inputs|sent|lfs|desktop|install|drain|full`, each naming this run's `Nonce` and read on stderr only, as a whole line, and the kill tag, the adjusted line, the status line and the checkout lines below.
+    The machine lines are the start marker `gate-remote-started: <nonce>` and the refusal tag `gate-remote-refused: <nonce> busy|tools|layout|inputs|sent|lfs|desktop|install|drain|full`, each naming this run's `Nonce` and read on stderr only, as a whole line, and the kill tag, the adjusted line, the status line, the no-back-commit line and the checkout lines below.
 
     The client matches those protocol lines on the raw line, before any unstamping, so a command's own line, stamped by the box, never reads as one.
 
@@ -4016,9 +4018,9 @@ A command that names none of those, whose first positional word is a folder that
 
     A single repository's sync-back says `gate: syncing back from <builder>` as soon as the builder holds a back commit (after the check that one exists), and `gate: sync-back from <builder> ended in <s.s> s` on every end after that: a worktree lock timeout or Ctrl+C, an unreadable gate start, a quarantine that cannot be made, a refusal, a stopped fetch and success. The seconds run from the start line, the lock wait, fetch and apply included. A run with no back commit says neither line.
 
-    When the box said, stamped as its own line, `gate: remote back commit: none` (its command started, ended and left the tree as the snapshot had it) and the builder then advertises no back commit, the run says `gate: the command changed no tracked file on <builder>; nothing to bring back` on the console and in the log, in place of the two lines.
+    When the box said this run's no-back-commit line, `gate-remote-back-none: <nonce>` (its command started, ended and left the tree as the snapshot had it), the run does not ask the builder for a back commit (no `ls-remote`): it says `gate: the command changed no tracked file on <builder>; nothing to bring back` on the console and in the log, in place of the two lines, and ends with its own status.
 
-    The box's own line goes to the run's log only. Without it (an older box, a failed back commit, a killed run, a command that never started) the run says nothing, since none of those says the tree is clean.
+    The client reads it on stderr only, matching the whole raw line for its own `Nonce`, and keeps it out of the console, the log and the kept lines. Without it (an older box, a failed back commit, a killed run, a command that never started) the builder is asked for a back commit, and when it holds none the run says nothing, since none of those says the tree is clean.
 
     The sync-back runs no `git rev-parse --git-path objects`: the real object store's path comes from the snapshot, whose `rev-parse --git-path` call also asks for `objects`. It reads it even when there turns out to be no back commit, and sweeps the quarantines of earlier gates (below).
 
@@ -4946,7 +4948,7 @@ Built verbs:
 
   The command's stdout lines are `out` and its stderr lines `err`; the box's own lines, the forwarded output of git and of the tool and package restores, the root line `gate pid=<pid> ppid=<ppid>` for the box itself, and the process lines of the command's job are `gat`.
 
-  Bare, byte for byte: the start marker, every refusal tag (`busy` included), the kill tag, the adjusted line, the status line, the outputs line and the heartbeat. The process lines come from a thread of its own under the output lock, and none follows the box's final lines. The stamp is read once the line's lock is held.
+  Bare, byte for byte: the start marker, every refusal tag (`busy` included), the kill tag, the adjusted line, the status line, the no-back-commit line, the outputs line and the heartbeat. The process lines come from a thread of its own under the output lock, and none follows the box's final lines. The stamp is read once the line's lock is held.
 
   On the desktop route the command's parent is the helper, a process outside the run's job, so the hand-off writes `gate: the desktop helper pid=<h> started the command pid=<c> on the hidden desktop gate-<32 hex>` for a hidden run or `... on the visible desktop` for a locked or session run, and the process tree joins the command to the box through it.
 
@@ -5518,7 +5520,9 @@ Built verbs:
 
   A client that closed the connection during that undo ends the run with 255 instead. After all pushes, a pair run says under the output lock `gate: remote back commits: <name> <sha|none>, ...`, the main repo first and `none` for a repo whose tree is unchanged. The outputs step packs the main repo's tree only.
 
-  A single-repo run whose command started, ended and left the tree as the snapshot had it (no back commit made) says once on standard error, stamped `gat`, `gate: remote back commit: none`. A failed back commit, a killed run, a refusal, a warm-up and a command that never started (program not found, no shell, variables that cannot be built, a desktop hand-off not created) say nothing of it.
+  A single-repo run whose command started, ended and left the tree as the snapshot had it (no back commit made) says once on standard error, bare like the status line, `gate-remote-back-none: <nonce>`. A failed back commit, a killed run, a refusal, a warm-up and a command that never started (program not found, no shell, variables that cannot be built, a desktop hand-off not created) say nothing of it.
+
+  The line is not stamped because the `gat` stamp also marks the box's own git, restore and install output, which a command's git filter can write, so a stamped line could hide a real back commit.
 
   A pair run that does not push every back commit says `gate: remote back commits: failed` instead, under the output lock so it is the last such line and a line the command printed itself never stands for it: after a failed lock, stop event, back ref clear, layout step, checkout, subfolder check or tools restore, a command that cannot be waited for or that the ceiling killed, and a failed commit or push (after the undo above).
 
@@ -6586,7 +6590,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 - **Checkout lines.** `run` says `gate-remote-checkout: <nonce> start` on stderr just before its checkout and `gate-remote-checkout: <nonce> done <s.sss>` just after it succeeds, unstamped, as the Windows box's do ([The box side](#the-box-side), `run`); a failed checkout says no done line.
 - **Stamped lines.** The same rule as the Windows box's ([The box side](#the-box-side), `run`): in `box run` every line but the protocol lines and the heartbeat is stamped `<stamp> <tag> <text>`, the stamp taken under the output lock.
 
-  The command's streams are `out` and `err`; the box's own lines, git's and the tool restore's forwarded output, the back commit's lines and the process lines are `gat`. The start marker, the refusal and kill tags, the adjusted line, the outputs line and the heartbeat stay bare and byte-exact, and the other verbs are unchanged.
+  The command's streams are `out` and `err`; the box's own lines, git's and the tool restore's forwarded output, the back commit's lines and the process lines are `gat`. The start marker, the refusal and kill tags, the adjusted line, the no-back-commit line, the outputs line and the heartbeat stay bare and byte-exact, and the other verbs are unchanged.
 
   The box writes a root line for itself, then a spawn line and an exit line for the leader. On macOS a sampler thread lists the command's process group every 10 ms for the spawn lines of the others (ppid, start time, image) and watches each new pid with an `EVFILT_PROC` kqueue knote for its exit code or signal.
 
@@ -6635,7 +6639,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A pair run prints `gate: remote back commits: repo <sha>, lib <sha>` (`<name> none` for an unchanged repo) once all are pushed. A failed one prints `gate: remote back commits: failed` and then `gate: remote sync-back failed: push lib failed…` last, with status 1 for a command that exited 0.
 
-  A pair run that ends before its back commit says `gate: remote back commits: failed` last, so the PC applies nothing: after the lock whenever it ends without a refusal (a box kill among them), and before the lock when it fails with status 1 (the lock cannot be opened, or the root check fails). A refusal (75) says no such line. A single-repo run says no back commits line; it says `gate: remote back commit: none` instead when its command started and left the tree unchanged.
+  A pair run that ends before its back commit says `gate: remote back commits: failed` last, so the PC applies nothing: after the lock whenever it ends without a refusal (a box kill among them), and before the lock when it fails with status 1 (the lock cannot be opened, or the root check fails). A refusal (75) says no such line. A single-repo run says no back commits line; it says `gate-remote-back-none: <nonce>` instead when its command started and left the tree unchanged.
 - **The tool restore.** After the place checks and with the heartbeat on, before the command, `run` runs `dotnet tool restore` in the place folder when the dotnet tool manifests differ from the record `<Work>.tools`.
 
   The manifests are found by walking from the place's physical folder (links resolved, as `dotnet` reads it) up to the work folder's (on a pair, up to the main tree, and the tools-resolve error line names the main tree), each folder contributing its `.config/dotnet-tools.json`, else its `dotnet-tools.json`; no manifest, or a record equal to their hash, runs nothing.

@@ -4073,6 +4073,11 @@ fn status_said(payload: &Value, code: u32) -> String {
     format!("gate-remote-status: {} {code}", field(payload, "Nonce"))
 }
 
+/// The line the box says for the run of `payload` once its command left the tree as the snapshot had it.
+fn back_none_said(payload: &Value) -> String {
+    gate_wire::back_none_line(field(payload, "Nonce"))
+}
+
 /// `stderr` of the run of `payload` past the box's two checkout lines it starts with: its start line, then its done
 /// line, whose seconds are a finite number of at least 0.
 fn after_checkout<'s>(payload: &Value, stderr: &'s str) -> &'s str {
@@ -5691,7 +5696,7 @@ fn box_run_a_failed_sync_back_turns_a_pass_into_status_1() {
         "{outcome:?}"
     );
     assert!(
-        !outcome.stderr.contains(BACK_COMMIT_NONE),
+        !outcome.stderr.contains("gate-remote-back-none:"),
         "a back commit that failed says nothing of a command that changed nothing: {outcome:?}"
     );
 }
@@ -5851,7 +5856,12 @@ fn box_run_says_the_checkout_start_and_done_lines_before_its_start_marker() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(
         after_checkout(&payload, &outcome.stderr),
-        format!("{}\nran\n{}\n{BACK_COMMIT_NONE}\n", started_line(&payload), status_said(&payload, 0)),
+        format!(
+            "{}\nran\n{}\n{}\n",
+            started_line(&payload),
+            status_said(&payload, 0),
+            back_none_said(&payload)
+        ),
         "the start and done lines, in order, then the marker, then the command's line, its status, then nothing changed: {outcome:?}"
     );
 }
@@ -5887,7 +5897,12 @@ fn box_run_forwards_each_stream_line_by_line_ending_each_line_lf() {
     assert_eq!(outcome.stdout, "a1\na2\nb\nc\nd\n", "CR LF and a lone CR each end a line");
     assert_eq!(
         after_checkout(&payload, &outcome.stderr),
-        format!("{}\ne1\ne2\n{}\n{BACK_COMMIT_NONE}\n", started_line(&payload), status_said(&payload, 0))
+        format!(
+            "{}\ne1\ne2\n{}\n{}\n",
+            started_line(&payload),
+            status_said(&payload, 0),
+            back_none_said(&payload)
+        )
     );
 }
 
@@ -6851,7 +6866,7 @@ fn box_run_an_unknown_program_exits_127() {
         format!("gate: could not start gate-suite-no-such-program: {}\n", gate_win32::win32_message(2))
     );
     assert!(
-        !outcome.stderr.contains(BACK_COMMIT_NONE),
+        !outcome.stderr.contains("gate-remote-back-none:"),
         "a command that never started did not leave the tree unchanged: {outcome:?}"
     );
 }
@@ -6899,7 +6914,7 @@ fn box_run_gives_the_command_a_utf8_console() {
     assert_eq!(outcome.stdout, "Active code page: 65001\n", "{outcome:?}");
     assert_eq!(
         after_checkout(&payload, &outcome.stderr),
-        format!("{}\n{}\n{BACK_COMMIT_NONE}\n", started_line(&payload), status_said(&payload, 0)),
+        format!("{}\n{}\n{}\n", started_line(&payload), status_said(&payload, 0), back_none_said(&payload)),
         "the marker, no fallback, its status, and the command changed nothing: {outcome:?}"
     );
 
@@ -6911,7 +6926,7 @@ fn box_run_gives_the_command_a_utf8_console() {
     assert_eq!(outcome.raw_stdout, "é€\n".as_bytes(), "non-ASCII bytes arrive intact: {outcome:?}");
     assert_eq!(
         after_checkout(&bytes, &outcome.stderr),
-        format!("{}\n{}\n{BACK_COMMIT_NONE}\n", started_line(&bytes), status_said(&bytes, 0)),
+        format!("{}\n{}\n{}\n", started_line(&bytes), status_said(&bytes, 0), back_none_said(&bytes)),
         "{outcome:?}"
     );
 }
@@ -6928,7 +6943,7 @@ fn the_commands_token(name: &str) -> Vec<String> {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(
         after_checkout(&payload, &outcome.stderr),
-        format!("{}\n{}\n{BACK_COMMIT_NONE}\n", started_line(&payload), status_said(&payload, 0)),
+        format!("{}\n{}\n{}\n", started_line(&payload), status_said(&payload, 0), back_none_said(&payload)),
         "the marker, no line saying the command keeps the box's token, its status, and nothing changed: {outcome:?}"
     );
     outcome.stdout.lines().map(str::to_owned).collect()
@@ -6970,9 +6985,10 @@ fn box_run_falls_back_to_its_own_token_when_the_restricted_start_is_refused() {
     assert_eq!(
         after_checkout(&payload, &outcome.stderr),
         format!(
-            "{}\n{fallback}\n{}\n{BACK_COMMIT_NONE}\n",
+            "{}\n{fallback}\n{}\n{}\n",
             started_line(&payload),
-            status_said(&payload, 0)
+            status_said(&payload, 0),
+            back_none_said(&payload)
         ),
         "the marker, then the line saying the command keeps the box's token, its status, then nothing changed: {outcome:?}"
     );
@@ -7123,8 +7139,13 @@ fn box_run_falls_back_before_the_start_and_runs_the_command() {
     let said: Vec<&str> = after_checkout(&payload, &outcome.stderr).lines().collect();
     let marker = started_line(&payload);
     let status = status_said(&payload, 0);
+    let back_none = back_none_said(&payload);
     assert!(
-        matches!(said[..], [first, line, ended, none] if first == marker && is_console_fallback(line) && ended == status && none == BACK_COMMIT_NONE),
+        matches!(
+            said[..],
+            [first, line, ended, none]
+                if first == marker && is_console_fallback(line) && ended == status && none == back_none.as_str()
+        ),
         "the marker, then one fallback line, its status, then nothing changed: {outcome:?}"
     );
     assert_eq!(marks(&count), "run\n", "the command ran once");
@@ -8245,8 +8266,6 @@ fn box_run_that_fails_a_sibling_s_push_leaves_no_back_ref_in_either_bare() {
 const BACK_COMMITS: &str = "gate: remote back commits: ";
 /// The box's back commits line for a pair run whose back commits failed or were never made.
 const BACK_COMMITS_FAILED: &str = "gate: remote back commits: failed";
-/// The box's line for a single-repo run whose command left the tree as the snapshot had it.
-const BACK_COMMIT_NONE: &str = "gate: remote back commit: none";
 
 /// A back commits line a command prints to pass for the box's, naming the pair `app`, `lib` and `tools`.
 fn forged_back_commits() -> String {
@@ -8325,8 +8344,9 @@ fn box_run_whose_command_changes_nothing_says_its_back_commit_was_not_made() {
     let outcome = run_box(&case, &payload);
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let back_none = back_none_said(&payload);
     assert_eq!(
-        lines(&outcome.stderr).iter().filter(|said| **said == BACK_COMMIT_NONE).count(),
+        lines(&outcome.stderr).iter().filter(|said| **said == back_none.as_str()).count(),
         1,
         "one line says the back commit was not made: {outcome:?}"
     );
@@ -8344,7 +8364,10 @@ fn box_run_whose_command_changes_a_file_says_no_back_commit_none_line() {
     let outcome = run_box(&case, &payload);
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert!(!outcome.stderr.contains(BACK_COMMIT_NONE), "the command changed a file: {outcome:?}");
+    assert!(
+        !outcome.stderr.contains("gate-remote-back-none:"),
+        "the command changed a file: {outcome:?}"
+    );
 }
 
 #[test]
@@ -8369,7 +8392,10 @@ fn box_run_with_a_pair_says_no_back_commit_none_line() {
     let outcome = run_box(&case, &payload);
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert!(!outcome.stderr.contains(BACK_COMMIT_NONE), "a pair says its own line: {outcome:?}");
+    assert!(
+        !outcome.stderr.contains("gate-remote-back-none:"),
+        "a pair says its own line: {outcome:?}"
+    );
 }
 
 /// A pair whose command changes nothing in either repo says the pair's line naming both `none`, and no single-repo
@@ -8389,7 +8415,10 @@ fn box_run_with_a_pair_that_changes_nothing_says_both_none() {
         1,
         "one line names both repos as none: {outcome:?}"
     );
-    assert!(!outcome.stderr.contains(BACK_COMMIT_NONE), "a pair says its own line: {outcome:?}");
+    assert!(
+        !outcome.stderr.contains("gate-remote-back-none:"),
+        "a pair says its own line: {outcome:?}"
+    );
 }
 
 #[test]
@@ -11891,7 +11920,7 @@ fn a_payload_with_no_timeout_gives_the_command_no_ceiling_on_the_box() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(
         after_checkout(&payload, &outcome.stderr),
-        format!("{}\n{}\n{BACK_COMMIT_NONE}\n", started_line(&payload), status_said(&payload, 0)),
+        format!("{}\n{}\n{}\n", started_line(&payload), status_said(&payload, 0), back_none_said(&payload)),
         "no kill, no adjusted line, its status, and the command changed nothing: {outcome:?}"
     );
     wait_until_closed(Path::new(field(&payload, "Lock")));

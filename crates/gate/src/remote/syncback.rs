@@ -194,7 +194,8 @@ impl Worktree<'_> {
 /// when there is nothing to do, the run's own when the changes were ignored, and 1 when a passing run's changes could
 /// not be applied. A single repository's back commit is the one the builder's ref advertises, and `back_commits` is
 /// not read; a pair's are only those the box's line, `back_commits`, names ([`pair`]). `back_commit_none` says the
-/// box's run call said its command left the tree as the snapshot had it, so a single repository's run says so too.
+/// box's run call said its command left the tree as the snapshot had it: a single repository's builder is not asked
+/// for a back commit, the run says the command changed nothing and ends with its own status.
 pub(super) fn sync_back(
     attempt: &mut Attempt<'_, '_>,
     targets: &[Target<'_>],
@@ -727,8 +728,9 @@ fn apply_failed_line(failed: &End, names: &[String], kept: &str, lock_held: bool
 /// The sync-back of a single repository, `target`, as [`sync_back`] ends it: its step's start line said once a back
 /// commit is known, and its end line said however every step after that ends, the lock's refusal, the gate's own start
 /// or the quarantine's failure, a refusal, an interrupted fetch and success among them. A box that said its command
-/// left the tree as the snapshot had it, `back_commit_none`, changed nothing, and the line saying so is said in its
-/// place; a box that said nothing of its back commit says nothing, since a failed one leaves the files where they are.
+/// left the tree as the snapshot had it, `back_commit_none`, changed nothing: the line saying so is said and the run
+/// ends with its own status, the builder not asked for a back commit. A box that said nothing of its back commit is
+/// asked for one and says nothing when it holds none, since a failed one leaves the files where they are.
 fn one(attempt: &mut Attempt<'_, '_>, target: &Target<'_>, status: i64, back_commit_none: bool) -> Result<End, End> {
     attempt.go_on()?;
     let profile = attempt.profile();
@@ -749,12 +751,13 @@ fn one(attempt: &mut Attempt<'_, '_>, target: &Target<'_>, status: i64, back_com
     for line in swept(objects, SystemTime::now(), slots::gate_liveness) {
         attempt.say(line);
     }
-    let Some(advertised) = has_back(attempt, &worktree, &remote)? else {
+    if back_commit_none {
         // Only the box's own line says the command left the tree as the snapshot had it; its absence means a back
         // commit that failed, a killed run or one that ended before its command, none of which says the tree is clean.
-        if back_commit_none {
-            attempt.say(unchanged_line(attempt.call.host()));
-        }
+        attempt.say(unchanged_line(attempt.call.host()));
+        return Ok(End::Status(status));
+    }
+    let Some(advertised) = has_back(attempt, &worktree, &remote)? else {
         return Ok(End::Status(status));
     };
     attempt.say(syncing_line(attempt.call.host()));
@@ -1251,7 +1254,8 @@ struct Back<'a> {
     quarantine: &'a Quarantine,
 }
 
-/// The back commit the builder advertises for this run, from `ls-remote` of its ref; `None` when it holds none.
+/// The back commit the builder advertises for this run, from `ls-remote` of its ref; `None` when it holds none. The
+/// call's time is added to the run's back check however it ends.
 fn has_back(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, remote: &Remote<'_>) -> Result<Option<String>, End> {
     let ls_remote = Network {
         verb: "ls-remote",
@@ -1259,9 +1263,14 @@ fn has_back(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, remote: &Rem
         set: &[],
     };
     let args = remote.args(&["ls-remote"]);
+    let started = Instant::now();
     let called = transfer_retried(attempt, worktree, remote, (&ls_remote, &args), |attempt, called| {
         checked(attempt, worktree, &ls_remote, &args, called)
-    })?;
+    });
+    // Each repository asked adds its time to the run's back check, a pair asking only for those the box named a commit
+    // of, retries and their pauses included.
+    attempt.split.back_check = Some(attempt.split.back_check.unwrap_or_default() + started.elapsed());
+    let called = called?;
     Ok(advertised(&called.lines, remote.reference))
 }
 

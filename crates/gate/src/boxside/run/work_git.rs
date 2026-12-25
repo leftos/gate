@@ -12,7 +12,7 @@ use gate_inputs::OUTPUT_CAP;
 use gate_inputs::lfs::{ATTRIBUTES_FILES, RECHECKOUT_OUTPUT, UNSENT_LISTING, UNSENT_STATUS, no_storage, pointers_of, unsent_line, unsent_pointers};
 use gate_router::escaped;
 use gate_win32::NamedEvent;
-use gate_wire::{BACK_COMMIT_NONE, LAYOUT_CHANGING};
+use gate_wire::{LAYOUT_CHANGING, back_none_line};
 
 use crate::boxside::forward::{ClientGone, OutputLock};
 use crate::boxside::inputs;
@@ -797,8 +797,9 @@ impl WorkGit {
     /// back ref this run pushed and, on a pair run, the failing repo's own ([`WorkGit::undo_pushes`]), so the PC finds
     /// a back commit of every changed repo or of none. A pair run then says each repo's commit, or none, on one line
     /// ([`back_commits_line`]). The main repo's commit, `None` when its tree is unchanged; else why one failed.
-    /// A run of one repo says [`BACK_COMMIT_NONE`] once its command ended unchanged and `started`; a command that
-    /// never started changed nothing of its own, so it says nothing of a back commit it did not make.
+    /// A run of one repo says [`back_none_line`] once its command ended unchanged and `started`, as an unstamped
+    /// protocol line; a command that never started changed nothing of its own, so it says nothing of a back commit it
+    /// did not make.
     /// Each repo's `add -A` takes the run's pins ([`RunLfs::pins`]), so a clean writes nothing into the store
     /// or the work folder's `.git\lfs`.
     pub(super) fn back_commit(
@@ -831,7 +832,7 @@ impl WorkGit {
         } else if started && commits.first().is_none_or(Option::is_none) {
             // A run of one repo whose command left the tree as the snapshot had it: nothing for the PC to bring back.
             let _held = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-            stamping::err(console, BACK_COMMIT_NONE);
+            stamping::protocol(console, &back_none_line(request.nonce));
         }
         Ok(commits.into_iter().next().flatten())
     }

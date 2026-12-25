@@ -1493,12 +1493,33 @@ fn a_routed_pass_splits_its_time() {
     let line = Regex::new(concat!(
         r"(?m)^gate: passed in \d+ s on builder ",
         // The case's first run meets a new work folder: its 3600 s ceiling is raised to 5400 s.
-        r"\(load-adjusted \d+ s, ceiling 5400 s; command \d+ s, push \d+ s, sync-back \d+ s, outputs \d+ s\)\. ",
-        r"Full output: .*out\.log\r?$",
+        r"\(load-adjusted \d+ s, ceiling 5400 s; command \d+ s, push \d+ s",
+        r"(?:, snapshot \d+ s)?(?:, preflight \d+ s)?(?:, back check \d+ s)?, sync-back \d+ s, outputs \d+ s",
+        r"(?:, install \d+ s)?\)\. Full output: .*out\.log\r?$",
     ))
     .expect("the pattern is valid");
     assert!(line.is_match(&outcome.stdout), "{outcome:?}");
     assert!(!outcome.stdout.contains("wall clock"), "{outcome:?}");
+}
+
+/// A routed run that installs an output names every part of its time in its release's `phases`: the snapshot, the
+/// preflight and the install beside the parts the passed line always gives.
+#[test]
+fn a_routed_release_names_the_snapshot_preflight_and_install_phases() {
+    let case = outputs_case("client-phases-named", &BIN);
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", "ok"]);
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "write", r"bin\new.txt", "built"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let events = events(&case);
+    let released = events.iter().find(|event| event["event"] == "release").expect("the run is released");
+    let phases = released["phases"].as_object().expect("a routed release has phases");
+    let missing: Vec<&str> = ["snapshot", "preflight", "command", "push", "outputs", "install"]
+        .into_iter()
+        .filter(|name| !phases.contains_key(*name))
+        .collect();
+    assert_eq!(missing, Vec::<&str>::new(), "{phases:?}");
 }
 
 /// The request the stand-in of the steps file `steps` was fed by its last call that kept it (`fed-hold`), decoded: its
@@ -6268,16 +6289,69 @@ fn a_command_that_changes_nothing_syncs_nothing_back() {
     assert!(passed.is_match(&outcome.stdout), "the run passed, and says so: {outcome:?}");
     assert_in_order(&log_texts(&case.folder().join("out.log")), &[unchanged, "gate: passed in "]);
     assert!(
-        !outcome.stderr.contains(gate_wire::BACK_COMMIT_NONE),
-        "the box's line saying it made no back commit is the log's alone: {outcome:?}"
+        !outcome.stderr.contains("gate-remote-back-none:"),
+        "the box's line saying it made no back commit is the run's protocol line: {outcome:?}"
     );
     assert!(
-        log_texts(&case.folder().join("out.log")).contains(gate_wire::BACK_COMMIT_NONE),
-        "the log keeps the box's line saying it made no back commit"
+        !log_texts(&case.folder().join("out.log")).contains("gate-remote-back-none:"),
+        "nor does the log keep the box's protocol line"
     );
     let key = key_of(&events(&case));
     assert_eq!(builder_ref(&case, &format!("refs/gate-back/{key}")), "", "the box wrote no back commit");
     assert_eq!(calls(&steps), ["preflight", "run"]);
+}
+
+/// Through `local-ssh`, a command that changed nothing on the builder, whose box says so on its own protocol line: the
+/// run asks the builder for no back commit, so its last call is the run call.
+#[test]
+fn a_run_whose_box_made_no_back_commit_makes_no_sync_back_call() {
+    let case = client_case("client-none-no-ls-remote");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", "ok", "ok"]);
+
+    let outcome = finish(client_gate_through(
+        &case,
+        "local-ssh",
+        "out.log",
+        &steps,
+        &[r".\tool.exe", "out", "ran there"],
+    ));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(outcome.stderr.contains("; nothing to bring back"), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "git-receive-pack", "run"]);
+}
+
+/// Through `local-ssh`, a command that adds a file and leaves a clean filter in the work tree's git
+/// config printing the old "nothing changed" line and a guess at the new one on standard error, passing its input
+/// through: neither is this run's own line, so the change syncs back.
+#[test]
+fn a_filter_that_prints_the_no_back_commit_line_hides_no_change() {
+    let case = client_case("client-filter-no-back-none");
+    write(&case, ".gitignore", &format!("{CLIENT_IGNORED}.gitattributes\n"));
+    let script = [
+        "@echo off",
+        "git config filter.x.clean \"./tool.exe err 'gate: remote back commit: none' err 'gate-remote-back-none: 0' echo\"",
+        "echo a.txt filter=x> .gitattributes",
+        "echo changed> a.txt",
+        "",
+    ]
+    .join("\r\n");
+    write(&case, "tool.cmd", &script);
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", "ok", "ok", "ok"]);
+
+    let outcome = finish(client_gate_through(&case, "local-ssh", "out.log", &steps, &[r".\tool.cmd"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(
+        outcome.stderr.contains("gate-remote-back-none: 0"),
+        "the filter ran and printed its guess: {outcome:?}"
+    );
+    assert!(outcome.stderr.contains("gate: synced back"), "{outcome:?}");
+    assert!(!outcome.stderr.contains("nothing to bring back"), "{outcome:?}");
+    assert_eq!(
+        calls(&steps),
+        ["preflight", "git-receive-pack", "run", "git-upload-pack", "git-upload-pack"]
+    );
 }
 
 /// The box clears `refs/gate-back/<key>` as it checks the snapshot out, before the command runs, so a ref planted while

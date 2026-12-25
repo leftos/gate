@@ -368,7 +368,8 @@ pub(crate) struct RemoteOutcome {
     /// cannot take: a skipped name makes it `Some(false)` on both paths. `None` when the client cannot tell, which
     /// counts as not brought back.
     pub brought_back: Option<bool>,
-    /// How long the run's parts took, which a passed line says.
+    /// How long the run's parts took, by their journal names: every part the run reached; the passed line leaves out
+    /// the short ones.
     pub split: Split,
     /// The load-adjusted seconds the box counted for the command, `None` when it said none.
     pub adjusted: Option<f64>,
@@ -417,19 +418,24 @@ pub(crate) struct RemoteOutcome {
     pub other_build: Option<String>,
 }
 
-/// How long a routed run's parts took: the run call, the command's own time, which its ceiling counts; the push; and the
-/// inputs calls, the LFS calls, the sync-back's fetch and the outputs fetch, each `None` when the run made none. A
+/// How long a routed run's parts took: the run call, the command's own time, which its ceiling counts; the push; the
+/// snapshot and the preflight; the inputs calls, the LFS calls and the send of the PC's build; the sync-back's back
+/// check and fetch; the outputs fetch; and the outputs install, each `None` when the run did not make or reach it. A
 /// client that times none of them leaves them all at zero and `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Split {
     pub command: Duration,
     pub push: Duration,
+    pub snapshot: Option<Duration>,
+    pub preflight: Option<Duration>,
     pub inputs: Option<Duration>,
     pub lfs: Option<Duration>,
     /// The send of the PC's build of one project, for a routed `dotnet test --no-build` that has one.
     pub sent_build: Option<Duration>,
+    pub back_check: Option<Duration>,
     pub sync_back: Option<Duration>,
     pub outputs: Option<Duration>,
+    pub install: Option<Duration>,
 }
 
 impl RemoteOutcome {

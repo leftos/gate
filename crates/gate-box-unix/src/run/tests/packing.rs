@@ -20,8 +20,8 @@ use crate::run::readying::{Sources, prepared};
 use crate::run::{DrainSeams, Ready, Watches, run_reading};
 
 use super::{
-    Case, HANG_GUARD, KEY, MarkingSink, NO_FILES, archive_name, decoded, dumps_case, failure_json, fed, free_watches, git, identity, members_of,
-    outputs_case, outputs_said, own_path, quiet_periods, record_of, run_fed, tmp_cleared, tmpdir_seen,
+    Case, HANG_GUARD, KEY, MarkingSink, NO_FILES, NONCE, archive_name, decoded, dumps_case, failure_json, fed, free_watches, git, identity,
+    members_of, outputs_case, outputs_said, own_path, quiet_periods, record_of, run_fed, tmp_cleared, tmpdir_seen,
 };
 
 #[test]
@@ -327,15 +327,15 @@ fn a_back_commit_listing_more_than_a_mebibyte_of_paths_still_brings_the_outputs_
 /// A sink that keeps every line until one starts with `from`: that write, and every one after it, finds the client
 /// gone.
 struct GoneFrom {
-    from: &'static str,
+    from: String,
     lines: Mutex<Vec<(Stream, String)>>,
     gone: AtomicBool,
 }
 
 impl GoneFrom {
-    fn new(from: &'static str) -> GoneFrom {
+    fn new(from: &str) -> GoneFrom {
         GoneFrom {
-            from,
+            from: from.to_owned(),
             lines: Mutex::new(Vec::new()),
             gone: AtomicBool::new(false),
         }
@@ -344,7 +344,7 @@ impl GoneFrom {
 
 impl LineSink for GoneFrom {
     fn write_line(&self, stream: Stream, line: &str) -> std::io::Result<()> {
-        if gate_wire::stamp::unstamped(line).text.starts_with(self.from) {
+        if gate_wire::stamp::unstamped(line).text.starts_with(self.from.as_str()) {
             self.gone.store(true, Ordering::SeqCst);
         }
         if self.gone.load(Ordering::SeqCst) {
@@ -357,7 +357,7 @@ impl LineSink for GoneFrom {
 
 /// Runs the whole run of `json` as [`run_fed`] does, its lines said to a client that is gone from the first line
 /// starting with `from`; the status.
-fn run_gone_from(json: &Value, from: &'static str, watches: &Watches) -> u8 {
+fn run_gone_from(json: &Value, from: &str, watches: &Watches) -> u8 {
     let payload = decoded(json);
     let output = Arc::new(Output::new(GoneFrom::new(from)));
     run_reading(&payload, &output, watches, own_path, &mut fed(NO_FILES))
@@ -465,7 +465,11 @@ fn a_failed_command_whose_client_goes_before_its_pack_packs_the_failed_set() {
     // `.tmp` ignored too: the command leaves the tree as it was, so there is no back commit to read.
     let commit = case.snapshot(&[("a.txt", "a\n"), (".gitignore", "bin/\n.tmp/\n")]);
     let script = "mkdir -p .tmp/dumps && echo dmp > .tmp/dumps/new.dmp; exit 1";
-    let status = run_gone_from(&case.json(&commit, &dump_keys(script)), gate_wire::BACK_COMMIT_NONE, &free_watches());
+    let status = run_gone_from(
+        &case.json(&commit, &dump_keys(script)),
+        &gate_wire::back_none_line(NONCE),
+        &free_watches(),
+    );
     assert_eq!(status, CLOSED_STATUS, "a failed command whose client went ends closed");
     assert_eq!(members_of(&case.archive()), [".tmp/dumps/new.dmp"], "its failed run's set is packed");
 }

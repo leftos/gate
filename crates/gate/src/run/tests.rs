@@ -16,7 +16,7 @@ use super::key_wait::{holder_claim, holder_ends_soon, key_wait_left, key_wait_li
 use super::no_build_record::brought_everything_back;
 use super::program::log_in_state_root;
 use super::remote_call::routed_env;
-use super::report::{Judged, cores_hint_for, cores_line, dropped_line, passed_line};
+use super::report::{Judged, cores_hint_for, cores_line, dropped_line, passed_line, phases};
 use super::restore_hints::judging_globs;
 use super::{Pass, Timing, run_facts, takes_own_slot};
 use crate::console::Console;
@@ -943,18 +943,20 @@ fn a_passed_line_says_a_run_here_ran_past_a_ceiling_its_clock_reached() {
     }
 }
 
+/// The base split of [`a_passed_line_on_a_builder_splits_the_command_s_time_from_each_transfer_it_made`]'s rows: a 76.4
+/// s command and a 224 s push, the latter timed in `second`.
+fn pushed_split(second: Duration) -> Split {
+    Split {
+        command: Duration::from_millis(76_400),
+        push: 224 * second,
+        ..Split::default()
+    }
+}
+
 #[test]
 fn a_passed_line_on_a_builder_splits_the_command_s_time_from_each_transfer_it_made() {
     let second = Duration::from_secs(1);
-    let pushed = Split {
-        command: Duration::from_millis(76_400),
-        push: 224 * second,
-        inputs: None,
-        lfs: None,
-        sent_build: None,
-        sync_back: None,
-        outputs: None,
-    };
+    let pushed = pushed_split(second);
     let rows = [
         (
             "the push alone",
@@ -1027,14 +1029,81 @@ fn a_passed_line_on_a_builder_splits_the_command_s_time_from_each_transfer_it_ma
             "gate: passed in 301 s on builder (load-adjusted unknown: the sampler failed, past its ceiling of 300 s; command 300 s, push \
              224 s). Full output: out.log",
         ),
+        (
+            "the snapshot, the preflight, the outputs and the install, the preflight under a second",
+            Split {
+                snapshot: Some(9 * second),
+                preflight: Some(Duration::from_millis(999)),
+                outputs: Some(second),
+                install: Some(4 * second),
+                ..pushed
+            },
+            Some(70.4),
+            "gate: passed in 301 s on builder (load-adjusted 70 s, ceiling 300 s; command 76 s, push 224 s, snapshot 9 s, outputs 1 s, \
+             install 4 s). Full output: out.log",
+        ),
+        (
+            "the back check at one second",
+            Split {
+                back_check: Some(second),
+                ..pushed
+            },
+            Some(70.4),
+            "gate: passed in 301 s on builder (load-adjusted 70 s, ceiling 300 s; command 76 s, push 224 s, back check 1 s). \
+             Full output: out.log",
+        ),
     ];
-    for (name, split, adjusted, want) in rows {
+    check_builder_passed_rows(&rows);
+}
+
+/// Asserts each of `rows`, a name, a split, the box's adjusted figure and the passed line it wants, is the passed line
+/// of a 301 s run on `builder` with `second` its unit and a 300 s ceiling.
+fn check_builder_passed_rows(rows: &[(&str, Split, Option<f64>, &str)]) {
+    let second = Duration::from_secs(1);
+    for &(name, split, adjusted, want) in rows {
         assert_eq!(
             passed_line(Pass::On("builder", 301 * second, split, adjusted), 300, "out.log"),
             want,
             "{name}"
         );
     }
+}
+
+#[test]
+fn a_routed_release_journals_every_part_of_its_time_it_reached() {
+    let second = Duration::from_secs(1);
+    let split = Split {
+        command: Duration::from_millis(76_400),
+        push: 224 * second,
+        snapshot: Some(9 * second),
+        preflight: Some(Duration::from_millis(999)),
+        outputs: Some(second),
+        install: Some(4 * second),
+        ..Split::default()
+    };
+
+    assert_eq!(
+        phases(&split),
+        vec![
+            ("command", 76.4),
+            ("push", 224.0),
+            ("snapshot", 9.0),
+            ("preflight", 0.999),
+            ("outputs", 1.0),
+            ("install", 4.0),
+        ],
+        "every part the run reached, by journal name, in order, whatever it took"
+    );
+    let snapshot_only = Split {
+        snapshot: Some(9 * second),
+        preflight: Some(Duration::from_millis(999)),
+        ..Split::default()
+    };
+    assert_eq!(
+        phases(&snapshot_only),
+        Vec::new(),
+        "a client that reached neither the push nor the run call has no phases"
+    );
 }
 
 #[test]

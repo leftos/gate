@@ -1551,7 +1551,8 @@ fn a_pass_that_sent_inputs_names_them_in_its_split() {
     // The case's first run meets a new work folder: its 3600 s ceiling is raised to 5400 s.
     let line = Regex::new(concat!(
         r"(?m)^gate: passed in \d+ s on builder ",
-        r"\(load-adjusted \d+ s, ceiling 5400 s; command \d+ s, push \d+ s, inputs \d+ s\)\. ",
+        r"\(load-adjusted \d+ s, ceiling 5400 s; command \d+ s, push \d+ s",
+        r"(?:, snapshot \d+ s)?(?:, preflight \d+ s)?, inputs \d+ s\)\. ",
         r"Full output: .*out\.log\r?$",
     ))
     .expect("the pattern is valid");

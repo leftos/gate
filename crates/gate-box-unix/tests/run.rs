@@ -33,7 +33,7 @@ mod unix {
     use gate_inputs::pack::Packer;
     use gate_wire::LFS_NO_SCRATCH;
     use gate_wire::stamp::{Tag, unstamped};
-    use gate_wire::{BACK_COMMIT_NONE, BoxKill, Refusal, adjusted_prefix, busy_line, escaped, killed_line, refused_line, started_line};
+    use gate_wire::{BoxKill, Refusal, adjusted_prefix, back_none_line, busy_line, escaped, killed_line, refused_line, started_line};
     use serde_json::{Value, json};
 
     const KEY: &str = "repo-0123abcd";
@@ -1101,6 +1101,7 @@ mod unix {
         assert_eq!(ended.status, Some(0), "{:?}", ended.err);
         assert_eq!(texts(&ended.out), ["hi"], "the command's output");
         let marker = started_line(NONCE);
+        let none = back_none_line(NONCE);
         let err = ended.err_texts();
         let started = err.iter().position(|line| *line == marker).expect("the start marker on standard error");
         let there = err
@@ -1121,12 +1122,12 @@ mod unix {
             !ended
                 .err_texts()
                 .iter()
-                .any(|line| line.starts_with("gate: ") && !line.starts_with(unread_path) && *line != BACK_COMMIT_NONE),
+                .any(|line| line.starts_with("gate: ") && !line.starts_with(unread_path) && *line != none.as_str()),
             "no gate line but the one saying nothing changed: {:?}",
             ended.err
         );
         assert_eq!(
-            ended.err_texts().iter().filter(|line| **line == BACK_COMMIT_NONE).count(),
+            ended.err_texts().iter().filter(|line| **line == none.as_str()).count(),
             1,
             "the box says the command changed nothing: {:?}",
             ended.err
@@ -5259,11 +5260,12 @@ mod unix {
             ended.err
         );
         assert_eq!(case.back(), None, "no back commit: {:?}", ended.err);
+        let none = back_none_line(NONCE);
         let texts = ended.err_texts();
         assert!(
             !texts
                 .iter()
-                .any(|line| *line == BACK_COMMIT_NONE || line.starts_with("gate: remote sync-back failed")),
+                .any(|line| *line == none.as_str() || line.starts_with("gate: remote sync-back failed")),
             "no back commit is tried: {texts:?}"
         );
         ended
