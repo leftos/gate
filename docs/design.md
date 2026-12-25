@@ -2000,9 +2000,9 @@ A leading byte order mark is skipped, any other key is a problem, and any proble
 
 A warm-up command is worded for the builder as a routed run's words are. A command whose first word is `git` or `prek`, named by any path or sent as that program's name (`C:\x\git.exe.exe status`), is a file problem, `gate: warm: .gate/warmup.toml command <n> starts with <word>, which a routed run never sends`; a first word naming another program by a path outside the worktree is sent as the program's name ([Routing](#routing), the in-worktree path rewrite), not a file problem.
 
-A repo's tracked `.gate/stage.toml` declares a commit stage's preparation, read on the builder from the stage's checkout ([The box side](#the-box-side), stage preparation): the schema of `.gate/warmup.toml`, read by `read_warmup` with its limits, except that a missing `timeout` is 600 seconds, not 1800.
+A repo's tracked `.gate/stage.toml` declares the preparation of a commit stage and of a routed `prek run` that names its files, read on the Windows builder from the run's checkout ([The box side](#the-box-side), stage preparation): the schema of `.gate/warmup.toml`, read by `read_warmup` with its limits, except that a missing `timeout` is 600 seconds, not 1800.
 
-The file is read on commit stages only, never from the declarations folder or on the PC, and a problem of the file refuses the stage's run. A command whose first word is `git` or `prek` is a problem here as in a warm-up.
+The file is read on those two kinds of run only, never from the declarations folder or on the PC, and a problem of the file refuses the run. A command whose first word is `git` or `prek` is a problem here as in a warm-up.
 
 The judge, `gate_router::warm::judge`, says where a work folder's warm-up stands, given the repo's consent, the file, the work folder's record and whether its warm-up lock is held; `gate check`'s warm-up item reads it, and a routed run does not.
 
@@ -3596,7 +3596,7 @@ A command that names none of those, whose first positional word is a folder that
 
     **Toolchain manifest** (GATE-206, GATE-209): a repo's `.gate/toolchain.toml` declares what a routed run's builder must have beyond the .NET SDK, and `remote/toolchain.rs` reads it as data from text the caller hands over.
 
-    [`gate check`](#gate-check) reads it from the worktree on disk and says what this PC lacks; a routed run with parity reads it from the snapshot's git tree (the only one of the repo's `.gate` files read there; `stage.toml` is read on the builder, from the stage's checkout, and `siblings.toml`, `desktop.toml`, `local.toml`, `env.toml`, `spare.toml`, `warmup.toml` and `windows.toml` are read from the worktree on disk) and refuses the route when the builder lacks a tool it declares (below).
+    [`gate check`](#gate-check) reads it from the worktree on disk and says what this PC lacks; a routed run with parity reads it from the snapshot's git tree (the only one of the repo's `.gate` files read there; `stage.toml` is read on the builder, from the run's checkout, and `siblings.toml`, `desktop.toml`, `local.toml`, `env.toml`, `spare.toml`, `warmup.toml` and `windows.toml` are read from the worktree on disk) and refuses the route when the builder lacks a tool it declares (below).
 
     `toolchain::meets` compares a found version with a minimum. A repo's sibling worktrees are not declared here but in `.gate/siblings.toml` ([Sibling worktrees](#routing)), whose problems keep a run local.
 
@@ -4973,7 +4973,7 @@ Built verbs:
 
   The checkout lines: just before the checkout, the box says `gate-remote-checkout: <nonce> start` on stderr with the payload's `Nonce`, and just after the checkout succeeds `gate-remote-checkout: <nonce> done <s.sss>`, the seconds it took to three decimals. The span is the whole checkout: the fetch, the LFS cover check, the LFS scratch folder, the checkout and the clean. A checkout that fails says no done line. They are protocol lines, said without a stamp.
 
-  The start marker: just before it launches the command, before the donor console and the launch, the box says `gate-remote-started: <nonce>` on stderr once, with the payload's `Nonce`; a launch then refused or stopped has said it too. A warm-up says it once, after every tool and package restore and before its first command, and not again before the later ones. A commit stage's preparation says none, so a refusal after it still falls back.
+  The start marker: just before it launches the command, before the donor console and the launch, the box says `gate-remote-started: <nonce>` on stderr once, with the payload's `Nonce`; a launch then refused or stopped has said it too. A warm-up says it once, after every tool and package restore and before its first command, and not again before the later ones. A stage preparation says none, so a refusal after it still falls back.
 
   Warm-up: a `run` with `WarmCommands` lays out and readies the work folder, restores the tools and the pnpm, bun and npm packages of every command, as a run does, then removes `{Work}.warm`, says the start marker and runs each command in order as a run's command is run (the stop signal looked at before each, and a client gone found by the heartbeat ending it with 255 and no line of its own).
 
@@ -5169,7 +5169,7 @@ Built verbs:
 
   Otherwise the line is git's own `gate: remote checkout failed (status <n>)`.
 
-  The steps are the layout, fetch, the commit probe, checkout, clean, `lfs pointer listing` (with a scratch folder) and back ref reset (the git steps once per repo on a pair run, main first), the broken `.venv` clear (below), the dotnet tool restore, the sent project restore of a run with a `SentDigest`, the framework override's restore of a run with a `PreRestore`, the package restore (pnpm, bun or npm), a commit stage's preparation (below), then the command, then the sync-back.
+  The steps are the layout, fetch, the commit probe, checkout, clean, `lfs pointer listing` (with a scratch folder) and back ref reset (the git steps once per repo on a pair run, main first), the broken `.venv` clear (below), the dotnet tool restore, the sent project restore of a run with a `SentDigest`, the framework override's restore of a run with a `PreRestore`, the package restore (pnpm, bun or npm), the stage preparation of a commit stage or a `prek run` naming its files (below), then the command, then the sync-back.
 
   A failing step prints `gate: remote <fetch|checkout|clean|lfs pointer listing|back ref reset|reset|head ref delete> failed (status <n>)` and exits `n`.
 
@@ -5279,13 +5279,13 @@ Built verbs:
 
   A lockfile or package file that cannot be read prints `gate: remote could not read the lockfile <path>: <error>` or `gate: remote could not read the package file <path>: <error>`, and a record that cannot be written prints `gate: remote could not write <Work>.packages: <error>`; these exit 1. A record that cannot be read prints `gate: remote could not read <Work>.packages: <error>; installing the packages` and installs. Folders and paths in every line are escaped.
 
-  **Stage preparation** (`boxside/stage_prep.rs`). A commit stage's run (`CommitStage` true) reads `.gate/stage.toml` from the stage's checkout at the place folder after the restores and before the command, so a hook that needs restored output finds it: yaat's `dotnet format --no-restore` needs the `obj` that `dotnet restore` writes, which a cold work folder lacks. Any other run never reads the file, and a repo without it prepares nothing ([Formats](#formats)).
+  **Stage preparation** (`boxside/stage_prep.rs`). A commit stage's run (`CommitStage` true) and a run whose command is a `prek run` naming its files (`gate_router::is_prek_naming_files`) read `.gate/stage.toml` from the root of the main repo's tree, whatever the run's `Subfolder`, and run its commands there after the restores and before the command, so a hook that needs restored output finds it: yaat's `dotnet format --no-restore` needs the `obj` that `dotnet restore` writes, which a cold work folder lacks. Any other run never reads the file, and a repo without it prepares nothing ([Formats](#formats)).
 
   The commands run in order through the warm-up's command path (`each_command` with `Of::StagePrep`): the run's environment, job and restricted token, no start marker and no kill tag. They share one budget in load-adjusted seconds, `min(the file's timeout, the run's ceiling / 3)`, at least 1, so the hooks keep real time; the file's `timeout` is 600 when it sets none.
 
   Each command says `gate: remote stage prep: running <words>` before it and `gate: remote stage prep: <words> passed in <s> s` after it. Once all passed, the box checks that the tree is as the snapshot had it: `git diff --name-only <snapshot>` plus the untracked files git does not ignore, of every repo of the run, a sibling's path named `../<sibling>/<path>`. Ignored files, the point of a preparation, do not count.
 
-  Anything else refuses the run before the command: one of the lines below, then the `tools` refusal tag and `gate: the stage's preparation failed on this builder; the commit's hooks will not run here`, status 75, so the stage moves to the next builder or the hooks run on the PC.
+  Anything else refuses the run before the command: one of the lines below, then the `tools` refusal tag and `gate: the stage's preparation failed on this builder; the hooks will not run here`, status 75, so the run moves to the next builder or the hooks run on the PC.
   - `gate: remote stage prep failed: <words> exited <status>`
   - `gate: remote stage prep failed: <words> ran past its budget of <n> s`
   - `gate: remote stage prep failed: its budget of <n> s ran out before <words>`

@@ -1828,17 +1828,18 @@ fn hook_prek(inputs: &Inputs<'_>) -> bool {
 }
 
 /// Whether the command can never route: one a warm-up or stage-prep file refuses ([`names_git_or_prek`]) unless it is a
-/// `prek run` naming its files ([`names_its_files`]). A caller holding words the rewrite has sent ([`Rewritten::words`])
+/// `prek run` naming its files ([`is_prek_naming_files`]). A caller holding words the rewrite has sent ([`Rewritten::words`])
 /// asks the same of those, so a `git` the rewrite sends a name for stays here too.
 #[must_use]
 pub fn stays_local(words: &[String]) -> bool {
-    if !names_git_or_prek(words) {
-        return false;
-    }
-    let Some((index, word)) = first_word(words) else {
-        return true;
-    };
-    !eq_ignoring_case(file_stem(word), "prek") || !names_its_files(&words[index + 1..])
+    names_git_or_prek(words) && !is_prek_naming_files(words)
+}
+
+/// Whether the command is a `prek run` naming its files ([`names_its_files`]), the one `prek` command that can route:
+/// its first non-empty word's file stem is `prek` in any letter case.
+#[must_use]
+pub fn is_prek_naming_files(words: &[String]) -> bool {
+    first_word(words).is_some_and(|(index, word)| eq_ignoring_case(file_stem(word), "prek") && names_its_files(&words[index + 1..]))
 }
 
 /// Whether the command is one a warm-up or stage-prep file refuses: it has no non-empty word, or its first one's file

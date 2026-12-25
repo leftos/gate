@@ -15096,7 +15096,7 @@ fn a_commit_stage_whose_box_refuses_tools_runs_the_local_hooks() {
     let (pid, outcome) = finish_with_pid(stage_gate(&case, &steps));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    let refusal = "gate: the stage's preparation failed on this builder; the commit's hooks will not run here";
+    let refusal = "gate: the stage's preparation failed on this builder; the hooks will not run here";
     assert!(outcome.stderr.lines().any(|said| said.ends_with(refusal)), "{outcome:?}");
     assert!(local_hooks_ran(&case), "the commit ran its hooks here: {outcome:?}");
     assert_eq!(git_out(&case, &[], &["rev-parse", "HEAD~1"]), base, "the commit was made: {outcome:?}");

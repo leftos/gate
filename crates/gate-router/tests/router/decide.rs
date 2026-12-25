@@ -11,8 +11,8 @@ use gate_router::{
     BuildSettings, BuildTarget, Builder, BuilderOs, CARRIED_INPUT, Config, ConfigProblem, CrossBlocked, CrossTarget, DROPPED_NO_BUILD_LINE,
     DotnetTarget, ElsewhereRead, Facts, FolderSends, GitignoredInput, Inputs, InstalledLayout, LocalReason, NO_OUTPUTS_LINE, Nested,
     PROJECT_EXTENSIONS, Pattern, PinRefusal, Place, RemoteRun, Route, SiblingFolder, Slot, Target, UsedTool, UserToolKind, build_settings,
-    builder_words, decide, dotnet_builds, dotnet_target, is_cargo, is_dotnet, is_usable_host, later_run, named_tree_paths, pattern_for,
-    pre_restore_words, sdk_build_target, target, without_no_build, without_no_restore, work_folder_key,
+    builder_words, decide, dotnet_builds, dotnet_target, is_cargo, is_dotnet, is_prek_naming_files, is_usable_host, later_run, named_tree_paths,
+    pattern_for, pre_restore_words, sdk_build_target, target, without_no_build, without_no_restore, work_folder_key,
 };
 
 use crate::support::{FakeFacts, HEAD, ROOT, carried, fake_id, heavy, light, place_at, sibling_root, words};
@@ -694,6 +694,28 @@ fn a_prek_run_naming_its_files_routes_on_its_repo_s_pattern() {
         Some(("PREK.EXE run --files=src/a.cs".to_owned(), false)),
         "the patterns are asked about it, so it no longer stays here by name"
     );
+}
+
+#[test]
+fn only_a_prek_run_naming_its_files_is_one() {
+    let cases: [(&[&str], bool); 13] = [
+        (&["prek", "run", "--files", "src/a.cs"], true),
+        (&["prek", "run", "--all-files"], true),
+        (&["prek", "run", "-a"], true),
+        (&["PREK.EXE", "run", "--files=src/a.cs"], true),
+        (&[r".\prek.cmd", "run", "--all-files"], true),
+        (&["", "prek", "run", "-a"], true),
+        (&["prek", "run"], false),
+        (&["prek", "run", "--hook-stage", "pre-commit"], false),
+        (&["prek", "--files", "x", "run"], false),
+        (&["prek", "autoupdate", "--all-files"], false),
+        (&["git", "run", "--all-files"], false),
+        (&["dotnet", "run", "--all-files"], false),
+        (&[], false),
+    ];
+    for (command, expected) in cases {
+        assert_eq!(is_prek_naming_files(&words(command)), expected, "{command:?}");
+    }
 }
 
 #[test]

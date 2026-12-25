@@ -322,7 +322,7 @@ pub(super) fn no_head(repo: &Repo<'_>, head: &str) -> String {
 
 /// The run after its checkout and up to its command: the subfolder found, the repo's dotnet tools restored, a sent build's
 /// projects restored ([`tools::update_sent`]), a framework override restored ([`tools::update_pre`]), for a pnpm or bun
-/// command its packages installed and, on a commit stage, the repo's stage preparation run; else `Err` with the status
+/// command its packages installed and, for the runs that read one, the repo's stage preparation run; else `Err` with the status
 /// the run ends on, its lines said, as [`ready`] gives it.
 fn restored(
     request: &Request<'_>,
@@ -343,7 +343,7 @@ fn restored(
         .and_then(|()| tools::update_sent(request, folders.place, beat, console))
         .and_then(|()| tools::update_pre(request, folders.place, beat, console))
         .and_then(|()| packages::update(request, git, folders, beat, console))
-        .and_then(|()| stage_prep::update(request, (git, lfs), folders.place, beat, console));
+        .and_then(|()| stage_prep::update(request, (git, lfs), beat, console));
     match restored {
         // A refusal, its tag said, syncs nothing back: after the tools' the PC runs the command itself, after a `sent` one
         // it runs the command again on the builder without its `--no-build`.

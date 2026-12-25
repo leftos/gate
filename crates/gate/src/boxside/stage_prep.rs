@@ -1,14 +1,15 @@
-//! A commit stage's preparation: the commands a repo declares in its tracked `.gate/stage.toml`, the schema of
-//! `.gate/warmup.toml` ([`read_warmup`]) with [`DEFAULT_SECONDS`] when it sets no `timeout`, run in the stage's checkout
-//! after its tools and packages and before its hooks, so a hook that needs restored output finds it. Any other run never
-//! reads the file, and a repo without it prepares nothing.
+//! A run's stage preparation: the commands a repo declares in its tracked `.gate/stage.toml`, the schema of
+//! `.gate/warmup.toml` ([`read_warmup`]) with [`DEFAULT_SECONDS`] when it sets no `timeout`, run in the main repo's tree
+//! after its tools and packages and before its hooks, so a hook that needs restored output finds it. A commit stage's run
+//! and a routed `prek run` naming its files ([`is_prek_naming_files`]) read the file; any other run never reads it, and
+//! a repo without it prepares nothing.
 //!
-//! The commands run on every commit stage, in order, as a warm-up's do ([`each_command`]), under one budget in
-//! load-adjusted seconds: the file's, held to a third of the run's ceiling so the commit's hooks keep real time
-//! ([`budget_of`]). No start marker is said for them, so a refusal still falls back.
+//! The commands run on every commit stage and every such `prek run`, in order, as a warm-up's do ([`each_command`]),
+//! under one budget in load-adjusted seconds: the file's, held to a third of the run's ceiling so the hooks keep real
+//! time ([`budget_of`]). No start marker is said for them, so a refusal still falls back.
 //!
 //! The first command that fails, cannot start or runs past the budget refuses the run with status 75, as a failed tool
-//! restore does: the commit's hooks do not run on this builder. So does a file naming `git` or `prek`, which a routed run
+//! restore does: the hooks do not run on this builder. So does a file naming `git` or `prek`, which a routed run
 //! never sends, a process left holding the job's name, and a preparation that changed a tree of the run, since its edits
 //! would pass for the hooks' fixes; ignored files, the point of a preparation, do not count. A stop or a client gone ends
 //! the run instead, whatever else went wrong ([`Stage::failed`]). A file with problems or a command that exits clears
@@ -22,6 +23,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use gate_router::escaped;
+use gate_router::is_prek_naming_files;
 use gate_router::warm::{WarmupFile, never_sent_problems, read_warmup};
 
 use crate::boxside::lfs::RunLfs;
@@ -39,7 +41,7 @@ const CEILING_SHARE: u64 = 3;
 /// How long the hooks' start may wait for the name of the last command's job, in wall time.
 const PREP_JOB_FREED_LIMIT: Duration = Duration::from_secs(30);
 /// The line after a refusal's tag. A `tools` refusal can move to another builder before the PC.
-const REFUSAL_LINE: &str = "gate: the stage's preparation failed on this builder; the commit's hooks will not run here";
+const REFUSAL_LINE: &str = "gate: the stage's preparation failed on this builder; the hooks will not run here";
 
 /// What a `.gate/stage.toml` declares.
 #[derive(Debug)]
@@ -50,10 +52,10 @@ struct Declared {
     seconds: u64,
 }
 
-/// What `<place>/.gate/stage.toml` declares, `None` when there is no such file; else its problems, among them a command
-/// a routed run never sends ([`never_sent_problems`]).
-fn declared(place: &Path) -> Result<Option<Declared>, Vec<String>> {
-    let bytes = match fs::read(place.join(".gate").join("stage.toml")) {
+/// What `.gate/stage.toml` in the main repo's tree declares, `None` when there is no such file; else its problems, among
+/// them a command a routed run never sends ([`never_sent_problems`]).
+fn declared(tree: &Path) -> Result<Option<Declared>, Vec<String>> {
+    let bytes = match fs::read(tree.join(".gate").join("stage.toml")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(vec![format!("cannot read it: {error}")]),
@@ -116,7 +118,7 @@ impl CommandLines for PrepLines {
 }
 
 /// Refuses the run, its failure already said: under the box's output lock, so no line lands between them, the `tools`
-/// tag and the line saying the hooks do not run here; 75.
+/// tag and the line saying the hooks will not run here; 75.
 fn refused(request: &Request<'_>, beat: &Beat<'_>, console: &mut Console) -> u32 {
     let _held = beat.lock.lock().unwrap_or_else(PoisonError::into_inner);
     stamping::protocol(console, &refused_line(request.nonce, Refusal::Tools));
@@ -145,7 +147,7 @@ fn ending(clean: bool, status: Option<u32>) -> Ending {
     }
 }
 
-/// One commit stage's preparation.
+/// One run's stage preparation: a commit stage's or a routed `prek run` naming its files.
 struct Stage<'a, 'b> {
     request: &'a Request<'b>,
     beat: &'a Beat<'b>,
@@ -167,12 +169,12 @@ impl Stage<'_, '_> {
         }
     }
 
-    /// Runs the file's commands under their budget; `Err` with the status the run ends on.
-    fn commands(&self, file: &Declared, place: &Path, console: &mut Console) -> Result<(), u32> {
+    /// Runs the file's commands under their budget in the main repo's tree; `Err` with the status the run ends on.
+    fn commands(&self, file: &Declared, tree: &Path, console: &mut Console) -> Result<(), u32> {
         let budget = budget_of(file.seconds, self.request.timeout);
         let list = Commands {
             list: &file.commands,
-            place,
+            place: tree,
             budget: Some(budget),
             of: Of::StagePrep,
         };
@@ -206,15 +208,23 @@ impl Stage<'_, '_> {
     }
 }
 
-/// Runs the preparation `<place>/.gate/stage.toml` declares when the run is a commit stage's. `Ok` when the run is
-/// another's, there is no file, or every command passed and left the trees as they were; else `Err` with the status the
-/// run ends on, its lines already said ([`Stage::failed`]).
-pub(crate) fn update(request: &Request<'_>, held: (&WorkGit, &RunLfs), place: &Path, beat: &Beat<'_>, console: &mut Console) -> Result<(), u32> {
-    if !request.commit_stage() {
+/// Whether the run reads `.gate/stage.toml`: a commit stage's run, or a run one of whose commands is a `prek run` naming
+/// its files ([`is_prek_naming_files`]).
+fn reads_stage_toml(request: &Request<'_>) -> bool {
+    request.commit_stage() || request.commands.iter().any(|words| is_prek_naming_files(words))
+}
+
+/// Runs the preparation that `.gate/stage.toml` in the main repo's tree declares when the run is a commit stage's or
+/// one of whose commands is a `prek run` naming its files. `Ok` when the run is another's, there is no file, or every
+/// command passed and left the trees as they were; else `Err` with the status the run ends on, its lines already said
+/// ([`Stage::failed`]).
+pub(crate) fn update(request: &Request<'_>, held: (&WorkGit, &RunLfs), beat: &Beat<'_>, console: &mut Console) -> Result<(), u32> {
+    if !reads_stage_toml(request) {
         return Ok(());
     }
     let stage = Stage { request, beat };
-    let file = match declared(place) {
+    let tree = Path::new(request.tree());
+    let file = match declared(tree) {
         Ok(Some(file)) => file,
         Ok(None) => return Ok(()),
         Err(problems) => {
@@ -222,7 +232,7 @@ pub(crate) fn update(request: &Request<'_>, held: (&WorkGit, &RunLfs), place: &P
             return Err(stage.failed(&failures, None, console));
         }
     };
-    stage.commands(&file, place, console)?;
+    stage.commands(&file, tree, console)?;
     stage.job_freed(console)?;
     stage.trees_unchanged(held, console)
 }

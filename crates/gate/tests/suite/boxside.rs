@@ -6399,7 +6399,7 @@ fn assert_stage_prep_refused(payload: &Value, outcome: &Outcome, said: &[&str]) 
     assert_eq!(outcome.stdout, "", "the command never ran");
     let stderr = after_checkout(payload, &outcome.stderr);
     let refusal = format!(
-        "{}\ngate: the stage's preparation failed on this builder; the commit's hooks will not run here\n",
+        "{}\ngate: the stage's preparation failed on this builder; the hooks will not run here\n",
         refused_line(payload, "tools")
     );
     let tagged = stderr.find(&refusal);
@@ -6618,6 +6618,101 @@ fn an_ordinary_run_never_reads_stage_toml() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(outcome.stdout, "ran\n");
     assert!(!outcome.stderr.contains("stage prep"), "{outcome:?}");
+}
+
+#[test]
+fn a_prek_run_naming_its_files_runs_the_repo_s_stage_prep_before_its_command() {
+    let case = Case::new("box_run_stage_prep_prek");
+    let marker = shown(&case.folder().join("prep-marker"));
+    let mut payload = box_payload(&case, "k", &[r".\prek.cmd", "run", "--all-files"]);
+    let shows_marker = format!("@type \"{marker}\"\r\n");
+    let prep = stage_toml(&[FAKE_TOOL, "mark", &marker], "");
+    snapshot(
+        &case,
+        &mut payload,
+        &[("prek.cmd", shows_marker.as_str()), ("a.txt", "a\n"), (".gate/stage.toml", &prep)],
+    );
+
+    let outcome = run_box(&case, &payload);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stdout, "run\n", "the command read what the preparation wrote");
+    let words = format!("{FAKE_TOOL} mark {marker}");
+    let said = lines(&outcome.stderr);
+    let running = format!("gate: remote stage prep: running {words}");
+    let passed = format!("gate: remote stage prep: {words} passed in ");
+    let start = started_line(&payload);
+    let running = said.iter().position(|line| *line == running);
+    let passed = said
+        .iter()
+        .position(|line| line.strip_prefix(passed.as_str()).is_some_and(|rest| rest.ends_with(" s")));
+    let started = said.iter().position(|line| *line == start);
+    assert!(
+        matches!((running, passed, started), (Some(running), Some(passed), Some(started)) if running < passed && passed < started),
+        "running, then passed, then the start marker: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_prek_run_naming_its_files_whose_stage_prep_fails_is_refused_before_its_command() {
+    let case = Case::new("box_run_stage_prep_prek_fails");
+    let mut payload = box_payload(&case, "k", &[r".\prek.cmd", "run", "--all-files"]);
+    let prep = stage_toml(&[FAKE_TOOL, "exit", "3"], "");
+    snapshot(
+        &case,
+        &mut payload,
+        &[("prek.cmd", "@exit /b 0\r\n"), ("a.txt", "a\n"), (".gate/stage.toml", &prep)],
+    );
+
+    let outcome = run_box(&case, &payload);
+
+    let failed = format!("gate: remote stage prep failed: {FAKE_TOOL} exit 3 exited 3");
+    assert_stage_prep_refused(&payload, &outcome, &[&failed]);
+}
+
+#[test]
+fn a_prek_run_naming_no_files_never_reads_stage_toml() {
+    let case = Case::new("box_run_stage_prep_prek_no_files");
+    let mut payload = box_payload(&case, "k", &[r".\prek.cmd", "run"]);
+    let prep = stage_toml(&[FAKE_TOOL, "exit", "3"], "");
+    snapshot(
+        &case,
+        &mut payload,
+        &[("prek.cmd", "@exit /b 0\r\n"), ("a.txt", "a\n"), (".gate/stage.toml", &prep)],
+    );
+
+    let outcome = run_box(&case, &payload);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(!outcome.stderr.contains("stage prep"), "{outcome:?}");
+}
+
+#[test]
+fn a_prek_run_from_a_subfolder_runs_the_root_s_stage_prep_in_the_root() {
+    let case = Case::new("box_run_stage_prep_prek_subfolder");
+    let marker = shown(&case.folder().join("prep-marker"));
+    let mut payload = box_payload(&case, "k", &[r".\prek.cmd", "run", "--all-files"]);
+    payload["Subfolder"] = json!("web");
+    let stage = format!("@cd>\"{marker}\"\r\n");
+    let shows_marker = format!("@type \"{marker}\"\r\n");
+    let prep = stage_toml(&[r".\stage.cmd"], "");
+    snapshot(
+        &case,
+        &mut payload,
+        &[
+            ("web/prek.cmd", shows_marker.as_str()),
+            ("stage.cmd", stage.as_str()),
+            (".gate/stage.toml", &prep),
+        ],
+    );
+
+    let outcome = run_box(&case, &payload);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(
+        outcome.stdout.trim().eq_ignore_ascii_case(field(&payload, "Work")),
+        "the preparation ran in the main repo's tree: {outcome:?}"
+    );
 }
 
 /// Runs a stage whose preparation waits for a file nothing makes under `rest` of its `.gate/stage.toml` and `timeout`
