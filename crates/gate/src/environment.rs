@@ -122,12 +122,12 @@ fn overrides(root: &ResolvedRoot, run: &str, marker: &str) -> Vec<Override> {
     overrides
 }
 
-/// The build-server settings of the run `run`: the compiler server's pipe and `MSBuild`'s node handshake are named by
-/// the run id, so no other run's command uses the servers this one starts; the `MSBuild` server, the compiler server and
-/// `MSBuild`'s node reuse are all off, an inherited `MSBUILDUSESERVER`, `UseSharedCompilation` or
-/// `MSBUILDDISABLENODEREUSE` included: nothing may idle in the command's job once its build has run, since a command
-/// that waits for its whole job (Godot's console wrapper waits for every process in it) never ends while an idle process
-/// holds it, and Roslyn's compiler server idles there for up to ten minutes.
+/// The build-server settings of the run `run`: the compiler server's pipe, `MSBuild`'s node handshake and the PDB
+/// server's endpoint are named by the run id, so no other run's command uses the servers this one starts; the `MSBuild`
+/// server, the compiler server and `MSBuild`'s node reuse are all off, an inherited `MSBUILDUSESERVER`,
+/// `UseSharedCompilation` or `MSBUILDDISABLENODEREUSE` included: nothing may idle in the command's job once its build
+/// has run, since a command that waits for its whole job (Godot's console wrapper waits for every process in it) never
+/// ends while an idle process holds it, and Roslyn's compiler server idles there for up to ten minutes.
 fn build_servers(run: &str) -> Vec<Override> {
     gate_wire::build_server_settings(run)
         .into_iter()
@@ -258,6 +258,7 @@ mod tests {
             (OsString::from("sharedcompilationid"), OsString::from("x")),
             (OsString::from("MSBuildUseServer"), OsString::from("1")),
             (OsString::from("MSBuildDisableNodeReuse"), OsString::from("0")),
+            (OsString::from("_mspdbsrv_endpoint_"), OsString::from("x")),
         ];
 
         let variables = Variables(inherited).with_build_servers("gate-box-ab");
@@ -275,6 +276,7 @@ mod tests {
         assert_eq!(named("MSBUILDUSESERVER"), [OsStr::new("0")]);
         assert_eq!(named("DOTNET_CLI_USE_MSBUILD_SERVER"), [OsStr::new("0")]);
         assert_eq!(named("MSBUILDDISABLENODEREUSE"), [OsStr::new("1")]);
+        assert_eq!(named("_MSPDBSRV_ENDPOINT_"), [OsStr::new("gate-box-ab")]);
     }
 
     #[test]

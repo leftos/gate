@@ -260,11 +260,15 @@ fn the_build_server_environment_reaches_the_command() {
         "GATE_SLOT_HELD",
         "env",
         "GATE_STATE_DIR",
+        "env",
+        "_MSPDBSRV_ENDPOINT_",
     ];
     let mut gate = case.gate(&run_words("out.log", &[], &command));
     // An inherited MSBuild server switch is overridden; node reuse is turned off by the gate itself, not inherited from a
-    // gate above the suite's own run.
-    gate.env("MSBUILDUSESERVER", "1").env_remove("MSBUILDDISABLENODEREUSE");
+    // gate above the suite's own run. An inherited PDB server endpoint is replaced with the run's own.
+    gate.env("MSBUILDUSESERVER", "1")
+        .env("_mspdbsrv_endpoint_", "inherited")
+        .env_remove("MSBUILDDISABLENODEREUSE");
     let running = start(gate);
     let pid = running.id();
 
@@ -287,6 +291,7 @@ fn the_build_server_environment_reaches_the_command() {
     );
     assert_eq!(lines[2..5], ["0", "0", "1"], "the MSBuild server and node reuse are off: {text}");
     assert_eq!(lines[6], shown(&case.root()), "{text}");
+    assert_eq!(lines[7], run_id.as_str(), "the PDB server endpoint is the run's: {text}");
 }
 
 /// The gate turns shared compilation off for every command it starts, an inherited `true` included: a command that waits

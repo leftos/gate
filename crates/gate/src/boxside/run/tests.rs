@@ -398,6 +398,7 @@ fn caller_pairs_never_undo_the_gates_own_settings() {
         ("MSBUILDUSESERVER".to_owned(), "1".to_owned()),
         ("DOTNET_CLI_USE_MSBUILD_SERVER".to_owned(), "1".to_owned()),
         ("MSBUILDDISABLENODEREUSE".to_owned(), "0".to_owned()),
+        ("_MSPDBSRV_ENDPOINT_".to_owned(), "theirs".to_owned()),
         ("Logging__EventLog__LogLevel__Default".to_owned(), "Warning".to_owned()),
     ];
 
@@ -407,6 +408,11 @@ fn caller_pairs_never_undo_the_gates_own_settings() {
     assert_eq!(variables.get("DOTNET_CLI_USE_MSBUILD_SERVER"), Some(OsStr::new("0")));
     assert_eq!(variables.get("MSBUILDDISABLENODEREUSE"), Some(OsStr::new("1")), "node reuse is off");
     assert_eq!(variables.get("SharedCompilationId"), Some(OsStr::new("gate-box-ab")), "the run's own id");
+    assert_eq!(
+        variables.get("_MSPDBSRV_ENDPOINT_"),
+        Some(OsStr::new("gate-box-ab")),
+        "the run's own endpoint"
+    );
     assert_eq!(variables.get("Logging__EventLog__LogLevel__Default"), Some(OsStr::new("None")));
 }
 

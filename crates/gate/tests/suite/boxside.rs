@@ -4250,7 +4250,7 @@ fn box_run_gives_the_command_its_run_s_compiler_server_id() {
     let case = Case::new("box_run_compiler_server_id");
     let mut payload = box_payload(&case, "k", &[r".\servers.cmd"]);
     let script = "@echo %SharedCompilationId% %MSBUILDNODEHANDSHAKESALT% %MSBUILDUSESERVER% %DOTNET_CLI_USE_MSBUILD_SERVER% \
-                  %MSBUILDDISABLENODEREUSE%\r\n";
+                  %MSBUILDDISABLENODEREUSE% %_MSPDBSRV_ENDPOINT_%\r\n";
     snapshot(&case, &mut payload, &[("servers.cmd", script)]);
 
     // Node reuse inherited on, so the case sees the box turn it off rather than a gate above the suite's own run.
@@ -4260,7 +4260,7 @@ fn box_run_gives_the_command_its_run_s_compiler_server_id() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(
         outcome.stdout,
-        format!("{run} {run} 0 0 1\n"),
+        format!("{run} {run} 0 0 1 {run}\n"),
         "the command's servers are named by its run, the MSBuild server and node reuse off: {outcome:?}"
     );
 }

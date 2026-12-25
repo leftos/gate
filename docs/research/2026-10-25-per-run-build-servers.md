@@ -42,7 +42,9 @@ None of the launchers asks for breakaway, so a server a job member starts is a m
 | `dotnet build-server shutdown` | n/a | Learn: "Shuts down build servers that are started from dotnet. By default, all servers are shut down." Options `--msbuild`, `--razor`, `--vbcscompiler` (https://learn.microsoft.com/dotnet/core/tools/dotnet-build-server) | It finds servers by their default names (sdk `BuildServerProvider.cs`), so a per-run pipe or a salted node is probably not found: inferred, not tested (I did not shut the shared server down, see 2) | |
 | sccache (not in use) | `SCCACHE_SERVER_PORT`, `SCCACHE_IDLE_TIMEOUT` | Per-run port gives a per-run server | "terminate after (by default) 10 minutes of inactivity" (https://github.com/mozilla/sccache/blob/main/README.md) | |
 
-Not verified: whether `vstest`/`testhost` processes outlive a `dotnet test` (none were seen after the runs here, but no test run was measured), the Razor rzc launcher's flags (legacy path only), and whether any daemon (mspdbsrv, a Framework `MSBuild.exe /nodemode` node) breaks away from the job (GATE-143).
+Not verified: whether `vstest`/`testhost` processes outlive a `dotnet test` (none were seen after the runs here, but no test run was measured), the Razor rzc launcher's flags (legacy path only), and whether a Framework `MSBuild.exe /nodemode` node breaks away from the job (GATE-143).
+
+`mspdbsrv` does not: one started inside a gate run ended with that run, while a second run that had compiled with it was still going. Every build of one user shares one `mspdbsrv` unless `_MSPDBSRV_ENDPOINT_` names another, so each run gets its run id there.
 
 ### Priority of an in-job server
 
