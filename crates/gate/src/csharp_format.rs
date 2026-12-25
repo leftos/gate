@@ -1,15 +1,18 @@
 //! `gate csharp format`: one C# repo's pre-commit format hook as a subcommand. A project formatted without its restored
 //! `obj` loads no source generators, so `dotnet format` adds `readonly` to an `[ObservableProperty]` field and the next
 //! build breaks with CS0191; each touched project is therefore restored first unless its `project.assets.json` is
-//! already there. The files are formatted until they stop changing, a changed file is staged only when every one of the
-//! hook's files was staged before it ran, and the commit is refused on a dead store.
+//! already there. A silent clean check right after the restore leaves a clean set alone at once; otherwise the files
+//! are formatted, checking clean again after each pass that changes a file, a changed file is staged only when every
+//! one of the hook's files was staged before it ran and nothing changed outside the passes, and a set that does not
+//! end clean is refused on a dead store.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use gate_args::CsharpFormatRequest;
@@ -22,6 +25,9 @@ use crate::run::find_program;
 /// The most format passes one run makes: IDE0008's fixer takes one of its sub-rules per pass (dotnet/roslyn#80349).
 const MOST_PASSES: u32 = 3;
 
+/// The next number for the clean check's temporary output file.
+static CAPTURE_FILES: AtomicU64 = AtomicU64::new(0);
+
 /// Runs the command's child programs: the one seam the unit tests script.
 trait Tools {
     /// Runs `program` with `words`, its output inherited, and returns its exit status.
@@ -29,9 +35,14 @@ trait Tools {
 
     /// Runs `program` with `words`, its output discarded, and returns its exit status.
     fn check(&mut self, program: &str, words: &[OsString]) -> io::Result<u32>;
+
+    /// Runs `program` with `words`, its stdin null and its outputs captured in one file, and answers whether it exited
+    /// 0 having printed only whitespace or nothing.
+    fn silent(&mut self, program: &str, words: &[OsString]) -> io::Result<bool>;
 }
 
-/// The real programs: the format passes inherit their output, the index checks discard theirs.
+/// The real programs: the format passes inherit their output, the clean check captures it in a temporary file, and
+/// the index checks discard theirs.
 struct Programs;
 
 impl Tools for Programs {
@@ -44,17 +55,64 @@ impl Tools for Programs {
             command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         })
     }
+
+    fn silent(&mut self, program: &str, words: &[OsString]) -> io::Result<bool> {
+        let (captured, file) = capture_file()?;
+        let errors = file.try_clone()?;
+        let status = spawn_child(program, words, |command| {
+            command.stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::from(errors));
+        })?
+        .wait()?;
+        let printed = fs::read(&captured.path)?;
+        Ok(status.success() && blank(&printed))
+    }
 }
 
-/// Runs `program` with `words`, `set_up` setting up the command's standard streams, and returns its exit status.
-fn spawn_with(program: &str, words: &[OsString], set_up: impl FnOnce(&mut Command)) -> io::Result<u32> {
+/// The temporary file the clean check's output goes to, removed when dropped.
+struct Captured {
+    path: PathBuf,
+}
+
+impl Drop for Captured {
+    fn drop(&mut self) {
+        // The file cannot be removed while a process left behind still holds it; the next check has a name of its own.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Makes a new temporary file for the clean check's output, answering it with its path; a name a killed run of the same
+/// pid left behind is passed over for the next number.
+fn capture_file() -> io::Result<(Captured, fs::File)> {
+    loop {
+        let number = CAPTURE_FILES.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("gate-csharp-format-{}-{number}.txt", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((Captured { path }, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Starts `program` with `words`, `set_up` setting up the command's standard streams.
+fn spawn_child(program: &str, words: &[OsString], set_up: impl FnOnce(&mut Command)) -> io::Result<Child> {
     let folder = std::env::current_dir()?;
     let found = find_program(program, &Variables::from_process(), &folder).map_err(io::Error::other)?;
     let mut command = Command::new(found);
     command.args(words);
     set_up(&mut command);
-    let status = gate_win32::spawn(&mut command)?.wait()?;
+    gate_win32::spawn(&mut command)
+}
+
+/// Runs `program` with `words`, `set_up` setting up the command's standard streams, and returns its exit status.
+fn spawn_with(program: &str, words: &[OsString], set_up: impl FnOnce(&mut Command)) -> io::Result<u32> {
+    let status = spawn_child(program, words, set_up)?.wait()?;
     Ok(status.code().map_or(u32::from(FAILED_STATUS), i32::cast_unsigned))
+}
+
+/// Whether `bytes` holds nothing but whitespace.
+fn blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(u8::is_ascii_whitespace)
 }
 
 /// Runs `gate csharp format`, and returns the exit status.
@@ -67,27 +125,44 @@ fn format_with(files: &[OsString], tools: &mut impl Tools, console: &mut Console
     if files.is_empty() {
         return 0;
     }
-    let projects = match projects(files, console) {
-        Ok(projects) => projects,
+    let clean = match prepare(files, tools, console) {
+        Ok(clean) => clean,
         Err(status) => return status,
     };
-    let status = restore(&projects, tools, console);
-    if status != 0 {
-        return status;
+    if clean {
+        return 0;
     }
     let staged = match staged_before(files, tools, console) {
         Ok(staged) => staged,
         Err(status) => return status,
     };
-    let changed = match format_passes(files, tools, console) {
-        Ok(changed) => changed,
+    let passes = match format_passes(files, tools, console) {
+        Ok(passes) => passes,
         Err(status) => return status,
     };
-    let status = stage(&changed, staged, tools, console);
+    let status = stage(&passes.changed, passes.may_stage(staged), tools, console);
     if status != 0 {
         return status;
     }
+    if passes.clean {
+        return 0;
+    }
     verify(files, tools, console)
+}
+
+/// Restores each touched project, then runs the clean check; answers whether the files are already clean.
+fn prepare(files: &[OsString], tools: &mut impl Tools, console: &mut Console) -> Result<bool, u32> {
+    let projects = projects(files, console)?;
+    let status = restore(&projects, tools, console);
+    if status != 0 {
+        return Err(status);
+    }
+    is_clean(files, tools, console)
+}
+
+/// Runs the clean check silently and answers whether it passed.
+fn is_clean(files: &[OsString], tools: &mut impl Tools, console: &mut Console) -> Result<bool, u32> {
+    started(tools.silent("dotnet", &clean_words(files)), "dotnet", console)
 }
 
 /// The projects `files` belong to, sorted without repeats: each file's nearest project folder, with every project in
@@ -212,32 +287,81 @@ fn modified(path: &Path) -> io::Result<SystemTime> {
     path.metadata()?.modified()
 }
 
-/// The format passes: repeat until the files stop changing, at most [`MOST_PASSES`], and answer the files a pass
-/// changed.
-fn format_passes(files: &[OsString], tools: &mut impl Tools, console: &mut Console) -> Result<Vec<OsString>, u32> {
-    let mut passes = 0;
-    let first = snapshots(files);
-    let mut before = first.clone();
-    let mut after;
-    loop {
-        passes += 1;
-        let status = start(tools, "dotnet", &format_words(files), console)?;
-        if status != 0 {
-            console.err(&format!("gate: csharp format: dotnet format failed (status {status})"));
-            return Err(status);
-        }
-        after = snapshots(files);
-        if after == before || passes >= MOST_PASSES {
-            break;
-        }
-        before.clone_from(&after);
+/// What the format passes did: the files a pass changed, whether the files ended clean, and whether files changed
+/// outside the passes.
+struct Passes {
+    changed: Vec<OsString>,
+    clean: bool,
+    outside_edits: bool,
+}
+
+impl Passes {
+    /// Whether the changed files may be staged: every hook file was `staged` before the run and nothing changed
+    /// outside the passes.
+    fn may_stage(&self, staged: bool) -> bool {
+        staged && !self.outside_edits
     }
+}
+
+/// One fixing pass and the snapshots right before and right after it.
+struct Step {
+    before: Vec<Option<Vec<u8>>>,
+    after: Vec<Option<Vec<u8>>>,
+    changed: bool,
+}
+
+/// Runs one loud fixing pass, answering the snapshots right before and right after it and whether it changed a file.
+fn fix_pass(files: &[OsString], tools: &mut impl Tools, console: &mut Console) -> Result<Step, u32> {
+    let before = snapshots(files);
+    let status = start(tools, "dotnet", &format_words(files), console)?;
+    if status != 0 {
+        console.err(&format!("gate: csharp format: dotnet format failed (status {status})"));
+        return Err(status);
+    }
+    let after = snapshots(files);
+    let changed = after != before;
+    Ok(Step { before, after, changed })
+}
+
+/// The fixing passes, starting with one pass: after a pass that changed a file, and while fewer than [`MOST_PASSES`]
+/// ran, the clean check ends the passes clean when it passes and the files did not change during it; a pass that
+/// changed nothing, the third, or a passing clean check that finds the files changed ends them not clean. Answers the
+/// files a pass changed, whether they ended clean, and whether files changed outside the passes.
+fn format_passes(files: &[OsString], tools: &mut impl Tools, console: &mut Console) -> Result<Passes, u32> {
+    let first = snapshots(files);
+    let mut held = first.clone();
+    let mut passes = 0;
+    let mut outside_edits = false;
+    let clean = loop {
+        passes += 1;
+        let step = fix_pass(files, tools, console)?;
+        if step.before != held {
+            outside_edits = true;
+        }
+        held = step.after;
+        if !step.changed || passes >= MOST_PASSES {
+            break false;
+        }
+        if is_clean(files, tools, console)? {
+            let checked = snapshots(files);
+            if checked != held {
+                outside_edits = true;
+                held = checked;
+                break false;
+            }
+            break true;
+        }
+    };
     if passes > 1 {
         console.err(&format!(
             "gate: csharp format: {passes} passes (IDE0008 fixes one sub-rule per pass, dotnet/roslyn#80349)"
         ));
     }
-    Ok(changed_files(files, &first, &after))
+    Ok(Passes {
+        changed: changed_files(files, &first, &held),
+        clean,
+        outside_edits,
+    })
 }
 
 /// The files whose contents in `last` differ from those in `first`, in the order given.
@@ -267,6 +391,23 @@ fn format_words(files: &[OsString]) -> Vec<OsString> {
         "--exclude-diagnostics",
         "IDE0059",
         "IDE0060",
+        "IDE0130",
+        "--include",
+    ]);
+    words.extend(files.iter().cloned());
+    words
+}
+
+/// The words of the clean check: every fixer at info severity but the namespace one, verified and not changed.
+fn clean_words(files: &[OsString]) -> Vec<OsString> {
+    let mut words = os_words(&[
+        "format",
+        "style",
+        "--verify-no-changes",
+        "--severity",
+        "info",
+        "--no-restore",
+        "--exclude-diagnostics",
         "IDE0130",
         "--include",
     ]);
@@ -327,8 +468,8 @@ fn index_words(verb: &str, flag: &str, files: &[OsString]) -> Vec<OsString> {
     words
 }
 
-/// Stages the `changed` files a pass altered, when the hook's files were all `staged` before it ran, so the hook does
-/// not fail the commit on them.
+/// Stages the `changed` files a pass altered, when the hook's files were all `staged` before it ran and nothing
+/// changed outside the passes, so the hook does not fail the commit on them.
 fn stage(changed: &[OsString], staged: bool, tools: &mut impl Tools, console: &mut Console) -> u32 {
     if changed.is_empty() {
         return 0;
@@ -377,7 +518,7 @@ fn start_quiet(tools: &mut impl Tools, program: &str, words: &[OsString], consol
 }
 
 /// The result of starting `program`, a program that cannot start said and answered for.
-fn started(result: io::Result<u32>, program: &str, console: &mut Console) -> Result<u32, u32> {
+fn started<T>(result: io::Result<T>, program: &str, console: &mut Console) -> Result<T, u32> {
     result.map_err(|error| {
         console.err(&format!("gate: csharp format: cannot start {program}: {error}"));
         u32::from(FAILED_STATUS)
@@ -392,9 +533,10 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::{Component, Path, PathBuf};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::{Tools, format_with};
+    use super::{CAPTURE_FILES, Tools, capture_file, format_with};
     use crate::console::Console;
     use crate::test_support::temp_dir;
 
@@ -406,12 +548,27 @@ mod tests {
         quiet: bool,
     }
 
+    impl Call {
+        /// Whether this call is the clean check: a verification pass that excludes only the namespace rule.
+        fn is_clean_check(&self) -> bool {
+            self.words.get(2).is_some_and(|word| word == "--verify-no-changes") && self.words.iter().any(|word| word == "--exclude-diagnostics")
+        }
+    }
+
     /// What one scripted program answers.
     enum Answer {
         /// Exits with this status, after doing what the test asks first, when it asks anything.
         Status(u32, Option<Box<dyn FnMut()>>),
+        /// Exits with this status having printed something.
+        Printed(u32),
         /// Cannot start at all.
         CannotStart,
+    }
+
+    /// What one scripted answer gave back: its exit status and whether it printed anything.
+    struct Spoken {
+        status: u32,
+        printed: bool,
     }
 
     /// The programs a test scripts, in the order the command runs them, and what each call was.
@@ -450,11 +607,16 @@ mod tests {
                 .count()
         }
 
+        /// The clean-check calls it ran.
+        fn cleans(&self) -> Vec<&Call> {
+            self.verb("format").into_iter().filter(|call| call.is_clean_check()).collect()
+        }
+
         /// How many dead-store verify passes it ran.
         fn verifies(&self) -> usize {
             self.verb("format")
                 .iter()
-                .filter(|call| call.words.get(2).is_some_and(|word| word == "--verify-no-changes"))
+                .filter(|call| call.words.get(2).is_some_and(|word| word == "--verify-no-changes") && !call.is_clean_check())
                 .count()
         }
 
@@ -469,17 +631,22 @@ mod tests {
 
     impl Tools for Script {
         fn run(&mut self, program: &str, words: &[OsString]) -> io::Result<u32> {
-            self.record(program, words, false)
+            Ok(self.take(program, words, false)?.status)
         }
 
         fn check(&mut self, program: &str, words: &[OsString]) -> io::Result<u32> {
-            self.record(program, words, true)
+            Ok(self.take(program, words, true)?.status)
+        }
+
+        fn silent(&mut self, program: &str, words: &[OsString]) -> io::Result<bool> {
+            let spoken = self.take(program, words, true)?;
+            Ok(spoken.status == 0 && !spoken.printed)
         }
     }
 
     impl Script {
-        /// Records the call, `quiet` when it is one of the index checks, and answers the next scripted program.
-        fn record(&mut self, program: &str, words: &[OsString], quiet: bool) -> io::Result<u32> {
+        /// Records the call, `quiet` when it is a quiet check, and answers the next scripted program.
+        fn take(&mut self, program: &str, words: &[OsString], quiet: bool) -> io::Result<Spoken> {
             self.calls.push(Call {
                 program: program.to_owned(),
                 words: words.iter().map(|word| word.to_string_lossy().into_owned()).collect(),
@@ -493,8 +660,9 @@ mod tests {
                     if let Some(mut action) = action {
                         action();
                     }
-                    Ok(status)
+                    Ok(Spoken { status, printed: false })
                 }
+                Answer::Printed(status) => Ok(Spoken { status, printed: true }),
                 Answer::CannotStart => Err(io::Error::other("the program is not there")),
             }
         }
@@ -510,9 +678,9 @@ mod tests {
         Answer::Status(status, Some(Box::new(edit)))
     }
 
-    /// The two index answers of files that were all staged before the run.
-    fn staged() -> Vec<Answer> {
-        vec![status(0), status(0)]
+    /// Answers `status` having printed something.
+    fn printed(status: u32) -> Answer {
+        Answer::Printed(status)
     }
 
     /// An empty folder for `test`, without what an earlier run left in it.
@@ -585,7 +753,7 @@ mod tests {
         make_file(&root.join("obj").join("project.assets.json"));
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(0), status(0), status(0), status(0)]);
+        let (status, script, said) = run(&[&file], vec![status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0);
         assert!(script.verb("restore").is_empty(), "{:?}", script.spoken());
@@ -603,11 +771,16 @@ mod tests {
         make_file(&project);
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(0), status(0), status(0), status(0), status(0)]);
+        let (status, script, said) = run(&[&file], vec![status(0), status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         let verbs: Vec<&str> = script.calls.iter().map(|call| call.words[0].as_str()).collect();
-        assert_eq!(verbs, ["restore", "ls-files", "diff", "format", "format"], "{:?}", script.spoken());
+        assert_eq!(
+            verbs,
+            ["restore", "format", "ls-files", "diff", "format", "format"],
+            "{:?}",
+            script.spoken()
+        );
         assert_eq!(script.calls[0].program, "dotnet");
         assert!(said.contains(&format!("gate: csharp format: restored {}", project.display())), "{said:?}");
     }
@@ -621,19 +794,264 @@ mod tests {
         make_file(&root.join("obj").join("project.assets.json"));
         make_file(&file);
 
-        let (status, script, _) = run(&[&file], vec![status(0), status(0), status(0), status(0)]);
+        let (status, script, _) = run(&[&file], vec![status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0);
         let shown = file.display().to_string();
         assert_eq!(
             script.spoken(),
             [
+                format!("dotnet format style --verify-no-changes --severity info --no-restore --exclude-diagnostics IDE0130 --include {shown}"),
                 format!("git ls-files --error-unmatch -- {shown}"),
                 format!("git diff --quiet -- {shown}"),
                 format!("dotnet format style --severity info --no-restore --exclude-diagnostics IDE0059 IDE0060 IDE0130 --include {shown}"),
                 format!("dotnet format style --verify-no-changes --severity info --no-restore --diagnostics IDE0059 IDE0060 --include {shown}"),
             ]
         );
+    }
+
+    #[test]
+    fn a_capture_file_a_killed_run_left_is_passed_over() {
+        let number = CAPTURE_FILES.load(Ordering::Relaxed);
+        let left = std::env::temp_dir().join(format!("gate-csharp-format-{}-{number}.txt", std::process::id()));
+        fs::write(&left, "left behind").expect("the leftover can be written");
+
+        let made = capture_file();
+        fs::remove_file(&left).expect("the leftover is still there");
+
+        let (captured, _file) = made.expect("the next name is taken");
+        assert_ne!(captured.path, left);
+    }
+
+    #[test]
+    fn clean_files_start_one_format_and_no_other() {
+        let root = folder("csharp-format-clean");
+        make_file(&root.join("a.csproj"));
+        make_file(&root.join("obj").join("project.assets.json"));
+        let file = root.join("a.cs");
+        make_file(&file);
+
+        let (status, script, said) = run(&[&file], vec![status(0)]);
+
+        assert_eq!(status, 0, "{:?}", script.spoken());
+        assert!(script.verb("restore").is_empty(), "{:?}", script.spoken());
+        assert!(script.verb("ls-files").is_empty(), "{:?}", script.spoken());
+        assert!(script.verb("diff").is_empty(), "{:?}", script.spoken());
+        assert_eq!(script.formats(), 0, "{:?}", script.spoken());
+        assert_eq!(script.verifies(), 0, "{:?}", script.spoken());
+        assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
+        let calls = &script.calls;
+        assert_eq!(calls.len(), 1, "{:?}", script.spoken());
+        assert!(calls.iter().all(|call| call.quiet), "{:?}", script.spoken());
+        assert_eq!(calls[0].program, "dotnet");
+        let shown = file.display().to_string();
+        assert_eq!(
+            calls[0].words,
+            [
+                "format".to_owned(),
+                "style".to_owned(),
+                "--verify-no-changes".to_owned(),
+                "--severity".to_owned(),
+                "info".to_owned(),
+                "--no-restore".to_owned(),
+                "--exclude-diagnostics".to_owned(),
+                "IDE0130".to_owned(),
+                "--include".to_owned(),
+                shown,
+            ],
+            "{:?}",
+            script.spoken()
+        );
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn a_clean_check_that_prints_something_goes_on_to_the_pass() {
+        let root = folder("csharp-format-printed-clean");
+        make_file(&root.join("a.csproj"));
+        make_file(&root.join("obj").join("project.assets.json"));
+        let file = root.join("a.cs");
+        make_file(&file);
+
+        let answers = vec![printed(0), status(0), status(0), status(1)];
+        let (status, script, said) = run(&[&file], answers);
+
+        assert_eq!(status, 1, "{:?}", script.spoken());
+        assert_eq!(script.cleans().len(), 1, "{:?}", script.spoken());
+        assert_eq!(script.verb("ls-files").len(), 1, "{:?}", script.spoken());
+        assert_eq!(script.verb("diff").len(), 1, "{:?}", script.spoken());
+        assert_eq!(script.formats(), 1, "{:?}", script.spoken());
+        assert_eq!(script.verifies(), 0, "{:?}", script.spoken());
+        assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
+        assert_eq!(said, ["gate: csharp format: dotnet format failed (status 1)".to_owned()], "{said:?}");
+    }
+
+    /// Guards the first clean check running before the index check and the first snapshot: an edit saved while that
+    /// check loads the projects is seen by the index check and is not counted as a pass's change to stage.
+    #[test]
+    fn an_edit_saved_during_the_first_clean_check_is_not_staged() {
+        let root = folder("csharp-format-edit-during-clean");
+        make_file(&root.join("a.csproj"));
+        make_file(&root.join("obj").join("project.assets.json"));
+        let file = root.join("a.cs");
+        make_file(&file);
+        let saved = file.clone();
+
+        let answers = vec![edits(2, move || put(&saved, "edited")), status(0), status(1), status(0), status(0)];
+        let (status, script, said) = run(&[&file], answers);
+
+        assert_eq!(status, 0, "{:?}", script.spoken());
+        assert_eq!(script.cleans().len(), 1, "{:?}", script.spoken());
+        assert_eq!(script.formats(), 1, "{:?}", script.spoken());
+        assert_eq!(script.verifies(), 1, "{:?}", script.spoken());
+        assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn an_edit_saved_during_a_later_clean_check_is_not_staged() {
+        let root = folder("csharp-format-edit-during-later-clean");
+        make_file(&root.join("a.csproj"));
+        make_file(&root.join("obj").join("project.assets.json"));
+        let one = root.join("a.cs");
+        let two = root.join("b.cs");
+        make_file(&one);
+        make_file(&two);
+        let one_edited = one.clone();
+        let two_edited = two.clone();
+
+        let answers = vec![
+            status(2),
+            status(0),
+            status(0),
+            edits(0, move || put(&one_edited, "changed")),
+            edits(2, move || put(&two_edited, "edited")),
+            status(0),
+            status(0),
+        ];
+        let (status, script, said) = run(&[&one, &two], answers);
+
+        assert_eq!(status, 0, "{:?}", script.spoken());
+        assert_eq!(script.formats(), 2, "{:?}", script.spoken());
+        assert_eq!(script.verifies(), 1, "{:?}", script.spoken());
+        assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
+        assert!(
+            said.contains(&"gate: csharp format: left 2 changed file(s) unstaged: some files had changes outside the index".to_owned()),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn an_edit_saved_during_the_last_clean_check_is_not_staged() {
+        let root = folder("csharp-format-edit-during-last-clean");
+        make_file(&root.join("a.csproj"));
+        make_file(&root.join("obj").join("project.assets.json"));
+        let file = root.join("a.cs");
+        make_file(&file);
+        let first_edit = file.clone();
+        let last_edit = file.clone();
+
+        let answers = vec![
+            status(2),
+            status(0),
+            status(0),
+            edits(0, move || put(&first_edit, "one")),
+            edits(0, move || put(&last_edit, "two")),
+            status(7),
+        ];
+        let (status, script, said) = run(&[&file], answers);
+
+        assert_eq!(status, 7, "{:?}", script.spoken());
+        assert_eq!(script.formats(), 1, "{:?}", script.spoken());
+        assert_eq!(script.cleans().len(), 2, "{:?}", script.spoken());
+        assert_eq!(script.verifies(), 1, "{:?}", script.spoken());
+        assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
+        assert!(
+            said.contains(&"gate: csharp format: left 1 changed file(s) unstaged: some files had changes outside the index".to_owned()),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&"gate: csharp format: the dead-store check failed (status 7); IDE0059 and IDE0060 are never fixed for you".to_owned()),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_fixed_file_is_checked_again_and_ends_clean() {
+        let root = folder("csharp-format-fixed-clean");
+        make_file(&root.join("a.csproj"));
+        make_file(&root.join("obj").join("project.assets.json"));
+        let file = root.join("a.cs");
+        make_file(&file);
+        let edited = file.clone();
+
+        let answers = vec![
+            status(2),
+            status(0),
+            status(0),
+            edits(0, move || put(&edited, "changed")),
+            status(0),
+            status(0),
+        ];
+        let (status, script, said) = run(&[&file], answers);
+
+        assert_eq!(status, 0, "{:?}", script.spoken());
+        assert_eq!(script.cleans().len(), 2, "{:?}", script.spoken());
+        assert_eq!(script.formats(), 1, "{:?}", script.spoken());
+        assert_eq!(script.verifies(), 0, "{:?}", script.spoken());
+        let adds = script.verb("add");
+        assert_eq!(adds.len(), 1, "{:?}", script.spoken());
+        assert_eq!(adds[0].words, ["add".to_owned(), "--".to_owned(), file.display().to_string()]);
+        assert!(said.is_empty(), "{said:?}");
+        assert!(!said.iter().any(|line| line.contains("passes")), "{said:?}");
+    }
+
+    #[test]
+    fn a_dead_store_alone_is_refused_by_the_loud_check() {
+        let root = folder("csharp-format-dead-store");
+        make_file(&root.join("a.csproj"));
+        make_file(&root.join("obj").join("project.assets.json"));
+        let file = root.join("a.cs");
+        make_file(&file);
+
+        let answers = vec![status(2), status(0), status(0), status(0), status(2)];
+        let (status, script, said) = run(&[&file], answers);
+
+        assert_eq!(status, 2, "{:?}", script.spoken());
+        assert_eq!(script.cleans().len(), 1, "{:?}", script.spoken());
+        assert_eq!(script.formats(), 1, "{:?}", script.spoken());
+        assert_eq!(script.verifies(), 1, "{:?}", script.spoken());
+        assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
+        let verify = script
+            .verb("format")
+            .into_iter()
+            .find(|call| call.words.get(2).is_some_and(|word| word == "--verify-no-changes") && !call.is_clean_check())
+            .expect("the dead-store check ran");
+        assert!(!verify.quiet, "{:?}", script.spoken());
+        assert!(
+            said.contains(&"gate: csharp format: the dead-store check failed (status 2); IDE0059 and IDE0060 are never fixed for you".to_owned()),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_formatter_that_cannot_run_fails_at_the_pass() {
+        let root = folder("csharp-format-failed-pass");
+        make_file(&root.join("a.csproj"));
+        make_file(&root.join("obj").join("project.assets.json"));
+        let file = root.join("a.cs");
+        make_file(&file);
+
+        let answers = vec![status(1), status(0), status(0), status(1)];
+        let (status, script, said) = run(&[&file], answers);
+
+        assert_eq!(status, 1, "{:?}", script.spoken());
+        assert_eq!(script.cleans().len(), 1, "{:?}", script.spoken());
+        assert_eq!(script.formats(), 1, "{:?}", script.spoken());
+        assert_eq!(script.verifies(), 0, "{:?}", script.spoken());
+        assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
+        assert_eq!(script.ran(), 4, "{:?}", script.spoken());
+        assert_eq!(said, ["gate: csharp format: dotnet format failed (status 1)".to_owned()], "{said:?}");
     }
 
     #[test]
@@ -646,7 +1064,7 @@ mod tests {
         make_file(&one);
         make_file(&two);
 
-        let (status, script, _) = run(&[&one, &two], vec![status(0), status(0), status(0), status(0), status(0)]);
+        let (status, script, _) = run(&[&one, &two], vec![status(0), status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         assert_eq!(script.verb("restore").len(), 1, "{:?}", script.spoken());
@@ -665,7 +1083,14 @@ mod tests {
         make_file(&two);
         let assets = second.join("obj").join("project.assets.json");
         let written = assets.clone();
-        let answers = vec![edits(0, move || make_file(&written)), status(0), status(0), status(0), status(0)];
+        let answers = vec![
+            edits(0, move || make_file(&written)),
+            status(2),
+            status(0),
+            status(0),
+            status(0),
+            status(0),
+        ];
 
         let (status, script, _) = run(&[&one, &two], answers);
 
@@ -698,7 +1123,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(0), status(0), status(0), status(0)]);
+        let (status, script, said) = run(&[&file], vec![status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         assert!(script.verb("restore").is_empty(), "{:?}", script.spoken());
@@ -718,7 +1143,7 @@ mod tests {
         make_file(&one);
         make_file(&two);
 
-        let (status, script, said) = run(&[&one, &two], vec![status(0), status(0), status(0), status(0)]);
+        let (status, script, said) = run(&[&one, &two], vec![status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         assert!(script.verb("restore").is_empty(), "{:?}", script.spoken());
@@ -742,7 +1167,7 @@ mod tests {
         let file = inner.join("a.cs");
         make_file(&file);
 
-        let (status, script, _) = run(&[&file], vec![status(0), status(0), status(0), status(0), status(0)]);
+        let (status, script, _) = run(&[&file], vec![status(0), status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         let restores = script.verb("restore");
@@ -760,7 +1185,10 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let (status, script, _) = run(&[&file], vec![status(0), status(0), status(0), status(0), status(0), status(0)]);
+        let (status, script, _) = run(
+            &[&file],
+            vec![status(0), status(0), status(2), status(0), status(0), status(0), status(0)],
+        );
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         assert_eq!(
@@ -783,7 +1211,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(0), status(0), status(0), status(0)]);
+        let (status, script, said) = run(&[&file], vec![status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0);
         assert_eq!(script.formats(), 1, "{:?}", script.spoken());
@@ -797,9 +1225,11 @@ mod tests {
         make_file(&file);
         let edited = file.clone();
         let answers = vec![
+            status(2),
             status(0),
             status(0),
             edits(0, move || put(&edited, "changed")),
+            status(2),
             status(0),
             status(0),
             status(0),
@@ -824,14 +1254,29 @@ mod tests {
             let path = file.clone();
             edits(0, move || put(&path, text))
         };
-        let answers = vec![status(0), status(0), edit("one"), edit("two"), edit("three"), status(0), status(0)];
+        let answers = vec![
+            status(2),
+            status(0),
+            status(0),
+            edit("one"),
+            status(2),
+            edit("two"),
+            status(2),
+            edit("three"),
+            status(0),
+            status(7),
+        ];
 
-        let (status, script, _) = run(&[&file], answers);
+        let (status, script, said) = run(&[&file], answers);
 
-        assert_eq!(status, 0, "{:?}", script.spoken());
+        assert_eq!(status, 7, "{:?}", script.spoken());
         assert_eq!(script.formats(), 3, "{:?}", script.spoken());
         assert_eq!(script.verb("add").len(), 1, "{:?}", script.spoken());
         assert_eq!(script.verifies(), 1, "{:?}", script.spoken());
+        assert!(
+            said.contains(&"gate: csharp format: the dead-store check failed (status 7); IDE0059 and IDE0060 are never fixed for you".to_owned()),
+            "{said:?}"
+        );
     }
 
     #[test]
@@ -840,7 +1285,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(0), status(0), status(5)]);
+        let (status, script, said) = run(&[&file], vec![status(2), status(0), status(0), status(5)]);
 
         assert_eq!(status, 5);
         assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
@@ -857,7 +1302,15 @@ mod tests {
         make_file(&file);
         let edited = file.clone();
 
-        let answers = vec![status(0), status(0), edits(0, move || put(&edited, "changed")), status(0), status(6)];
+        let answers = vec![
+            status(2),
+            status(0),
+            status(0),
+            edits(0, move || put(&edited, "changed")),
+            status(2),
+            status(0),
+            status(6),
+        ];
         let (status, script, said) = run(&[&file], answers);
 
         assert_eq!(status, 6);
@@ -871,7 +1324,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(0), status(0), status(0), status(2)]);
+        let (status, script, said) = run(&[&file], vec![status(2), status(0), status(0), status(0), status(2)]);
 
         assert_eq!(status, 2);
         assert!(script.verb("add").is_empty(), "{:?}", script.spoken());
@@ -888,7 +1341,7 @@ mod tests {
         make_file(&project);
         let missing = root.join("missing").join("a.cs");
 
-        let (status, script, said) = run(&[&missing], vec![status(0), status(0), status(0), status(0), status(0)]);
+        let (status, script, said) = run(&[&missing], vec![status(0), status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         let restores = script.verb("restore");
@@ -907,7 +1360,7 @@ mod tests {
         let file = root.join("sub").join("a.cs");
         make_file(&file);
 
-        let (status, script, _) = run(&[&file], vec![status(0), status(0), status(0), status(0), status(0)]);
+        let (status, script, _) = run(&[&file], vec![status(0), status(2), status(0), status(0), status(0), status(0)]);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         let restores = script.verb("restore");
@@ -941,7 +1394,7 @@ mod tests {
         make_file(&root.join("obj").join("project.assets.json"));
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(0), status(0), Answer::CannotStart]);
+        let (status, script, said) = run(&[&file], vec![Answer::CannotStart]);
 
         assert_eq!(status, 1, "{:?}", script.spoken());
         assert_eq!(said.len(), 1, "{said:?}");
@@ -956,9 +1409,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let mut answers = staged();
-        answers.push(status(0));
-        answers.push(status(0));
+        let answers = vec![status(2), status(0), status(0), status(0), status(0)];
         let (status, script, said) = run(&[&file], answers);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
@@ -978,11 +1429,16 @@ mod tests {
         make_file(&two);
         let edited = one.clone();
 
-        let mut answers = staged();
-        answers.push(edits(0, move || put(&edited, "changed")));
-        answers.push(status(0));
-        answers.push(status(0));
-        answers.push(status(0));
+        let answers = vec![
+            status(2),
+            status(0),
+            status(0),
+            edits(0, move || put(&edited, "changed")),
+            status(2),
+            status(0),
+            status(0),
+            status(0),
+        ];
         let (status, script, said) = run(&[&one, &two], answers);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
@@ -1006,10 +1462,15 @@ mod tests {
         make_file(&file);
         let edited = file.clone();
 
-        let mut answers = vec![status(0), status(1)];
-        answers.push(edits(0, move || put(&edited, "changed")));
-        answers.push(status(0));
-        answers.push(status(0));
+        let answers = vec![
+            status(2),
+            status(0),
+            status(1),
+            edits(0, move || put(&edited, "changed")),
+            status(2),
+            status(0),
+            status(0),
+        ];
         let (status, script, said) = run(&[&file], answers);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
@@ -1034,10 +1495,14 @@ mod tests {
         make_file(&file);
         let edited = file.clone();
 
-        let mut answers = vec![status(1)];
-        answers.push(edits(0, move || put(&edited, "changed")));
-        answers.push(status(0));
-        answers.push(status(0));
+        let answers = vec![
+            status(2),
+            status(1),
+            edits(0, move || put(&edited, "changed")),
+            status(2),
+            status(0),
+            status(0),
+        ];
         let (status, script, said) = run(&[&file], answers);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
@@ -1061,7 +1526,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let answers = vec![status(0), status(1), status(0), status(0)];
+        let answers = vec![status(2), status(0), status(1), status(0), status(0)];
         let (status, script, said) = run(&[&file], answers);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
@@ -1080,10 +1545,13 @@ mod tests {
         let back = file.clone();
 
         let answers = vec![
+            status(2),
             status(0),
             status(0),
             edits(0, move || put(&there, "x")),
+            status(2),
             edits(0, move || put(&back, "")),
+            status(2),
             status(0),
             status(0),
         ];
@@ -1107,7 +1575,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(128)]);
+        let (status, script, said) = run(&[&file], vec![status(2), status(128)]);
 
         assert_eq!(status, 128);
         assert_eq!(script.formats(), 0, "{:?}", script.spoken());
@@ -1122,7 +1590,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![status(0), status(129)]);
+        let (status, script, said) = run(&[&file], vec![status(2), status(0), status(129)]);
 
         assert_eq!(status, 129);
         assert_eq!(script.formats(), 0, "{:?}", script.spoken());
@@ -1137,7 +1605,7 @@ mod tests {
         let file = root.join("a.cs");
         make_file(&file);
 
-        let (status, script, said) = run(&[&file], vec![Answer::CannotStart]);
+        let (status, script, said) = run(&[&file], vec![status(2), Answer::CannotStart]);
 
         assert_eq!(status, 1, "{:?}", script.spoken());
         assert_eq!(script.formats(), 0, "{:?}", script.spoken());
@@ -1154,11 +1622,16 @@ mod tests {
         make_file(&file);
         let edited = file.clone();
 
-        let mut answers = staged();
-        answers.push(edits(0, move || put(&edited, "changed")));
-        answers.push(status(0));
-        answers.push(status(0));
-        answers.push(status(0));
+        let answers = vec![
+            status(2),
+            status(0),
+            status(0),
+            edits(0, move || put(&edited, "changed")),
+            status(2),
+            status(0),
+            status(0),
+            status(0),
+        ];
         let (status, script, _) = run(&[&file], answers);
 
         assert_eq!(status, 0, "{:?}", script.spoken());
@@ -1166,7 +1639,12 @@ mod tests {
         assert_eq!(checks.len(), 2, "{:?}", script.spoken());
         assert!(checks.iter().all(|call| call.quiet), "{:?}", script.spoken());
         assert_eq!(script.verb("add").len(), 1, "{:?}", script.spoken());
-        assert!(script.verb("format").iter().all(|call| !call.quiet), "{:?}", script.spoken());
+        let cleans = script.cleans();
+        assert_eq!(cleans.len(), 2, "{:?}", script.spoken());
+        assert!(cleans.iter().all(|call| call.quiet), "{:?}", script.spoken());
+        let loud: Vec<&Call> = script.verb("format").into_iter().filter(|call| !call.is_clean_check()).collect();
+        assert_eq!(loud.len(), 3, "{:?}", script.spoken());
+        assert!(loud.iter().all(|call| !call.quiet), "{:?}", script.spoken());
         assert!(script.verb("add").iter().all(|call| !call.quiet), "{:?}", script.spoken());
     }
 
@@ -1185,13 +1663,13 @@ mod tests {
             .expect("the file's time can be set");
     }
 
-    /// Runs the command on `file`, scripting the programs it runs: four when its project needs no restore, five when it
+    /// Runs the command on `file`, scripting the programs it runs: five when its project needs no restore, six when it
     /// does.
     fn ran_with(file: &Path, restores: bool) -> (u32, Script, Vec<String>) {
         let answers = if restores {
-            vec![status(0), status(0), status(0), status(0), status(0)]
+            vec![status(0), status(2), status(0), status(0), status(0), status(0)]
         } else {
-            vec![status(0), status(0), status(0), status(0)]
+            vec![status(2), status(0), status(0), status(0), status(0)]
         };
         run(&[file], answers)
     }
