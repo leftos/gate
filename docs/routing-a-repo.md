@@ -527,6 +527,10 @@ Godot's threaded import can corrupt its own heap now and then, on this PC and on
 
 The Windows builder holds the Windows x86_64 export templates of each Godot version the installer installs, so a routed `--export-release` or `--export-debug` of a Windows x86_64 preset finds them. Other platforms' templates are not installed there, and the macOS builder has none. The gate does not check for templates: a missing one shows as a failed export, not a fallback to the PC.
 
+A repo that exports with a template of its own keeps it at `C:\godot-templates\<repo>\<template version>\` on the PC and on the Windows builder, so the one path its preset names (`custom_template/release`) holds on both. The builder's copy is put there over ssh, elevated, with the installer's write-deny for the builder user on `C:\godot-templates`, and is replaced by hand when the repo pins a new template. The repo's export script checks the file's SHA-256 against its pin before the export, on whichever machine runs it.
+
+The gate makes no folder for an export's target: `.tmp/export/` is gitignored, so a routed export runs through a tracked script that creates it first, and the repo's `outputs` name it.
+
 A repo that tests under two engines runs its suite once per version with `gate run --godot <x.y.z>`, which uses the builder's install of that version in place of the repo's Godot pins and never runs on the PC. It picks the engine only, not the `Godot.NET.Sdk` version a C# project builds with.
 
 The two engines share the worktree's one work folder, `.godot` included, as they do in one checkout on a PC, and such runs take turns on it. A caller that wants them apart, or running at once, uses a worktree per engine.
