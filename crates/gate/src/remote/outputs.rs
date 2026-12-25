@@ -9,11 +9,13 @@
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use gate_inputs::failure;
@@ -1212,15 +1214,29 @@ fn manifest_over(root: &Path, (outputs, failure): (&[String], &[String]), cap: u
     }
 }
 
+/// The fewest files the cache holds among a walk's files before their cached stamps are checked on threads: below it,
+/// opening each file in turn costs little enough that the threads would only add their own cost.
+const THREADED_FROM: usize = 64;
+
+/// The most threads that check cached files at once: opening a file waits on the system and the virus scanner, not the
+/// processor, and 16 threads were measured no faster than 8.
+const STAMPING_THREADS: usize = 8;
+
+/// How long the calling thread waits for a worker's report before asking `go_on` again.
+const STAMP_POLL: Duration = Duration::from_millis(100);
+
 /// The manifest line, newline included, of the files under `globs` in the worktree `root`, the manifest it holds, and
-/// the hash cache the next build may reuse. `go_on` is asked before a file is opened, and again before each of its
-/// reads; the file is opened once and its stamp read from that handle (`GetFileInformationByHandle`), which the folder
-/// listing the walk read can lag behind. Each file whose path `cache` holds takes its hash from it when that stamp is
-/// the one the entry was kept at, and is hashed otherwise; either is refused when its final path is not inside `root`'s.
-/// The cache returned holds each file last written at least [`WINDOW`](crate::outputs::cache::WINDOW) before
-/// the walk began. A line longer than `cap` bytes is refused, its files' entries counted before each is hashed and the
-/// whole line checked at the end. [`Unbuilt::Interrupted`] once `go_on` says no; else why the globs, the walk or a file cannot be read, or why
-/// the line is not sent.
+/// the hash cache the next build may reuse. When `cache` holds at least [`THREADED_FROM`] of the walk's files, workers
+/// first open each cached file, with no `go_on` before each open, on up to [`STAMPING_THREADS`] threads
+/// ([`cached_stamps`]), and take its cached hash when the handle reads the cached stamp, which the folder listing the
+/// walk read can lag behind; every other file is then handled in order. In order, `go_on` is asked before a file is
+/// opened and before each of its reads, the file is opened once and its stamp read from that handle
+/// (`GetFileInformationByHandle`), and a cached file takes its cached hash when its handle reads the cached stamp, else
+/// is hashed through that handle. A file whose stamp did not match for a worker is opened a second time in order. Every
+/// file's final path is checked to be inside `root`'s. The cache returned holds each file last written at least
+/// [`WINDOW`](crate::outputs::cache::WINDOW) before the walk began. A line longer than `cap` bytes is refused, its
+/// files' entries counted before each is hashed and the whole line checked at the end. [`Unbuilt::Interrupted`] once
+/// `go_on` says no; else why the globs, the walk or a file cannot be read, or why the line is not sent.
 fn manifest_line(
     root: &Path,
     globs: &[String],
@@ -1234,9 +1250,27 @@ fn manifest_line(
     let found = walk(root, &globs).map_err(failed)?;
     let inside = fs::canonicalize(root).map_err(|error| failed(in_context(root, &error)))?;
     let stopped = Cell::new(false);
+    let cached = found.iter().filter(|file| cache.held(&file.path).is_some()).count();
+    let stamps = if cached >= THREADED_FROM {
+        let Some(stamps) = cached_stamps(&found, &inside, cache, &go_on) else {
+            return Err(Unbuilt::Interrupted);
+        };
+        stamps
+    } else {
+        Vec::new()
+    };
+    let next_index = Cell::new(0_usize);
     let mut next = HashCache::default();
     let built = build_manifest_with(&found, cap, |file| {
-        let (sha256, stamp) = sha256_for(file, &inside, cache, &go_on, &stopped)?;
+        let index = next_index.get();
+        next_index.set(index + 1);
+        let (sha256, stamp) = match stamps.get(index).and_then(Option::as_ref) {
+            Some((sha256, stamp)) => {
+                asked(&go_on, &stopped)?;
+                (sha256.clone(), *stamp)
+            }
+            None => sha256_for(file, &inside, cache, &go_on, &stopped)?,
+        };
         next.keep(&file.path, stamp, &sha256, started);
         Ok((sha256, stamp))
     });
@@ -1251,6 +1285,83 @@ fn manifest_line(
     let line = manifest.line();
     within_cap(line.len(), cap).map_err(Unbuilt::Failed)?;
     Ok((line, manifest, next))
+}
+
+/// The cached hash and stamp of each of `files` whose cache entry's stamp the file's open handle reads, at its index in
+/// `files`, and `None` at every other index; `None` once `go_on` says no. Checked on up to [`STAMPING_THREADS`]
+/// threads.
+fn cached_stamps(files: &[Found], inside: &Path, cache: &HashCache, go_on: impl Fn() -> bool) -> Option<Vec<Option<(String, Stamp)>>> {
+    checked_on_threads(files.len(), stamping_threads(), |index| cached_stamp(&files[index], inside, cache), go_on)
+}
+
+/// The cached hash of `file` and the stamp its open handle reads, when the cache holds the file at that stamp and the
+/// open file's final path is inside `inside`; `None` when the cache does not hold it, the open fails or leaves the
+/// worktree, or the handle reads another stamp.
+fn cached_stamp(file: &Found, inside: &Path, cache: &HashCache) -> Option<(String, Stamp)> {
+    let held = cache.held(&file.path)?;
+    let opened = opened_inside(&file.full, inside).ok()?;
+    let stamp = stamp_of(&opened.metadata().ok()?);
+    (held.stamp == stamp).then(|| (held.sha256.clone(), stamp))
+}
+
+/// The number of threads that check cached files at once: the machine's available parallelism, at most
+/// [`STAMPING_THREADS`] and at least one.
+fn stamping_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get).min(STAMPING_THREADS)
+}
+
+/// Checks the `count` indices `0..count` with `check` on up to `threads` threads (at least one), returning each index's
+/// answer in index order, or `None` once `go_on` says no with every worker stopped before it returns. `go_on` is asked on
+/// the calling thread after each report is taken, and at least every [`STAMP_POLL`] while none comes. A worker's panic
+/// propagates.
+fn checked_on_threads(
+    count: usize,
+    threads: usize,
+    check: impl Fn(usize) -> Option<(String, Stamp)> + Sync,
+    go_on: impl Fn() -> bool,
+) -> Option<Vec<Option<(String, Stamp)>>> {
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            let sender = sender.clone();
+            let check = &check;
+            let (next, stop) = (&next, &stop);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    let answer = check(index);
+                    if sender.send((index, answer)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut answers: Vec<Option<(String, Stamp)>> = (0..count).map(|_| None).collect();
+        loop {
+            match receiver.recv_timeout(STAMP_POLL) {
+                Ok((index, answer)) => {
+                    answers[index] = answer;
+                    if !go_on() {
+                        stop.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if !go_on() {
+                        stop.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Some(answers),
+            }
+        }
+    })
 }
 
 /// The SHA-256 of the file a walk `found` and the stamp its handle reads, taken before the hash. `go_on` is asked first,
@@ -1547,14 +1658,17 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::thread::ThreadId;
     use std::time::{Duration, Instant, SystemTime};
 
     use gate_router::DEFAULT_OUTPUTS;
 
     use super::{
         Archive, Bringing, Brought, Cause, MANIFEST_LIMIT, Manifest, Manifested, Narrowed, NonZeroU64, PARTIAL, PAST_THE_CAP, Unbuilt, accepted,
-        hashed, holds_outputs, keep_outputs_lines, manifest_line, manifest_over, mb_size, not_brought_back, pending, sha256_for, stopped_reason,
-        turned_reason, within_cap,
+        cached_stamp, checked_on_threads, hashed, holds_outputs, keep_outputs_lines, manifest_line, manifest_over, mb_size, not_brought_back,
+        pending, sha256_for, stopped_reason, turned_reason, within_cap,
     };
     use crate::outputs::cache::{HashCache, file_time_now};
     use crate::outputs::glob::Globs;
@@ -2427,6 +2541,232 @@ mod tests {
         assert!(own.is_ok(), "{own:?}");
         let refused = outside.expect_err("a file reached through a junction is refused").to_string();
         assert_eq!(refused, format!("{} resolves outside the worktree", through.display()));
+    }
+
+    /// A scratch worktree holding `count` files under `bin`, each written an hour ago, and the hash cache a build over
+    /// them saves.
+    fn many_cached_files(name: &str, count: usize) -> (PathBuf, HashCache) {
+        let root = scratch(name);
+        fs::create_dir_all(root.join("bin")).expect("the folder can be made");
+        let at = SystemTime::now() - HOUR;
+        for index in 0..count {
+            let file = root.join("bin").join(format!("f{index:03}.dll"));
+            fs::write(&file, format!("payload-{index}")).expect("the file can be written");
+            written_at(&file, at);
+        }
+        let (_, _, cache) = manifest_line(&root, &["**".to_owned()], MANIFEST_LIMIT, &HashCache::default(), || true).expect("the cache is built");
+        (root, cache)
+    }
+
+    /// Many cached files, one changed since the cache and one new: the threaded cache check builds the same line, manifest
+    /// and cache as a build with an empty cache.
+    #[test]
+    fn a_large_cached_set_builds_as_an_empty_cache_does() {
+        let (root, cache) = many_cached_files("threaded-cache", 200);
+        assert!(
+            cache.held("bin/f000.dll").is_some() && cache.held("bin/f199.dll").is_some(),
+            "the cache holds the files"
+        );
+        let at = SystemTime::now() - HOUR;
+        let changed = root.join("bin").join("f042.dll");
+        fs::write(&changed, "changed-payload").expect("the file can be rewritten");
+        written_at(&changed, at);
+        let added = root.join("bin").join("new.dll");
+        fs::write(&added, "new-payload").expect("the file can be written");
+        written_at(&added, at);
+        let globs = ["**".to_owned()];
+
+        let (line, files, next) = manifest_line(&root, &globs, MANIFEST_LIMIT, &cache, || true).expect("the manifest is built");
+        let (expected_line, expected_files, expected_cache) =
+            manifest_line(&root, &globs, MANIFEST_LIMIT, &HashCache::default(), || true).expect("the manifest is built");
+
+        assert_eq!(line, expected_line);
+        assert_eq!(files, expected_files);
+        assert_eq!(next, expected_cache);
+    }
+
+    /// A cached file reached through a junction to a folder outside the worktree is not taken from the cache: the
+    /// worker's check gives `None`, while the same file inside the worktree gives the cached hash at its stamp.
+    #[test]
+    fn a_cached_stamp_refuses_a_file_that_leaves_the_worktree() {
+        let folder = scratch("threaded-junction");
+        let (root, elsewhere) = (folder.join("worktree"), folder.join("elsewhere"));
+        fs::create_dir_all(root.join("own")).expect("the worktree can be made");
+        fs::create_dir_all(&elsewhere).expect("the outside folder can be made");
+        let at = SystemTime::now() - HOUR;
+        for folder in [root.join("own"), elsewhere.clone()] {
+            fs::write(folder.join("secret.dll"), "abc").expect("the file can be written");
+            written_at(&folder.join("secret.dll"), at);
+        }
+        junction(&root.join("bin"), &elsewhere);
+        let inside = fs::canonicalize(&root).expect("the worktree resolves");
+        let through = Found {
+            path: "bin/secret.dll".to_owned(),
+            full: root.join("bin").join("secret.dll"),
+            stamp: walked(&elsewhere)[0].stamp,
+        };
+        let own = walked(&root).remove(0);
+        let mut cache = HashCache::default();
+        cache.keep(&through.path, through.stamp, &sentinel(), file_time_now());
+        cache.keep(&own.path, own.stamp, &sentinel(), file_time_now());
+        assert_eq!(
+            cache.held(&through.path).map(|held| held.sha256.as_str()),
+            Some(sentinel().as_str()),
+            "the cache holds the outside file"
+        );
+
+        let outside = cached_stamp(&through, &inside, &cache);
+        let inside_answer = cached_stamp(&own, &inside, &cache);
+
+        assert_eq!(outside, None, "a file whose final path leaves the worktree gives no cached stamp");
+        assert_eq!(
+            inside_answer,
+            Some((sentinel(), own.stamp)),
+            "the same file inside the worktree takes its cached hash at its stamp"
+        );
+    }
+
+    /// A `go_on` that says no on its first call only interrupts the build during the cached checks: a threaded check
+    /// that ignored the no would finish the build on `go_on`'s later yeses.
+    #[test]
+    fn an_interrupt_during_the_cached_checks_interrupts_the_manifest() {
+        let (root, cache) = many_cached_files("threaded-interrupt", 200);
+        let globs = ["**".to_owned()];
+        let first = Cell::new(true);
+        let go_on = || !first.replace(false);
+
+        let manifest = manifest_line(&root, &globs, MANIFEST_LIMIT, &cache, go_on).map(|(line, _, _)| line);
+
+        assert_eq!(manifest, Err(Unbuilt::Interrupted));
+    }
+
+    /// The threaded check runs only from [`THREADED_FROM`](super::THREADED_FROM) cached files: over 200 cached unchanged files `go_on` is
+    /// asked once per threaded report and once per file in order, at least 400 times; over 63 cached files it is asked
+    /// once per file in order, exactly 63 times.
+    #[test]
+    fn the_threaded_check_runs_only_from_the_threshold() {
+        let globs = ["**".to_owned()];
+        let (many, many_cache) = many_cached_files("threaded-count", 200);
+        let asked = Cell::new(0_usize);
+        let go_on = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+
+        manifest_line(&many, &globs, MANIFEST_LIMIT, &many_cache, go_on).expect("the manifest is built");
+        let threaded = asked.get();
+        assert!(threaded >= 400, "one ask per threaded report and per file in order: {threaded}");
+
+        let (few, few_cache) = many_cached_files("threaded-count-few", 63);
+        let asked = Cell::new(0_usize);
+        let go_on = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+
+        manifest_line(&few, &globs, MANIFEST_LIMIT, &few_cache, go_on).expect("the manifest is built");
+        assert_eq!(asked.get(), 63, "no threaded check below the threshold, one ask per file in order");
+    }
+
+    /// A wait no passing test reaches: a wait that outlasts it fails as "hung".
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// The threads that reached a test's check and whether index 2 has been entered, and the condvar index 0 waits on.
+    #[derive(Default)]
+    struct Arrivals {
+        seen: Vec<ThreadId>,
+        two_entered: bool,
+    }
+
+    /// The gate between a test's checks and its `go_on`: checks wait until `go_on` has said no, and `go_on` waits until a
+    /// check has started.
+    #[derive(Default)]
+    struct Gate {
+        started: usize,
+        asked: bool,
+    }
+
+    /// Two thread ids reach the check together, and index 1's report always comes before index 0's: index 0 is held
+    /// until index 2 has been entered, so answers kept in arrival order fail. A one-thread run holds index 0 at the
+    /// condvar until the hang guard fails it as hung. The answers come back in index order.
+    #[test]
+    fn checked_on_threads_checks_on_more_than_one_thread() {
+        let arrivals = Mutex::new(Arrivals::default());
+        let enough = Condvar::new();
+        let check = |index: usize| {
+            let mut state = arrivals.lock().expect("the arrivals' lock is not poisoned");
+            let id = std::thread::current().id();
+            if !state.seen.contains(&id) {
+                state.seen.push(id);
+            }
+            if index == 2 {
+                state.two_entered = true;
+                enough.notify_all();
+            }
+            if index == 0 {
+                let deadline = Instant::now() + HANG_GUARD;
+                while !state.two_entered {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (guard, waited) = enough.wait_timeout(state, left).expect("the arrivals' lock is not poisoned");
+                    state = guard;
+                    assert!(!waited.timed_out(), "hung: index 2 was not entered within {HANG_GUARD:?}");
+                }
+            }
+            Some((index.to_string(), Stamp { size: 1, modified: 0 }))
+        };
+
+        let answers = checked_on_threads(3, 2, check, || true).expect("all three checks finish");
+
+        let expected: Vec<Option<(String, Stamp)>> = (0..3).map(|index| Some((index.to_string(), Stamp { size: 1, modified: 0 }))).collect();
+        assert_eq!(answers, expected, "each index's answer in index order");
+        let state = arrivals.lock().expect("the arrivals' lock is not poisoned");
+        assert_eq!(state.seen.len(), 2, "two different threads made the checks");
+    }
+
+    /// `go_on` says no once a check has started: fewer than all 10,000 indices are checked and the answer is `None`.
+    #[test]
+    fn an_interrupt_stops_checked_on_threads_before_every_index_is_checked() {
+        let gate = Mutex::new(Gate::default());
+        let entered = Condvar::new();
+        let release = Condvar::new();
+        let made = AtomicUsize::new(0);
+        let check = |_index: usize| {
+            made.fetch_add(1, Ordering::Relaxed);
+            let mut state = gate.lock().expect("the gate's lock is not poisoned");
+            state.started += 1;
+            entered.notify_all();
+            let deadline = Instant::now() + HANG_GUARD;
+            while !state.asked {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let (guard, waited) = release.wait_timeout(state, left).expect("the gate's lock is not poisoned");
+                state = guard;
+                assert!(!waited.timed_out(), "hung: go_on was never asked");
+            }
+            drop(state);
+            // Each check after the release sleeps 10 ms, so all 10,000 would take most of a minute on two threads, while
+            // a stop that works ends far sooner on any machine. Nothing asserts a time.
+            std::thread::sleep(Duration::from_millis(10));
+            None
+        };
+        let go_on = || {
+            let mut state = gate.lock().expect("the gate's lock is not poisoned");
+            let deadline = Instant::now() + HANG_GUARD;
+            while state.started == 0 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let (guard, waited) = entered.wait_timeout(state, left).expect("the gate's lock is not poisoned");
+                state = guard;
+                assert!(!waited.timed_out(), "hung: no check started before go_on was asked");
+            }
+            state.asked = true;
+            release.notify_all();
+            false
+        };
+
+        let answers = checked_on_threads(10_000, 2, check, go_on);
+
+        assert_eq!(answers, None, "an interrupt is answered with None");
+        let checked = made.load(Ordering::Relaxed);
+        assert!(checked < 10_000, "fewer checks than indices: {checked}");
     }
 
     #[test]
