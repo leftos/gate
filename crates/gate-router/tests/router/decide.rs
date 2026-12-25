@@ -4669,6 +4669,29 @@ fn a_hidden_proof_run_sent_on_to_a_later_builder_keeps_its_proof_or_skips_it() {
 }
 
 #[test]
+fn an_unpinned_hidden_run_picks_a_mac_and_goes_on_hidden() {
+    let build = words(&["dotnet", "build"]);
+    let mac_first = builder_desktop_facts(r#"{"yaat": ["dotnet *"]}"#, MAC_BUILD, &["dotnet build*"], &[]);
+    let run = routed(decide(&hidden_run(heavy(&build)), &mac_first));
+    assert_eq!((run.builder.alias.as_str(), run.desktop), ("mac-1", Some(DesktopMode::Hidden)));
+    assert_eq!(run.asked_desktop(), None);
+    let later = later_run(&hidden_run(heavy(&build)), &mac_first, &run.later[0]).expect("host can be tried");
+    assert_eq!((later.builder.alias.as_str(), later.desktop), ("builder-1", Some(DesktopMode::Hidden)));
+    assert_eq!(later.asked_desktop(), Some(DesktopMode::Hidden));
+
+    let windows_first = r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": ["dotnet *"]}},
+        {"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["dotnet *"]}}]"#;
+    let facts = builder_desktop_facts(r#"{"yaat": ["dotnet *"]}"#, windows_first, &["dotnet build*"], &[]);
+    let run = routed(decide(&hidden_run(heavy(&build)), &facts));
+    assert_eq!((run.builder.alias.as_str(), run.desktop), ("win-2", Some(DesktopMode::Hidden)));
+    assert_eq!(run.asked_desktop(), Some(DesktopMode::Hidden));
+    assert_eq!(later_aliases(&run), ["mac-1", "builder-1"]);
+    let mac = later_run(&hidden_run(heavy(&build)), &facts, &run.later[0]).expect("the Mac can be tried");
+    assert_eq!((mac.builder.alias.as_str(), mac.desktop), ("mac-1", Some(DesktopMode::Hidden)));
+    assert_eq!(mac.asked_desktop(), None);
+}
+
+#[test]
 fn a_pinned_hidden_proof_run_routes_hidden_to_its_builder_or_is_refused() {
     let facts = builder_desktop_facts(r#"{"other": ["*"]}"#, TWO_WINDOWS, &["dotnet build*"], &[]);
     let run = routed(decide(&hidden_run(pinned_to(&words(&["dotnet", "build"]), "win-3")), &facts));
@@ -4751,6 +4774,17 @@ fn a_hidden_run_of_a_consented_desktop_pattern_with_siblings_not_allowed_is_stil
     assert_eq!(
         refused(decide(&hidden_run(heavy(&command)), &facts)).line(),
         "gate: not routed: sibling b is not allowed in remote.json; a desktop run never runs here"
+    );
+}
+
+#[test]
+fn a_hidden_run_a_mac_is_picked_for_is_refused_for_a_reason_that_would_keep_it_here() {
+    let facts = builder_desktop_facts(r#"{"yaat": ["dotnet *"]}"#, MAC_BUILD, &["dotnet build*"], &[]);
+    let route = decide(&hidden_run(heavy(&words(&["dotnet", "build", "../other/x.csproj"]))), &facts);
+    assert_eq!(route, desktop_refused("../other/x.csproj is outside the worktree"));
+    assert_eq!(
+        local_line(&route).as_deref(),
+        Some("gate: not routed: ../other/x.csproj is outside the worktree; a desktop run never runs here")
     );
 }
 
@@ -6236,12 +6270,6 @@ fn an_os_run_no_mac_can_take_is_refused_saying_why() {
     let desktop = builder_desktop_facts(r#"{"yaat": ["dotnet *"]}"#, MAC_BUILD, &["dotnet build*"], &[]);
     let no_desktop = macos_refused("it asks for a desktop, which a macOS builder does not have");
     assert_eq!(macos_line(&["dotnet", "build"], &desktop), no_desktop);
-    let build = words(&["dotnet", "build"]);
-    assert_eq!(
-        refused(decide(&hidden_run(on_os(&build, BuilderOs::Macos)), &desktop)).line(),
-        no_desktop,
-        "--desktop hidden is refused as with a pinned Mac"
-    );
     let windows_only = windows_only_facts(r#"{"other": ["*"]}"#, MAC_THEN_WINDOWS_TEST, true);
     assert_eq!(
         macos_line(&["dotnet", "test", "tests/X"], &windows_only),
@@ -6422,6 +6450,18 @@ fn a_hidden_os_run_routes_hidden_to_a_windows_builder_or_is_refused() {
         refused(decide(&hidden_run(on_os(&words(&["dotnet", "test"]), BuilderOs::Windows)), &facts)).line(),
         HIDDEN_UNMATCHED
     );
+}
+
+#[test]
+fn a_hidden_run_goes_to_a_mac_that_lists_it_asking_for_no_desktop() {
+    let command = words(&["dotnet", "build"]);
+    let facts = builder_desktop_facts(r#"{"yaat": ["dotnet *"]}"#, MAC_BUILD, &["dotnet build*"], &[]);
+    let by_os = routed(decide(&hidden_run(on_os(&command, BuilderOs::Macos)), &facts));
+    assert_eq!((by_os.builder.alias.as_str(), by_os.desktop), ("mac-1", Some(DesktopMode::Hidden)));
+    assert_eq!(by_os.asked_desktop(), None);
+    let pinned = routed(decide(&hidden_run(pinned_to(&command, "mac-1")), &facts));
+    assert_eq!((pinned.builder.alias.as_str(), pinned.desktop), ("mac-1", Some(DesktopMode::Hidden)));
+    assert_eq!(pinned.asked_desktop(), None);
 }
 
 #[test]
@@ -6693,6 +6733,21 @@ fn a_command_matching_a_desktop_pattern_is_never_picked_by_a_macos_builder() {
     assert_eq!(run.builder.alias, "mac-1", "a command no desktop pattern matches stays on the Mac");
     assert_eq!(run.desktop, None);
     assert_eq!(facts.desktop_read.get(), 1, "the desktop file is read once");
+}
+
+#[test]
+fn a_command_of_a_hidden_pattern_without_the_option_is_never_picked_by_a_mac() {
+    let command = words(&["dotnet", "build"]);
+    let facts = FakeFacts {
+        desktop: Ok(hidden_declaration(&[], &[], &["dotnet build*"])),
+        ..builder_desktop_facts(r#"{"other": ["*"]}"#, MAC_THEN_WINDOWS_DOTNET, &[], &[])
+    };
+    let run = routed(decide(&heavy(&command), &facts));
+    assert_eq!((run.builder.alias.as_str(), run.desktop), ("win-2", Some(DesktopMode::Hidden)));
+    assert_eq!(
+        refused(decide(&on_os(&command, BuilderOs::Macos), &facts)).line(),
+        macos_refused("it asks for a desktop, which a macOS builder does not have")
+    );
 }
 
 /// Why a desktop run with no builder left once the macOS ones are steered off is refused.
@@ -7151,6 +7206,16 @@ fn a_macos_pick_of_a_change_touching_the_windows_paths_or_not_known_to_goes_on_t
             assert_eq!(facts.windows_change_asked.get(), 1, "the change is read once");
         }
     }
+}
+
+#[test]
+fn a_hidden_run_a_mac_cannot_take_is_hidden_on_the_windows_builder() {
+    let facts = FakeFacts {
+        windows_change: touched(),
+        ..builder_desktop_facts(r#"{"other": ["*"]}"#, MAC_THEN_WINDOWS_DOTNET, &["dotnet build*"], &[])
+    };
+    let run = routed(decide(&hidden_run(heavy(&words(&["dotnet", "build"]))), &facts));
+    assert_eq!((run.builder.alias.as_str(), run.desktop), ("win-2", Some(DesktopMode::Hidden)));
 }
 
 /// The gate's facts of [`windows_change_facts`] whose one tested project's reference closure is `clear`.

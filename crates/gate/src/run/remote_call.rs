@@ -159,7 +159,7 @@ pub(super) fn call_of<'r>(parts: CallParts<'r>, remote: &'r RemoteRun) -> Result
         pre_restore: remote.pre_restore.as_deref(),
         inputs: &remote.inputs,
         user_tools: &remote.user_tools,
-        desktop: remote.desktop,
+        desktop: remote.asked_desktop(),
         log: log.path(),
         timeout: ceiling,
         usual,

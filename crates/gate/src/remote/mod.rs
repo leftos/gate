@@ -260,8 +260,9 @@ pub(crate) struct RemoteCall<'a> {
     pub inputs: &'a [String],
     /// The user tools the route matched for the command, each its path and kind ([`gate_router::RemoteRun::user_tools`]).
     pub user_tools: &'a [UsedTool],
-    /// How the run uses the builder's desktop, `None` for not at all, as the route's decision judged it; a warm-up
-    /// never does.
+    /// The desktop the run's call asks its builder for, `None` for none, as the route's decision judged it
+    /// ([`gate_router::RemoteRun::asked_desktop`]): none on a macOS builder, which takes a `--desktop hidden` run and
+    /// runs its command as a plain one; a warm-up never asks for one.
     pub desktop: Option<DesktopMode>,
     /// The `--lock` name, the builder-wide lock the run holds on the builder while its command runs; a warm-up never
     /// holds one.

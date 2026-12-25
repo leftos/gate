@@ -274,7 +274,7 @@ pub struct Inputs<'a> {
     /// the decision keeps here does, but for a required sibling absent, which refuses it ([`PinRefusal::HiddenKeptHere`]).
     /// A desktop run the decision would keep here is refused too ([`PinRefusal::DesktopNotHere`]). With [`Inputs::local`]
     /// it needs no pattern and stays here as any `--local` run does. `false` for a run whose matched pattern gives its
-    /// mode.
+    /// mode. A macOS builder takes it as a desktop run whose call asks for no desktop ([`RemoteRun::asked_desktop`]).
     pub desktop_hidden: bool,
     /// The run was given an option only a builder can do, `--lock` or `--godot`, so it runs only on a builder: no speed
     /// check keeps it here.
@@ -1194,6 +1194,14 @@ impl SendPlan {
 }
 
 impl RemoteRun {
+    /// The desktop the run's call asks its builder for: none on a macOS builder, which takes a `--desktop hidden` run
+    /// and runs its command as a plain one, as nobody sits at it; [`RemoteRun::desktop`] on any other. Every other rule
+    /// of a desktop run (it never runs here, its waits, its one work folder) reads [`RemoteRun::desktop`].
+    #[must_use]
+    pub fn asked_desktop(&self) -> Option<DesktopMode> {
+        self.desktop.filter(|_| self.builder.os != BuilderOs::Macos)
+    }
+
     /// This run in the worktree's work folder `lane` ([`lane_key`]): its key that folder's, and the path-map word of its
     /// words and its cross build's, which [`stamp`] wrote from the worktree's own key, mapping that folder's trees in its
     /// place ([`lane_path_map`]). Lane 1 is the run as it is.
@@ -2252,7 +2260,7 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
         let candidates = candidates(config, &opened.repo, &sent.words, matching);
         let Scored { order, balanced, scores } = scored(candidates, &opened.place, &sent.words, facts, local_p50);
         let first = pick(&order, |_| true).ok_or(None)?;
-        let (builder, pattern) = steer_off_macos((config, &order), &opened, &sent.words, facts, (first, &found))?;
+        let (builder, pattern) = steer_off_macos((config, &order), &opened, &sent.words, facts, (first, &found.clone().filter(|_| !hidden)))?;
         let unix = slashed(&builder, &opened, words, &drives, facts);
         let (builder, pattern, unix) = steer_off_backslashes(&order, (builder, pattern, unix))?;
         let (later, balanced) = finish_pick(&order, scores.as_ref(), balanced, local_p50, &builder)?;
@@ -3166,8 +3174,9 @@ enum Unkept {
 /// `chosen` builder whose pattern matched it: the worktree's `.gate/local.toml` checked ([`check_local`]), the builder
 /// kept unless a macOS one's steer-off rule would move a pick off it, then built and ended ([`built`], [`ended`]) for
 /// the command as `given`. `proven` is the desktop pattern a `--desktop hidden` run's caller already matched and found
-/// allowed ([`hidden_refusal`]), which makes it a hidden run and is not read again; `None` for any other run. What
-/// [`later_run`], a pinned run ([`pinned`]) and one given `--os` ([`picked_by_os`]) build once they have their builder.
+/// allowed ([`hidden_refusal`]), which makes it a hidden run and is not read again, a macOS builder's call asking for
+/// no desktop ([`RemoteRun::asked_desktop`]); `None` for any other run. What [`later_run`], a pinned run ([`pinned`]) and
+/// one given `--os` ([`picked_by_os`]) build once they have their builder.
 ///
 /// # Errors
 ///
@@ -3184,13 +3193,7 @@ fn kept_run(
     check_local(&opened.place, &[&sent.words], facts).map_err(Unkept::Here)?;
     let hidden = proven.is_some();
     let (read, found) = if let Some(found) = proven {
-        // What a macOS pick reads, which steers off it; nothing for another builder.
-        let read = if builder.os == BuilderOs::Macos {
-            DesktopRead::Read(Some(found.clone()))
-        } else {
-            DesktopRead::NotRead
-        };
-        (read, DesktopRead::Read(Some(found)))
+        (DesktopRead::NotRead, DesktopRead::Read(Some(found)))
     } else {
         let read = macos_desktop(&builder, &opened, &sent.words, facts).map_err(Unkept::Here)?;
         (read.clone(), read)
@@ -3724,13 +3727,15 @@ fn desktop_routes(config: &Config, repo: &str, found: Option<&(String, DesktopMo
 }
 
 /// The pick `first` of the opened worktree's command `words`, kept unless it is a macOS builder and a declared desktop
-/// pattern matches the command ([`desktop_pattern`]), as a macOS builder has no desktop to run it on, or the command is
-/// a `dotnet test` of a Windows-only test project ([`macos_windows_only`]), or the change touches the paths of the
-/// worktree's `.gate/windows.toml` or cannot be told to ([`macos_windows_change`]), or the last build of a dotnet
-/// `test` or `run --no-build` ran here ([`macos_built_here`]): the pick then goes on to the next builder of the
-/// decision's score `order` that is no macOS one. `found` is the first declared desktop pattern the command matches,
-/// already read. `Err(None)` when no other builder's pattern matches, but for a run whose last build ran here, which
-/// runs here keeping its word ([`LocalReason::BuiltHere`]).
+/// pattern matches the command of a run that is no `--desktop hidden` one, as a macOS builder has no desktop to run a
+/// desktop run on, or the command is a `dotnet test` of a Windows-only test project ([`macos_windows_only`]), or the
+/// change touches the paths of the worktree's `.gate/windows.toml` or cannot be told to ([`macos_windows_change`]), or
+/// the last build of a dotnet `test` or `run --no-build` ran here ([`macos_built_here`]): the pick then goes on to the
+/// next builder of the decision's score `order` that is no macOS one. `found` is the first declared desktop pattern
+/// the command matches, already read, or none for a `--desktop hidden` run at a first pick, which a macOS builder
+/// takes as a desktop run whose call asks for no desktop ([`RemoteRun::asked_desktop`]). `Err(None)` when no other
+/// builder's pattern matches, but for a run whose last build ran here, which runs here keeping its word
+/// ([`LocalReason::BuiltHere`]).
 fn steer_off_macos(
     (config, order): (&Config, &[(Builder, String)]),
     opened: &Opened,
@@ -3838,7 +3843,9 @@ fn here_why(here: Here) -> String {
 }
 
 /// The first rule that keeps a pick of `builder` for the opened worktree's command `words` off it, as a macOS builder:
-/// a declared desktop pattern the command matches ([`macos_desktop`]), a Windows-only test ([`macos_windows_only`]), the
+/// a declared desktop pattern a run without `--desktop hidden` matches ([`macos_desktop`]), a `--desktop hidden` run
+/// being a desktop run whose call asks for no desktop ([`RemoteRun::asked_desktop`]), a Windows-only test
+/// ([`macos_windows_only`]), the
 /// change ([`macos_windows_change`]), which a readable `dotnet test` whose one project's reference closure is clear
 /// lets through without reading the change ([`tested_closure_clear`]), or a last build that ran here
 /// ([`macos_built_here`]), each asked only when no earlier one keeps it off; `None` when none does, or for any other
@@ -3884,7 +3891,9 @@ enum DesktopRead {
 
 impl DesktopRead {
     /// Whether the pick goes off the macOS builder it read the file for ([`macos_desktop`]): a declared pattern of
-    /// either mode matches the command, and a macOS builder has no desktop or console session to run it in.
+    /// either mode matches the command, and a macOS builder has no desktop or console session to run it in. A
+    /// `--desktop hidden` run is not read here: a macOS builder takes it as a desktop run whose call asks for no
+    /// desktop ([`RemoteRun::asked_desktop`]).
     fn steers_off(&self) -> bool {
         matches!(self, DesktopRead::Read(Some(_)))
     }

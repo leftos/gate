@@ -33,7 +33,7 @@ A routed run sends a value that is one whole drive-absolute path inside the work
 
 A gitignored folder such as `.tmp` may not exist in the builder's copy, so the command creates it before writing there, and a file it writes there comes back only through one of the repo's outputs globs.
 
-Start a windowed program nobody is meant to look at with `--desktop hidden`, so it neither covers the owner's work nor takes the focus. A command that needs input or the foreground does not work there.
+Start a windowed program nobody is meant to look at with `--desktop hidden`, so it neither covers the owner's work nor takes the focus. A command that needs input or the foreground does not work there. Where the repo allows it, the same option lets the run go to a builder, `--os macos` included.
 
 ### Commits and pushes
 

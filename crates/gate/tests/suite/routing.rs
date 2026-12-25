@@ -2662,6 +2662,101 @@ fn a_desktop_hidden_run_of_a_consented_locked_pattern_asks_the_client_for_a_hidd
     assert!(queue.get("desktop").is_none(), "a routed run's desktop is not this PC's: {queue}");
 }
 
+/// Writes `patterns` as the case's `.gate/desktop.toml` patterns and a routing file routing `*tool*` to the macOS
+/// builder `mac-1` alone, consenting the repo the desktop patterns `allowed`; the host runs no `*tool*` command.
+fn declare_desktop_on_mac(case: &Case, patterns: &str, allowed: &[&str]) {
+    let folder = case.folder();
+    fs::create_dir_all(folder.join(".gate")).expect("the .gate folder can be made");
+    fs::write(folder.join(".gate").join("desktop.toml"), format!("patterns = ['{patterns}']\n")).expect("the declaration can be written");
+    let routing = json!({
+        "host": HOST,
+        "repos": { repo(case): ["*host.exe*"] },
+        "builders": [{ "host": MAC, "os": "macos", "root": "/m", "repos": { repo(case): ["*tool*"] } }],
+        "desktop": { repo(case): allowed },
+    });
+    write_remote_json(case, &routing.to_string());
+}
+
+#[test]
+fn a_desktop_hidden_run_a_mac_takes_asks_the_client_for_no_desktop() {
+    let case = routed_case("routing-call-desktop-hidden-mac");
+    declare_desktop_on_mac(&case, "*tool* argv*", &["*tool* argv*"]);
+    let call = case.folder().join("call.json");
+    let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
+    let outcome = finish(case.gate(&routed_words("out.log", &steps, &["--desktop", "hidden"], &[r".\tool.exe", "argv", "a"])));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let call = recorded(&call);
+    assert_eq!(call["host"], json!(MAC), "{call}");
+    assert_eq!(
+        (&call["desktop"], &call["desktopHidden"]),
+        (&json!(false), &json!(false)),
+        "a macOS builder takes a hidden run as a plain run, asking for no desktop: {call}"
+    );
+}
+
+#[test]
+fn a_desktop_hidden_run_a_mac_could_not_take_is_refused_and_never_runs_here() {
+    let case = routed_case("routing-desktop-hidden-mac-refused");
+    declare_desktop_on_mac(&case, "*tool* desktop-name-to*", &["*tool* desktop-name-to*"]);
+    let named = case.folder().join("desktop-name");
+    let named_word = shown(&named);
+    let steps = shown(&stub(&case, &["on mac-1", "refuse busy"]));
+    let outcome = finish(case.gate(&routed_words(
+        "out.log",
+        &steps,
+        &["--desktop", "hidden"],
+        &[r".\tool.exe", "desktop-name-to", &named_word],
+    )));
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert!(
+        outcome
+            .stderr
+            .lines()
+            .any(|line| line == "gate: remote mac-1 busy; a desktop run never runs here"),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stderr.contains("; running here"), "{outcome:?}");
+    assert!(!outcome.stderr.contains(HIDDEN_LINE), "{outcome:?}");
+    assert!(!named.exists(), "the command never ran here: {outcome:?}");
+    let events = events(&case);
+    let takes: Vec<_> = events.iter().filter(|event| event["event"] == "take").collect();
+    assert!(!takes.is_empty(), "the Mac took the run: {events:#?}");
+    assert!(
+        takes.iter().all(|event| event["remote"] == true),
+        "the journal holds no local take: {events:#?}"
+    );
+}
+
+#[test]
+fn a_desktop_hidden_run_a_mac_refuses_goes_on_hidden_to_the_windows_builder() {
+    let case = routed_case("routing-desktop-hidden-mac-to-host");
+    let folder = case.folder();
+    fs::create_dir_all(folder.join(".gate")).expect("the .gate folder can be made");
+    fs::write(folder.join(".gate").join("desktop.toml"), "patterns = ['*tool* argv*']\n").expect("the declaration can be written");
+    let routing = json!({
+        "host": HOST,
+        "repos": { repo(&case): ["*tool*"] },
+        "builders": [{ "host": MAC, "os": "macos", "root": "/m", "repos": { repo(&case): ["*tool*"] } }],
+        "desktop": { repo(&case): ["*tool* argv*"] },
+    });
+    write_remote_json(&case, &routing.to_string());
+    let call = case.folder().join("call.json");
+    let record = format!("record {}", shown(&call));
+    let steps = shown(&stub(&case, &["on mac-1", "refuse busy", "on builder", &record, "status 0"]));
+    let outcome = finish(case.gate(&routed_words("out.log", &steps, &["--desktop", "hidden"], &[r".\tool.exe", "argv", "a"])));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let call = recorded(&call);
+    assert_eq!(call["host"], json!(HOST), "{call}");
+    assert_eq!(
+        (&call["desktop"], &call["desktopHidden"]),
+        (&json!(true), &json!(true)),
+        "the Windows builder takes the hidden run on a hidden desktop: {call}"
+    );
+}
+
 #[test]
 fn a_desktop_hidden_run_matching_no_desktop_pattern_runs_here_on_a_hidden_desktop_and_journals_no_desktop_pattern() {
     let case = routed_case("routing-desktop-hidden-unmatched");

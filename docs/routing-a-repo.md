@@ -367,7 +367,13 @@ Declare it under a third key, `hidden = ["dotnet test *Ui*"]`, beside `patterns`
 
 The PC consents with an exact entry in `desktop.<repo>` or `desktopSession.<repo>`; there is no key of its own. Without it the command runs here with `gate: not routed: desktop hidden pattern '<pattern>' not allowed in remote.json desktop or desktopSession`.
 
-To prove a command there before moving it, run `gate run --desktop hidden -- <command>`: a command matching a declared and consented pattern of any mode runs as a hidden run, this run only, and `--builder <host>` may pin it. The log's hand-off line (`gate: the desktop helper pid=<h> started the command pid=<c> on the hidden desktop gate-<32 hex>`) shows it ran there; a locked or session run says `on the visible desktop`.
+To prove a command there before moving it, run `gate run --desktop hidden -- <command>`: a command matching a declared and consented pattern of any mode runs as a hidden run, this run only, and `--builder <host>` may pin it.
+
+Prove it on a Windows builder: a macOS one runs the command with no hidden desktop (below). The log's hand-off line (`gate: the desktop helper pid=<h> started the command pid=<c> on the hidden desktop gate-<32 hex>`) shows it ran there; a locked or session run says `on the visible desktop`.
+
+A macOS builder takes a `--desktop hidden` run too, and runs its command as a plain one, when its own `repos` list names the command and the pattern and consent above are in place. Use it for a windowed program that also runs on a Mac, such as a render of the app: nobody sits at that machine, so its window covers nothing. `--os macos` or `--builder <host>` picks it.
+
+Without the option a command matching a desktop pattern never goes to a Mac. A run the Mac refuses goes on to the next builder, and is refused, never run here, when none is left.
 
 A command no consented desktop pattern routes, and any command under a parent gate, runs on this PC instead, on a hidden desktop of its own, whatever its slot. With no parent gate, one matching no pattern says `gate: not routed: --desktop hidden routes only a command matching a pattern of .gate/desktop.toml`, and one whose pattern is not allowed says the `not allowed` line above. The log then says `gate: running here on the hidden desktop gate-<32 hex>`.
 
