@@ -411,6 +411,14 @@ For Blender, long headless jobs (`blender -b`) route this way, and an interactiv
 
 The first run sends the whole folder and later runs only what changed. A put past 4 GiB falls back to this PC. Each worktree holding the mirror sends and keeps its own copy, and every routed run from it hashes the mirror, so one worktree should hold it. Every routed command runs as the same builder user, so a copy on a builder is readable by any repo's routed run.
 
+## A repo whose agents run scratch scripts
+
+Agents write throwaway tests, mutation runs and probes under `.tmp/`, which git ignores, so a routed run does not carry them. One folder that travels both ways lets them route without sending the rest of `.tmp/`: `.tmp/routed/<name>/`, as towercab-3d has it.
+
+- `remote.json`: `repos` gains the runner on that folder (`node .tmp?routed?*`; a test runner's wildcard already covers a config file named there), and `inputs` and `outputs` each gain `.tmp/routed/**`. Files the run writes there come back, and nothing else of `.tmp/` is sent.
+- The scripts use paths relative to themselves (`import.meta.dirname`, `__dirname`), since a full path of the PC does not exist on the builder.
+- The caller deletes a `<name>/` once it is done with, since every routed run of that worktree sends the whole folder.
+
 ## A repo with Windows-only projects its commands do not name
 
 A routed `dotnet test` of a Windows-only project already stays off a macOS builder, but a script such as `pwsh tools/test-all.ps1` hides which projects it tests.
@@ -549,6 +557,14 @@ The engine is not in the worktree and not on the builder's `PATH`: the builder h
   A Windows and a macOS builder both take LFS content.
 
   The builder needs git-lfs 3.1.3 or later whenever a tracked `.gitattributes` names the LFS filter (a builder without it keeps the run here, `parity`), and the PC must hold the objects: run `git lfs fetch` first, else the run falls back `lfs` with a log line naming the missing object. See [design.md, Routing](design.md#routing) (Git LFS).
+
+## A repo that drives a headless browser
+
+The Windows builder has no Edge or Chrome, but Playwright's Chromium is there for every run: `PLAYWRIGHT_BROWSERS_PATH` names its folder, and the program is `chromium-<n>/chrome-win64/chrome.exe` below it. A script written for an installed browser takes its path from there.
+
+A headless browser draws with the builder's graphics card in an ordinary routed run, with no desktop declaration and no `--desktop hidden`: `--headless=new --use-angle=d3d11 --ignore-gpu-blocklist --force_high_performance_gpu`. The page's `UNMASKED_RENDERER_WEBGL` names the card, and a script that needs it checks that name, since a browser with no card falls back to drawing on the processor.
+
+A key the page needs goes with a bare `--env NAME`, once the owner has allowed it on the builder. Frame times are the builder's, so they compare two versions of the code within one run and do not say how the app feels on the PC.
 
 ## A repo that runs headless Blender
 
