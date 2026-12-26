@@ -12,7 +12,7 @@ use gate_router::{
 use gate_state::{FallbackReason, StateRoot, v1};
 use gate_win32::OwnedMutexGuard;
 
-use crate::console::Console;
+use crate::console::{Console, Say};
 use crate::dotnet_projects;
 use crate::nesting::{Nesting, enclosing_of};
 use crate::no_build::{self, NothingBack, Unfound, Worktree};
@@ -147,16 +147,30 @@ impl Run<'_> {
         })
     }
 
+    /// The words a heavy run here would run in the worktree at `place` once it dropped its `--no-build`
+    /// ([`Run::no_build_words`]), for its routing decision, which judges it by their history; the drop itself comes with the
+    /// run's words here ([`Run::take_local`]), which says again what this look adds to `said`. `None` for a run that
+    /// keeps its words, and for one of another slot: a light one dropped its word before its decision
+    /// ([`Run::drop_before_route`]).
+    pub(super) fn heavy_dropped_words(&self, place: &Place, said: &mut Vec<String>) -> Option<Vec<String>> {
+        if self.request.slot != Slot::Heavy {
+            return None;
+        }
+        let words = unicode_words(&self.request.command)?;
+        let (words, dropped) = self.no_build_words(words, |_| Some(place.root.clone()), said);
+        dropped.map(|_| words)
+    }
+
     /// The words a dotnet `--no-build` command of `words` runs in the worktree `root` finds, and why the word was
     /// dropped, `None` when it is kept: each exact `--no-build` word of a dotnet command that builds dropped
     /// ([`without_no_build`]) when the worktree has a nothing-back record or a project without
     /// `obj\project.assets.json` ([`Run::no_build_reason`]), else the words as given. `root` is asked once the words have
     /// one to drop, so a command that drops nothing pays no git call ([`Run::worktree`]).
-    pub(super) fn no_build_words(
+    pub(super) fn no_build_words<S: Say>(
         &self,
         words: Vec<String>,
-        root: impl FnOnce(&mut Console) -> Option<String>,
-        console: &mut Console,
+        root: impl FnOnce(&mut S) -> Option<String>,
+        console: &mut S,
     ) -> (Vec<String>, Option<String>) {
         let dropped = without_no_build(words.clone());
         if dropped.len() == words.len() {
@@ -205,13 +219,13 @@ impl Run<'_> {
     /// set aside as no record: it says nothing of this build, so the obj check decides. A record naming no configuration
     /// stands for every run, and words setting no `-c` keep the old rule, dropped by any record that stands. A record
     /// that cannot be read counts as there, said.
-    fn no_build_reason(&self, root: &str, words: &[String], console: &mut Console) -> Option<String> {
+    fn no_build_reason(&self, root: &str, words: &[String], console: &mut impl Say) -> Option<String> {
         if no_build::last_build_ran_here(&self.root.path, root, words).is_some() {
             return None;
         }
         let path = v1::nothing_back_path(&self.root.path, &work_folder_key(root));
         let record = no_build::read_record(&path).unwrap_or_else(|error| {
-            console.err(&format!("gate: cannot read {}: {error}", path.display()));
+            console.say(&format!("gate: cannot read {}: {error}", path.display()));
             Some(NothingBack {
                 host: None,
                 settings: BuildSettings::default(),
@@ -237,9 +251,9 @@ impl Run<'_> {
     /// projects ([`no_build::first_without_assets`]). `None` when each has it, when the worktree's build files may move
     /// it ([`no_build::moves_intermediates`]), and when the projects cannot be listed or the build files read, which
     /// is said.
-    fn without_assets(&self, root: &Path, words: &[String], console: &mut Console) -> Option<String> {
-        let cannot = |console: &mut Console, line: String| {
-            console.err(&line);
+    fn without_assets<S: Say>(&self, root: &Path, words: &[String], console: &mut S) -> Option<String> {
+        let cannot = |console: &mut S, line: String| {
+            console.say(&line);
             None
         };
         match no_build::moves_intermediates(root) {

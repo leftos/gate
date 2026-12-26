@@ -295,18 +295,46 @@ pub(crate) struct Learned {
 /// figure comes from `store`, the decision's one read of the store; `None` (a store that is missing, not current or
 /// cannot be read) gives `None`, as does a key with fewer runs.
 pub(crate) fn local_p50(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool) -> Option<f64> {
-    let store = store?;
-    let key = duration_key(&KeyInputs {
+    store?
+        .estimate(&here_key(place, command, critical), Timestamp::now())
+        .filter(|estimate| !estimate.family)
+        .map(|estimate| estimate.p50)
+}
+
+/// The key a run here of `command`, a critical one when `critical`, files under from the folder the routing decision
+/// placed at `place`.
+fn here_key(place: &Place, command: &str, critical: bool) -> DurationKey {
+    duration_key(&KeyInputs {
         folder: &from_route(place),
         remote_host: None,
         critical,
         temp_root: temp_root().as_deref(),
         command,
-    });
+    })
+}
+
+/// How long a command usually takes here ([`local_usual`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LocalUsual {
+    /// Not known: there is no usable store to read it from.
+    Unknown,
+    /// The store holds no passing run of the command here in its window.
+    New,
+    /// The usual wall seconds.
+    Usual(f64),
+}
+
+/// How long the command `command`, a critical run's when `critical`, usually takes here from the folder the routing
+/// decision placed at `place`: the median of the last passing runs of its exact key, from one up
+/// ([`DurationStore::usual`]). The figure comes from `store`, the decision's one read of the store, `None` for one that
+/// is missing, not current or cannot be read.
+pub(crate) fn local_usual(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool) -> LocalUsual {
+    let Some(store) = store else {
+        return LocalUsual::Unknown;
+    };
     store
-        .estimate(&key, Timestamp::now())
-        .filter(|estimate| !estimate.family)
-        .map(|estimate| estimate.p50)
+        .usual(&here_key(place, command, critical), Timestamp::now())
+        .map_or(LocalUsual::New, LocalUsual::Usual)
 }
 
 /// The key place of a folder the routing decision placed.
@@ -582,8 +610,8 @@ mod tests {
     use gate_args::Ceiling;
 
     use super::{
-        GitLimits, Learned, Resolved, RunDurations, Said, StoreSeen, Usual, builder_durations, ceiling_hint, expected_line, from_route, hang_hint,
-        local_p50, raised_ceiling_line, resolve_ceiling, routed_usual, span_in, span_text, temp_root,
+        GitLimits, Learned, LocalUsual, Resolved, RunDurations, Said, StoreSeen, Usual, builder_durations, ceiling_hint, expected_line, from_route,
+        hang_hint, local_p50, local_usual, raised_ceiling_line, resolve_ceiling, routed_usual, span_in, span_text, temp_root,
     };
     use crate::console::Console;
 
@@ -1149,6 +1177,22 @@ mod tests {
             None,
             "a critical run's key is another"
         );
+    }
+
+    #[test]
+    fn a_usual_time_here_tells_no_store_from_no_run_and_needs_one_run() {
+        let place = routed_place();
+        let root = Root::new("local-usual");
+        let store = store_runs(&root.0, &place, "cargo build", 1);
+        let usual = |store: Option<&DurationStore>, command: &str, critical: bool| local_usual(store, &place, command, critical);
+        assert_eq!(usual(None, "cargo build", false), LocalUsual::Unknown);
+        assert_eq!(usual(Some(&store), "cargo test", false), LocalUsual::New);
+        assert_eq!(
+            usual(Some(&store), "cargo build", true),
+            LocalUsual::New,
+            "a critical run's key is another"
+        );
+        assert_eq!(usual(Some(&store), "cargo build", false), LocalUsual::Usual(1.0));
     }
 
     #[test]

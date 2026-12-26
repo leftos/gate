@@ -460,6 +460,52 @@ fn adjusted_p90_and_p99_differ_over_a_wide_window() {
 }
 
 #[test]
+fn the_usual_time_is_the_median_of_the_last_five_passing_runs_from_one_up() {
+    let key = local_key("cargo build");
+    let table: [(&[f64], Option<f64>); 5] = [
+        (&[], None),
+        (&[7.0], Some(7.0)),
+        (&[20.0, 10.0], Some(10.0)),
+        (&[5.0, 1.0, 4.0, 2.0, 3.0], Some(3.0)),
+        (&[100.0, 100.0, 5.0, 1.0, 4.0, 2.0, 3.0], Some(3.0)),
+    ];
+
+    for (walls, usual) in table {
+        let mut store = DurationStore::new();
+        record_walls(&mut store, &key, walls);
+        assert_eq!(store.usual(&key, ts(NOW)), usual, "{walls:?}");
+    }
+}
+
+#[test]
+fn the_usual_time_counts_only_passing_runs_of_the_last_14_days() {
+    let key = local_key("cargo build");
+    let mut store = DurationStore::new();
+    for minutes in 1..=5 {
+        let time = days_before_now(14) - SignedDuration::from_mins(minutes);
+        store.record(&key, time, &passed(100.0), false);
+    }
+    store.record(&key, minutes_before_now(2), &failed(50.0), false);
+    assert_eq!(store.usual(&key, ts(NOW)), None, "older passing runs and a failed one");
+
+    store.record(&key, minutes_before_now(1), &passed(3.0), false);
+    assert_eq!(store.usual(&key, ts(NOW)), Some(3.0), "the one run in the window");
+}
+
+#[test]
+fn the_usual_time_never_comes_from_a_family_key() {
+    let mut store = DurationStore::new();
+    record_walls(&mut store, &local_key("cargo nextest run -E other"), &[100.0; 5]);
+    let mine = local_key("cargo nextest run -E mine");
+
+    assert!(
+        store.estimate(&mine, ts(NOW)).is_some_and(|estimate| estimate.family),
+        "the family key has history"
+    );
+    assert_eq!(store.usual(&mine, ts(NOW)), None);
+}
+
+#[test]
 fn five_passing_runs_needed() {
     let key = local_key("cargo build");
     let mut store = DurationStore::new();

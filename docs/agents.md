@@ -55,9 +55,9 @@ The slot is the caller's judgement of the command's load, not of its importance.
 
 ## `--local` and `--reason`
 
-Gate a command as usual and let gate decide where it runs. A command that a repo's patterns match but gate keeps here says why, `gate: not routed: <why>`; a command no pattern matches, or one in a repo `remote.json` does not list, stays here without a line, so silence never means it routed.
+Gate a command as usual and let gate decide where it runs. A command that a repo's patterns match but gate keeps here says why, `gate: not routed: <why>`; a command no pattern matches, or one in a repo `remote.json` does not list, stays here without a line, so silence never means it routed. A long one that no pattern matches is refused instead ([A long command that no pattern routes](#a-long-command-that-no-pattern-routes)).
 
-**Never add `--local` unless that command was tried routed and failed.** Then rerun locally only what failed, with the narrowest command that reproduces it, and report the routed failure as a GitHub issue on gate's repo: the command, gate's lines, the log and what the local rerun showed. A command that must stay local is declared in the repo's `.gate/local.toml`, so callers never carry the flag.
+**Never add `--local` unless that command was tried routed and failed**, or gate refused it as too long to run here and only this PC can run it. Then rerun locally only what failed, with the narrowest command that reproduces it, and report the routed failure as a GitHub issue on gate's repo: the command, gate's lines, the log and what the local rerun showed. A command that must stay local is declared in the repo's `.gate/local.toml`, so callers never carry the flag.
 
 A routed run brings back what the command left in the worktree: tracked edits and untracked files git does not ignore come back after the run, passed or failed. Ignored files (build output) come back only through the repo's `outputs` globs in `remote.json`. A formatter or a code generator therefore routes like any other command, and its rewrites land in the worktree.
 
@@ -72,6 +72,25 @@ A `--local` run, a `--slot critical` run and an `--alone` run each need `--reaso
 A command run through gate reaches a builder's work folder only when it matches one of the repo's routing patterns; a commit's hook stage and `gate warm` are the exceptions. A probe no pattern names stays here and reads or changes this PC's tree: always `git status`, since git never routes by pattern, and usually `cargo clean` or `touch`.
 
 In a routed run's log, the command's own lines carry the builder's clock.
+
+### A long command that no pattern routes
+
+In a repo `remote.json` lists, a heavy or light run that no pattern of the repo matches is refused when it is too long to run here: exit 2 before anything queues. A command whose usual time here is over 60 s is refused whatever its `--timeout`; one with no passing run on record here is refused when its `--timeout` is over 120 s. The line is one of these:
+
+```
+gate: refused: this command usually takes about <time> here, and no pattern of remote.json sends it to a builder; <how>
+gate: refused: this command is new here and asks for a timeout of <n> s, and no pattern of remote.json sends it to a builder; if it is short, pass --timeout 120 or less; else <how>
+```
+
+`<how>` reads `make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) and add its pattern with: gate remote add repos <repo> "<pattern>"; or, if only this PC can run it, pass --local --reason "<why>"`.
+
+Take the first of these that fits:
+
+1. **It is short.** Pass `--timeout 120` or less (with `auto:<seconds>`, the floor counts). This helps only a command with no passing run here; one whose usual time is over 60 s is not short.
+2. **It can run on a builder.** Put it in a tracked script, or one in `.tmp/routed/<name>/`, that uses only paths inside the worktree, add its pattern with the `gate remote add` line the refusal gives, and run it again.
+3. **Only this PC can run it.** Pass `--local --reason "<why>"` with the real reason. A command that always has to stay here goes in the repo's `.gate/local.toml`, which also keeps it from being refused.
+
+[design.md, Routing](https://github.com/leftos/gate/blob/main/docs/design.md#routing) lists the runs that are never refused.
 
 ## Worktrees and `--cd`
 
@@ -176,6 +195,7 @@ The hint lines, said before the verdict, each ask for an action:
   The next run of the same command uses the slot the line names, and the repo's docs or scripts that set that command's slot are corrected in the same change.
 - **The ceiling hint**, `gate: the ceiling <n> is below this command's load-adjusted p90 of <p90>`: the `--timeout` is shorter than the command's usual runs; raise it, or give `--timeout auto:<seconds>`, which raises it from the command's history and says `gate: ceiling <n> (3x ... p99 of ..., above the given <floor>)`.
 - **The hang hint**, `gate: still running after <time>, <k>x its usual p90 of <p90>; <phase> for <time>`: the run is far past its usual time. It kills nothing.
+- `gate: refused: this command ... no pattern of remote.json sends it to a builder ...` means nothing ran ([A long command that no pattern routes](#a-long-command-that-no-pattern-routes)).
 - `gate: not routed: <why>` says why a matched command ran here, such as `faster here: about <time> here, <builder> about <time>` for a light run proven faster on this PC.
 - `gate: remote <builder> <reason>; running here` (or `; trying <next builder>`) says a routed run fell back; `version` means the builder needs a `gate push`.
 
@@ -196,7 +216,7 @@ A command the machine starves of CPU is not idle, so it is not stalled; one star
 | 0 | The command exited 0 and its log holds no failure marker. |
 | `N` | The command's own non-zero status, passed through whole. |
 | 1 | A failure marker in the log of a command that exited 0, or gate itself failed. |
-| 2 | A usage error, a refused `.cmd` or `.bat` word, a missing `--reason`, a refused critical or `--alone` gate, or a script that lost its caller. Nothing was queued. |
+| 2 | A usage error, a refused `.cmd` or `.bat` word, a missing `--reason`, a refused critical or `--alone` gate, a long command that no pattern routes, or a script that lost its caller. Nothing was queued. |
 | 74 | A routed command exited 0, but bringing its changes or outputs back failed on every attempt (`TRANSFER FAILED`). |
 | 124 | gate killed the command: STALLED, TIMED OUT, BACKSTOP or TRANSFER TIMED OUT. |
 | 127 | The command could not be started. |
@@ -218,7 +238,8 @@ pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <second
 ```
 
 - `--slot heavy` when the command fans out across cores, and when unsure; `light` when it keeps one or two threads busy; `none` when it only waits on remote work; `critical` only for a timing or profiling run, never a test run.
-- Never add `--local` unless the command was tried routed and failed; `--local`, `--slot critical` and `--alone` each need `--reason "<why>"`.
+- Never add `--local` unless the command was tried routed and failed, or gate refused it as too long to run here and only this PC can run it; `--local`, `--slot critical` and `--alone` each need `--reason "<why>"`.
+- A long command that no pattern routes is refused: make it a tracked script or one in `.tmp/routed/<name>/` and ask for a pattern, pass `--timeout 120` when it is short, or `--local` with a real reason.
 - A worktree's command is gated with `--cd <worktree root>`.
 - The verdict is the last line, and the whole output is in the log; act on a cores hint by moving the command to the slot it names.
 - Wait for a background gate's completion notice; never sleep or poll its log.

@@ -577,6 +577,13 @@ impl DurationStore {
         of(&key.exact, false).or_else(|| if key.family == key.exact { None } else { of(&key.family, true) })
     }
 
+    /// The usual wall seconds of the exact key of `key` at `now`: the median by nearest rank of its last 5 passing runs in
+    /// the window [`DurationStore::estimate`] looks at, from one run up. `None` without one, whatever the family key holds.
+    #[must_use]
+    pub fn usual(&self, key: &DurationKey, now: Timestamp) -> Option<f64> {
+        recent_median(&window_of(self.keys.get(&key.exact)?, now))
+    }
+
     fn text(&self) -> serde_json::Result<String> {
         serde_json::to_string(&StoreFileOut {
             v: STORE_VERSION,
@@ -591,21 +598,33 @@ fn window_start(now: Timestamp) -> Timestamp {
     now.checked_sub(WINDOW_AGE).unwrap_or(Timestamp::MIN)
 }
 
-fn estimate_of(history: &KeyHistory, now: Timestamp, key: &str, family: bool) -> Option<Estimate> {
+/// The passing runs of `history` in the window ending at `now`, oldest first: the newest [`WINDOW_RUNS`] at most.
+fn window_of(history: &KeyHistory, now: Timestamp) -> Vec<&Sample> {
     let start = window_start(now);
     let mut window: Vec<&Sample> = history.samples.iter().filter(|sample| sample.time >= start).collect();
     window.sort_by_key(|sample| sample.time);
-    let window = &window[window.len().saturating_sub(WINDOW_RUNS)..];
+    window.split_off(window.len().saturating_sub(WINDOW_RUNS))
+}
+
+/// `values` in rising order.
+fn sorted(mut values: Vec<f64>) -> Vec<f64> {
+    values.sort_by(f64::total_cmp);
+    values
+}
+
+/// The median wall seconds, by nearest rank, of the newest [`RECENT_RUNS`] runs of `window`, which is oldest first, or of
+/// all of them when it holds fewer; `None` for an empty one.
+fn recent_median(window: &[&Sample]) -> Option<f64> {
+    let recent = &window[window.len().saturating_sub(RECENT_RUNS)..];
+    nearest_rank(&sorted(recent.iter().map(|sample| sample.wall).collect()), 50)
+}
+
+fn estimate_of(history: &KeyHistory, now: Timestamp, key: &str, family: bool) -> Option<Estimate> {
+    let window = window_of(history, now);
     if window.len() < MIN_RUNS {
         return None;
     }
-    let sorted = |values: Vec<f64>| {
-        let mut values = values;
-        values.sort_by(f64::total_cmp);
-        values
-    };
-    let recent = sorted(window[window.len() - RECENT_RUNS..].iter().map(|sample| sample.wall).collect());
-    let p50 = nearest_rank(&recent, 50)?;
+    let p50 = recent_median(&window)?;
     let walls = sorted(window.iter().map(|sample| sample.wall).collect());
     let adjusted = sorted(window.iter().filter_map(|sample| sample.adjusted).collect());
     #[expect(clippy::cast_precision_loss, reason = "a window holds at most 30 runs")]
@@ -620,7 +639,7 @@ fn estimate_of(history: &KeyHistory, now: Timestamp, key: &str, family: bool) ->
         runs: window.len(),
         key: key.to_owned(),
         family,
-        cold_gap: cold_gap(&history.cold, start, mean),
+        cold_gap: cold_gap(&history.cold, window_start(now), mean),
     })
 }
 

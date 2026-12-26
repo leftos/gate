@@ -654,6 +654,21 @@ fn with_no_gate_the_command_runs_directly_with_its_status() {
     assert!(!case.folder().join("x.log").exists(), "the launcher wrote a log");
 }
 
+/// The launcher asks for no pattern and refuses no long run: it runs the command as any other.
+#[test]
+fn with_no_gate_a_run_with_a_long_timeout_says_only_the_launcher_s_line() {
+    let case = Case::new("with_no_gate_a_run_with_a_long_timeout_says_only_the_launcher_s_line");
+
+    for slot in ["heavy", "light"] {
+        let options = ["run", "--log", "x.log", "--timeout", "3600", "--slot", slot, "--"];
+        let call: Vec<&str> = options.iter().chain(&[FAKE_TOOL, "out", "hi"]).copied().collect();
+        let ran = run_launcher(&case, &call);
+        assert_eq!(ran.code, Some(0), "{slot}: {ran:?}");
+        assert_eq!(lines(&ran.stdout), "hi", "{slot}: {ran:?}");
+        assert_eq!(lines(&ran.stderr), NO_GATE, "{slot}: {ran:?}");
+    }
+}
+
 #[test]
 fn with_no_gate_a_powershell_command_exits_0_or_1() {
     let case = Case::new("with_no_gate_a_powershell_command_exits_0_or_1");

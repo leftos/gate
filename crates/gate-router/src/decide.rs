@@ -634,14 +634,14 @@ pub enum Route {
     /// Here, a commit whose pre-commit hooks ([`STAGE_WORDS`]) run first on the Windows builder of this run, their
     /// fixes brought back to the index and the worktree before the commit itself runs here ([`commit_stage`]).
     Stage(Box<RemoteRun>),
-    /// Nowhere: a run pinned to one builder that cannot go to it, one given `--os` no builder of that OS can take, or a
-    /// desktop run that cannot route, which the gate
+    /// Nowhere: a run pinned to one builder that cannot go to it, one given `--os` no builder of that OS can take, a
+    /// desktop run that cannot route, or a run too long to run here that no pattern sends to a builder, which the gate
     /// refuses before anything runs.
     Refused(PinRefusal),
 }
 
-/// Why a run cannot go on as asked: a pin that cannot be met, a log in another worktree, or a desktop run that cannot
-/// route.
+/// Why a run cannot go on as asked: a pin that cannot be met, a log in another worktree, a desktop run that cannot
+/// route, or a run too long to run here that no pattern sends to a builder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinRefusal {
     /// The routing file is not there or cannot be used, for `why`.
@@ -699,6 +699,23 @@ pub enum PinRefusal {
         option: &'static str,
         value: String,
     },
+    /// A run no pattern of its repo `repo` matches, whose command usually takes too long here: `usual_tenths` whole
+    /// tenths of a second ([`balance::tenths`]).
+    LongUnmatched { repo: String, usual_tenths: u64 },
+    /// A run no pattern of its repo `repo` matches, whose command has no passing run on record here and asks for too long
+    /// a timeout: `timeout` seconds, an auto ceiling's floor.
+    NewUnmatched { repo: String, timeout: u64 },
+}
+
+/// How a run refused as too long to run here goes on, for a command of `repo`: made to run on a builder, or kept here
+/// with a reason.
+fn how_to_go_on(repo: &str) -> String {
+    format!(
+        "make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) \
+         and add its pattern with: gate remote add repos {} \"<pattern>\"; or, if only this PC can run it, pass --local \
+         --reason \"<why>\"",
+        escaped(repo)
+    )
 }
 
 /// Why a commit's stage refuses a run given `--lock` or `--godot`: the commit itself runs here.
@@ -778,6 +795,16 @@ impl PinRefusal {
             Self::BuilderOnlyStage { option, value } => {
                 format!("gate: {option} {} cannot route this run: {BUILDER_ONLY_STAGE_HERE}", escaped(value))
             }
+            Self::LongUnmatched { repo, usual_tenths } => format!(
+                "gate: refused: this command usually takes about {} here, and no pattern of remote.json sends it to a builder; {}",
+                balance::span_text(balance::from_tenths(*usual_tenths)),
+                how_to_go_on(repo)
+            ),
+            Self::NewUnmatched { repo, timeout } => format!(
+                "gate: refused: this command is new here and asks for a timeout of {timeout} s, and no pattern of remote.json \
+                 sends it to a builder; if it is short, pass --timeout 120 or less; else {}",
+                how_to_go_on(repo)
+            ),
         }
     }
 
@@ -3697,7 +3724,28 @@ fn written(opened: &Opened, given: &[String], facts: &dyn Facts) -> Vec<String> 
     rewritten(&opened.place, declared_pairs(&opened.siblings), given, &drives, Separators::AsWritten).words
 }
 
-/// Keeps a matched command here, saying why, when the worktree's `.gate/local.toml` at `place` declares a pattern one of
+impl Inputs<'_> {
+    /// Whether the `.gate/local.toml` of the worktree at `place` keeps this run here, asked of a command that no pattern of
+    /// its repo, which the routing file `config` lists, matches: one of its patterns matches the words, or the words as
+    /// given ([`Inputs::given`]), rewritten as a matched command's are ([`check_local`]). `true` too when the file has a
+    /// problem, or the worktree cannot be opened, as nothing then says that the repo does not keep the command here, and
+    /// when the siblings file has a problem: the words were then rewritten with no siblings, so the patterns were not
+    /// asked about the ones the run may have.
+    #[must_use]
+    pub fn declared_local(&self, config: &Config, place: &Place, facts: &dyn Facts) -> bool {
+        let Ok(opened) = open(config, place.clone(), facts, |_| true) else {
+            return true;
+        };
+        if opened.problem.is_some() {
+            return true;
+        }
+        let sent = written(&opened, self.words, facts);
+        let given = self.given.map_or_default(|given| written(&opened, given, facts));
+        check_local(&opened.place, &[&sent, &given], facts).is_err()
+    }
+}
+
+/// Keeps a command here, saying why, when the worktree's `.gate/local.toml` at `place` declares a pattern one of
 /// its rewritten `spellings` matches, each joined by single spaces as the repo's patterns see them, naming the first
 /// pattern the first spelling that matches any matches, or when the file has a problem, shown [`escaped`]: a command
 /// the repo keeps here must not route because its file cannot be read. An empty spelling matches nothing.
@@ -5589,6 +5637,37 @@ mod tests {
             PinRefusal::builder_only_kept_here("--lock", "a\nb", None).line(),
             "gate: --lock a\\nb cannot route this run: nothing routes it",
             "the name shown escaped"
+        );
+    }
+
+    #[test]
+    fn a_run_too_long_to_run_here_says_its_time_and_how_to_go_on() {
+        let how = "make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the \
+                   worktree) and add its pattern with: gate remote add repos my-repo \"<pattern>\"; or, if only this PC can run \
+                   it, pass --local --reason \"<why>\"";
+        let known = |usual_tenths: u64| {
+            PinRefusal::LongUnmatched {
+                repo: "my-repo".to_owned(),
+                usual_tenths,
+            }
+            .line()
+        };
+        for (tenths, time) in [(610, "61 s"), (1500, "3 min")] {
+            assert_eq!(
+                known(tenths),
+                format!("gate: refused: this command usually takes about {time} here, and no pattern of remote.json sends it to a builder; {how}")
+            );
+        }
+        let new = PinRefusal::NewUnmatched {
+            repo: "my-repo".to_owned(),
+            timeout: 3600,
+        };
+        assert_eq!(
+            new.line(),
+            format!(
+                "gate: refused: this command is new here and asks for a timeout of 3600 s, and no pattern of remote.json sends it \
+                 to a builder; if it is short, pass --timeout 120 or less; else {how}"
+            )
         );
     }
 

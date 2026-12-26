@@ -290,6 +290,7 @@ mod tests {
             state_dir: None,
             local_app_data: local_app_data.map(OsString::from),
             git_index_file: None,
+            in_a_hook: false,
             slot_held: None,
             box_job: None,
             commit_slot: None,

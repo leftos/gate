@@ -5,7 +5,8 @@
 //! The file holds one key, `patterns`, an array of at most [`MOST_PATTERNS`] non-empty strings, each a valid `-like`
 //! pattern ([`Pattern`]); an empty array declares none. Any other key is a problem. The reader stops at the first
 //! problem it finds: the count of entries is checked against the cap before any entry, then the entries in file order.
-//! A declaration the gate cannot read keeps every routed command of the repo here.
+//! A declaration the gate cannot read keeps every routed command of the repo here. A command it lists that no routing
+//! pattern matches is never refused as too long to run here ([`Inputs::declared_local`](crate::Inputs::declared_local)).
 
 use crate::like::Pattern;
 use crate::list::{pattern_of, read_list};

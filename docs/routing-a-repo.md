@@ -22,7 +22,9 @@ Every repo that runs heavy gates is in scope, and every heavy command family in 
 
 Coverage is judged from the journal's history of gated commands per repo, not from the commands guessed to matter. A light-slot run routes by the same entries, and stays here when it is provably faster here (its learned local p50 under 0.8 times the chosen builder's expected finish), so a repo's short light checks need an entry only when they should run on a builder.
 
-A caller never adds `--local` (`-Local`) to a gate unless that command has been tried routed and failed. It then reruns locally only what failed and always reports the failure to the gate repo's inbox with the command, the gate's lines and the log path.
+A caller never adds `--local` (`-Local`) to a gate unless that command has been tried routed and failed, or gate refused it as too long to run here and only this PC can run it. After a failed routed run it reruns locally only what failed and always reports the failure to the gate repo's inbox with the command, the gate's lines and the log path.
+
+A heavy or light command that no pattern matches is refused, exit 2 before anything queues, when it is too long to run here: its usual time here is over 60 s, or it has no passing run on record here and its `--timeout` is over 120 s ([design.md, Routing](design.md#routing) lists the runs never refused).
 
 The gate repo fixes the routing or rules that the command stays local, and a command ruled local is kept local by the router through the repo's `.gate/local.toml` ([A repo with a command that stays on this PC](#a-repo-with-a-command-that-stays-on-this-pc)), so callers do not carry the flag.
 
@@ -30,7 +32,7 @@ A script that gates its own commands runs bare, not wrapped in an outer gate: a 
 
 A heavy or light gate under a `--local` parent gate, however many gates or scripts lie between, stays here too, saying `gate: not routed: --local parent: <the parent's --reason>`, and `--builder` or `--os` under it is refused.
 
-Every `--local` run must give `--reason "<why>"` (the gate refuses it otherwise). It is journalled as `notRouted: --local` with the reason on its `queue` event (a gate kept here by a `--local` parent gate is journalled the same, with the reason `parent: <the parent's reason>`, or its own `--reason` when it gives one), a light run's included, which is how stray uses are found (a command kept here by `.gate/local.toml` is journalled `notRouted: declared local`, never `--local`; a light run kept here for being faster is `notRouted: faster here`; a light run whose dotnet `--no-build` would be dropped is decided as a heavy run first, so it never says that and can route; a command none of the repo's patterns matches is `notRouted: no pattern`, said nowhere else). Its `queue` and `release` events carry `sentWords`, the text the patterns were asked about, whenever the gate asked them. The reason is also in its claim and ticket and on ops-tower's Gates page.
+Every `--local` run must give `--reason "<why>"` (the gate refuses it otherwise). It is journalled as `notRouted: --local` with the reason on its `queue` event (a gate kept here by a `--local` parent gate is journalled the same, with the reason `parent: <the parent's reason>`, or its own `--reason` when it gives one), a light run's included, which is how stray uses are found (a command kept here by `.gate/local.toml` is journalled `notRouted: declared local`, never `--local`; a light run kept here for being faster is `notRouted: faster here`; a light run whose dotnet `--no-build` would be dropped is decided as a heavy run first, so it never says that and can route; a command none of the repo's patterns matches is `notRouted: no pattern`, said nowhere else, unless it is refused as too long to run here, when its `refused` event says `notRouted: long, no pattern`). Its `queue` and `release` events carry `sentWords`, the text the patterns were asked about, whenever the gate asked them. The reason is also in its claim and ticket and on ops-tower's Gates page.
 
 A command run from one worktree that names a path in another worktree of a listed repo stays local, saying `gate: not routed: the command works in <tree>; run it with --cd <tree>`. Run it again with `--cd <tree>` to route it from that worktree ([design.md, Routing](design.md#routing)). It does so even when none of the repo's patterns matches the command as written, provided one matches it with its paths rewritten against that worktree; otherwise it stays local silently, journalled `notRouted: no pattern`. A path in an unlisted repo, on a network drive or in no worktree keeps the plain `is outside the worktree` line.
 
@@ -403,7 +405,7 @@ A command it matches runs here with `gate: not routed: .gate/local.toml keeps it
 
 A `.gate/local.toml` the gate cannot use keeps every routed command of the repo here with `gate: not routed: .gate/local.toml: <problem>`, so fix it before relying on routing. A repo that cannot commit the file keeps it in its declarations folder ([design.md](design.md#remotejson)). `gate check` does not report it.
 
-A command that matches none of the repo's `repos` patterns stays here whatever the file says, so it needs no entry.
+A command that matches none of the repo's `repos` patterns stays here whatever the file says, so it needs an entry only when it is long, to keep it from being refused as too long to run here.
 
 ## A repo with a job that reads data outside the worktree
 

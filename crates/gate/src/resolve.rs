@@ -12,6 +12,11 @@ use crate::environment::{BOX_JOB_VARIABLE, COMMIT_SLOT_VARIABLE, LOCAL_PARENT_VA
 /// The variable a stale gate starts the installed gate it hands its run to with, set to its own build.
 pub(crate) const HANDED_OVER_VARIABLE: &str = "GATE_HANDED_OVER";
 
+/// The variables whose value, when one is not empty, says that the gate runs in a git hook or under a hook runner: git
+/// sets `GIT_INDEX_FILE` for a commit's hooks alone and `GIT_EXEC_PATH` for every hook, and a hook runner sets
+/// `PRE_COMMIT`, also when it is started by hand.
+const HOOK_VARIABLES: [&str; 3] = ["GIT_INDEX_FILE", "GIT_EXEC_PATH", "PRE_COMMIT"];
+
 /// The environment variables the gate reads.
 pub(crate) struct Environment {
     pub state_dir: Option<OsString>,
@@ -19,6 +24,9 @@ pub(crate) struct Environment {
     /// `GIT_INDEX_FILE`, which git sets for a hook: a gate inside one routes only when `remote.json`'s `hooks` names its
     /// repo.
     pub git_index_file: Option<OsString>,
+    /// Whether one of [`HOOK_VARIABLES`] is set and not empty: the gate runs a hook's command, which its caller cannot
+    /// change for one run. Wider than `git_index_file`, it never keeps a run from routing.
+    pub in_a_hook: bool,
     /// `GATE_SLOT_HELD`, the slot marker of the gate this one runs under, if any.
     pub slot_held: Option<OsString>,
     /// `GATE_BOX_JOB`, the job of the box run this gate may run inside, if any.
@@ -42,6 +50,9 @@ impl Environment {
             state_dir: std::env::var_os("GATE_STATE_DIR"),
             local_app_data: std::env::var_os("LOCALAPPDATA"),
             git_index_file: std::env::var_os("GIT_INDEX_FILE"),
+            in_a_hook: HOOK_VARIABLES
+                .into_iter()
+                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
             slot_held: std::env::var_os(SLOT_HELD_VARIABLE),
             box_job: std::env::var_os(BOX_JOB_VARIABLE),
             commit_slot: std::env::var_os(COMMIT_SLOT_VARIABLE),
@@ -138,6 +149,7 @@ mod tests {
             state_dir: None,
             local_app_data: Some(unreadable()),
             git_index_file: None,
+            in_a_hook: false,
             slot_held: None,
             box_job: None,
             commit_slot: None,
@@ -149,6 +161,7 @@ mod tests {
             state_dir: Some(given.clone().into_os_string()),
             local_app_data: Some(unreadable()),
             git_index_file: None,
+            in_a_hook: false,
             slot_held: None,
             box_job: None,
             commit_slot: None,

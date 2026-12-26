@@ -2257,6 +2257,9 @@ fn a_hook_gate_under_a_local_commit_run_stays_here() {
 #[test]
 fn a_stale_local_parent_variable_without_a_live_parent_is_ignored() {
     let case = routed_case("routing-stale-local-parent");
+    // No pattern matches the outer script, so it needs a short history to run here under a long timeout.
+    let script = gate_script(&case, "grand.cmd", &[r".\tool.exe", "exit", "0"]);
+    seed_run_here(&case, &[&script], 1.0);
     let direct_steps = shown(&stub(&case, &["status 0"]));
     let mut direct = case.gate(&routed_words("direct.log", &direct_steps, &[], &[r".\tool.exe", "exit", "0"]));
     direct.env("GATE_LOCAL_PARENT", "stale reason");
@@ -8059,7 +8062,10 @@ fn a_dropped_no_build_run_that_stays_here_carries_no_faster_here_reason() {
     let mut before = vec!["--test-remote-client", steps.as_str()];
     before.extend(GIT_HANG_GUARDS);
 
-    let running = case.start(&run_words("out.log", &before, &command));
+    // The words the run left are a new command here, which a long timeout with no pattern would have refused.
+    let mut words = run_words("out.log", &before, &command);
+    words[4] = "120";
+    let running = case.start(&words);
     let pid = running.id();
     let outcome = running.finish();
 
@@ -9011,4 +9017,411 @@ fn a_free_slot_another_waiter_is_ahead_for_does_not_split_the_shared_wait() {
     let own = own(&case, pid);
     assert_eq!(names(&own), ["queue", "fallback", "take", "release"], "one full fallback: {own:#?}");
     assert_eq!(own[1]["reason"], "full", "{own:#?}");
+}
+
+/// The `notRouted` value of a run refused as too long to run here with no pattern.
+const LONG_NO_PATTERN: &str = "long, no pattern";
+/// The options of the run that seeds a command's history here.
+const SEED_HERE: [&str; 3] = ["--local", "--reason", "seeds the history"];
+
+/// The case's durations store.
+fn durations_store(case: &Case) -> PathBuf {
+    case.root().join("durations.json")
+}
+
+/// Files one passing run of `command` here in the case's durations store, then rewrites its wall seconds to `wall`, the
+/// history a command that usually takes that long here has.
+pub(crate) fn seed_run_here(case: &Case, command: &[&str], wall: f64) {
+    let path = durations_store(case);
+    let read = || -> Option<Value> {
+        let text = fs::read_to_string(&path).ok()?;
+        Some(serde_json::from_str(&text).expect("the store is JSON"))
+    };
+    let known: Vec<String> = read().map_or_else(Vec::new, |store| {
+        store["keys"].as_object().expect("the store holds its keys").keys().cloned().collect()
+    });
+    let outcome = finish(case.gate(&heavy_words_with_limit("seed.log", &SEED_HERE, command)));
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let mut store = read().expect("the store was written");
+    let mut seeded = 0;
+    for (key, history) in store["keys"].as_object_mut().expect("the store holds its keys") {
+        if known.contains(key) {
+            continue;
+        }
+        assert!(key.starts_with("local:"), "the run is filed here: {key}");
+        for sample in history["samples"].as_array_mut().expect("a history holds its samples") {
+            sample["wall"] = Value::from(wall);
+            seeded += 1;
+        }
+    }
+    assert_eq!(seeded, 1, "one passing run is filed: {store:#}");
+    fs::write(&path, store.to_string()).expect("the store can be seeded");
+}
+
+/// A [`routed_case`] whose repo is listed with no pattern that matches its commands, its durations store holding one short
+/// run of a command no case asks about.
+fn unmatched_case(name: &str) -> Case {
+    let case = routed_case(name);
+    list_no_match(&case);
+    seed_run_here(&case, &[r".\tool.exe", "out", "history"], 1.0);
+    case
+}
+
+/// Writes a routing file that lists the case's repo, for its hooks too, with no pattern that matches its commands.
+fn list_no_match(case: &Case) {
+    let routing = json!({ "host": HOST, "repos": { repo(case): ["no such command*"] }, "hooks": [repo(case)] });
+    write_remote_json(case, &routing.to_string());
+}
+
+/// The words of a run of the slot `kind` under `--timeout <timeout>`, logging to `log`, with the routing git guards.
+fn timed_words<'a>(log: &'a str, (kind, timeout): (&'a str, &'a str), extra: &[&'a str], command: &[&'a str]) -> Vec<&'a str> {
+    let mut words = heavy_words_with_limit(log, extra, command);
+    words[2] = kind;
+    words[4] = timeout;
+    words
+}
+
+/// How to make the case's command run on a builder, as the refusal of a long one says it.
+fn how_to_route(case: &Case) -> String {
+    format!(
+        "make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) \
+         and add its pattern with: gate remote add repos {} \"<pattern>\"; or, if only this PC can run it, pass --local \
+         --reason \"<why>\"",
+        repo(case)
+    )
+}
+
+/// The variables that tell the gate it runs in a git hook or under a hook runner, which the suite itself may run under.
+const HOOK_MARKS: [&str; 3] = ["GIT_INDEX_FILE", "GIT_EXEC_PATH", "PRE_COMMIT"];
+
+/// The gate of `case` given `words`, started outside any hook whatever runs the suite.
+fn gate_outside_hooks(case: &Case, words: &[&str]) -> Command {
+    let mut command = case.gate(words);
+    for name in HOOK_MARKS {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// The folder of git's own programs, which git hands its hooks as `GIT_EXEC_PATH`.
+fn git_exec_path() -> String {
+    let output = Command::new("git").arg("--exec-path").output().expect("git can be started");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).expect("the folder is Unicode").trim().to_owned()
+}
+
+/// Runs `.\tool.exe mark <marker>` for the slot and timeout `asked` with the options `extra`, outside any hook but for what
+/// `prepare` sets on the gate's command; the outcome, the gate's own journal lines and whether the command ran.
+fn run_marking(
+    case: &Case,
+    asked: (&str, &str),
+    extra: &[&str],
+    (marker, prepare): (&str, impl FnOnce(&mut Command)),
+) -> (Outcome, Vec<Value>, bool) {
+    let earlier = events(case).len();
+    let mut command = gate_outside_hooks(case, &timed_words("out.log", asked, extra, &[r".\tool.exe", "mark", marker]));
+    prepare(&mut command);
+    let outcome = finish(command);
+    (outcome, events(case).split_off(earlier), case.folder().join(marker).exists())
+}
+
+/// What a row of a case's table runs: the file its command marks, the slot and timeout asked for, and the other options.
+type Asked<'a> = (&'a str, (&'a str, &'a str), &'a [&'a str]);
+
+#[test]
+fn a_long_run_no_pattern_matches_is_refused_before_it_queues() {
+    let case = unmatched_case("routing-long-refused");
+    seed_run_here(&case, &[r".\tool.exe", "mark", "usual-61"], 61.0);
+    seed_run_here(&case, &[r".\tool.exe", "mark", "usual-150"], 150.0);
+    fs::remove_file(case.folder().join("usual-61")).expect("the seeding run marked");
+    fs::remove_file(case.folder().join("usual-150")).expect("the seeding run marked");
+    let how = how_to_route(&case);
+    let known = |time: &str| {
+        format!("gate: refused: this command usually takes about {time} here, and no pattern of remote.json sends it to a builder; {how}")
+    };
+    let new = format!(
+        "gate: refused: this command is new here and asks for a timeout of 121 s, and no pattern of remote.json sends it to a \
+         builder; if it is short, pass --timeout 120 or less; else {how}"
+    );
+    let hidden = ["--desktop", "hidden"];
+    let table: [(Asked, String); 7] = [
+        (("usual-61", ("heavy", "5"), &[]), known("61 s")),
+        (("usual-61", ("light", "3600"), &[]), known("61 s")),
+        (("usual-150", ("heavy", "5"), &[]), known("3 min")),
+        (("new-heavy", ("heavy", "121"), &[]), new.clone()),
+        (("new-auto", ("heavy", "auto:121"), &[]), new.clone()),
+        (("new-light", ("light", "121"), &[]), new.clone()),
+        (("new-hidden", ("heavy", "121"), &hidden), new),
+    ];
+
+    for ((marker, asked, extra), line) in table {
+        let (outcome, own, ran) = run_marking(&case, asked, extra, (marker, |_| {}));
+
+        assert_eq!(outcome.code, Some(2), "{marker} {asked:?}: {outcome:?}");
+        assert_eq!(outcome.stderr, format!("{line}\n"), "{marker} {asked:?}");
+        assert!(!ran, "{marker} {asked:?}: the command never ran");
+        let option = (!extra.is_empty()).then_some("--desktop hidden");
+        assert_refusal_journaled(&own, option, &line, Some(LONG_NO_PATTERN));
+        assert_eq!(own[0]["sentWords"], format!(r".\tool.exe mark {marker}"), "{:#}", own[0]);
+    }
+    let empty = |command: &mut Command| {
+        command.env("PRE_COMMIT", "");
+    };
+    let (outcome, own, ran) = run_marking(&case, ("heavy", "121"), &[], ("new-empty-mark", empty));
+    assert_eq!((outcome.code, ran), (Some(2), false), "an empty PRE_COMMIT is no hook: {outcome:?}");
+    assert_eq!(own[0]["notRouted"], LONG_NO_PATTERN, "{:#}", own[0]);
+}
+
+/// Asserts that the run `ran` gives, as [`run_marking`] does, went on here: its command ran and it journalled no refusal.
+fn assert_ran_here((outcome, own, ran): &(Outcome, Vec<Value>, bool), what: &str) {
+    assert_eq!(outcome.code, Some(0), "{what}: {outcome:?}");
+    assert!(ran, "{what}: the command ran: {outcome:?}");
+    assert!(!outcome.stderr.contains("gate: refused"), "{what}: {outcome:?}");
+    assert_local(own, own[0].get("notRouted").and_then(Value::as_str));
+}
+
+#[test]
+fn a_short_or_kept_run_no_pattern_matches_runs_here() {
+    let case = unmatched_case("routing-long-allowed");
+    for (marker, wall) in [
+        ("usual-60", 60.0),
+        ("usual-5", 5.0),
+        ("kept", 61.0),
+        ("critical", 61.0),
+        ("none", 61.0),
+        ("hook", 61.0),
+    ] {
+        seed_run_here(&case, &[r".\tool.exe", "mark", marker], wall);
+        fs::remove_file(case.folder().join(marker)).expect("the seeding run marked");
+    }
+    let reason = ["--reason", "a case's critical run"];
+    let table: [(Asked, Option<&str>); 9] = [
+        (("usual-60", ("heavy", "3600"), &[]), Some("no pattern")),
+        (("usual-5", ("heavy", "3600"), &[]), Some("no pattern")),
+        (("new-120", ("heavy", "120"), &[]), Some("no pattern")),
+        (("new-auto-120", ("light", "auto:120"), &[]), Some("no pattern")),
+        (("kept", ("heavy", "3600"), &SEED_HERE), Some("--local")),
+        (("critical", ("critical", "3600"), &reason), None),
+        (("none", ("none", "3600"), &[]), None),
+        (("new-critical", ("critical", "3600"), &reason), None),
+        (("new-none", ("none", "3600"), &[]), None),
+    ];
+
+    for ((marker, asked, extra), token) in table {
+        let ran = run_marking(&case, asked, extra, (marker, |_| {}));
+        assert_ran_here(&ran, marker);
+        assert_eq!(ran.1[0].get("notRouted").and_then(Value::as_str), token, "{marker}: {:#}", ran.1[0]);
+    }
+    let exec_path = git_exec_path();
+    for (marker, name, value) in [
+        ("hook", "GIT_INDEX_FILE", "x"),
+        ("new-hook", "GIT_INDEX_FILE", "x"),
+        ("new-pre-push", "GIT_EXEC_PATH", exec_path.as_str()),
+        ("new-hook-runner", "PRE_COMMIT", "1"),
+    ] {
+        let in_hook = |command: &mut Command| {
+            command.env(name, value);
+        };
+        let ran = run_marking(&case, ("heavy", "3600"), &[], (marker, in_hook));
+        assert_ran_here(&ran, marker);
+        assert_eq!(
+            ran.1[0]["notRouted"], "no pattern",
+            "the hook's gate was asked its patterns: {:#}",
+            ran.1[0]
+        );
+    }
+}
+
+#[test]
+fn a_long_run_runs_here_when_a_fact_the_refusal_needs_is_unknown() {
+    let case = unmatched_case("routing-long-unknown");
+    let long = || {
+        seed_run_here(&case, &[r".\tool.exe", "mark", "usual-61"], 61.0);
+        fs::remove_file(case.folder().join("usual-61")).expect("the seeding run marked");
+    };
+    let run = |marker: &str, what: &str| assert_ran_here(&run_marking(&case, ("heavy", "3600"), &[], (marker, |_| {})), what);
+
+    long();
+    write_remote_json(&case, &json!({ "host": HOST, "repos": { "another-repo": ["*"] } }).to_string());
+    run("usual-61", "a repo the routing file does not list");
+    let path = write_remote_json(&case, "{");
+    run("new-unusable", "an unusable routing file");
+    fs::remove_file(path).expect("the routing file can be removed");
+    run("new-no-file", "no routing file");
+
+    list_no_match(&case);
+    for (marker, text) in [("torn", "{"), ("newer", r#"{"v":1,"keyVersion":999,"keys":{}}"#)] {
+        fs::write(durations_store(&case), text).expect("the store can be written");
+        run(marker, "a store that cannot be used");
+    }
+    fs::remove_file(durations_store(&case)).expect("the store can be removed");
+    run("no-store", "no store");
+}
+
+#[test]
+fn a_long_run_the_repo_declares_local_runs_here() {
+    let case = unmatched_case("routing-long-declared-local");
+    declare_local(&case, "patterns = ['*TOOL* mark listed*']\n");
+    assert_ran_here(
+        &run_marking(&case, ("heavy", "3600"), &[], ("listed", |_| {})),
+        "a command the local file lists",
+    );
+    let (outcome, own, ran) = run_marking(&case, ("heavy", "3600"), &[], ("unlisted", |_| {}));
+    assert_eq!((outcome.code, ran), (Some(2), false), "a command it does not list: {outcome:?}");
+    assert_eq!(own[0]["notRouted"], LONG_NO_PATTERN, "{:#}", own[0]);
+
+    declare_local(&case, "patterns = 'a*'\n");
+    assert_ran_here(
+        &run_marking(&case, ("heavy", "3600"), &[], ("problem", |_| {})),
+        "a local file with a problem",
+    );
+}
+
+/// A light run that drops its `--no-build` before its decision is kept here by a local file that lists the words the
+/// caller wrote.
+#[test]
+fn a_long_dropped_no_build_run_the_repo_declares_local_as_given_runs_here() {
+    let case = routed_case("routing-long-declared-given");
+    copy_tool(&case, "dotnet.exe");
+    dotnet_cmd(&case);
+    tracked_project(&case, "app/App.csproj", false);
+    routed_build(&case, "build.log");
+    seed_run_here(&case, &[r".\tool.exe", "out", "history"], 1.0);
+    list_no_match(&case);
+    let run = || {
+        let earlier = events(&case).len();
+        let outcome = finish(gate_outside_hooks(&case, &timed_words("out.log", ("light", "3600"), &[], &NO_BUILD_TEST)));
+        (outcome, events(&case).split_off(earlier))
+    };
+
+    let (outcome, own) = run();
+    assert_eq!(outcome.code, Some(2), "no local file lists the words: {outcome:?}");
+    assert_eq!(own[0]["notRouted"], LONG_NO_PATTERN, "{:#}", own[0]);
+
+    declare_local(&case, "patterns = ['*test --no-build']\n");
+    let (outcome, own) = run();
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(command_lines(&outcome.stdout), ["test"], "the run here left the word: {outcome:?}");
+    assert_local(&own, Some("no pattern"));
+}
+
+/// Runs the heavy `dotnet test --no-build` of `case` under a long timeout; the outcome and the gate's own journal lines.
+fn run_long_no_build(case: &Case) -> (Outcome, Vec<Value>) {
+    let earlier = events(case).len();
+    let outcome = finish(gate_outside_hooks(case, &timed_words("out.log", ("heavy", "3600"), &[], &NO_BUILD_TEST)));
+    (outcome, events(case).split_off(earlier))
+}
+
+/// A heavy run that drops its `--no-build` here is judged by the history of the words it runs, which the same command
+/// filed when it ran here with `--local`.
+#[test]
+fn a_long_heavy_dropped_no_build_run_with_a_short_history_of_its_own_words_runs_here() {
+    let case = routed_case("routing-long-dropped-known");
+    dotnet_cmd(&case);
+    tracked_project(&case, "app/App.csproj", false);
+    seed_run_here(&case, &NO_BUILD_TEST, 20.0);
+    let store = fs::read_to_string(durations_store(&case)).expect("the store reads");
+    assert!(!store.contains("--no-build"), "the seeding run is filed under the words it ran: {store}");
+    list_no_match(&case);
+
+    let (outcome, own) = run_long_no_build(&case);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(command_lines(&outcome.stdout), ["test"], "the run here left the word: {outcome:?}");
+    assert_local(&own, Some("no pattern"));
+}
+
+#[test]
+fn a_long_heavy_dropped_no_build_run_with_a_history_of_the_no_build_words_alone_is_refused_as_new() {
+    let case = routed_case("routing-long-dropped-new");
+    dotnet_cmd(&case);
+    // No project lacks its assets file yet, so this run keeps its word.
+    seed_run_here(&case, &NO_BUILD_TEST, 1.0);
+    let store = fs::read_to_string(durations_store(&case)).expect("the store reads");
+    assert!(store.contains("--no-build"), "the seeding run is filed with its word: {store}");
+    tracked_project(&case, "app/App.csproj", false);
+    list_no_match(&case);
+
+    let (outcome, own) = run_long_no_build(&case);
+
+    assert_eq!(outcome.code, Some(2), "{outcome:?}");
+    let said = "gate: refused: this command is new here and asks for a timeout of 3600 s, ";
+    assert!(outcome.stderr.starts_with(said), "{outcome:?}");
+    assert_eq!(names(&own), ["refused"], "{own:#?}");
+    assert_eq!(own[0]["notRouted"], LONG_NO_PATTERN, "{:#}", own[0]);
+}
+
+/// A siblings file with a problem leaves the command's sibling path as given, so its patterns were asked about words the
+/// run may not have: nothing says that none matches it.
+#[test]
+fn a_long_run_whose_siblings_file_has_a_problem_runs_here() {
+    let case = routed_case("routing-long-siblings-problem");
+    let (name, beside) = declare_sibling(&case);
+    fs::create_dir_all(beside.join(".git")).expect("the sibling's .git can be made");
+    let path = case.local_app_data().join("gate").join("remote.json");
+    let mut routing: Value = serde_json::from_str(&fs::read_to_string(&path).expect("the routing file reads")).expect("it is JSON");
+    routing["repos"] = json!({ repo(&case): [format!("*tool.exe mark * out ..?{name}?a.txt")] });
+    write_remote_json(&case, &routing.to_string());
+    seed_run_here(&case, &[r".\tool.exe", "out", "history"], 1.0);
+    let named = shown(&beside.join("a.txt"));
+    let command = [r".\tool.exe", "mark", "ran-here", "out", named.as_str()];
+    let steps = shown(&stub(&case, &["status 0"]));
+    let routed = finish(gate_outside_hooks(&case, &routed_words("routed.log", &steps, &[], &command)));
+    let earlier = events(&case);
+    fs::write(case.folder().join(".gate").join("siblings.toml"), "siblings = 3\n").expect("the declaration can be broken");
+
+    let outcome = finish(gate_outside_hooks(&case, &timed_words("out.log", ("heavy", "3600"), &[], &command)));
+    fs::remove_dir_all(&beside).expect("the sibling can be removed");
+
+    assert_eq!(routed.code, Some(0), "{routed:?}");
+    assert!(
+        earlier.last().is_some_and(has_remote_tag),
+        "the pattern matches the rewritten sibling path: {earlier:#?}"
+    );
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(case.folder().join("ran-here").exists(), "the command ran here: {outcome:?}");
+    assert_local(&events(&case).split_off(earlier.len()), Some("no pattern"));
+}
+
+/// A declarations folder that cannot be used may hold the repo's local file, so nothing says that it does not keep the
+/// command here.
+#[test]
+fn a_long_run_whose_declarations_folder_cannot_be_used_runs_here() {
+    let case = unmatched_case("routing-long-declarations");
+    name_declarations(&case, &case.local_app_data().join("no-such-folder"));
+
+    let ran = run_marking(&case, ("heavy", "3600"), &[], ("ran-here", |_| {}));
+
+    assert_ran_here(&ran, "an unusable declarations folder");
+}
+
+#[test]
+fn a_long_gate_inside_another_gate_s_command_runs_here() {
+    let case = unmatched_case("routing-long-nested");
+    // The outer gates are long and unmatched too, so the local file keeps them; the inner gate's words name no log.
+    declare_local(&case, "patterns = ['*inner-*.log*']\n");
+    for (outer, inner) in [("heavy", "heavy"), ("light", "heavy"), ("none", "heavy"), ("none", "light")] {
+        let marker = format!("ran-{outer}-{inner}");
+        let log = format!("inner-{outer}-{inner}.log");
+        let mut command = vec![GATE];
+        command.extend(timed_words(&log, (inner, "3600"), &[], &[r".\tool.exe", "mark", &marker]));
+        let earlier = events(&case).len();
+        let outcome = finish(gate_outside_hooks(&case, &timed_words("outer.log", (outer, "3600"), &[], &command)));
+
+        assert_eq!(outcome.code, Some(0), "{outer} over {inner}: {outcome:?}");
+        assert!(case.folder().join(&marker).exists(), "{outer} over {inner}: the inner command ran");
+        let lines = events(&case).split_off(earlier);
+        assert!(!names(&lines).contains(&"refused"), "{outer} over {inner}: {lines:#?}");
+    }
+}
+
+#[test]
+fn a_long_run_a_pattern_matches_routes() {
+    let case = routed_case("routing-long-matched");
+    seed_run_here(&case, &[r".\tool.exe", "out", "ran here"], 61.0);
+
+    let (outcome, called) = run_routed_tool(&case);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(called, "the builder ran it: {outcome:?}");
 }

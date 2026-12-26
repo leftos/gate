@@ -296,6 +296,8 @@ A new worktree's first routed run meets a cold work folder, and gate raises its 
 | `install: cargo build --release failed; see .tmp/install-build.log` | The build failed; the log in the clone says why. |
 | `gate: no gate.exe found; running the command without slots or watchdog` | The launcher found no installed gate. Run `pwsh tools/install.ps1` in this repo. |
 | `gate: --local needs --reason "<why>"`, `gate: --slot critical needs --reason "<why>"` | A local or critical run states why it runs that way. Add `--reason "<why>"`. |
+| `gate: refused: this command usually takes about <time> here, and no pattern of remote.json sends it to a builder; ...` | The command is too long to run here and nothing routes it. Make it a tracked script, or one in `.tmp/routed/<name>/`, and add its pattern with `gate remote add`; or, if only this PC can run it, pass `--local --reason "<why>"`. |
+| `gate: refused: this command is new here and asks for a timeout of <n> s, ...` | As above, for a command with no passing run on record here. If it is short, pass `--timeout 120` or less. |
 | `gate: command exited 0 but its log reports a failure -> <log>` | A failure marker matched; the marker lines follow. A command whose passing output holds `: error ` takes `--no-markers`. |
 | `gate: STALLED: ...` | The command made no progress for the stall window. Raise `--stall` for a command that is quiet for long stretches. |
 | `gate: TIMED OUT ...` | The command ran past its ceiling. Raise `--timeout`, or give `--timeout auto:<seconds>`. |

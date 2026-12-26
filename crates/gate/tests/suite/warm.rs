@@ -1841,11 +1841,14 @@ fn a_warmup_file_problem_routes_and_asks_for_no_warmth() {
 #[test]
 fn a_run_kept_here_for_another_reason_never_reads_the_warmup() {
     let case = recorded_case("warm-route-other-reason", "warmed");
+    let unmatched = ["cmd.exe", "/d", "/c", "echo ran here"];
+    // No pattern matches it, so it needs a short history to run here under a long timeout.
+    crate::routing::seed_run_here(&case, &unmatched, 1.0);
     fs::write(warm_entry(&case, "json").expect("the record"), "{").expect("the record can be broken");
     let call = case.folder().join("call.json");
     for (extra, command) in [
         (vec!["--local", LOCAL_REASON[0], LOCAL_REASON[1]], RAN_HERE.to_vec()),
-        (Vec::new(), vec!["cmd.exe", "/d", "/c", "echo ran here"]),
+        (Vec::new(), unmatched.to_vec()),
     ] {
         let outcome = routed_run(&case, &passing(&case, &call), &extra, &command);
 

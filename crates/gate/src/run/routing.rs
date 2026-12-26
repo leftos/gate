@@ -15,7 +15,7 @@ use crate::durations::{RunDurations, RunIdentity};
 use crate::journal::RunJournal;
 use crate::nesting::{Nesting, Parent, covers};
 use crate::resolve::Environment;
-use crate::route::{self, Placed};
+use crate::route::{self, Placed, RunWords, RunsUnder};
 use crate::slots::{ClaimOf, LendMarker, Takes};
 use crate::tailscale;
 use crate::wait;
@@ -164,7 +164,16 @@ impl Run<'_> {
     fn route(&mut self, environment: &Environment, given: Option<&[String]>, console: &mut Console) -> (Route, Placed) {
         if !never_lent(self.request) && self.lend_before_queue(console) {
             self.lent = true;
-            let decided = route::route(self.request, environment, (Nested::Lent, None, given), (self.root, &self.gate), console);
+            let under = RunsUnder {
+                nested: Nested::Lent,
+                inside_a_gate: self.nesting.inside_a_gate(),
+                local_parent: None,
+            };
+            let words = RunWords {
+                given,
+                heavy_dropped: &|_, _| None,
+            };
+            let decided = route::route(self.request, environment, (under, words), (self.root, &self.gate), console);
             assert!(
                 matches!(decided.route, Route::Local { .. }),
                 "a covered gate's decision keeps it here: {:?}",
@@ -176,8 +185,15 @@ impl Run<'_> {
         // is asked as one under no parent, so a build in the commit's hooks still routes.
         // A gate under a `--local` gate, through any gates between, stays here saying that gate's reason, once a live
         // parent gate bears the variable out.
-        let parent = self.nesting.nested();
-        let local_parent = self.nesting.local_parent(environment.local_parent.as_deref());
+        let under = RunsUnder {
+            nested: self.nesting.nested(),
+            inside_a_gate: self.nesting.inside_a_gate(),
+            local_parent: self.nesting.local_parent(environment.local_parent.as_deref()),
+        };
+        let words = RunWords {
+            given,
+            heavy_dropped: &|place, said| self.heavy_dropped_words(place, said),
+        };
         let route::Decided {
             mut route,
             placed: place,
@@ -185,7 +201,7 @@ impl Run<'_> {
             spare_folders,
             decision,
             sent,
-        } = route::route(self.request, environment, (parent, local_parent, given), (self.root, &self.gate), console);
+        } = route::route(self.request, environment, (under, words), (self.root, &self.gate), console);
         self.sent = sent;
         self.warm_hash = warm_hash;
         self.spare_folders = spare_folders;

@@ -353,6 +353,15 @@ impl Nesting {
         }
     }
 
+    /// Whether this gate runs inside another gate's command, whatever slot that gate holds and whether it covers this one,
+    /// or inside a box run. A parent whose binding could not be judged counts, as it does everywhere else.
+    pub(crate) fn inside_a_gate(&self) -> bool {
+        match self {
+            Nesting::Covered(_) | Nesting::Refused(_) | Nesting::Under(_) | Nesting::Beside(_) | Nesting::InBox => true,
+            Nesting::Own | Nesting::Malformed(_) | Nesting::Ended { .. } | Nesting::Unbound { .. } => false,
+        }
+    }
+
     /// Whether this gate runs inside the hooks of a live commit run, whether its slot covers the gate, refuses it or
     /// does not cover it ([`Nesting::marked_for_commit`]).
     pub(crate) fn in_commit(&self) -> bool {
@@ -841,6 +850,30 @@ mod tests {
         assert!(Nesting::Covered(commit(Slot::Heavy)).hook_of_commit(), "covered by a commit run");
         assert!(Nesting::Refused(commit(Slot::Light)).hook_of_commit(), "refused by a commit run");
         assert!(Nesting::Under(commit(Slot::Light)).hook_of_commit(), "under a commit run");
+    }
+
+    #[test]
+    fn a_gate_is_inside_another_under_every_live_parent_and_in_a_box_run_alone() {
+        let inside = [
+            Nesting::Covered(parent(Slot::Heavy)),
+            Nesting::Refused(parent(Slot::Light)),
+            Nesting::Under(parent(Slot::Light)),
+            Nesting::Beside(parent(Slot::None)),
+            Nesting::InBox,
+        ];
+        for nesting in inside {
+            assert!(nesting.inside_a_gate(), "{nesting:?}");
+        }
+        let (marker, pid) = (marker(Slot::Heavy), PID);
+        let outside = [
+            Nesting::Own,
+            Nesting::Malformed("x".to_owned()),
+            Nesting::Ended { marker: marker.clone(), pid },
+            Nesting::Unbound { marker, pid },
+        ];
+        for nesting in outside {
+            assert!(!nesting.inside_a_gate(), "{nesting:?}");
+        }
     }
 
     #[test]
@@ -1376,6 +1409,7 @@ mod tests {
             state_dir: None,
             local_app_data: None,
             git_index_file: None,
+            in_a_hook: false,
             slot_held: marker.map(OsString::from),
             box_job: job.map(OsString::from),
             commit_slot: None,

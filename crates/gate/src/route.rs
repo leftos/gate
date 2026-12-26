@@ -13,7 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gate_args::{GATE_SET_NAMES, RunRequest, Slot, TestSeams, env_refusal};
-use gate_router::balance::{Balanced, BalancedEntry, BuilderFigures};
+use gate_router::balance::{Balanced, BalancedEntry, BuilderFigures, tenths};
 use gate_router::desktop::DesktopDeclaration;
 use gate_router::warm::FileRead;
 use gate_router::windows::{self, WindowsChange};
@@ -31,6 +31,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::commit::stage;
 use crate::console::Console;
 use crate::dotnet_projects;
+use crate::durations::LocalUsual;
 use crate::no_build;
 use crate::outputs::glob::Globs;
 use crate::outputs::walk::walk;
@@ -82,6 +83,13 @@ const NO_DESKTOP_PATTERN: &str = "no desktop pattern";
 const BUILT_HERE: &str = "built here";
 /// The `notRouted` value of a command none of its repo's patterns matched.
 const NO_PATTERN: &str = "no pattern";
+/// The `notRouted` value of a run refused because none of its repo's patterns matched and it is too long to run here.
+const LONG_NO_PATTERN: &str = "long, no pattern";
+/// The usual seconds here over which a command no pattern matches is refused ([`long_unmatched_refused`]).
+const LONG_USUAL_SECONDS: f64 = 60.0;
+/// The `--timeout` seconds over which a command no pattern matches, with no passing run on record here, is refused
+/// ([`long_unmatched_refused`]).
+const LONG_NEW_TIMEOUT: u64 = 120;
 /// The declaration file of the prefixes of the caller's variables a repo's commands read.
 const ENV_NAME: &str = "env.toml";
 
@@ -180,6 +188,8 @@ pub(crate) struct Decision {
     /// ([`Inputs::local_parent`]).
     local_parent: Option<String>,
     git_hook: bool,
+    /// The run is a hook's command, whichever hook ([`Environment::in_a_hook`]).
+    in_a_hook: bool,
     words: Vec<String>,
     /// The words as the caller wrote them, for a run that dropped its `--no-build` before its decision.
     given: Option<Vec<String>>,
@@ -207,6 +217,7 @@ impl Decision {
             local: request.local,
             local_parent,
             git_hook: environment.git_index_file.as_deref().is_some_and(|value| !value.is_empty()),
+            in_a_hook: environment.in_a_hook,
             words: request.command.iter().map(|word| word.to_string_lossy().into_owned()).collect(),
             given: None,
             unicode: request.command.iter().all(|word| word.to_str().is_some()),
@@ -236,6 +247,31 @@ impl Decision {
     }
 }
 
+/// What a run is started under, as its routing decision is told it.
+pub(crate) struct RunsUnder {
+    /// What holds the gate besides a slot of its own.
+    pub(crate) nested: Nested,
+    /// Whether the gate runs inside another gate's command or a box run, held by it or not
+    /// ([`Nesting::inside_a_gate`](crate::nesting::Nesting::inside_a_gate)).
+    pub(crate) inside_a_gate: bool,
+    /// The `--reason` of the `--local` gate the run is nested under ([`Inputs::local_parent`]).
+    pub(crate) local_parent: Option<String>,
+}
+
+/// What a run knows of its command's words beside the ones it asks its decision about.
+pub(crate) struct RunWords<'r> {
+    /// The words as the caller wrote them, for a run that dropped its `--no-build` before its decision
+    /// ([`Inputs::given`]).
+    pub(crate) given: Option<&'r [String]>,
+    /// The words a heavy run would run here in the worktree at the place given, when it would drop its `--no-build` there
+    /// ([`HeavyDropped`]).
+    pub(crate) heavy_dropped: &'r HeavyDropped<'r>,
+}
+
+/// Works out the words a heavy run that drops its `--no-build` here runs in the worktree at a place, `None` for a run that
+/// keeps its words, and adds what it has to say of that to the lines.
+pub(crate) type HeavyDropped<'r> = dyn Fn(&Place, &mut Vec<String>) -> Option<Vec<String>> + 'r;
+
 /// Decides where `request`'s command runs and says the decision's lines, on stderr and in the log: why a command runs
 /// here when there is a reason to say, or the lines of a routed run, then the problem of its repo's `.gate/env.toml`
 /// when it has one ([`declared_prefixes`]), and the line of the watched variables it does not send ([`dropped_line`]),
@@ -247,18 +283,20 @@ impl Decision {
 /// run that dropped its `--no-build` before its decision names the words the caller wrote as `given`, which the repo's
 /// `.gate/local.toml` is matched against too ([`Inputs::given`]). A run nested under a `--local` gate names that gate's
 /// `--reason` as `local_parent` ([`Inputs::local_parent`]), and runs here saying it. A run given `--lock` or `--godot`
-/// that the decision would run here, kept here or a commit's stage, is refused instead ([`builder_only_refused`]). With the route, what
+/// that the decision would run here, kept here or a commit's stage, is refused instead ([`builder_only_refused`]), and so
+/// is one no pattern of its repo matches that is too long to run here ([`long_unmatched_refused`]). With the route, what
 /// the decision learnt of the gate's place in its git worktree, and, for a routed run of a repo whose warm-up is set
 /// up, the hash of its warm-up file ([`consented_hash`]).
 pub(crate) fn route(
     request: &RunRequest,
     environment: &Environment,
-    (parent, local_parent, given): (Nested, Option<String>, Option<&[String]>),
+    (under, run_words): (RunsUnder, RunWords<'_>),
     (root, gate): (&ResolvedRoot, &ThisGate),
     console: &mut Console,
 ) -> Decided {
-    let mut decision = Decision::of(request, environment, parent, local_parent, &root.path);
-    decision.given = given.map(<[String]>::to_vec);
+    let parent = under.nested;
+    let mut decision = Decision::of(request, environment, parent, under.local_parent, &root.path);
+    decision.given = run_words.given.map(<[String]>::to_vec);
     let mut machine = Machine::new(environment, &request.test_seams)
         .with_state(&decision)
         .reading_figures(FigureReader::of(request, root, gate));
@@ -268,6 +306,7 @@ pub(crate) fn route(
         route => route,
     };
     let route = builder_only_refused(request, route);
+    let route = long_unmatched_refused(request, (&decision, under.inside_a_gate, run_words.heavy_dropped), &machine, route);
     // A run that would route is refused when its log belongs to another worktree of its repo than the one the snapshot
     // is of.
     let route = match route {
@@ -362,6 +401,55 @@ fn builder_only_refused(request: &RunRequest, route: Route) -> Route {
         }),
         route @ (Route::Routed(_) | Route::Refused(_)) => route,
     }
+}
+
+/// `route`, but refused for a run of `request` the `decision` keeps here because no pattern of its repo matched, when it is
+/// too long to run here ([`long_unmatched`]). A gate inside another gate's command or a box run (`inside_a_gate`) is never
+/// refused, nor is a hook's command ([`Environment::in_a_hook`]), whose caller cannot give a tracked hook a reason.
+fn long_unmatched_refused(
+    request: &RunRequest,
+    (decision, inside_a_gate, heavy_dropped): (&Decision, bool, &HeavyDropped<'_>),
+    machine: &Machine<'_>,
+    route: Route,
+) -> Route {
+    let unmatched = matches!(route, Route::Local { reason: None }) && machine.sent.borrow().as_ref().is_some_and(|sent| !sent.matched);
+    if !unmatched || inside_a_gate || decision.in_a_hook {
+        return route;
+    }
+    long_unmatched(request, decision, heavy_dropped, machine).map_or(route, Route::Refused)
+}
+
+/// The refusal of a run of `request` that no pattern of its repo matched, when it is too long to run here: its command
+/// usually takes over [`LONG_USUAL_SECONDS`] here, whatever its timeout, or has no passing run on record here and asks for
+/// a timeout over [`LONG_NEW_TIMEOUT`], an auto ceiling judged by its floor. The command is the one the run files its history
+/// under: the words `heavy_dropped` gives for a heavy run that drops its `--no-build` here, whose lines are kept among the
+/// notes of a refused run alone, as one that goes on says them when it drops the word. `None` for any other, for one the
+/// repo's `.gate/local.toml` keeps here or may keep here ([`Inputs::declared_local`]), and when a fact it needs is not
+/// known: no usable durations store ([`LocalUsual::Unknown`]), a declarations folder that cannot be used
+/// ([`Machine::declarations_unusable`]), no place or no routing file.
+fn long_unmatched(request: &RunRequest, decision: &Decision, heavy_dropped: &HeavyDropped<'_>, machine: &Machine<'_>) -> Option<PinRefusal> {
+    let Figures::Read(reader) = &machine.figures else {
+        return None;
+    };
+    let place = machine.found.borrow().place().cloned()?;
+    let repo = repo_name(&place.checkout);
+    let timeout = request.timeout.floor();
+    let mut said = Vec::new();
+    let dropped = heavy_dropped(&place, &mut said);
+    let refusal = match reader.local_usual(&place, dropped.as_deref()) {
+        LocalUsual::Usual(seconds) if seconds > LONG_USUAL_SECONDS => PinRefusal::LongUnmatched {
+            repo,
+            usual_tenths: tenths(seconds),
+        },
+        LocalUsual::New if timeout > LONG_NEW_TIMEOUT => PinRefusal::NewUnmatched { repo, timeout },
+        LocalUsual::Usual(_) | LocalUsual::New | LocalUsual::Unknown => return None,
+    };
+    let config = machine.config.borrow().clone()?;
+    if machine.declarations_unusable(&place) || decision.inputs(slot(request.slot)).declared_local(&config, &place, machine) {
+        return None;
+    }
+    machine.notes.borrow_mut().extend(said);
+    Some(refusal)
 }
 
 /// The log `request`'s run writes, absolute against the working folder the run has entered, as the run resolved it.
@@ -726,13 +814,15 @@ pub(crate) fn not_routed(route: &Route, sent: Option<&Sent>) -> Option<String> {
     Some(token.to_owned())
 }
 
-/// The `notRouted` value of a run `refusal` refused before it queued, one a queue line writes: `no pattern` for one no
-/// pattern of a builder it may go to matched, or whose repo none lists; `no desktop pattern` and `desktop not allowed`
-/// for a hidden run's desktop pattern; and what [`not_routed`] gives, with what its patterns were asked about, `sent`,
+/// The `notRouted` value of a run `refusal` refused before it queued: `long, no pattern`, which no queue line writes, for
+/// one none of its repo's patterns matched that is too long to run here; else one a queue line writes: `no pattern` for
+/// one no pattern of a builder it may go to matched, or whose repo none lists; `no desktop pattern` and `desktop not
+/// allowed` for a hidden run's desktop pattern; and what [`not_routed`] gives, with what its patterns were asked about, `sent`,
 /// for a run refused in place of being kept here, for a reason or silently. `None` for every other refusal.
 pub(crate) fn refused_token(refusal: &PinRefusal, sent: Option<&Sent>) -> Option<String> {
     match refusal {
         PinRefusal::NotRouted { .. } | PinRefusal::OsNoCandidate { .. } => Some(NO_PATTERN.to_owned()),
+        PinRefusal::LongUnmatched { .. } | PinRefusal::NewUnmatched { .. } => Some(LONG_NO_PATTERN.to_owned()),
         PinRefusal::HiddenUnmatched => Some(NO_DESKTOP_PATTERN.to_owned()),
         PinRefusal::HiddenNotAllowed { .. } => Some(DESKTOP_NOT_ALLOWED.to_owned()),
         PinRefusal::HiddenKeptHere { reason } | PinRefusal::BuilderOnlyCannotRoute { reason, .. } => {
@@ -763,7 +853,7 @@ pub(crate) fn refused_event(request: &RunRequest, refusal: &PinRefusal, sent: Op
 
 /// The option of `request` that asked for a route the run could not take, with its value: `--builder` or `--os`, then the
 /// one only a builder can do ([`RunRequest::builder_only`]), then `--desktop hidden`. `None` for a run given none, a
-/// desktop run by its pattern alone or one refused for its log.
+/// desktop run by its pattern alone, or one refused for its log or as too long to run here.
 fn refused_option(request: &RunRequest) -> Option<String> {
     let pinned = request.builder.as_ref().map(|host| format!("--builder {host}"));
     pinned
@@ -1568,6 +1658,17 @@ impl<'a> FigureReader<'a> {
         durations::local_p50(self.store(), place, command, self.critical)
     }
 
+    /// How long the run's command, or the words `dropped` it runs here in its place, usually takes here, for the worktree at
+    /// `place` ([`durations::local_usual`], from the decision's one read of the store); unknown when the gate's journal
+    /// identity cannot be read, as the run then has no durations.
+    fn local_usual(&self, place: &Place, dropped: Option<&[String]>) -> LocalUsual {
+        let Some(own) = self.command.as_deref() else {
+            return LocalUsual::Unknown;
+        };
+        let dropped = dropped.map(|words| gate_args::command_text(&words.iter().map(OsString::from).collect::<Vec<_>>()));
+        durations::local_usual(self.store(), place, dropped.as_deref().unwrap_or(own), self.critical)
+    }
+
     /// The reader of the figures of `request`'s run, the gate `gate` under the state root `root`.
     fn of(request: &RunRequest, root: &'a ResolvedRoot, gate: &'a ThisGate) -> FigureReader<'a> {
         FigureReader {
@@ -1723,6 +1824,14 @@ impl<'a> Machine<'a> {
     /// declarations folder the one the routing file the decision read names, keeping nothing.
     fn quiet_declaration(&self, place: &Place, name: &str) -> (Result<Option<Vec<u8>>, String>, Source) {
         read_declaration(Path::new(&place.root), &repo_name(&place.checkout), self.config.borrow().as_ref(), name)
+    }
+
+    /// Whether a siblings or a local file of the worktree at `place` may lie in its repo's declarations folder, which cannot
+    /// be used ([`Source::unusable`]), so what the repo declares is not known. Keeps no note.
+    fn declarations_unusable(&self, place: &Place) -> bool {
+        ["siblings.toml", "local.toml"]
+            .iter()
+            .any(|name| self.quiet_declaration(place, name).1.unusable.is_some())
     }
 
     /// Keeps the log lines of the declaration file `name` read from `source` among the notes, and how the lines name
@@ -5222,6 +5331,20 @@ mod tests {
                 "no pattern",
             ),
             (PinRefusal::OsNoCandidate { os: BuilderOs::Macos }, "no pattern"),
+            (
+                PinRefusal::LongUnmatched {
+                    repo: "r".to_owned(),
+                    usual_tenths: 610,
+                },
+                "long, no pattern",
+            ),
+            (
+                PinRefusal::NewUnmatched {
+                    repo: "r".to_owned(),
+                    timeout: 121,
+                },
+                "long, no pattern",
+            ),
             (PinRefusal::HiddenUnmatched, "no desktop pattern"),
             (
                 PinRefusal::HiddenNotAllowed {

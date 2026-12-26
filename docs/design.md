@@ -547,6 +547,7 @@ The install hints, for the items that have one:
 | `pnpm` | `corepack enable pnpm` |
 | `pwsh` | `winget install Microsoft.PowerShell` |
 | `ffmpeg` | `winget install Gyan.FFmpeg` |
+| `uv` | `winget install astral-sh.uv` |
 | the .NET SDK | `.NET SDK: winget install Microsoft.DotNet.SDK.<major>`, the pin's major |
 
 A tool not in the table (`godot`, `unreal`) gets no hint line, nor does a sibling that is absent, not allowed or refused, nor the `remote.json` item.
@@ -958,7 +959,7 @@ Further modes arrive as subcommands of the same binary, each designed with its i
 | 0 | The command exited 0 and its log holds no failure marker. `gate check` found nothing missing or too old (with `--builder`, nothing missing). |
 | `N` | The command's own non-zero status, passed through whole: the gate exits with the command's 32-bit exit code (300 stays 300; 0xFFFFFFFF reads as -1 where a caller reads it signed), and the FAILED line and the journal show it signed (a routed run whose connection was lost reports 255, RC7). |
 | 1 | The command exited 0 but its log holds a failure marker (never with `--no-markers`, V2); or the gate itself failed after the command started (X4); or it failed before queueing (the working directory, the command's environment, the log's folder or an earlier log that cannot be removed); or a pinned, `--os`, desktop, `--lock` or `--godot` run no builder ran; or a routed run passed but its changes or outputs could not be brought back for a reason other than a lost connection (RC9, D1); or `gate check` found something missing or too old, or could not run (outside a git worktree; with `--builder`, also an unreachable or wedged builder, a different build, no box, or a `remote.json` missing or unusable). |
-| 2 | Usage: a missing, unknown or invalid input; a `.cmd` or `.bat` word the gate refuses (C5); a `--log` inside the state root; a critical gate under a heavy or light slot marker (K7); `--alone` with a slot other than critical, or inside a gate's command; a `--local` or `--slot critical` run without `--reason`, or with a blank one; a gate whose script lost its caller (below); a `--builder`, `--os`, `--lock` or `--godot` run the route would keep here ([Routing](#routing)). Nothing is queued. `gate box` also uses 2 for a refused payload and for a refused subfolder or batch word ([The box side](#the-box-side)). |
+| 2 | Usage: a missing, unknown or invalid input; a `.cmd` or `.bat` word the gate refuses (C5); a `--log` inside the state root; a critical gate under a heavy or light slot marker (K7); `--alone` with a slot other than critical, or inside a gate's command; a `--local` or `--slot critical` run without `--reason`, or with a blank one; a gate whose script lost its caller (below); a `--builder`, `--os`, `--lock` or `--godot` run the route would keep here; a long run that no pattern of its repo matches ([Routing](#routing)). Nothing is queued. `gate box` also uses 2 for a refused payload and for a refused subfolder or batch word ([The box side](#the-box-side)). |
 | 124 | The watchdog killed the command: STALLED, TIMED OUT or BACKSTOP (X2), for a routed run by the builder (TIMED OUT, BACKSTOP) or the client (STALLED, BACKSTOP); or a routed run's fetch outlived its transfer ceiling: TRANSFER TIMED OUT. |
 | 127 | The command could not be started (C7); the slot is released at once. `gate box run` uses it for the same failure. |
 | 75 | A builder refused a routed run (`gate box`): busy (`gate box run` finding its work folder's lock held), unreachable, wedged (`gate box preflight` beside a stuck write to the work volume), parity, rebooted, tools, layout (the box could not clear or lay out its work folder), inputs, lfs, desktop (the box could not give the run the builder's desktop), install (the builder's gate or its desktop helper is not installed where only administrators can change it), version. The PC side reads the refusal and falls back to a local run, so a caller sees 75 only as a command's own status, or as a refusal that carried no reason (T5). `gate box volume` uses it while another check's write is stuck ([The box side](#the-box-side), `volume`). |
@@ -1082,7 +1083,7 @@ The lines of a run that starts its command:
 
   A lock another routed run holds past the lock wait says `gate: not routed: <who> is busy with another routed run`. A pair's root spelled other than it was at its check has no git location recorded, and fails the run with `gate: the remote run failed: the git location of <root> was not recorded at its check`, status 1 and no fallback.
 
-  A gate that is not heavy, is inside a box run, matches no pattern or has no `remote.json` says nothing.
+  A gate that is not heavy, is inside a box run, matches no pattern or has no `remote.json` says nothing (a run refused as too long to run here says its own line, below).
 
   A heavy or light gate that runs here under a covering parent gate, or that its light parent lends its slot before it queues, says nothing either, unless its command, its words rewritten as a routed run's are, matches a desktop pattern `remote.json` allows its repo, for a repo it routes: then it says, on stderr and in the log, `gate: a desktop command runs on this PC because its parent gate runs here (desktop pattern '<pattern>')`.
 
@@ -1093,6 +1094,11 @@ The lines of a run that starts its command:
   A covered gate under `--local` says nothing.
 
   A heavy or light gate under a `--local` parent gate (not a covered, lent or box-run one, which stay silent) never routes and says, on stderr and in the log, `gate: not routed: --local parent: <reason>`, `<reason>` the nearest `--local` ancestor's `--reason` escaped onto one line ([Critical drain and nesting](#critical-drain-and-nesting)). A gate that is `--local` itself says its own `gate: not routed: --local`.
+- A heavy or light run that no pattern of its repo matches and that is too long to run here ([Routing](#routing), A long run no pattern matches) is refused with exit 2 before anything queues, on stderr and in the log.
+
+  The line is `gate: refused: this command usually takes about <time> here, and no pattern of remote.json sends it to a builder; <how>` (`<time>` in the expected-time line's units), or, with no passing run of it on record here, `gate: refused: this command is new here and asks for a timeout of <n> s, and no pattern of remote.json sends it to a builder; if it is short, pass --timeout 120 or less; else <how>`.
+
+  `<how>` is `make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) and add its pattern with: gate remote add repos <repo> "<pattern>"; or, if only this PC can run it, pass --local --reason "<why>"`, `<repo>` escaped onto one line.
 - A commit run ([Commit run](#critical-drain-and-nesting)), on stderr and in the log: asked for on no slot, `gate: a commit's hooks take a slot: pass --slot heavy or --slot light` once, before its slot wait (not said under a covering parent or inside a box run). A critical or `--alone` gate inside a commit's hooks is refused, exit 2, on stderr only, with the earlier log left in place: `gate: inside a git commit's hooks; a critical or --alone gate cannot run there`.
 - A local run that drops its dotnet `--no-build`, on stderr and in the log, before it takes a slot: `gate: dropped --no-build: <reason>; building on a heavy slot`, `gate: dropped --no-build: <reason>; building on its critical slot` for a critical run, or `gate: dropped --no-build: <reason>; building on the parent gate's <heavy|critical|light> slot` for a gate covered or lent a slot ([Routing](#routing)).
 - An `--alone` run whose dotnet `--no-build` would be dropped, refused with exit 2 before it takes a slot, on stderr only, nothing journaled and an earlier `<log>` and `<log>.err` left untouched: `gate: refused: --no-build cannot stand: <reason>; an --alone run measures the command as given, so build first (a passing local build of the project clears the record) and run it again` ([Routing](#routing)).
@@ -1721,7 +1727,7 @@ The event's own fields:
 | `abandon` | `waitedSeconds`: a Ctrl+C ended the gate while it was still queued: waiting for a slot, as a critical gate waiting for the machine, or, for a routed run, waiting in this PC's desktop queue or for its work folder's key (a routed run's line is remote-tagged) |
 | `parent`, `covered` | `parentPid`; a lent gate writes `parent` after its `queue` when it was lent the slot as it waited, and alone, with no `queue`, when it was lent it before it queued; `covered` adds `routable` (the routing pattern, a string) right after `parentPid`, only when the gate said the routable line ([Output lines](#routing)), and a `covered` line without it is as it always was |
 | `fallback` | `reason`, then `remote`, `host`, `key` (and `routedFor`, `criticalPid` for a light run a critical request sent to a builder): it ends the routed attempt, so a remote `take` that falls back gets no `release`; a `full` fallback, and a `client` fallback with no client built, follow no remote `take` |
-| `refused` | `option` (the option that asked for the route: `--builder <host as given>`, `--os <os>`, `--lock <name>`, `--godot <version>` or `--desktop hidden`), `notRouted` (the token a `queue` line would give: `no pattern`, `no desktop pattern`, `desktop not allowed` or the token of the reason the decision had), `why` (the refusal line without `gate: `), `sentWords`; each but `why` is left out when there is none. No `log`, remote tag or `commit` field |
+| `refused` | `option` (the option that asked for the route: `--builder <host as given>`, `--os <os>`, `--lock <name>`, `--godot <version>` or `--desktop hidden`), `notRouted` (the token a `queue` line would give: `no pattern`, `no desktop pattern`, `desktop not allowed` or the token of the reason the decision had; or `long, no pattern`, which no `queue` line writes, for a run refused as too long to run here), `why` (the refusal line without `gate: `), `sentWords`; each but `why` is left out when there is none. No `log`, remote tag or `commit` field |
 
 A release with no run facts writes `wallSeconds: null`, `adjustedSeconds: null` and `verdict: "unknown"`.
 
@@ -3157,13 +3163,25 @@ A command that names none of those, whose first positional word is a folder that
 
   After the file: a git hook when `hooks` names no repo at all (absent, empty or unusable; the rule then asks git nothing more), a command with no non-empty word, or a first word whose file name without extension is `git`, or `prek` in words that are not a `prek run` naming its files (`--files`, `--files=<path>`, `--all-files` or `-a`) (`git.exe` and a full path included, in any letter case) stays local silently, as does a matched command whose first word the path rewrite sends as a program's name that is `git`, or `prek` in words that are no `prek run` naming its files (`C:\x\git.exe.exe status`). A warm-up or stage-prep command whose first word is `git` or `prek` is refused whatever its words (`names_git_or_prek`).
 
-  Git is asked only then: a folder in no worktree (any non-zero `git rev-parse` exit), a repo the file does not list (the main checkout's folder name as a repo name, in any letter case), a git hook whose repo `hooks` does not name (matched in any letter case, silently, with no line and no `notRouted`) stay local silently, with no `notRouted`, and words no pattern of the repo matches stay local silently on stderr, the `queue` and `release` lines saying `notRouted: "no pattern"` and their `sentWords`; the first matching pattern wins.
+  Git is asked only then: a folder in no worktree (any non-zero `git rev-parse` exit), a repo the file does not list (the main checkout's folder name as a repo name, in any letter case), a git hook whose repo `hooks` does not name (matched in any letter case, silently, with no line and no `notRouted`) stay local silently, with no `notRouted`, and words no pattern of the repo matches stay local silently on stderr, the `queue` and `release` lines saying `notRouted: "no pattern"` and their `sentWords`, unless the run is refused as too long to run here (below).
+
+  The first matching pattern wins.
 
   A fact that cannot be read stays local saying `gate: not routed: <reason>`. A machine with no `remote.json` costs no git call.
 
   The repo's `.gate/siblings.toml` is read once the file lists the repo, before the words are rewritten, so the rewrite knows the siblings; a gate that stays local before that point never reads it. As the worktree is opened, each declared sibling whose name the builder can lay out is asked once for its folder ([Sibling worktrees](#routing)), so the rewrite also knows which are absent.
 
-  A command no pattern matches stays local silently on stderr whatever the file holds, journalled `notRouted: "no pattern"` with its `sentWords`, unless it names another worktree's file as the another-worktree paragraphs below say, which wins over the token. `gate remote match` answers the same question for a given text.
+  A command no pattern matches stays local silently on stderr whatever the file holds, journalled `notRouted: "no pattern"` with its `sentWords`, unless it names another worktree's file as the another-worktree paragraphs below say, which wins over the token, or it is refused as too long to run here (the next paragraph). `gate remote match` answers the same question for a given text.
+
+  **A long run no pattern matches** is refused with exit 2 before anything queues, journalled as one `refused` line with `notRouted` `long, no pattern` ([Journal](#journal); the lines are in [Output lines](#output-lines)). It is a heavy or light run that would be kept here only because no pattern of its repo, which `remote.json` lists, matched, a `--desktop hidden` run included.
+
+  It is refused when its usual time here is over 60 s, whatever its `--timeout`, or when it has no passing run on record here and its `--timeout` (the floor of an `auto:<n>`) is over 120 s. The usual time is the median of the last 5 passing runs within 14 days of the command's exact [durations key](GLOSSARY.md) here, and one run is enough. A heavy dotnet run that drops its `--no-build` here is judged by the history of the words it runs.
+
+  Never refused: a `--local`, `--slot critical` or `--slot none` run; a `git` command or a `prek` that names no files; a command the repo's `.gate/local.toml` lists. Nor is a gate inside another gate's command, whether or not the parent's slot covers it, or inside a box run; nor a gate in a git hook or under a hook runner (`GIT_INDEX_FILE`, `GIT_EXEC_PATH` or `PRE_COMMIT` set and not empty), whose caller cannot give a tracked hook a reason.
+
+  Nor is a run whose words name another worktree, which says its `--cd` line.
+
+  Nothing is refused when a fact is not known: no `remote.json` or an unusable one, a repo it does not list, a durations store that is missing, not current or unreadable, a `.gate/local.toml` that cannot be used, a `.gate/siblings.toml` with a problem or a declarations folder that cannot be used.
 
   A matched command with a word outside the worktree and its carried siblings (a word naming a path in an absent sibling is outside) stays local saying `gate: not routed: <word> is outside the worktree`, unless the word names a path ([`Rewritten::outside_path`], the absolute path with `\`, `..` resolved and a `subst` drive replaced by its target; none for a share or device path, a drive-relative path, or a word that is a script's text or a list) in another git worktree of a listed repo.
 
@@ -3273,6 +3291,8 @@ A command that names none of those, whose first positional word is a folder that
 
   A command the repo keeps on this PC is declared in its `.gate/local.toml`, `patterns = [...]` of at most 32 `-like` patterns matched against the rewritten words joined by single spaces, like the `repos` and `desktop` patterns. The check runs right after the `repos` patterns match and before the siblings and desktop checks, on the file read as `desktop.toml` is (guarded, at most 64 KiB, else from the declarations folder), and needs no consent in `remote.json`, since it only narrows routing.
 
+  A command it lists that no `repos` pattern matches is never refused as too long to run here.
+
   The first pattern the words match keeps the run here with `gate: not routed: .gate/local.toml keeps it here (<pattern>)` (escaped). A file that cannot be used keeps every routed command of the repo here with `gate: not routed: .gate/local.toml: <problem>`, the first problem, on one line and escaped. Both journal `notRouted: "declared local"`, a copy from the declarations folder is named by its full path, and `gate check` does not report the file.
 
   A command that needs the builder's desktop is declared in the repo's `.gate/desktop.toml` and consented to in `remote.json`'s `desktop` ([remote.json](#remotejson)); the check runs right after the `.gate/local.toml` check and before the siblings, outside-path and nothing-sent checks, on a command the `repos` patterns matched, and the file is read from disk as it stands, through the same guarded read as `siblings.toml` (`.gate` and the file not followed as links, at most 64 KiB), or, when the worktree has no such file, from the repo's declarations folder ([remote.json](#remotejson), Declarations folder).
@@ -3297,7 +3317,11 @@ A command that names none of those, whose first positional word is a folder that
 
   The run stays a desktop run (`RemoteRun.desktop`) on every builder: it never runs here, waits for a builder up to its ceiling and keeps the worktree's one work folder, a `macos` builder's turn included. So which builder is tried first or last changes none of these.
 
-  Only such a match routes it. Any other `--desktop hidden` run runs here on a hidden desktop of its own, whatever its slot, saying the line any run kept here for its reason says, or none where that run would be silent; a `git commit` runs here whole, with no stage. A `--lock` or `--godot` run is the exception: kept here, it is refused as any such run is (the lock and Godot option paragraphs, below).
+  Only such a match routes it. Any other `--desktop hidden` run runs here on a hidden desktop of its own, whatever its slot, saying the line any run kept here for its reason says, or none where that run would be silent; a `git commit` runs here whole, with no stage.
+
+  A `--lock` or `--godot` run is the exception: kept here, it is refused as any such run is (the lock and Godot option paragraphs, below).
+
+  One no `repos` pattern matches is refused when it is too long to run here (**A long run no pattern matches**, above).
 
   A command matching no desktop pattern says `gate: not routed: --desktop hidden routes only a command matching a pattern of .gate/desktop.toml`, and one whose pattern is not allowed says the `not allowed` line above.
 

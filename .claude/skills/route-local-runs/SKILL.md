@@ -11,6 +11,8 @@ A light run the gate itself kept here because it is proven faster here (`faster 
 
 It also reports a run of any length that was **refused** before it queued because no pattern matched it: a `--os`, `--builder`, `--lock`, `--godot` or `--desktop hidden` run never falls back here, so its caller got exit 2 and nothing ran.
 
+A long run that no pattern matches is refused by the gate itself, with `notRouted` `long, no pattern`, and never reported: its caller comes back with a route, a timeout of 120 s or less, or a `--local` reason. So a long local run in a routed repo now carries a reason, or sits in the repo's `.gate/local.toml`, or came from a hook, and the reason is what this skill judges ("Read the reason").
+
 The weekly `local-run-census` sorts whole families. This skill works on exact commands as they appear, and shares the census's three states.
 
 ## Arm the watch
@@ -49,9 +51,15 @@ Take the first row that holds, then record the decision with `watch_local.py mar
 | 6 | The command drives this PC's own state: a window, a GPU session, an install into this PC's folders, a rig or measurement of its own processes, a build whose exes are started on this PC by a repo with no `outputs` for them | Mark `local`, the reason as the note. |
 | 7 | The repo is `(no repo)` | No repo owns it. Mark `local`, note `no repo`. |
 | 7a | The repo is not a key of `remote.json`'s `repos` | **Add** one High issue in the project `Remote` for the repo, unless an open one names it, mark `booked`. |
-| 8 | The shape holds `.tmp/*` | Scratch work. The shape hides the script, so read the name from the journal, and add up `seconds` across every shape of one script, counting the parts of one job (`rerun_a` to `rerun_d`) as one. Under 1800, mark `local`, note `scratch`. At 1800 or more, read the script: if row 6 fits, take it; else book asking how the repo should run this job routed, mark `booked`. A script no longer on disk is judged by its arguments. |
+| 8 | The shape holds `.tmp/*` | Scratch work. The shape hides the script, so read the name from the journal, and add up `seconds` across every shape of one script, counting the parts of one job (`rerun_a` to `rerun_d`) as one. Look at the script once, whatever its time: if row 6 fits, take it. Else, under 600, mark `local`, note `scratch`; at 600 or more, ask the repo by inbox to run such jobs from `.tmp/routed/<name>/`, one request per repo for all its scripts, and mark `booked`. A script no longer on disk is judged by its arguments. |
 | 9 | The clear-route test below passes | Apply the pattern, mark `routed`. |
 | 10 | Anything else | Book what blocks the route, mark `booked`. |
+
+### Read the reason
+
+A `--local` reason is a claim, not a verdict. It holds when it names something no work can move: a window the owner looks at, this PC's own processes, folders or installed apps, a measurement of this PC.
+
+It does not hold when it names a state of the files or a habit: "untracked files", "on this PC only", "small", "faster here", "scratch", "gate has no pattern yet". Untracked files travel from `.tmp/routed/<name>/` or through an `inputs` glob, and gate judges by itself what is faster here. Such a shape is row 5a: one inbox request to the repo, quoting the reason and saying what carries the files. A repo that gives the same weak reason again after that request is named to the owner in the batch's report.
 
 A reason work can remove never makes a shape `local` (census, "Sort every heavy family with local runs").
 
