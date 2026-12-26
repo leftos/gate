@@ -269,11 +269,11 @@ fn ready(request: &Request<'_>, git: &WorkGit, folders: &Folders<'_>, beat: &Bea
     };
     inputs_matched(request, &held, beat, console)?;
     sent_matched(request, &held, beat, console)?;
-    beat.say_protocol(console, &checkout_start_line(request.nonce));
+    beat.say(console, &checkout_start_line(request.nonce));
     let checking_out = Instant::now();
     let lfs = match git.checkout(request, console) {
         Ok(lfs) => {
-            beat.say_protocol(console, &checkout_done_line(request.nonce, checking_out.elapsed().as_secs_f64()));
+            beat.say(console, &checkout_done_line(request.nonce, checking_out.elapsed().as_secs_f64()));
             lfs
         }
         Err(NotCheckedOut::Failed(failed)) => return Err(ended_before(said(console, &failed), request, beat, console)),

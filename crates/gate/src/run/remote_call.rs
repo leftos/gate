@@ -1028,7 +1028,7 @@ impl<'r> Run<'r> {
             if raised && line.starts_with(remote::COLD_NOTE_PREFIX) {
                 continue;
             }
-            console.note(line);
+            console.note_kept(line);
         }
     }
 

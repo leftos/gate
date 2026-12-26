@@ -1247,7 +1247,7 @@ The lines of a run that starts its command:
 
   An estimate from the family key ends `<runs> runs of similar commands)`. A key with fewer than 5 passing runs, a `--slot none` run, and a run a parent's slot covers or lends say nothing, other than a routed gate that runs beside the commit run whose slot covers it ([design/gate-durations.md](design/gate-durations.md), Estimate).
 - A routed run that sends a `--env` value as its place in the builder's work folder, on stderr and in the log, once per attempt before the run call: `gate: remote: --env {names} named a path in the worktree and was sent as its place in the builder's work folder` ([Command environment](#command-environment)).
-- The checkout lines of a routed run, on stderr and in the log, said from the box's checkout lines ([Routing](#routing), the run call): `gate: checking out on {builder}` before the builder's checkout and `gate: checked out on {builder} in {s.s} s` after it succeeds. A builder too old to say its lines gives none. They are prose.
+- The checkout lines of a routed run, on stderr and in the log, said from the box's checkout lines ([Routing](#routing), the run call): `gate: checking out on {builder}` before the builder's checkout and `gate: checked out on {builder} in {s.s} s` after it succeeds, each logged under the box's stamp. A builder too old to say its lines gives none. They are prose.
 - The ceiling lines, on stderr and in the log, right after the expected-time line (at each take, a lent take included): `gate: ceiling 42 min (3x this command's p99 of 14 min, above the given 15 min)` only when history raised an auto ceiling above its floor, then `gate: the ceiling 10 min is below this command's load-adjusted p90 of 14 min` when the resolved ceiling, given or auto, is below the estimate's adjusted p90.
 
   The ceiling is in load-adjusted seconds, so the hint compares it with the adjusted p90 alone: an estimate without one says no hint, however long its wall p90.
@@ -2684,8 +2684,10 @@ A period with no beat due flushes instead, and the box's flush probes stderr for
 
   The log's directory is created and an earlier log, the `<log>.err` the PowerShell gate wrote beside it, and the earlier `<log>.stall.txt` and `<log>.stall.prek.log` of a stall capture ([Watchdog](#watchdog)) are removed at start. The gate opens the log to append and writes it through one lock, so no line lands inside another. The command writes to two pipes the gate reads, one reader each; stderr is therefore interleaved with stdout where it happened, and a line is stamped as it is written.
 
-  CR LF, LF and a lone CR each end a line, the bytes read as UTF-8 with U+FFFD for what is not, and a line with no end is cut every 64 KiB into lines of its own. The stamp is read under the log's lock, just before the write, so the stamps of the lines written live never decrease down the log.
-- The gate's own lines are the run's notes, each stamped when it is said and written to the log live. A note said before the log is open is held, then written, with its own stamp, behind the log's first line. A hard-killed gate's lines are only on stderr.
+  CR LF, LF and a lone CR each end a line, the bytes read as UTF-8 with U+FFFD for what is not, and a line with no end is cut every 64 KiB into lines of its own. The stamp is read under the log's lock, just before the write, so the stamps of the lines written live never decrease down a local run's log.
+
+  A routed run's log takes its stamps from the builder's clock, except on the PC's own lines and on a line that came with no stamp, which carry this machine's ([Routing](#routing), the run call); the PC's two checkout lines carry the builder's. So its stamps can step back where the two clocks meet.
+- The gate's own lines are the run's notes, each stamped when it is said and written to the log live. The exception is the two checkout lines a routed run kept, which the log of its fallback here holds under the box's stamp. A note said before the log is open is held, then written, with its own stamp, behind the log's first line. A hard-killed gate's lines are only on stderr.
 
   The verdict lines are written after the tail is printed, so the log ends with them and the printed tail does not hold them. Notes stand in the order said among the command's lines: the expected-time line comes before the command's first line.
 - Process lines are `gat` lines about the command's job. The first line of the log is the root line, the gate itself: `gate pid=<pid> ppid=<ppid>`. Each process that joins the job has `spawn pid=<pid> ppid=<ppid> <image>` (`?` for a parent or an image that could not be read; an image of more than 260 characters is cut and ends `…`).
@@ -3940,7 +3942,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The machine lines are the start marker `gate-remote-started: <nonce>` and the refusal tag `gate-remote-refused: <nonce> busy|tools|layout|inputs|sent|lfs|desktop|install|drain|full`, each naming this run's `Nonce` and read on stderr only, as a whole line, and the kill tag, the adjusted line, the status line, the no-back-commit line and the checkout lines below.
 
-    The client matches those protocol lines on the raw line, before any unstamping, so a command's own line, stamped by the box, never reads as one.
+    The client matches those protocol lines on the raw line, before any unstamping, so a command's own line, stamped by the box, never reads as one; the checkout lines alone are matched with their stamp, which must be tagged `gat`.
 
     Every other line is unstamped once before it is read: the log gets the line as it came, a line that came with no stamp (an older box's, a setup call's) stamped `gat` on arrival, and the console and the lines the client holds get its text alone. A process line is logged and nothing else: it is neither echoed nor held, and it never marks the call's progress, so the stall watch of a routed run sees only the box's other lines and its heartbeats. The client's own lines in the log are `gat`.
 
@@ -3948,9 +3950,9 @@ A command that names none of those, whose first positional word is a folder that
 
     The checkout lines `gate-remote-checkout: <nonce> start` and `gate-remote-checkout: <nonce> done <s.sss>` are said by the box just before its checkout and just after it succeeds ([The box side](#the-box-side)).
 
-    The client reads them on the run call's stderr only, as a whole line, for its own nonce and only before the start marker; it hides them from the log and the console and says its own in their place: `gate: checking out on {builder}` and `gate: checked out on {builder} in {s.s} s`, the seconds read as the adjusted line's are and shown to one decimal. A line of another nonce, a malformed one, one on stdout, one after the start marker or one on any other call is a line like any other.
+    The client reads them on the run call's stderr only, a line stamped and tagged `gat` whose whole text after the tag matches, for its own nonce and only before the start marker; it hides them from the log and the console and says its own in their place: `gate: checking out on {builder}` and `gate: checked out on {builder} in {s.s} s`, the seconds read as the adjusted line's are and shown to one decimal. The log gets each of its two under the box's stamp, tagged `gat`; the console text carries no stamp. A bare line or one tagged otherwise, a line of another nonce, a malformed one, one on stdout, one after the start marker or one on any other call is a line like any other.
 
-    The PC's two checkout lines are kept lines: they stay in the log of a run that falls back here after the checkout, count toward the log cap and reach stderr when the call echoes to the console. A box too old to say its lines gives none, and the PC says nothing for the checkout.
+    The PC's two checkout lines are kept lines: they stay, under the box's stamp, in the log of a run that falls back here after the checkout, count toward the log cap and reach stderr when the call echoes to the console. A box too old to say its lines gives none, and the PC says nothing for the checkout.
 
     The adjusted line `gate-remote-adjusted: <nonce> <s.sss>` carries the load-adjusted seconds the box counted, said once the command's output has drained unless the sampler failed, read like the tag on stderr only and the last one winning; another run's, a malformed one or one whose seconds are not a finite number is a line like any other.
 
@@ -5038,9 +5040,9 @@ Built verbs:
 
   A run refused `busy` because another session's run holds the same work folder, or whose work lock cannot be taken, keeps the slot it took until that slot's 120 s lease lapses; only a run that took the work lock releases its slot when it ends.
 
-  Stamped lines: in `run` alone (every other verb says its lines as it did), every line but the protocol lines and the heartbeat is written `<stamp> <tag> <text>` as a local run's log holds it ([Log and tail](#log-and-tail)), so the PC writes it to its log as it came.
+  Stamped lines: in `run` alone (every other verb says its lines as it did), every line but the heartbeat and the protocol lines, the checkout lines excepted, is written `<stamp> <tag> <text>` as a local run's log holds it ([Log and tail](#log-and-tail)), so the PC writes it to its log as it came.
 
-  The command's stdout lines are `out` and its stderr lines `err`; the box's own lines, the forwarded output of git and of the tool and package restores, the root line `gate pid=<pid> ppid=<ppid>` for the box itself, and the process lines of the command's job are `gat`.
+  The command's stdout lines are `out` and its stderr lines `err`; the box's own lines, the forwarded output of git and of the tool and package restores, the root line `gate pid=<pid> ppid=<ppid>` for the box itself, the process lines of the command's job and the checkout lines are `gat`.
 
   Bare, byte for byte: the start marker, every refusal tag (`busy` included), the kill tag, the adjusted line, the peak commit line, the status line, the no-back-commit line, the outputs line and the heartbeat. The process lines come from a thread of its own under the output lock, and none follows the box's final lines. The stamp is read once the line's lock is held.
 
@@ -5080,7 +5082,7 @@ Built verbs:
 
   `gate-remote-peak-commit: <nonce> <bytes>` is the job's peak committed memory in whole bytes, said on stderr once per command: right before the status line of one that exits, and before the kill lines of one the ceiling killed. It is never said for a stage preparation, a gone client, a failed wait, a command that never started or a job that cannot be read.
 
-  The checkout lines: just before the checkout, the box says `gate-remote-checkout: <nonce> start` on stderr with the payload's `Nonce`, and just after the checkout succeeds `gate-remote-checkout: <nonce> done <s.sss>`, the seconds it took to three decimals. The span is the whole checkout: the fetch, the LFS cover check, the LFS scratch folder, the checkout and the clean. A checkout that fails says no done line. They are protocol lines, said without a stamp.
+  The checkout lines: just before the checkout, the box says `gate-remote-checkout: <nonce> start` on stderr with the payload's `Nonce`, and just after the checkout succeeds `gate-remote-checkout: <nonce> done <s.sss>`, the seconds it took to three decimals. The span is the whole checkout: the fetch, the LFS cover check, the LFS scratch folder, the checkout and the clean. A checkout that fails says no done line. They are protocol lines, but stamped with the box's clock and tagged `gat`, which the PC needs before it takes one as the box's.
 
   The start marker: just before it launches the command, before the donor console and the launch, the box says `gate-remote-started: <nonce>` on stderr once, with the payload's `Nonce`; a launch then refused or stopped has said it too. A warm-up says it once, after every tool and package restore and before its first command, and not again before the later ones. A stage preparation says none, so a refusal after it still falls back.
 
@@ -6690,8 +6692,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
     With the client gone the status is 255 and nothing is said. A signal still never gives 124. `box run` runs the command under this watch; `--test-box-sampler-fail` and `--test-box-free-percent` choose the sampler, the first over the second, else the machine's load, and `--test-heartbeat-ms` and `--test-box-sample-ms` set the periods.
   - **Output lock.** A say from the main thread that cannot take the output lock within 30 s (a pump or reader stuck writing to a stalled client) marks the client gone and writes nothing.
-- **Checkout lines.** `run` says `gate-remote-checkout: <nonce> start` on stderr just before its checkout and `gate-remote-checkout: <nonce> done <s.sss>` just after it succeeds, unstamped, as the Windows box's do ([The box side](#the-box-side), `run`); a failed checkout says no done line.
-- **Stamped lines.** The same rule as the Windows box's ([The box side](#the-box-side), `run`): in `box run` every line but the protocol lines and the heartbeat is stamped `<stamp> <tag> <text>`, the stamp taken under the output lock.
+- **Checkout lines.** `run` says `gate-remote-checkout: <nonce> start` on stderr just before its checkout and `gate-remote-checkout: <nonce> done <s.sss>` just after it succeeds, both stamped and tagged `gat`, as the Windows box's are ([The box side](#the-box-side), `run`); a failed checkout says no done line.
+- **Stamped lines.** The same rule as the Windows box's ([The box side](#the-box-side), `run`): in `box run` every line but the heartbeat and the protocol lines, the checkout lines excepted, is stamped `<stamp> <tag> <text>`, the stamp taken under the output lock.
 
   The command's streams are `out` and `err`; the box's own lines, git's and the tool restore's forwarded output, the back commit's lines and the process lines are `gat`. The start marker, the refusal and kill tags, the adjusted line, the no-back-commit line, the outputs line and the heartbeat stay bare and byte-exact, and the other verbs are unchanged.
 

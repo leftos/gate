@@ -355,15 +355,11 @@ fn locked<S: LineSink + 'static>(
     laid_out(&laying, &git, &fresh).map_err(|not| not_laid_out(output, request, not))?;
     inputs_matched(request, lock, output)?;
     // A note for the client's checkout lines: the run goes on, and a client gone finds out at the next line.
-    let _ = output.say(Stream::Err, Stamp::Bare, &checkout_start_line(request.nonce));
+    let _ = output.say(Stream::Err, GAT, &checkout_start_line(request.nonce));
     let checking_out = Instant::now();
     let mut lfs = checked_out_said(request, &git, output)?;
     // A note as the start line is: the run goes on, and a client gone finds out at the next line.
-    let _ = output.say(
-        Stream::Err,
-        Stamp::Bare,
-        &checkout_done_line(request.nonce, checking_out.elapsed().as_secs_f64()),
-    );
+    let _ = output.say(Stream::Err, GAT, &checkout_done_line(request.nonce, checking_out.elapsed().as_secs_f64()));
     // From here every way out lets the run's LFS state go first, as the checkout's failures do, a removal that fails
     // said; `Drop` is only the unwind's backstop.
     if !place.is_dir() {

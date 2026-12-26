@@ -1,9 +1,10 @@
-//! Which of the box's lines are stamped: in `box run` alone, every line but the protocol lines and the heartbeat is
-//! written `<stamp> <tag> <text>` as a run's log holds it, so the PC writes it to its log unchanged. The command's
-//! streams are `out` and `err`; the box's own lines, git's and the restores' forwarded output and the command job's
-//! process lines are `gat`. Each site chooses: [`err`] and [`out`] say a box line, stamped while `box run` answers on
-//! this thread ([`Stamps`]), and [`protocol`] a protocol line, never stamped. Every other verb says its lines as
-//! they are.
+//! Which of the box's lines are stamped: in `box run` alone, every line but the heartbeat and the protocol lines, the
+//! checkout's two excepted, is written `<stamp> <tag> <text>` as a run's log holds it, so the PC writes it to its log
+//! unchanged. The command's streams are `out` and `err`; the box's own lines, git's and the restores' forwarded output
+//! and the command job's process lines are `gat`, and so are the checkout's start and done lines, which the PC reads
+//! and says as its own on the box's clock. Each site chooses: [`err`] and [`out`] say a box line, stamped while `box run`
+//! answers on this thread ([`Stamps`]), and [`protocol`] a protocol line, never stamped. Every other verb says its lines
+//! as they are.
 //!
 //! The command's job tells the box of each process joining and leaving it ([`ProcessLines`]); a thread of its own
 //! writes each as a `gat` process line under the run's [`OutputLock`], until the run stops them, so no process line
@@ -73,8 +74,7 @@ pub(crate) fn out(console: &mut Console, line: &str) {
 }
 
 /// Says the protocol `line` on stderr exactly as it is, never stamped: a start marker, a refusal or kill tag, the
-/// adjusted line, the peak commit line, the status line, the checkout's start and done lines, the outputs line, the
-/// no-back-commit line.
+/// adjusted line, the peak commit line, the status line, the outputs line, the no-back-commit line.
 pub(crate) fn protocol(console: &mut Console, line: &str) {
     console.err(line);
 }

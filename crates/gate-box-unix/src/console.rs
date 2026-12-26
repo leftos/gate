@@ -20,7 +20,8 @@ use crate::forward::HANG_GUARD;
 /// it for the line's source; nothing looks at a line's text to pick it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stamp {
-    /// As it is: a protocol line, and every line of a verb other than `box run`.
+    /// As it is: a protocol line, the checkout's start and done lines excepted, and every line of a verb other than
+    /// `box run`.
     Bare,
     /// Stamped with the moment it is written, taken under the output lock, and this tag.
     Now(Tag),

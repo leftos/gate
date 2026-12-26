@@ -906,11 +906,14 @@ mod unix {
             texts(&self.err)
         }
 
-        /// Checks every protocol line the run said, on either stream, is bare: written as it is, with no stamp.
+        /// Checks every protocol line the run said, on either stream, is bare, written as it is with no stamp, but the
+        /// checkout's lines, which are stamped on the box's clock and tagged `gat`.
         fn protocol_bare(&self) {
             for line in self.out.iter().chain(&self.err) {
                 let read = unstamped(line);
-                if read.text.starts_with("gate-remote-") {
+                if read.text.starts_with("gate-remote-checkout: ") {
+                    assert_eq!(read.tag, Some(Tag::Gat), "a checkout line is stamped on the box's clock: {line}");
+                } else if read.text.starts_with("gate-remote-") {
                     assert_eq!(read.stamp, None, "a protocol line is never stamped: {line}");
                 }
             }

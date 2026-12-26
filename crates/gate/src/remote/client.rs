@@ -5466,6 +5466,16 @@ impl Heard {
         self.kept_line(line, error);
     }
 
+    /// Keeps the PC's line `said` for a checkout line of the box's standard error, stamped with the box's own moment: the
+    /// error lines read its text, the lines kept for the log the whole of it, so a run here after a fallback logs it on
+    /// the box's clock.
+    fn record_checkout(&mut self, said: &str) {
+        let text = stamp::unstamped(said).text;
+        self.first_error.get_or_insert_with(|| text.to_owned());
+        self.last_error = Some(text.to_owned());
+        self.kept.push(said);
+    }
+
     /// Marks what the box's line read as `protocol` says: the run started, its first refusal, its last kill tag, its last
     /// load-adjusted seconds, its largest peak committed memory, its last whole exit code. The first kill tag raises the interrupt [`Heard::raise_at_kill`] holds.
     fn marked(&mut self, protocol: Protocol) {
@@ -5822,10 +5832,10 @@ impl Reading {
         self.lines.as_deref().filter(|_| error).and_then(|lines| lines.of(line))
     }
 
-    /// The PC's line for the box's checkout line of the run call that `line` is, of standard error when `error`
-    /// ([`CheckoutSaid::said`]); `None` for a line of standard output, any line of a call that is no run call, a
-    /// checkout line once `progress` has the run started, as no command can have said one before then, and any other
-    /// line.
+    /// The PC's line, under the box's stamp, for the box's checkout line of the run call that `line` is, of standard error
+    /// when `error` ([`CheckoutSaid::said`]); `None` for a line of standard output, any line of a call that is no run
+    /// call, a checkout line once `progress` has the run started, as no command can have said one before then, and any
+    /// other line.
     fn checkout(&self, line: &str, error: bool, progress: &Progress) -> Option<String> {
         let checkout = self.lines.as_deref().filter(|_| error)?.checkout.as_ref()?;
         checkout.said(line).filter(|_| progress.started_at().is_none())
@@ -5958,10 +5968,11 @@ impl Reader {
 
     /// A whole line, `bytes`, came: it is passed on and kept, unless it is past the cap of a capped reading, which
     /// stops, `false`. The box's heartbeat, start marker, refusal tag, kill tag, adjusted line, peak commit line, status
-    /// line and no-back-commit line, matched on the line as it came, are kept but never passed on. Every other line is read
-    /// once without its stamp: the log gets it as it came, stamped `gat` now when it came with none, and the console
-    /// and what is kept get its text. A process line is logged alone: it is neither echoed nor kept, and marks no
-    /// progress.
+    /// line and no-back-commit line, matched on the line as it came, are kept but never passed on. The box's checkout line,
+    /// stamped and tagged `gat`, is never passed on either: the PC's line for it is passed on and kept in its place,
+    /// under the box's stamp. Every other line is read once without its stamp: the log gets it as it came, stamped `gat`
+    /// now when it came with none, and the console and what is kept get its text. A process line is logged alone: it is
+    /// neither echoed nor kept, and marks no progress.
     fn line_ended(&mut self, bytes: &[u8], shared: &Shared) -> bool {
         if self.reading.capped && watchdog::too_long(bytes) {
             shared.progress.cut_too_long();
@@ -5969,11 +5980,11 @@ impl Reader {
         }
         let line = line_of(bytes, self.reading.echo);
         // Matched before any unstamping, so a command's own line, stamped by the box, never reads as one.
-        // The box's checkout line is hidden, and the PC's line for it passed on and kept as any line of the run's is.
+        // The box's checkout line is hidden, and the PC's line for it passed on and kept in its place.
         if let Some(said) = self.reading.checkout(&line, self.error, &shared.progress) {
             self.mark_line(shared);
-            self.passed(&logged_line(&said, None), Some(&said), true, shared);
-            held(&shared.heard).record(&said, self.error, None);
+            self.passed(&said, Some(stamp::unstamped(&said).text), true, shared);
+            held(&shared.heard).record_checkout(&said);
             return true;
         }
         let protocol = self.reading.protocol(&line, self.error).or_else(|| self.drain_line(&line, shared));
@@ -6920,17 +6931,25 @@ struct CheckoutSaid {
 }
 
 impl CheckoutSaid {
-    /// The PC's line for the box's checkout line of the run that `line` is, compared as a whole line, naming the
-    /// builder: `gate: checking out on {builder}` for its start line ([`gate_wire::checkout_start_line`]), `gate: checked
-    /// out on {builder} in {s.s} s` for its done line ([`gate_wire::checkout_done_line`]), whose seconds are read as
-    /// [`adjusted_seconds`] reads them; `None` for any other line, a malformed one or another run's included.
+    /// The PC's line, stamped as the box stamped its own and tagged `gat`, for the box's checkout line of the run that
+    /// `line` is: a line stamped and tagged `gat`, its whole text compared. It names the builder:
+    /// `gate: checking out on {builder}` for its start line ([`gate_wire::checkout_start_line`]),
+    /// `gate: checked out on {builder} in {s.s} s` for its done line ([`gate_wire::checkout_done_line`]), whose seconds are
+    /// read as [`adjusted_seconds`] reads them; `None` for any other line: one bare or tagged otherwise, a malformed one
+    /// or another run's.
     fn said(&self, line: &str) -> Option<String> {
-        let said = line.strip_prefix(self.prefix.as_str())?;
-        if said == "start" {
-            return Some(format!("gate: checking out on {}", self.builder));
-        }
-        let seconds = said.strip_prefix("done ").and_then(adjusted_seconds)?;
-        Some(format!("gate: checked out on {} in {seconds:.1} s", self.builder))
+        let read = stamp::unstamped(line);
+        let (Some(at), Some(Tag::Gat)) = (read.stamp, read.tag) else {
+            return None;
+        };
+        let said = read.text.strip_prefix(self.prefix.as_str())?;
+        let text = if said == "start" {
+            format!("gate: checking out on {}", self.builder)
+        } else {
+            let seconds = said.strip_prefix("done ").and_then(adjusted_seconds)?;
+            format!("gate: checked out on {} in {seconds:.1} s", self.builder)
+        };
+        Some(format!("{at} {} {text}", Tag::Gat.word()))
     }
 }
 
@@ -7149,6 +7168,7 @@ mod tests {
     use gate_router::{BuilderOs, escaped};
     use gate_state::v1::{self, WarmFailure};
     use gate_wire::slots::{BoxSlots, Claim, HoldClaim, Holder};
+    use gate_wire::stamp::{self, Tag};
     use gate_wire::{VERSION_PREFIX, created_line};
     use gate_wire::{build_version, checkout_done_line, checkout_prefix, checkout_start_line};
     use jiff::Timestamp;
@@ -9676,10 +9696,15 @@ mod tests {
     /// The builder name the run call [`run_call_said`] reads gives the PC's checkout lines.
     const CHECKOUT_BUILDER: &str = "box";
 
+    /// `line` as the box stamps and tags its checkout lines.
+    fn box_stamped(line: &str) -> String {
+        stamp::stamped(&stamp::now(), Tag::Gat, line)
+    }
+
     #[test]
     fn a_checkout_line_after_the_start_marker_or_of_another_nonce_is_an_ordinary_line() {
-        let start = checkout_start_line(NONCE);
-        let done = checkout_done_line(NONCE, 1.234);
+        let start = box_stamped(&checkout_start_line(NONCE));
+        let done = box_stamped(&checkout_done_line(NONCE, 1.234));
         let marker = started_line(NONCE);
 
         let (read, said) = run_call_said("", &format!("{start}\n{done}\n{marker}\n"), "checkout-read");
@@ -9692,8 +9717,11 @@ mod tests {
             format!("{}\n", pc_lines.join("\n")),
             "before the marker, the box's lines are hidden and the PC's said in their place"
         );
+        let kept: Vec<_> = read.lines.iter().map(|line| stamp::unstamped(line)).collect();
+        assert!(kept.iter().all(|line| line.tag == Some(Tag::Gat)), "{:?}", read.lines);
         assert_eq!(
-            read.lines, pc_lines,
+            kept.iter().map(|line| line.text).collect::<Vec<_>>(),
+            pc_lines,
             "and the PC's kept as the run's lines, so a run here after a fallback says them"
         );
 
@@ -9701,13 +9729,17 @@ mod tests {
         let ordinary = [
             ("checkout-after-marker", start.clone(), true),
             ("checkout-done-after-marker", done.clone(), true),
-            ("checkout-other-nonce", checkout_start_line("fedcba9876543210fedcba9876543210"), false),
-            ("checkout-done-no-seconds", format!("{prefix}done"), false),
-            ("checkout-done-negative", format!("{prefix}done -1.000"), false),
-            ("checkout-done-not-a-number", format!("{prefix}done NaN"), false),
-            ("checkout-done-extra-word", format!("{prefix}done 1.000 more"), false),
-            ("checkout-start-extra-word", format!("{prefix}start now"), false),
-            ("checkout-other-word", format!("{prefix}begin"), false),
+            (
+                "checkout-other-nonce",
+                box_stamped(&checkout_start_line("fedcba9876543210fedcba9876543210")),
+                false,
+            ),
+            ("checkout-done-no-seconds", box_stamped(&format!("{prefix}done")), false),
+            ("checkout-done-negative", box_stamped(&format!("{prefix}done -1.000")), false),
+            ("checkout-done-not-a-number", box_stamped(&format!("{prefix}done NaN")), false),
+            ("checkout-done-extra-word", box_stamped(&format!("{prefix}done 1.000 more")), false),
+            ("checkout-start-extra-word", box_stamped(&format!("{prefix}start now")), false),
+            ("checkout-other-word", box_stamped(&format!("{prefix}begin")), false),
         ];
         for (name, line, after_marker) in ordinary {
             let stderr = if after_marker {
@@ -9716,8 +9748,9 @@ mod tests {
                 format!("{line}\n")
             };
             let (read, said) = run_call_said("", &stderr, name);
-            assert_eq!(said, format!("{line}\n"), "{name}: passed on as it came, and no PC line said");
-            assert_eq!(read.lines, std::slice::from_ref(&line), "{name}: kept as any line");
+            let text = stamp::unstamped(&line).text.to_owned();
+            assert_eq!(said, format!("{text}\n"), "{name}: passed on as it came, and no PC line said");
+            assert_eq!(read.lines, std::slice::from_ref(&text), "{name}: kept as any line");
         }
     }
 
@@ -12153,10 +12186,12 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         use gate_wire::stamp::{self, Tag};
-        use gate_wire::{CROSS_BUILD_START, CROSS_NOT_BROUGHT_BACK, back_none_line};
+        use gate_wire::{CROSS_BUILD_START, CROSS_NOT_BROUGHT_BACK, back_none_line, checkout_done_line, checkout_start_line};
 
         use super::super::{BoxKill, Echo, End, ProtocolLines, Reader, Reading, Shared, held, killed_line, relay};
         use super::{Chunks, Step, UNMARKED, outputs_worktree, passed, said_after};
+        use crate::console::Console;
+        use crate::log_writer::LogWriter;
         use crate::remote::outputs::NO_OUTPUTS_LINE;
         use crate::remote::status_line;
         use crate::remote::watchdog::LOG_CAP;
@@ -12172,6 +12207,84 @@ mod tests {
                 lines: Some(Arc::new(ProtocolLines::new(NONCE, super::CHECKOUT_BUILDER))),
                 log_cap: LOG_CAP,
             }
+        }
+
+        /// The box's moment these cases stamp its lines with, long before the PC's clock now.
+        const BOX_STAMP: &str = "2000-01-02T03:04:05.000006+00:00";
+
+        /// `line` as the box writes it at [`BOX_STAMP`], tagged `tag`.
+        fn boxed(tag: Tag, line: &str) -> String {
+            format!("{BOX_STAMP} {} {line}", tag.word())
+        }
+
+        /// The lines a run call that heard `stderr` wrote to its log, as written, and the lines it kept.
+        fn heard_logged(stderr: &str, test: &str) -> (Vec<String>, Vec<String>) {
+            let log = crate::test_support::temp_dir().join(format!("gate-client-clock-{}-{test}.log", std::process::id()));
+            let shared = Shared::new();
+            let file = std::fs::File::create(&log).expect("the log can be made");
+            relay(stderr.as_bytes(), Reader::new(true, run_reading(), Some(file)), &shared);
+            let logged = std::fs::read_to_string(&log).expect("the log reads");
+            std::fs::remove_file(&log).expect("the log can be removed");
+            let kept = std::mem::take(&mut *held(&shared.heard)).kept.into_lines();
+            (logged.lines().map(str::to_owned).collect(), kept)
+        }
+
+        /// The two checkout lines as the box sends them, and the PC's lines for them on the box's clock.
+        fn checkout_lines() -> (String, [String; 2]) {
+            let sent = [checkout_start_line(NONCE), checkout_done_line(NONCE, 1.234)];
+            let stderr = sent.iter().map(|line| boxed(Tag::Gat, line) + "\n").collect();
+            let builder = super::CHECKOUT_BUILDER;
+            let said = [
+                boxed(Tag::Gat, &format!("gate: checking out on {builder}")),
+                boxed(Tag::Gat, &format!("gate: checked out on {builder} in 1.2 s")),
+            ];
+            (stderr, said)
+        }
+
+        #[test]
+        fn the_box_s_checkout_lines_are_logged_on_the_box_s_clock() {
+            let (stderr, said) = checkout_lines();
+
+            let (logged, kept) = heard_logged(&stderr, "box-clock");
+
+            assert_eq!(logged, said);
+            assert_eq!(kept, said, "the kept texts carry the box's stamp");
+        }
+
+        #[test]
+        fn a_checkout_line_not_stamped_gat_is_an_ordinary_line() {
+            let line = checkout_start_line(NONCE);
+            for (name, sent) in [
+                ("checkout-bare", line.clone()),
+                ("checkout-out", boxed(Tag::Out, &line)),
+                ("checkout-err", boxed(Tag::Err, &line)),
+            ] {
+                let (logged, kept) = heard_logged(&format!("{sent}\n"), name);
+
+                let texts: Vec<_> = logged.iter().map(|line| stamp::unstamped(line).text).collect();
+                assert_eq!(texts, [line.as_str()], "{name}: logged as it came, with no PC line");
+                assert_eq!(kept, std::slice::from_ref(&line), "{name}: kept as any line");
+            }
+        }
+
+        #[test]
+        fn a_fallback_s_local_log_keeps_the_box_s_stamp_on_the_checkout_lines() {
+            let (stderr, said) = checkout_lines();
+            let (_, kept) = heard_logged(&stderr, "fallback-clock");
+            let path = crate::test_support::temp_dir().join(format!("gate-client-clock-{}-fallback.local.log", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let writer = LogWriter::open(&path).expect("the local log opens");
+            let mut console = Console::new();
+            console.attach(&writer);
+
+            for line in &kept {
+                console.note_kept(line);
+            }
+            writer.close();
+
+            let logged = std::fs::read_to_string(&path).expect("the local log reads");
+            std::fs::remove_file(&path).expect("the local log can be removed");
+            assert_eq!(logged.lines().collect::<Vec<_>>(), said);
         }
 
         #[test]

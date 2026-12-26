@@ -5939,9 +5939,21 @@ fn box_run_says_the_checkout_start_and_done_lines_before_its_start_marker() {
     let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "err", "ran"]);
     snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
 
-    let outcome = run_box(&case, &payload);
+    let raw = box_call(&case, &["box", "run"], &self::payload(&payload)).start().finish();
+    let outcome = read_back(&raw);
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let checkout: Vec<_> = raw
+        .stderr
+        .lines()
+        .map(unstamped)
+        .filter(|line| line.text.starts_with("gate-remote-checkout: "))
+        .collect();
+    assert_eq!(checkout.len(), 2, "{raw:?}");
+    assert!(
+        checkout.iter().all(|line| line.stamp.is_some() && line.tag == Some(Tag::Gat)),
+        "both checkout lines go out on the box's clock, tagged gat: {raw:?}"
+    );
     assert_eq!(
         peak_left_out(&payload, after_checkout(&payload, &outcome.stderr)),
         format!(

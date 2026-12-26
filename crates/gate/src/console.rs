@@ -7,20 +7,16 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use gate_wire::stamp::{self, Tag};
-use jiff::Zoned;
 
 use crate::log_writer::LogWriter;
 
-/// A note: the gate's own line, and when it was said.
-pub(crate) struct Note {
-    at: Zoned,
-    text: String,
-}
+/// A note: the gate's own line as the log writes it, stamped and tagged as the gate's.
+pub(crate) struct Note(String);
 
 impl Note {
-    /// The note as the log writes it: stamped when it was said and tagged as the gate's.
+    /// The note as the log writes it: stamped when it was said, or by the box that said it, and tagged as the gate's.
     pub(crate) fn line(&self) -> String {
-        stamp::stamped(&self.at, Tag::Gat, &self.text)
+        self.0.clone()
     }
 }
 
@@ -65,6 +61,22 @@ impl Console {
         self.gather(&[line]);
     }
 
+    /// Gathers a line a routed attempt kept for the log, without saying it: one that carries the box's stamp, tagged
+    /// `gat`, is logged as it is, so it stands on the box's clock; any other is a note said now.
+    pub(crate) fn note_kept(&mut self, line: &str) {
+        let read = stamp::unstamped(line);
+        let (Some(_), Some(Tag::Gat)) = (read.stamp, read.tag) else {
+            self.note(line);
+            return;
+        };
+        if let Some(writer) = &self.writer
+            && writer.gate(&[line.to_owned()])
+        {
+            return;
+        }
+        self.notes.push(Note(line.to_owned()));
+    }
+
     /// Gathers `lines` as notes for the log, without saying them, written in one hold of the attached log so they
     /// stand together there: a kill's diagnostics, a load block.
     pub(crate) fn note_block(&mut self, lines: &[String]) {
@@ -81,10 +93,7 @@ impl Console {
             return;
         }
         let at = stamp::now();
-        self.notes.extend(lines.iter().map(|text| Note {
-            at: at.clone(),
-            text: (*text).to_owned(),
-        }));
+        self.notes.extend(lines.iter().map(|text| Note(stamp::stamped(&at, Tag::Gat, text))));
     }
 
     /// Writes the held notes to `writer` in order, each with the stamp of when it was said, then writes every later
@@ -104,7 +113,8 @@ impl Console {
     /// The texts of the notes held since the last take, in the order they were said.
     #[cfg(test)]
     pub(crate) fn take_notes(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.notes).into_iter().map(|note| note.text).collect()
+        let notes = std::mem::take(&mut self.notes);
+        notes.iter().map(|note| stamp::unstamped(&note.0).text.to_owned()).collect()
     }
 
     /// The notes held since the last take, in the order they were said.

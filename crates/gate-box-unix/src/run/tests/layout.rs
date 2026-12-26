@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use gate_wire::stamp::{Tag, unstamped};
 use gate_wire::{Refusal, busy_line, checkout_start_line, refused_line};
 use serde_json::json;
 
@@ -54,6 +55,17 @@ fn a_first_run_lays_the_tree_out_checks_the_snapshot_out_and_is_ready_holding_th
         !after_checkout(&stderr_of(&output)).iter().any(|line| line.starts_with("gate")),
         "no gate line: {:?}",
         output.sink().said()
+    );
+    let raw = output.sink().lines();
+    let checkout: Vec<_> = raw
+        .iter()
+        .map(|(_, line)| unstamped(line))
+        .filter(|line| line.text.starts_with("gate-remote-checkout: "))
+        .collect();
+    assert_eq!(checkout.len(), 2, "{raw:?}");
+    assert!(
+        checkout.iter().all(|line| line.stamp.is_some() && line.tag == Some(Tag::Gat)),
+        "both checkout lines go out on the box's clock, tagged gat: {raw:?}"
     );
     drop(ready);
     assert!(matches!(take_lock(Path::new(&case.lock())), Ok(Locked::Held(_))), "let go once dropped");
