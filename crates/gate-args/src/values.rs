@@ -211,20 +211,46 @@ pub(crate) fn port_range(option: &str, value: &str) -> Result<(u16, u16), Proble
 /// problem naming the value as given.
 #[cfg(feature = "test-seams")]
 pub(crate) fn space(option: &str, value: &str) -> Result<crate::request::SpaceSeam, Problem> {
-    let counted = |text: &str| text.parse::<u64>().ok().filter(|_| text.bytes().all(|byte| byte.is_ascii_digit()));
     match value {
         "unreadable" => return Ok(crate::request::SpaceSeam::Unreadable),
         "real" => return Ok(crate::request::SpaceSeam::Real),
         _ => {}
     }
-    match value.split_once(':').map(|(free, total)| (counted(free), counted(total))) {
-        Some((Some(free), Some(total))) => Ok(crate::request::SpaceSeam::Given { free, total }),
-        _ => Err(Problem::BadSeamValue {
+    match byte_counts(value) {
+        Some((free, total)) => Ok(crate::request::SpaceSeam::Given { free, total }),
+        None => Err(Problem::BadSeamValue {
             option: option.to_owned(),
             value: value.to_owned(),
             wanted: "<free bytes>:<total bytes>, unreadable or real",
         }),
     }
+}
+
+/// The commit charge `--test-box-commit` names: `<used>:<limit>`, two whole counts of bytes, `unreadable` or `real`;
+/// else the problem naming the value as given.
+#[cfg(feature = "test-seams")]
+pub(crate) fn commit(option: &str, value: &str) -> Result<crate::request::CommitSeam, Problem> {
+    match value {
+        "unreadable" => return Ok(crate::request::CommitSeam::Unreadable),
+        "real" => return Ok(crate::request::CommitSeam::Real),
+        _ => {}
+    }
+    match byte_counts(value) {
+        Some((used, limit)) => Ok(crate::request::CommitSeam::Given { used, limit }),
+        None => Err(Problem::BadSeamValue {
+            option: option.to_owned(),
+            value: value.to_owned(),
+            wanted: "<used bytes>:<limit bytes>, unreadable or real",
+        }),
+    }
+}
+
+/// The two whole counts of bytes `<first>:<second>` names, each in ASCII digits alone; `None` for any other text.
+#[cfg(feature = "test-seams")]
+fn byte_counts(value: &str) -> Option<(u64, u64)> {
+    let counted = |text: &str| text.parse::<u64>().ok().filter(|_| text.bytes().all(|byte| byte.is_ascii_digit()));
+    let (first, second) = value.split_once(':')?;
+    Some((counted(first)?, counted(second)?))
 }
 
 /// What `--test-box-prune-start` names: `record:<path>` or `fail:<message>`, each with something after its `:`; else

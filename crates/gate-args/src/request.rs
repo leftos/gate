@@ -220,6 +220,9 @@ pub struct BoxSeams {
     /// the feature, a preflight given none reads no space and says no free-space line, so no case's lines depend on the
     /// host's disk.
     pub space: Option<SpaceSeam>,
+    /// The commit charge `gate box preflight` takes the system to have; `None` without the feature. In a build with the
+    /// feature, a preflight given none reads none and says no committed memory line, so no case's lines depend on the host's memory.
+    pub commit: Option<CommitSeam>,
     /// What `gate box preflight`'s out-of-schedule start of the age prune does in place of the real start; `None`
     /// without the feature, and the start is real.
     pub prune_start: Option<PruneStartSeam>,
@@ -239,6 +242,17 @@ pub enum SpaceSeam {
     /// `unreadable`: the read fails.
     Unreadable,
     /// `real`: the volume's own, read as a build without the feature reads it.
+    Real,
+}
+
+/// The commit charge `--test-box-commit` gives a preflight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitSeam {
+    /// `<used>:<limit>`: this many bytes committed of this commit limit.
+    Given { used: u64, limit: u64 },
+    /// `unreadable`: the read fails.
+    Unreadable,
+    /// `real`: the system's own, read as a build without the feature reads it.
     Real,
 }
 

@@ -33,7 +33,7 @@ pub use program::{ProgramSearch, is_godot_console, resolve_program};
 pub use remote::RemoteProblem;
 pub use request::WarmRequest;
 pub use request::{
-    BoxRequest, BoxSeams, BoxVerb, BurnRequest, Ceiling, CheckRequest, CheckSeams, CsharpFormatRequest, CutoverRequest, CutoverSeams,
+    BoxRequest, BoxSeams, BoxVerb, BurnRequest, Ceiling, CheckRequest, CheckSeams, CommitSeam, CsharpFormatRequest, CutoverRequest, CutoverSeams,
     DEFAULT_STALL_SECONDS, DEFAULT_TAIL_LINES, DesktopHoldRequest, DesktopHoldSeams, DesktopMode, DesktopSession, DrainAction, DrainRequest,
     DrainSeams, ExpectRequest, HoldRequest, Invocation, ProcessScan, PruneRequest, PruneSeams, PruneStartSeam, PushRequest, PushSeams, RunRequest,
     Slot, SpaceSeam, StopRequest, TestSeams,

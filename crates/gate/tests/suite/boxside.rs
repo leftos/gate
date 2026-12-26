@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use gate_win32::{EnvironmentBlock, Job, Launch, LaunchOutput, OpenedJob, StoppableProcess};
+use gate_wire::slots::BOX_SLOTS_LINE;
 use gate_wire::stamp::{Tag, is_process_line, unstamped};
 use jiff::{SignedDuration, Timestamp};
 use proc_table::Win32ProcessTable;
@@ -678,6 +679,73 @@ fn preflight_over_the_low_mark_says_the_free_line_and_starts_no_prune() {
     assert!(next.is_none_or(|line| !line.starts_with("gate: remote prune")), "{outcome:?}");
     assert!(!record.exists(), "nothing is started over the low mark");
     assert!(!case.folder().join("remote").join("prune-started").exists(), "no stamp is written");
+}
+
+/// The committed memory lines a preflight said.
+fn commit_lines<'o>(printed: &[&'o str]) -> Vec<&'o str> {
+    printed
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("gate: remote committed memory "))
+        .collect()
+}
+
+#[test]
+fn preflight_says_a_given_commit_line_right_before_the_box_slots_line() {
+    let case = Case::new("preflight_says_a_given_commit_line_right_before_the_box_slots_line");
+    let folders = Folders::new(&case);
+    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+    fs::write(case.folder().join("remote").join("slots.json"), json!({ "v": 1, "slots": 2 }).to_string()).expect("the count file can be written");
+
+    let outcome = preflight_seamed(&case, &folders, &["--test-box-commit", "12345:67890"]);
+
+    let printed = passed(&outcome);
+    assert_eq!(commit_lines(&printed), ["gate: remote committed memory 12345 67890"], "{outcome:?}");
+    assert!(
+        matches!(printed.as_slice(), [.., commit, slots] if *commit == "gate: remote committed memory 12345 67890" && slots.starts_with(BOX_SLOTS_LINE)),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn preflight_says_a_given_commit_line_last_under_a_root_without_slots() {
+    let case = Case::new("preflight_says_a_given_commit_line_last_under_a_root_without_slots");
+    let folders = Folders::new(&case);
+
+    let outcome = preflight_seamed(&case, &folders, &["--test-box-commit", "12345:67890"]);
+
+    let printed = passed(&outcome);
+    assert_eq!(commit_lines(&printed), ["gate: remote committed memory 12345 67890"], "{outcome:?}");
+    assert_eq!(printed.last(), Some(&"gate: remote committed memory 12345 67890"), "{outcome:?}");
+}
+
+#[test]
+fn preflight_with_an_unreadable_commit_charge_says_no_commit_line_and_passes() {
+    let case = Case::new("preflight_with_an_unreadable_commit_charge_says_no_commit_line_and_passes");
+    let folders = Folders::new(&case);
+
+    let outcome = preflight_seamed(&case, &folders, &["--test-box-commit", "unreadable"]);
+
+    let printed = passed(&outcome);
+    assert_eq!(commit_lines(&printed), Vec::<&str>::new(), "{outcome:?}");
+}
+
+#[test]
+fn preflight_says_the_system_s_real_commit_charge_within_its_limit() {
+    let case = Case::new("preflight_says_the_system_s_real_commit_charge_within_its_limit");
+    let folders = Folders::new(&case);
+
+    let outcome = preflight_seamed(&case, &folders, &["--test-box-commit", "real"]);
+
+    let printed = passed(&outcome);
+    let lines = commit_lines(&printed);
+    assert_eq!(lines.len(), 1, "{outcome:?}");
+    let (used, limit) = lines[0]
+        .strip_prefix("gate: remote committed memory ")
+        .and_then(|counts| counts.split_once(' '))
+        .and_then(|(used, limit)| Some((used.parse::<u64>().ok()?, limit.parse::<u64>().ok()?)))
+        .expect("two counts of bytes");
+    assert!(used > 0 && limit >= used, "{used} of {limit}");
 }
 
 #[test]

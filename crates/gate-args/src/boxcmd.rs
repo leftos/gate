@@ -24,7 +24,8 @@
 //! `--test-box-park-back-paths <path>` (the run waits for the path just before it reads its back commit's paths),
 //! `--test-box-channel-ports <first>-<last>`, `--test-box-channel-accept-ms <n>`, `--test-box-channel-proof-ms <n>`,
 //! `--test-box-channel-idle-ms <n>`, `--test-box-channel-send-buffer-bytes <n>`, `--test-box-space <free>:<total>|unreadable|real`,
-//! `--test-box-prune-start record:<path>|fail:<message>`, `--test-volume-park <path>` (the volume check's write waits for
+//! `--test-box-prune-start record:<path>|fail:<message>`, `--test-box-commit <used>:<limit>|unreadable|real`,
+//! `--test-volume-park <path>` (the volume check's write waits for
 //! the path) and `--test-volume-window-ms <n>` (each also as `--<seam>=<value>`)
 //! before the verb; without the feature each is no verb, and so the box usage.
 
@@ -354,6 +355,8 @@ enum Seam {
     ChannelSendBufferBytes,
     /// `--test-box-space <free>:<total>|unreadable|real`: the space a preflight takes its work root's volume to have.
     Space,
+    /// `--test-box-commit <used>:<limit>|unreadable|real`: the commit charge a preflight takes the system to have.
+    Commit,
     /// `--test-box-prune-start record:<path>|fail:<message>`: what a preflight's start of the age prune does in place of
     /// the real start.
     PruneStart,
@@ -416,6 +419,7 @@ impl Seam {
             "--test-box-channel-idle-ms" => Some(Seam::ChannelIdleMs),
             "--test-box-channel-send-buffer-bytes" => Some(Seam::ChannelSendBufferBytes),
             "--test-box-space" => Some(Seam::Space),
+            "--test-box-commit" => Some(Seam::Commit),
             "--test-box-prune-start" => Some(Seam::PruneStart),
             "--test-volume-park" => Some(Seam::VolumePark),
             "--test-volume-window-ms" => Some(Seam::VolumeWindowMs),
@@ -473,6 +477,7 @@ impl Seam {
             Seam::ChannelIdleMs => "--test-box-channel-idle-ms",
             Seam::ChannelSendBufferBytes => "--test-box-channel-send-buffer-bytes",
             Seam::Space => "--test-box-space",
+            Seam::Commit => "--test-box-commit",
             Seam::PruneStart => "--test-box-prune-start",
             Seam::VolumePark => "--test-volume-park",
             Seam::VolumeWindowMs => "--test-volume-window-ms",
@@ -585,6 +590,7 @@ fn set_seam(seams: &mut BoxSeams, seam: Seam, value: Result<Option<String>, Prob
         Seam::ParkLaunch => seams.park_launch = Some(std::path::PathBuf::from(value)),
         Seam::RootWalkStop => seams.root_walk_stop = Some(std::path::PathBuf::from(value)),
         Seam::Space => seams.space = Some(crate::values::space(name, &value)?),
+        Seam::Commit => seams.commit = Some(crate::values::commit(name, &value)?),
         Seam::PruneStart => seams.prune_start = Some(crate::values::prune_start(name, &value)?),
         Seam::VolumePark => seams.volume_park = Some(PathBuf::from(value)),
         Seam::VolumeWindowMs => seams.volume_window_ms = Some(crate::values::above_zero(name, &value)?),

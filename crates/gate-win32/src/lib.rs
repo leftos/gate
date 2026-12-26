@@ -77,7 +77,7 @@ pub use launch::{
     AdoptError, EndReport, EnvironmentBlock, Launch, LaunchError, LaunchOutput, PriorityClass, Released, Running, StdioPipes, Suspended, Waited,
     same_variable_name,
 };
-pub use memory::working_set;
+pub use memory::{CommitCharge, commit_charge, working_set};
 pub use msys::{MsysParent, msys_parent};
 pub use mutex::{AcquireError, MutexGuard, NamedMutex, OwnedMutexGuard, PrivateMutex, PrivateName, mutex_exists};
 pub use pipe::{ConnectWait, PipeClient, PipeOwner, PipeRead, PipeServer, PipeWrite};

@@ -22,6 +22,7 @@ pub use gate_router::{GATE_FOLDER_MARK, escaped};
 use gate_router::{is_layout_name, repo_name};
 use serde_json::{Map, Value};
 
+pub mod commit_memory;
 pub mod drain;
 pub mod floor;
 pub use floor::{FloorMarks, GIB, floor_marks};

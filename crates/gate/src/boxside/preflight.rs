@@ -3,8 +3,8 @@
 //! lines, the new work tree line when a run of one repo's work folder has no plain file at `.git\HEAD`, the boot line,
 //! the free-space line of the work root's volume and, under its floor's low mark, the line of the age prune it started
 //! out of schedule, the reboot line when a reboot is pending, the SDK lines, a line for each tool the payload's `Needs`
-//! names, a line for each user tool its `UserTools` names, and the path line when no trusted Git `bin` was found for the
-//! command's `PATH`.
+//! names, a line for each user tool its `UserTools` names, the path line when no trusted Git `bin` was found for the
+//! command's `PATH`, and the line of the memory the system has committed.
 
 use std::cell::Cell;
 use std::convert::Infallible;
@@ -22,9 +22,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gate_args::BoxSeams;
 #[cfg(feature = "test-seams")]
-use gate_args::{PruneStartSeam, SpaceSeam};
+use gate_args::{CommitSeam, PruneStartSeam, SpaceSeam};
 use gate_router::escaped;
 use gate_win32::{Job, LaunchError, Make, NamedEvent, PipedConsole, PipedLaunch, Share};
+use gate_wire::commit_memory::commit_line;
 use gate_wire::floor::{PRUNE_STAMP, PruneStart, free_line, is_low, recent_start};
 use gate_wire::{
     NEW_WORK_TREE, Pair, PathForm, Payload, ROOT_STATUS, Refusal, WARM_READ_LIMIT, WEDGED_LINE, bare_stem, created_line, layout_text_for,
@@ -117,7 +118,8 @@ pub(crate) fn git_failed(step: &str, code: i32) -> Failed {
 /// is pending ([`reboot::say`]), the path line [`msys::NO_GIT_BIN`] when no trusted Git `bin` was found for the
 /// command's `PATH`, the SDK line, its list read
 /// within `--test-dotnet-limit-ms` when `seams` gives it, else [`git::DOTNET_LIMIT`], and the tool lines, probed
-/// within `--test-probe-limit-ms` when `seams` gives it, else [`probe::PROBE_LIMIT`]; returns the status.
+/// within `--test-probe-limit-ms` when `seams` gives it, else [`probe::PROBE_LIMIT`]; then the committed memory line
+/// ([`say_commit`]); returns the status.
 ///
 /// First, after its version line, it refuses with the install line and [`INSTALL_STATUS`] a desktop helper beside
 /// the box that is not trusted ([`helper_trusted`]), judged as the box's own image is ([`crate::boxside::judges_trust`]),
@@ -224,6 +226,7 @@ pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Conso
     }
     say_sdks_and_tools(payload, work, seams, console);
     say_user_tools(payload, console);
+    say_commit(seams, console);
     slots::look_said(slots_look, console);
     if let Some(slot) = slot {
         slot.kept();
@@ -261,6 +264,28 @@ const PRUNE_TASK: &str = r"\build-box\gate-prune-work";
 
 /// How long a preflight waits for the Task Scheduler to take the prune task's start; never for the prune itself.
 const PRUNE_TASK_LIMIT: Duration = Duration::from_secs(10);
+
+/// Says the committed memory line ([`commit_line`]) of the system's commit charge as it is now. A charge that cannot be read says
+/// nothing; nothing here fails the preflight or changes its status.
+fn say_commit(seams: &BoxSeams, console: &mut Console) {
+    if let Some(charge) = commit_of(seams) {
+        stamping::out(console, &commit_line(charge.used, charge.limit));
+    }
+}
+
+/// The system's commit charge ([`gate_win32::commit_charge`]); `None` when it cannot be read. In a build with the test
+/// seams, `--test-box-commit` gives it, and a preflight without that seam reads none.
+fn commit_of(seams: &BoxSeams) -> Option<gate_win32::CommitCharge> {
+    #[cfg(feature = "test-seams")]
+    match seams.commit {
+        None | Some(CommitSeam::Unreadable) => return None,
+        Some(CommitSeam::Given { used, limit }) => return Some(gate_win32::CommitCharge { used, limit }),
+        Some(CommitSeam::Real) => {}
+    }
+    #[cfg(not(feature = "test-seams"))]
+    let _ = seams;
+    gate_win32::commit_charge().ok()
+}
 
 /// Says the free-space line of the work root `root`'s volume ([`free_line`]), and on a volume under its floor's low mark
 /// ([`is_low`]) the line of what it did about the age prune ([`prune_started`]). A space that cannot be read says neither

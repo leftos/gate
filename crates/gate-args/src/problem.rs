@@ -136,7 +136,8 @@ pub enum Problem {
         option: String,
         value: String,
     },
-    /// A `--test-box-space` or `--test-box-prune-start` value of none of the forms the seam takes, named by `wanted`.
+    /// A `--test-box-space`, `--test-box-commit` or `--test-box-prune-start` value of none of the forms the seam takes,
+    /// named by `wanted`.
     #[cfg(feature = "test-seams")]
     BadSeamValue {
         option: String,

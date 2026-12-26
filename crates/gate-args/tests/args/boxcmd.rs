@@ -341,6 +341,50 @@ fn volume_takes_its_seams_before_the_verb() {
     assert!(refused[0].contains("--test-volume-park"), "{refused:?}");
 }
 
+#[cfg(feature = "test-seams")]
+#[test]
+fn the_box_commit_seam_takes_its_three_forms() {
+    for (value, commit) in [
+        ("5:9", gate_args::CommitSeam::Given { used: 5, limit: 9 }),
+        ("unreadable", gate_args::CommitSeam::Unreadable),
+        ("real", gate_args::CommitSeam::Real),
+    ] {
+        let seams = BoxSeams {
+            commit: Some(commit),
+            ..BoxSeams::default()
+        };
+        assert_eq!(
+            invocation(&["box", "--test-box-commit", value, "preflight", "--stdin"]),
+            Invocation::Box(BoxRequest {
+                verb: BoxVerb::Preflight,
+                seams,
+                root: None,
+                keys: Vec::new(),
+                hold: None,
+            }),
+            "{value}"
+        );
+    }
+}
+
+#[cfg(feature = "test-seams")]
+#[test]
+fn the_box_commit_seam_refuses_any_other_form() {
+    for value in ["5", "5:", ":9", "5:9:1", "-5:9", "+5:9", "5:x", "Real", "18446744073709551616:9"] {
+        assert_eq!(
+            problems(&["box", "--test-box-commit", value, "preflight", "--stdin"]),
+            [format!(
+                "gate: --test-box-commit must be <used bytes>:<limit bytes>, unreadable or real, got '{value}'"
+            )],
+            "{value}"
+        );
+    }
+    assert_eq!(
+        problems(&["box", "--test-box-commit=", "preflight", "--stdin"]),
+        ["gate: --test-box-commit needs a value"]
+    );
+}
+
 #[cfg(not(feature = "test-seams"))]
 #[test]
 fn volume_seams_are_unknown_words_without_the_feature() {
