@@ -15,7 +15,6 @@
 //! ([`crate::beneath`]): only plain files are listed and packed, a FIFO never waited on. A file's stamp is its size and
 //! its mtime in nanoseconds, compared box against box: the listing before the command against the file after it.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -23,7 +22,7 @@ use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -786,13 +785,15 @@ fn folders_beneath<'n>(top: &Folder, names: impl IntoIterator<Item = &'n OsStr>)
 }
 
 /// A walked folder held by its descriptor, its path, and the folder of the file last opened below it, held with its
-/// path relative to the top: files packed one after another from the same folder reach it by one chain of opens, and a
-/// file of another folder between them, as an order by path may put one, only costs the chain opened again. No more
-/// than that one folder is held between opens.
+/// path relative to the top: a file opened before, whether by the pack or a thread hashing, reaches it by one chain
+/// of opens, and a file of another folder between them, as an order by path may put one, only costs the chain opened
+/// again. No more than that one folder is held between opens; the lock on it is held only for its lookup and the
+/// leaf's open, so threads read and hash the files they opened at the same time.
 struct Tree<'t> {
     top: &'t Folder,
     top_path: &'t Path,
-    last: RefCell<Option<(PathBuf, Folder)>>,
+    /// The folder last opened below the top, at its path relative to it, under the lock threads share.
+    last: Mutex<Option<(PathBuf, Folder)>>,
 }
 
 impl<'t> Tree<'t> {
@@ -801,13 +802,14 @@ impl<'t> Tree<'t> {
         Tree {
             top,
             top_path,
-            last: RefCell::new(None),
+            last: Mutex::new(None),
         }
     }
 
     /// The file a walk below the top found as `file`, opened to read beneath its own folder, reached from the top one
     /// name at a time unless it is the folder of the file opened before, a link never followed and a FIFO never waited
-    /// on: a plain file only.
+    /// on: a plain file only. The lock on the held folder covers its lookup and the leaf's open only, and is let go
+    /// before the returned file is read, so threads hash at the same time.
     fn open(&self, file: &Found) -> io::Result<File> {
         let below = file
             .full
@@ -816,7 +818,7 @@ impl<'t> Tree<'t> {
         let (Some(parent), Some(leaf)) = (below.parent(), below.file_name()) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the file is the work folder"));
         };
-        let mut last = self.last.borrow_mut();
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         // The folder held before is let go before another is opened, so one chain at most is held.
         let reused = last.take().filter(|(path, _)| path == parent);
         let held = match reused {

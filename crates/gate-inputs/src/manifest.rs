@@ -4,6 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use gate_router::escaped;
 use gate_wire::{SHA256_DIGITS, is_lower_hex, ordinal_upper};
@@ -15,6 +18,10 @@ use crate::walk::Found;
 
 /// The most a manifest line may hold, its newline included: 64 MiB, what the box reads and the client sends at most.
 pub const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The most files hashed at once: hashing a file reads it from the disk and through the virus scanner, so the threads
+/// spend much of their time waiting on more than the processor.
+const HASHING_THREADS: usize = 8;
 
 /// A file's stat stamp: its length and its last write. A file whose stamp differs from the one the pre-command listing
 /// holds is one the run created or changed.
@@ -294,8 +301,8 @@ impl<'found> Chosen<'found> {
 /// run created or changed it, whether or not the manifest holds it, so an old file the box kept is never sent again.
 ///
 /// `listing` `None` counts every file outside a `.tmp` folder as changed (`OutputsFull` without a listing), so each
-/// that differs from the PC's comes back, and chooses no file below one. Paths compare without regard to case. Else
-/// the error of the first hash that fails.
+/// that differs from the PC's comes back, and chooses no file below one. Paths compare without regard to case. The
+/// files to hash are hashed on several threads ([`hashed_on_threads`]). Else the error of the first hash that fails.
 ///
 /// Each chosen file is marked [`Wrote::ThisRun`] when `listing` shows the run wrote it ([`Listing::written`],
 /// `OutputsFull` aside), else [`Wrote::Earlier`]; with no `listing`, every one is `Earlier`.
@@ -304,10 +311,31 @@ pub fn select<'found>(
     manifest: &Manifest,
     listing: Option<&Listing>,
     skip: &[String],
-    mut hash: impl FnMut(&Found) -> io::Result<String>,
+    hash: impl Fn(&Found) -> io::Result<String> + Sync,
 ) -> io::Result<Vec<Chosen<'found>>> {
     let skip: HashSet<String> = skip.iter().map(|path| ordinal_upper(path)).collect();
-    let mut chosen = Vec::new();
+    let decisions = planned(found, manifest, listing, &skip);
+    let to_hash: Vec<&Found> = decisions
+        .iter()
+        .filter_map(|planned| match planned {
+            Planned::Chosen(_) => None,
+            Planned::Hashed { file, .. } => Some(*file),
+        })
+        .collect();
+    let hashes = hashed_on_threads(&to_hash, hashing_threads(), &hash)?;
+    Ok(chosen_from(decisions, hashes))
+}
+
+/// What [`select`] plans for each file of `found` in its order: the files chosen as they are, and those whose hash it
+/// must compare with the manifest's, which `manifest` holds and the run changed. `skip` holds the paths of the run's
+/// back commit, which the sync-back carries, found without regard to case.
+fn planned<'found, 'manifest>(
+    found: &'found [Found],
+    manifest: &'manifest Manifest,
+    listing: Option<&Listing>,
+    skip: &HashSet<String>,
+) -> Vec<Planned<'found, 'manifest>> {
+    let mut planned = Vec::new();
     for file in found {
         if skip.contains(&ordinal_upper(&file.path)) {
             continue;
@@ -318,52 +346,151 @@ pub fn select<'found>(
         let wrote = if written { Wrote::ThisRun } else { Wrote::Earlier };
         let Some(held) = manifest.get(&file.path) else {
             if changed || !below_tmp {
-                chosen.push(Chosen::new(file, wrote));
+                planned.push(Planned::Chosen(Chosen::new(file, wrote)));
             }
             continue;
         };
         if !changed {
             continue;
         }
-        let sha256 = hash(file)?;
-        if sha256 != held.sha256 {
-            chosen.push(Chosen {
-                file,
-                sha256: Some(sha256),
-                wrote,
-            });
+        planned.push(Planned::Hashed {
+            file,
+            wrote,
+            held: held.sha256.as_str(),
+        });
+    }
+    planned
+}
+
+/// The files [`select`] answers from its `decisions` and the `hashes` of the files it decided to hash, in their order:
+/// a hashed file is chosen only when its hash differs from the manifest's (`held`).
+fn chosen_from<'found>(decisions: Vec<Planned<'found, '_>>, mut hashes: Vec<String>) -> Vec<Chosen<'found>> {
+    let mut chosen = Vec::with_capacity(decisions.len());
+    let mut next_hash = 0;
+    for decision in decisions {
+        match decision {
+            Planned::Chosen(item) => chosen.push(item),
+            Planned::Hashed { file, wrote, held } => {
+                let sha256 = std::mem::take(&mut hashes[next_hash]);
+                next_hash += 1;
+                if sha256.as_str() != held {
+                    chosen.push(Chosen {
+                        file,
+                        sha256: Some(sha256),
+                        wrote,
+                    });
+                }
+            }
         }
     }
-    Ok(chosen)
+    chosen
+}
+
+/// A file [`select`] has decided on before its hash is known: one chosen as it is, or one whose hash it must still
+/// compare with the manifest's.
+enum Planned<'found, 'manifest> {
+    Chosen(Chosen<'found>),
+    Hashed {
+        file: &'found Found,
+        wrote: Wrote,
+        held: &'manifest str,
+    },
 }
 
 /// Hashes each of `chosen` not hashed yet whose size, as the walk found it, another of `chosen` or a file of `manifest`
 /// has: only such a file can be a copy of another, which the pack then lists without packing its bytes. Every other file
-/// is hashed by the pack's own read. Else the error of the first hash that fails.
-pub fn hash_possible_copies(chosen: &mut [Chosen<'_>], manifest: &Manifest, mut hash: impl FnMut(&Found) -> io::Result<String>) -> io::Result<()> {
+/// is hashed by the pack's own read. The files to hash are hashed on several threads ([`hashed_on_threads`]). Else the
+/// error of the first hash that fails.
+pub fn hash_possible_copies(chosen: &mut [Chosen<'_>], manifest: &Manifest, hash: impl Fn(&Found) -> io::Result<String> + Sync) -> io::Result<()> {
     let mut sizes: HashMap<u64, usize> = HashMap::new();
     for item in chosen.iter() {
         *sizes.entry(item.file.stamp.size).or_default() += 1;
     }
     let held: HashSet<u64> = manifest.files().map(|(_, held)| held.stamp.size).collect();
-    for item in chosen.iter_mut().filter(|item| item.sha256.is_none()) {
-        let size = item.file.stamp.size;
-        if held.contains(&size) || sizes.get(&size).is_some_and(|count| *count > 1) {
-            item.sha256 = Some(hash(item.file)?);
-        }
+    let indexes: Vec<usize> = chosen
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.sha256.is_none())
+        .filter(|(_, item)| {
+            let size = item.file.stamp.size;
+            held.contains(&size) || sizes.get(&size).is_some_and(|count| *count > 1)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let files: Vec<&Found> = indexes.iter().map(|&index| chosen[index].file).collect();
+    let hashes = hashed_on_threads(&files, hashing_threads(), &hash)?;
+    for (index, sha256) in indexes.into_iter().zip(hashes) {
+        chosen[index].sha256 = Some(sha256);
     }
     Ok(())
+}
+
+/// The number of threads that hash files at once: the machine's available parallelism, at most [`HASHING_THREADS`] and
+/// at least one.
+fn hashing_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get).min(HASHING_THREADS)
+}
+
+/// Hashes `files` in their order, each through `hash`, on up to `threads` threads (at least one, and never more than the
+/// files), answering the hashes in that order, else the error of the first file in it whose hash failed. The calling
+/// thread is one of the workers; up to `threads - 1` more are started, and a thread the system refuses is done without.
+/// Workers take the next index from a shared counter and take no new one once any hash has failed; every index handed
+/// out before a failure is hashed, so the first error in file order is the one reported. One file, or one thread, hashes
+/// on the calling thread, and with no worker started the calling thread hashes every file. A worker's panic propagates.
+fn hashed_on_threads(files: &[&Found], threads: usize, hash: &(impl Fn(&Found) -> io::Result<String> + Sync)) -> io::Result<Vec<String>> {
+    let count = files.len();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let (sender, receiver) = mpsc::channel::<(usize, io::Result<String>)>();
+    let work = |sender: &mpsc::Sender<(usize, io::Result<String>)>| {
+        while !failed.load(Ordering::Acquire) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(index) else {
+                break;
+            };
+            let answer = hash(file);
+            if answer.is_err() {
+                failed.store(true, Ordering::Release);
+            }
+            if sender.send((index, answer)).is_err() {
+                break;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let helpers = threads.saturating_sub(1).min(count.saturating_sub(1));
+        for _ in 0..helpers {
+            let sender = sender.clone();
+            let work = &work;
+            // A thread the system refuses is done without: the calling thread and any started workers hash what remains.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || work(&sender));
+        }
+        work(&sender);
+    });
+    drop(sender);
+    let mut answers: Vec<Option<io::Result<String>>> = (0..count).map(|_| None).collect();
+    for (index, answer) in receiver {
+        answers[index] = Some(answer);
+    }
+    let mut hashes = Vec::with_capacity(count);
+    for answer in answers.into_iter().flatten() {
+        hashes.push(answer?);
+    }
+    Ok(hashes)
 }
 
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test that cannot read its manifest must fail loudly")]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
 
-    use super::{Held, Listing, Manifest, Stamp, Wrote, hash_possible_copies, read_sent, select, tree_split};
+    use super::{Held, Listing, Manifest, Stamp, Wrote, hash_possible_copies, hashed_on_threads, read_sent, select, tree_split};
     use crate::hash::sha256_of;
     use crate::walk::Found;
 
@@ -582,18 +709,21 @@ mod tests {
         }
     }
 
-    /// What `select` chooses when each file hashes to its `hashes` entry: the chosen paths and the paths it hashed.
+    /// What `select` chooses when each file hashes to its `hashes` entry: the chosen paths and the paths it hashed,
+    /// sorted.
     fn chosen(files: &[Found], manifest: &Manifest, listing: Option<&Listing>, skip: &[&str], hashes: &[(&str, char)]) -> (Vec<String>, Vec<String>) {
         let hashes: HashMap<&str, String> = hashes.iter().map(|(path, digit)| (*path, sha(*digit))).collect();
-        let hashed = RefCell::new(Vec::new());
+        let hashed = Mutex::new(Vec::new());
         let skip: Vec<String> = skip.iter().map(|path| (*path).to_owned()).collect();
         let picked = select(files, manifest, listing, &skip, |file| {
-            hashed.borrow_mut().push(file.path.clone());
+            hashed.lock().expect("the hashed list's lock is not poisoned").push(file.path.clone());
             Ok(hashes.get(file.path.as_str()).cloned().expect("every hashed file has a hash"))
         })
         .expect("every hash succeeds");
         let picked = picked.iter().map(|chosen| chosen.file.path.clone()).collect();
-        (picked, hashed.into_inner())
+        let mut hashed = hashed.into_inner().expect("the hashed list's lock is not poisoned");
+        hashed.sort();
+        (picked, hashed)
     }
 
     #[test]
@@ -616,18 +746,21 @@ mod tests {
         .into_iter()
         .map(|(path, digit)| (path, sha(digit)))
         .collect();
-        let hashed = RefCell::new(Vec::new());
+        let hashed = Mutex::new(Vec::new());
         let hash = |file: &Found| {
-            hashed.borrow_mut().push(file.path.clone());
+            hashed.lock().expect("the hashed list's lock is not poisoned").push(file.path.clone());
             Ok(hashes.get(file.path.as_str()).cloned().expect("every hashed file has a hash"))
         };
         let mut chosen = select(&files, &pc, None, &[], hash).expect("every hash succeeds");
-        assert_eq!(hashed.take(), ["bin/e.dll"], "the selection hashes only the file the PC holds");
+        let first = std::mem::take(&mut *hashed.lock().expect("the hashed list's lock is not poisoned"));
+        assert_eq!(first, ["bin/e.dll"], "the selection hashes only the file the PC holds");
 
         hash_possible_copies(&mut chosen, &pc, hash).expect("every hash succeeds");
 
+        let mut rest = std::mem::take(&mut *hashed.lock().expect("the hashed list's lock is not poisoned"));
+        rest.sort();
         assert_eq!(
-            hashed.take(),
+            rest,
             ["bin/a.dll", "bin/b.dll", "bin/d.dll"],
             "two of one size, and one of a size the PC holds; not one of a size no other file has, nor one hashed already"
         );
@@ -868,5 +1001,128 @@ mod tests {
             ],
             "without a listing no file is written"
         );
+    }
+
+    /// A wait no passing test reaches: a wait that outlasts it fails as "hung".
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// The threads that reached a test's hash and whether the last file has been entered.
+    #[derive(Default)]
+    struct Arrivals {
+        seen: Vec<ThreadId>,
+        last_entered: bool,
+    }
+
+    /// The files `file/0` to `file/<count>` for `hashed_on_threads`'s tests.
+    fn numbered(count: usize) -> Vec<Found> {
+        (0..count).map(|index| found(&format!("file/{index}"), stamp(1, 10))).collect()
+    }
+
+    /// The number after `file/` in a found file's path.
+    fn number(file: &Found) -> usize {
+        file.path
+            .strip_prefix("file/")
+            .expect("a numbered file")
+            .parse()
+            .expect("a numbered file")
+    }
+
+    /// Two thread ids reach the hash together, and index 0 is held until index 2 has been entered, so hashes kept in
+    /// arrival order fail. A one-thread run holds index 0 at the condvar until the hang guard fails it as hung. The
+    /// hashes come back in file order.
+    #[test]
+    fn hashed_on_threads_hashes_on_more_than_one_thread_in_file_order() {
+        let files = numbered(3);
+        let refs: Vec<&Found> = files.iter().collect();
+        let arrivals = Mutex::new(Arrivals::default());
+        let entered_last = Condvar::new();
+        let hash = |file: &Found| {
+            let index = number(file);
+            let mut state = arrivals.lock().expect("the arrivals' lock is not poisoned");
+            let id = std::thread::current().id();
+            if !state.seen.contains(&id) {
+                state.seen.push(id);
+            }
+            if index == 2 {
+                state.last_entered = true;
+                entered_last.notify_all();
+            }
+            if index == 0 {
+                let deadline = Instant::now() + HANG_GUARD;
+                while !state.last_entered {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (guard, waited) = entered_last.wait_timeout(state, left).expect("the arrivals' lock is not poisoned");
+                    state = guard;
+                    if waited.timed_out() {
+                        return Err(io::Error::other(format!("hung: index 2 was not entered within {HANG_GUARD:?}")));
+                    }
+                }
+            }
+            Ok(format!("hash-{index}"))
+        };
+
+        let hashes = hashed_on_threads(&refs, 2, &hash).expect("every file hashes");
+
+        assert_eq!(hashes, ["hash-0", "hash-1", "hash-2"], "each file's hash in file order");
+        let state = arrivals.lock().expect("the arrivals' lock is not poisoned");
+        assert_eq!(state.seen.len(), 2, "two different threads hashed the files");
+    }
+
+    /// Two failing files, of which the later fails first while the earlier is held until it has, report the earlier
+    /// file's error. A one-thread run holds the earlier file at the condvar until the hang guard fails it as hung.
+    #[test]
+    fn hashed_on_threads_reports_the_error_of_the_first_failed_file_in_order() {
+        let files = numbered(2);
+        let refs: Vec<&Found> = files.iter().collect();
+        let later_failed = Mutex::new(false);
+        let failed = Condvar::new();
+        let hash = |file: &Found| {
+            if number(file) == 0 {
+                let mut state = later_failed.lock().expect("the failure's lock is not poisoned");
+                let deadline = Instant::now() + HANG_GUARD;
+                while !*state {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (guard, waited) = failed.wait_timeout(state, left).expect("the failure's lock is not poisoned");
+                    state = guard;
+                    if waited.timed_out() {
+                        return Err(io::Error::other(format!("hung: file/1 did not fail within {HANG_GUARD:?}")));
+                    }
+                }
+                Err(io::Error::other("earlier"))
+            } else {
+                *later_failed.lock().expect("the failure's lock is not poisoned") = true;
+                failed.notify_all();
+                Err(io::Error::other("later"))
+            }
+        };
+
+        let hashes = hashed_on_threads(&refs, 2, &hash);
+
+        assert_eq!(hashes.map_err(|error| error.to_string()), Err("earlier".to_owned()));
+    }
+
+    /// After file/0 fails, not all 10,000 files are hashed. The other files sleep 10 ms each, so hashing them all would
+    /// take most of a minute on two threads, while a stop that works ends far sooner on any machine. Nothing asserts a
+    /// time.
+    #[test]
+    fn a_failed_hash_stops_hashed_on_threads_before_every_file_is_hashed() {
+        let files = numbered(10_000);
+        let refs: Vec<&Found> = files.iter().collect();
+        let hashed = AtomicUsize::new(0);
+        let hash = |file: &Found| {
+            hashed.fetch_add(1, Ordering::Relaxed);
+            if number(file) == 0 {
+                Err(io::Error::other("denied"))
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(format!("hash-{}", file.path))
+            }
+        };
+
+        let answer = hashed_on_threads(&refs, 2, &hash);
+
+        assert_eq!(answer.map_err(|error| error.to_string()), Err("denied".to_owned()));
+        let count = hashed.load(Ordering::Relaxed);
+        assert!(count < 10_000, "fewer files hashed than the 10,000: {count}");
     }
 }

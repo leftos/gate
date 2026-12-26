@@ -3940,7 +3940,7 @@ A command that names none of those, whose first positional word is a folder that
 
     When it fails too, the run ends as a failed manifest build does, with no such line. A run with no output globs whose build fails carries nothing, as one with no globs at all. A run with only failure globs writes the pending marker and sends a manifest like one with output globs, but its passing command brings nothing back.
 
-    **Manifest time** (GATE-23): SHA-256 streams, with no whole-file read into memory, and only the PC hashes every file (the box hashes changed files only; `obj` is not under the default globs). No timing line is added to routed runs.
+    **Manifest time** (GATE-23): SHA-256 streams, with no whole-file read into memory, and only the PC hashes every file (`obj` is not under the default globs). The box hashes, of the files the PC holds, the ones the run changed, and under `OutputsFull` every one outside a `.tmp` folder: up to `HASHING_THREADS` (8) at once and no more than its parallelism, the calling thread among them, with the first error in file order reported as one thread would report it (`hashed_on_threads`). No timing line is added to routed runs.
 
     The ignored test `remote::outputs::tests::measure_the_manifest_time_of_a_real_tree` times the walk and `manifest_line`, cold (an empty hash cache) and warm (the cache the cold build saved, loaded back), over the tree `GATE_MEASURE_ROOT` names (globs from `GATE_MEASURE_GLOBS`, `;`-separated, else the defaults).
 
