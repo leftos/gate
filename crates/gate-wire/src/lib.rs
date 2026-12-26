@@ -2228,6 +2228,7 @@ pub fn runs_probe(name: &str) -> Option<(&'static str, &'static [&'static str])>
         "pwsh" => Some(("pwsh", &["--version"])),
         "ffmpeg" => Some(("ffmpeg", &["-version"])),
         "git-lfs" => Some(("git-lfs", &["version"])),
+        "uv" => Some(("uv", &["--version"])),
         _ => None,
     }
 }
@@ -5046,7 +5047,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seven_run_probes_are_pinned() {
+    fn the_eight_run_probes_are_pinned() {
         assert_eq!(runs_probe("rust"), Some(("rustc", &["--version"][..])));
         assert_eq!(runs_probe("cargo-nextest"), Some(("cargo-nextest", &["nextest", "--version"][..])));
         assert_eq!(runs_probe("node"), Some(("node", &["--version"][..])));
@@ -5054,6 +5055,7 @@ mod tests {
         assert_eq!(runs_probe("pwsh"), Some(("pwsh", &["--version"][..])));
         assert_eq!(runs_probe("ffmpeg"), Some(("ffmpeg", &["-version"][..])));
         assert_eq!(runs_probe("git-lfs"), Some(("git-lfs", &["version"][..])));
+        assert_eq!(runs_probe("uv"), Some(("uv", &["--version"][..])));
         for name in ["godot", "unreal", "netfx-sdk", "nope"] {
             assert_eq!(runs_probe(name), None, "{name}");
         }

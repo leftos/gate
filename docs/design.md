@@ -3693,7 +3693,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The file has a `[tools]` table of `name = "version"` and a top-level `workloads` array of .NET workload ids. A version is a minimum, "this or later", written `major[.minor[.patch]]` with the missing parts 0 (`"24"` is 24.0.0), and `""` means the tool is present at any version; a routed run reads the `godot`, `unreal` and `blender` entries as exact pins instead (below).
 
-    The known names are `rust`, `cargo-nextest`, `node`, `pnpm`, `pwsh`, `godot`, `unreal`, `blender`, `ffmpeg`, `git-lfs` and `netfx-sdk`; an unknown name is kept and flagged unknown, for the consumer to skip with a line. A leading byte order mark is skipped.
+    The known names are `rust`, `cargo-nextest`, `node`, `pnpm`, `pwsh`, `godot`, `unreal`, `blender`, `ffmpeg`, `git-lfs`, `uv` and `netfx-sdk`; an unknown name is kept and flagged unknown, for the consumer to skip with a line. A leading byte order mark is skipped.
 
     An optional `[env]` table of `NAME = "unreal"` or `NAME = "blender"` names variables the box sets for the run's chosen install: an `"unreal"` name to the root of the Unreal Engine install, the folder `UE_ROOT` gets, and a `"blender"` name to the chosen Blender executable (below). Those are the only values, and at most 64 entries are read.
 
@@ -4981,7 +4981,7 @@ Built verbs:
 
   Tool probes (`boxside/probe.rs`; the line itself is `gate_wire::tool_line`): for each tool of the payload's `Needs`, in payload order, the box runs a probe and says one line on stdout after the sdks line, all once every probe has ended: `gate: remote tool <tool> <version>`, `gate: remote tool <tool> present` or `gate: remote tool <tool> missing`, or `gate: remote tool <tool> skipped: <why>`. The box only reports; the PC compares the minimums.
 
-  The probes are `rustc --version` for `rust`, `cargo-nextest nextest --version` for `cargo-nextest` (the plugin directly, never through `cargo`, so no `.cargo\config.toml` above the folder can alias it), `<name> --version` for `node`, `pnpm` and `pwsh`, `ffmpeg -version` and `git-lfs version` (read from its `git-lfs/<x.y.z>` line). `godot` and `unreal` are probed as the paragraphs below say.
+  The probes are `rustc --version` for `rust`, `cargo-nextest nextest --version` for `cargo-nextest` (the plugin directly, never through `cargo`, so no `.cargo\config.toml` above the folder can alias it), `<name> --version` for `node`, `pnpm`, `pwsh` and `uv`, `ffmpeg -version` and `git-lfs version` (read from its `git-lfs/<x.y.z>` line). `godot` and `unreal` are probed as the paragraphs below say.
 
   `netfx-sdk` runs no program: it reads the subkeys of `HKLM\SOFTWARE\Microsoft\Microsoft SDKs\NETFXSDK` in the 32-bit registry view, where `UnrealBuildTool` looks, and counts a subkey named as a version (one to three dot-separated runs of digits) whose `KitsInstallationFolder` is an absolute path to a folder that exists, at most 64 looked at. It says `gate: remote tool netfx-sdk <v1>,<v2>,...` ordered by number without repeats.
 

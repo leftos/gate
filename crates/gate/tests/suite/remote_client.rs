@@ -5581,6 +5581,15 @@ fn a_tool_the_builder_lacks_is_refused_parity_in_a_tree_that_is_not_dotnet() {
 }
 
 #[test]
+fn a_builder_without_the_uv_the_manifest_declares_is_refused_parity() {
+    let case = client_case("client-uv-missing");
+    write(&case, MANIFEST, "[tools]\nuv = \"0.9\"\n");
+    let box_path = box_path_with_tools(&case, &listing(&[BUILDER_SDK]), &[], &["uv"]);
+
+    a_toolchain_refusal(&case, &box_path, &[mismatch_of(&case, "uv 0.9.0 or later", "none")], None);
+}
+
+#[test]
 fn a_tool_older_than_the_manifest_s_minimum_is_refused_parity() {
     let case = client_case("client-tool-too-old");
     write(&case, MANIFEST, "[tools]\ncargo-nextest = \"0.9.100\"\n");

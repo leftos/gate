@@ -1966,6 +1966,25 @@ fn preflight_reads_a_tool_s_version_from_its_first_line() {
     assert_eq!(after_sdks(&outcome), ["gate: remote tool ffmpeg 9.0.2"], "{outcome:?}");
 }
 
+#[test]
+fn preflight_says_uv_it_does_not_find_is_missing() {
+    let case = Case::new("preflight_uv_missing");
+
+    let outcome = probed(&case, &json!({"uv": "0.9"}), &[]);
+
+    assert_eq!(after_sdks(&outcome), ["gate: remote tool uv missing"], "{outcome:?}");
+}
+
+#[test]
+fn preflight_reads_uv_s_version_from_the_line_it_writes() {
+    let case = Case::new("preflight_uv_version");
+    let uv = "@echo off\r\necho uv 0.9.17 (2b5d65e61 2025-12-09 x86_64-pc-windows-msvc)\r\n";
+
+    let outcome = probed(&case, &json!({"uv": "0.9"}), &[("uv", uv)]);
+
+    assert_eq!(after_sdks(&outcome), ["gate: remote tool uv 0.9.17"], "{outcome:?}");
+}
+
 /// The tool probes run while dotnet lists the SDKs: the dotnet stub answers only once the node stub has run, which a
 /// preflight that probed after the SDK read would never let it do. Neither stub's wait ends on a clock but fake-tool's
 /// own wait limit, which only the serial order reaches.

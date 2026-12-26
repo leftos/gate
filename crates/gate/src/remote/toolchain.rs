@@ -23,7 +23,7 @@ use crate::remote::git::{FAILURE_BYTES, first_bytes};
 use crate::remote::parity::{Need, NeedKind, number};
 
 /// The tool names the manifest knows, as its `[tools]` keys spell them.
-pub(crate) const KNOWN_TOOLS: [&str; 11] = [
+pub(crate) const KNOWN_TOOLS: [&str; 12] = [
     "rust",
     "cargo-nextest",
     "node",
@@ -35,6 +35,7 @@ pub(crate) const KNOWN_TOOLS: [&str; 11] = [
     "git-lfs",
     "netfx-sdk",
     "blender",
+    "uv",
 ];
 
 /// A tool whose manifest entry pins an exact version rather than a minimum, as its key spells it; its project files
@@ -1573,7 +1574,8 @@ mod tests {
     #[test]
     fn every_known_tool_is_read_in_file_order() {
         let text = "[tools]\nrust = \"1.89\"\ncargo-nextest = \"0.9.100\"\nnode = \"24\"\npnpm = \"10\"\npwsh = \"7.5\"\n\
-                    godot = \"4.7.2\"\nffmpeg = \"\"\n";
+                    godot = \"4.7.2\"\nffmpeg = \"\"\n\
+                    uv = \"0.9\"\n";
         assert_eq!(
             manifest(text).tools,
             [
@@ -1584,6 +1586,7 @@ mod tests {
                 tool("pwsh", Some(version(7, 5, 0)), true),
                 tool("godot", Some(version(4, 7, 2)), true),
                 tool("ffmpeg", None, true),
+                tool("uv", Some(version(0, 9, 0)), true),
             ]
         );
     }

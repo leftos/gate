@@ -680,6 +680,7 @@ fn install_hint(name: &str, min: Option<Version>, kind: Kind) -> Option<String> 
         "pnpm" => "corepack enable pnpm",
         "pwsh" => "winget install Microsoft.PowerShell",
         "ffmpeg" => "winget install Gyan.FFmpeg",
+        "uv" => "winget install astral-sh.uv",
         "netfx-sdk" => "install the .NET Framework 4.8 Developer Pack (https://dotnet.microsoft.com/download/dotnet-framework/net48)",
         _ => return None,
     };
@@ -716,6 +717,7 @@ fn windows_hint(host: &str, name: &str, min: Option<Version>) -> Option<String> 
         ("node", _) => script("Node.js"),
         ("pwsh", _) => script("PowerShell"),
         ("ffmpeg", _) => script("FFmpeg"),
+        ("uv", _) => script("uv"),
         ("blender", _) => script("Blender"),
         _ => return None,
     })
@@ -739,6 +741,7 @@ fn macos_hint(host: &str, name: &str, min: Option<Version>) -> Option<String> {
         ("node", _) => script("Node.js"),
         ("pwsh", _) => script("PowerShell"),
         ("blender", _) => script("Blender"),
+        ("uv", _) => script("uv"),
         ("ffmpeg", _) => format!(
             "copy tools/builder/ from the gate repo to {host} and run bash install-macos.sh --admin --only Homebrew,FFmpeg there, \
              as an admin account (docs/routing-a-repo.md, A macOS builder)"
@@ -1234,6 +1237,7 @@ mod tests {
             tool("pnpm", None, Probed::Missing),
             tool("pwsh", None, Probed::Missing),
             tool("ffmpeg", None, Probed::Missing),
+            tool("uv", None, Probed::Missing),
         ]);
         assert_eq!(
             body(&checked),
@@ -1243,11 +1247,13 @@ mod tests {
                 "check: here: pnpm missing (needs it present)",
                 "check: here: pwsh missing (needs it present)",
                 "check: here: ffmpeg missing (needs it present)",
+                "check: here: uv missing (needs it present)",
                 "install: here: cargo-nextest: cargo install cargo-nextest --locked",
                 "install: here: rust: winget install Rustlang.Rustup",
                 "install: here: pnpm: corepack enable pnpm",
                 "install: here: pwsh: winget install Microsoft.PowerShell",
                 "install: here: ffmpeg: winget install Gyan.FFmpeg",
+                "install: here: uv: winget install astral-sh.uv",
             ]
         );
     }
@@ -2189,6 +2195,7 @@ mod tests {
             tool("node", None, Probed::Missing),
             tool("pwsh", None, Probed::Missing),
             tool("ffmpeg", None, Probed::Missing),
+            tool("uv", None, Probed::Missing),
             tool("godot", None, Probed::Missing),
         ]);
         let hints: Vec<String> = builder_body(&checked).into_iter().filter(|line| line.starts_with("install: ")).collect();
@@ -2203,6 +2210,7 @@ mod tests {
                 "install: box-1: node: copy tools/builder/ from the gate repo to box-1 and run install-toolchains.ps1 -User <user> -Only Node.js there, elevated (docs/routing-a-repo.md, Builder setup)",
                 "install: box-1: pwsh: copy tools/builder/ from the gate repo to box-1 and run install-toolchains.ps1 -User <user> -Only PowerShell there, elevated (docs/routing-a-repo.md, Builder setup)",
                 "install: box-1: ffmpeg: copy tools/builder/ from the gate repo to box-1 and run install-toolchains.ps1 -User <user> -Only FFmpeg there, elevated (docs/routing-a-repo.md, Builder setup)",
+                "install: box-1: uv: copy tools/builder/ from the gate repo to box-1 and run install-toolchains.ps1 -User <user> -Only uv there, elevated (docs/routing-a-repo.md, Builder setup)",
             ],
             "godot has no hint"
         );
@@ -2221,6 +2229,7 @@ mod tests {
             tool("pwsh", None, Probed::Missing),
             tool("ffmpeg", None, Probed::Missing),
             tool("blender", None, Probed::Missing),
+            tool("uv", None, Probed::Missing),
             tool("netfx-sdk", Some("4.6"), Probed::Missing),
             tool("godot", None, Probed::Missing),
         ]);
@@ -2237,6 +2246,7 @@ mod tests {
                 "install: box-1: pwsh: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --only PowerShell there (docs/routing-a-repo.md, A macOS builder)",
                 "install: box-1: ffmpeg: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --admin --only Homebrew,FFmpeg there, as an admin account (docs/routing-a-repo.md, A macOS builder)",
                 "install: box-1: blender: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --only Blender there (docs/routing-a-repo.md, A macOS builder)",
+                "install: box-1: uv: copy tools/builder/ from the gate repo to box-1 and run bash install-macos.sh --only uv there (docs/routing-a-repo.md, A macOS builder)",
             ],
             "netfx-sdk and godot have no hint"
         );

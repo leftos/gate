@@ -478,6 +478,13 @@ pub(crate) mod tests {
                 args: &["version"]
             }
         );
+        assert_eq!(
+            plan("uv"),
+            Plan::Runs {
+                program: "uv",
+                args: &["--version"]
+            }
+        );
         assert_eq!(plan("godot"), Plan::Godot);
         assert_eq!(plan("blender"), Plan::Blender);
         for name in ["unreal", "netfx-sdk"] {
