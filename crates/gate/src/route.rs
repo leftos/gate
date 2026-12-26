@@ -40,7 +40,7 @@ use crate::resolve::{self, Environment, ResolvedRoot};
 use crate::slots::{BuilderPool, Survey, ThisGate};
 use crate::{durations, wait, warm, worktree_record};
 use gate_inputs::names::PATH_DEPTH_LIMIT;
-use gate_state::{DurationStore, StoreRead, read_store, v1};
+use gate_state::{DurationStore, JournalEvent, StoreRead, read_store, v1};
 
 /// The `notRouted` value of a heavy or light gate its caller kept here with `--local`.
 const LOCAL_FLAG: &str = "--local";
@@ -347,22 +347,18 @@ fn not_unicode(decision: &Decision, run: &RemoteRun) -> Route {
     }
 }
 
-/// Why a commit's stage refuses a run given `--lock` or `--godot`: the commit itself runs here.
-const BUILDER_ONLY_STAGE_HERE: &str = "a commit's stage runs here";
-
 /// `route`, but refused for a run of `request` given an option only a builder can do ([`RunRequest::builder_only`]) when
 /// the decision would run it here: kept here, saying why or silently ([`PinRefusal::builder_only_kept_here`]), or a
-/// commit whose stage runs on the builder while the commit itself runs here ([`BUILDER_ONLY_STAGE_HERE`]).
+/// commit whose stage runs on the builder while the commit itself runs here ([`PinRefusal::BuilderOnlyStage`]).
 fn builder_only_refused(request: &RunRequest, route: Route) -> Route {
     let Some((option, value)) = request.builder_only() else {
         return route;
     };
     match route {
         Route::Local { reason } => Route::Refused(PinRefusal::builder_only_kept_here(option, value, reason.as_ref())),
-        Route::Stage(_) => Route::Refused(PinRefusal::BuilderOnlyCannotRoute {
+        Route::Stage(_) => Route::Refused(PinRefusal::BuilderOnlyStage {
             option,
             value: value.to_owned(),
-            why: BUILDER_ONLY_STAGE_HERE.to_owned(),
         }),
         route @ (Route::Routed(_) | Route::Refused(_)) => route,
     }
@@ -728,6 +724,52 @@ pub(crate) fn not_routed(route: &Route, sent: Option<&Sent>) -> Option<String> {
         _ => return None,
     };
     Some(token.to_owned())
+}
+
+/// The `notRouted` value of a run `refusal` refused before it queued, one a queue line writes: `no pattern` for one no
+/// pattern of a builder it may go to matched, or whose repo none lists; `no desktop pattern` and `desktop not allowed`
+/// for a hidden run's desktop pattern; and what [`not_routed`] gives, with what its patterns were asked about, `sent`,
+/// for a run refused in place of being kept here, for a reason or silently. `None` for every other refusal.
+pub(crate) fn refused_token(refusal: &PinRefusal, sent: Option<&Sent>) -> Option<String> {
+    match refusal {
+        PinRefusal::NotRouted { .. } | PinRefusal::OsNoCandidate { .. } => Some(NO_PATTERN.to_owned()),
+        PinRefusal::HiddenUnmatched => Some(NO_DESKTOP_PATTERN.to_owned()),
+        PinRefusal::HiddenNotAllowed { .. } => Some(DESKTOP_NOT_ALLOWED.to_owned()),
+        PinRefusal::HiddenKeptHere { reason } | PinRefusal::BuilderOnlyCannotRoute { reason, .. } => {
+            not_routed(&Route::Local { reason: reason.clone() }, sent)
+        }
+        PinRefusal::NoConfig { .. }
+        | PinRefusal::Unlisted { .. }
+        | PinRefusal::CannotRoute { .. }
+        | PinRefusal::OsNoConfig { .. }
+        | PinRefusal::OsCannotRoute { .. }
+        | PinRefusal::LogInOtherWorktree { .. }
+        | PinRefusal::DesktopNotHere { .. }
+        | PinRefusal::BuilderOnlyStage { .. } => None,
+    }
+}
+
+/// The `refused` journal line of a run of `request` that `refusal` refused before it queued, `sent` what its patterns
+/// were asked about, `None` when they were asked nothing.
+pub(crate) fn refused_event(request: &RunRequest, refusal: &PinRefusal, sent: Option<&Sent>) -> JournalEvent {
+    let line = refusal.line();
+    JournalEvent::Refused {
+        option: refused_option(request),
+        not_routed: refused_token(refusal, sent),
+        why: line.strip_prefix("gate: ").unwrap_or(&line).to_owned(),
+        sent_words: sent.map(|sent| sent.text.clone()),
+    }
+}
+
+/// The option of `request` that asked for a route the run could not take, with its value: `--builder` or `--os`, then the
+/// one only a builder can do ([`RunRequest::builder_only`]), then `--desktop hidden`. `None` for a run given none, a
+/// desktop run by its pattern alone or one refused for its log.
+fn refused_option(request: &RunRequest) -> Option<String> {
+    let pinned = request.builder.as_ref().map(|host| format!("--builder {host}"));
+    pinned
+        .or_else(|| request.os.map(|os| format!("--os {os}")))
+        .or_else(|| request.builder_only().map(|(option, value)| format!("{option} {value}")))
+        .or_else(|| request.desktop_hidden.then(|| "--desktop hidden".to_owned()))
 }
 
 /// The queue line's `reason` of a run sent by `route` whose own `--reason` is `own`: its own reason when it gave one,
@@ -3150,8 +3192,8 @@ mod tests {
     use gate_router::balance::{Balanced, BalancedEntry};
     use gate_router::windows::WindowsChange;
     use gate_router::{
-        CarriedSibling, Config, CrossBlocked, CrossTarget, Facts, FolderId, FolderSends, GitignoredInput, LocalReason, Place, Route, SiblingFolder,
-        SiblingRoot, Target,
+        BuilderOs, CarriedSibling, Config, CrossBlocked, CrossTarget, Facts, FolderId, FolderSends, GitignoredInput, LocalReason, PinRefusal, Place,
+        Route, SiblingFolder, SiblingRoot, Target,
     };
     use gate_state::{DurationKey, DurationStore, KeyInputs, KeyPlace, RunFacts, StateRoot, Verdict, duration_key, durations_path, write_store};
     use jiff::{SignedDuration, Timestamp};
@@ -3163,7 +3205,7 @@ mod tests {
         CHANGE_DEADLINE, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, FigureReader, GATE_FILE_NOT_A_FILE, Machine, Origin, SIBLING_GIT_LINK,
         SIBLING_LINK, SIBLING_NOT_A_FOLDER, Sent, Source, balanced_line, change_error, change_limit, checkout_of, holds_existing_path,
         is_fixed_local, is_share_target, judge_declarations, not_routed, nul_separated, parse_head, parse_place, queue_reason, read_declaration,
-        read_siblings, same_folder, sibling_folder, unsent_folder, worktree_of,
+        read_siblings, refused_token, same_folder, sibling_folder, unsent_folder, worktree_of,
     };
     use crate::durations;
     use crate::remote::box_trees;
@@ -5136,6 +5178,86 @@ mod tests {
             Some("another worktree"),
             "the worktree the command works in wins"
         );
+    }
+
+    /// Every refusal whose journal line has no token.
+    fn refusals_without_a_token() -> Vec<PinRefusal> {
+        let (host, why) = (|| "h".to_owned(), || "why".to_owned());
+        vec![
+            PinRefusal::NoConfig { why: why() },
+            PinRefusal::Unlisted { host: host() },
+            PinRefusal::CannotRoute { host: host(), why: why() },
+            PinRefusal::covered("h"),
+            PinRefusal::OsNoConfig { why: why() },
+            PinRefusal::OsCannotRoute {
+                os: BuilderOs::Macos,
+                why: "no macOS builder's patterns match it".to_owned(),
+            },
+            PinRefusal::os_covered(BuilderOs::Windows),
+            PinRefusal::LogInOtherWorktree {
+                log: PathBuf::from("a.log"),
+                tree: PathBuf::from("t"),
+                root: PathBuf::from("r"),
+            },
+            PinRefusal::DesktopNotHere { why: why() },
+            PinRefusal::BuilderOnlyStage {
+                option: "--lock",
+                value: "l".to_owned(),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_refusal_s_token_is_the_queue_line_s_by_its_type() {
+        for refusal in refusals_without_a_token() {
+            assert_eq!(refused_token(&refusal, None), None, "{refusal:?}");
+            assert_eq!(refused_token(&refusal, Some(&sent(false))), None, "{refusal:?}, unmatched");
+        }
+        let table = [
+            (
+                PinRefusal::NotRouted {
+                    host: "h".to_owned(),
+                    why: "why".to_owned(),
+                },
+                "no pattern",
+            ),
+            (PinRefusal::OsNoCandidate { os: BuilderOs::Macos }, "no pattern"),
+            (PinRefusal::HiddenUnmatched, "no desktop pattern"),
+            (
+                PinRefusal::HiddenNotAllowed {
+                    pattern: "p".to_owned(),
+                    problem: None,
+                },
+                "desktop not allowed",
+            ),
+        ];
+        for (refusal, token) in table {
+            assert_eq!(refused_token(&refusal, None).as_deref(), Some(token), "{refusal:?}");
+            assert_eq!(refused_token(&refusal, Some(&sent(true))).as_deref(), Some(token), "{refusal:?}, matched");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_a_run_kept_here_has_the_token_of_its_reason() {
+        let outside = || LocalReason::Outside { word: "w".to_owned() };
+        let desktop = || LocalReason::NoDesktopPattern;
+        let table: [(Option<LocalReason>, Option<Sent>, Option<&str>); 6] = [
+            (Some(outside()), Some(sent(true)), Some("outside path")),
+            (Some(desktop()), Some(sent(true)), Some("no desktop pattern")),
+            (Some(outside()), None, Some("outside path")),
+            (None, Some(sent(false)), Some("no pattern")),
+            (None, Some(sent(true)), None),
+            (None, None, None),
+        ];
+        for (reason, sent, token) in table {
+            let refusals = [
+                PinRefusal::HiddenKeptHere { reason: reason.clone() },
+                PinRefusal::builder_only_kept_here("--godot", "4.8.0", reason.as_ref()),
+            ];
+            for refusal in refusals {
+                assert_eq!(refused_token(&refusal, sent.as_ref()).as_deref(), token, "{refusal:?}");
+            }
+        }
     }
 
     #[test]

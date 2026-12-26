@@ -1,11 +1,14 @@
 """Wake a gate session when a new kind of heavy gate ran on this PC.
 
 Reads the gate journal's release lines, groups the heavy runs that stayed here for
-at least a minimum time into normalized command shapes, and prints for each pending
-shape whether a pattern matched its latest run, as the gate journalled it, or matches
-its words now, as ``gate remote match`` says, how many of the repo's command family
-routed instead, the nearest pattern of that family and how it differs, so the session
-can decide whether to route it. The gate is the only matcher.
+at least a minimum time into normalized command shapes, beside them the runs of any
+kind refused before they queued for want of a pattern, each a shape of its own, and
+prints for each pending shape whether a pattern matched its latest run, as the gate
+journalled it, or matches its words now, as ``gate remote match`` says, how many of the
+repo's command family routed instead, the nearest pattern of that family and how it
+differs, so the session can decide whether to route it. The gate is the only matcher; it
+is not asked of a run refused for its ``--os`` or ``--builder``, since its answer names no
+builder, and such a shape reads ``matched=unasked``.
 
 A shape is pending until it is marked ``local`` or ``booked``, and an unmarked shape
 stays in every report with the lines it last had; a shape marked ``routed`` that ran
@@ -56,11 +59,14 @@ DEFAULT_POLL = 30.0
 VERDICTS = ("routed", "local", "booked")
 NO_PENDING = "local-runs: nothing pending"
 STILL_LOCAL = "STILL-LOCAL-AFTER-FIX"
+STILL_REFUSED = "STILL-REFUSED-AFTER-FIX"
 UNREAD = object()
 # The census's name for a repo, where the key `remote.json` uses for it differs.
 GATE_KEYS = {"claude-config": "claude"}
 # The `notRouted` token of a command none of its repo's patterns matched.
 NO_PATTERN = "no pattern"
+# The `notRouted` tokens of a refused run that a pattern would have let route.
+MISSING_PATTERN = (NO_PATTERN, "no desktop pattern")
 # What asks the gate which pattern a command of a repo matches, without the two operands.
 MATCH_CALL = ("pwsh", "-NoProfile", "-File", "tools/gate.ps1", "remote", "match")
 # Whether a pattern of the repo matches the words now.
@@ -345,10 +351,37 @@ def counts(event: dict[str, Any], cursor: datetime, min_seconds: float) -> bool:
     seconds = wall_seconds(event)
     if seconds is None or seconds < min_seconds:
         return False
-    command = str(event.get("command") or "")
-    if kept_here(command):
-        return False
-    return SELFTEST_MARKER not in str(event.get("cwd") or "").lower()
+    return not left_out(event)
+
+
+def left_out(event: dict[str, Any]) -> bool:
+    """Whether a line's command never routes (``kept_here``) or its folder is a self-test's."""
+    if kept_here(str(event.get("command") or "")):
+        return True
+    return SELFTEST_MARKER in str(event.get("cwd") or "").lower()
+
+
+def counts_refusal(event: dict[str, Any], cursor: datetime) -> bool:
+    """Whether a journal line is a run of any kind refused after the cursor for want of a pattern."""
+    return (
+        event.get("event") == "refused"
+        and event.get("notRouted") in MISSING_PATTERN
+        and after_cursor(event, cursor)
+        and not left_out(event)
+    )
+
+
+def refusal_prefix(event: dict[str, Any]) -> str:
+    """What a refused run's shape starts with: ``refused`` and its option, a builder's name left out.
+
+    Empty for a line of any other event.
+    """
+    if event.get("event") != "refused":
+        return ""
+    option = str(event.get("option") or "")
+    if option.startswith("--builder "):
+        option = "--builder"
+    return f"refused {option}: " if option else "refused: "
 
 
 def after_cursor(event: dict[str, Any], cursor: datetime) -> bool:
@@ -359,9 +392,14 @@ def after_cursor(event: dict[str, Any], cursor: datetime) -> bool:
 
 @dataclass
 class Run:
-    """One counted release line, with the repo, the shape and when it started."""
+    """One counted release or ``refused`` line, with the repo, the shape and when it started.
+
+    ``prefix`` is what the shape starts with before the command's own (``refusal_prefix``),
+    empty for a run that was not refused.
+    """
 
     repo: str
+    prefix: str
     shape: str
     at: datetime
     started: datetime
@@ -375,8 +413,14 @@ class Group:
 
     id: str
     repo: str
+    prefix: str
     shape: str
     runs: list[Run]
+
+    @property
+    def command(self) -> str:
+        """The command's own shape, without a refusal's prefix."""
+        return self.shape.removeprefix(self.prefix)
 
     @property
     def seconds(self) -> int:
@@ -392,21 +436,24 @@ class Group:
 def counted_runs(
     options: Options, events: list[dict[str, Any]], cursor: datetime
 ) -> list[Run]:
-    """The counted runs of the events read."""
+    """The counted runs of the events read, refused ones with no seconds."""
     name_repo = census.RepoNamer(load_siblings(options.remote))
     runs: list[Run] = []
     for event in events:
-        if not counts(event, cursor, options.min_seconds):
+        refused = counts_refusal(event, cursor)
+        if not refused and not counts(event, cursor, options.min_seconds):
             continue
         moment = census.parse_time(event.get("time"))
         start = started_at(event)
-        seconds = wall_seconds(event)
+        seconds = 0.0 if refused else wall_seconds(event)
+        prefix = refusal_prefix(event)
         if moment is None or start is None or seconds is None:
             continue
         runs.append(
             Run(
                 repo=name_repo(str(event.get("cwd") or "")),
-                shape=shape_of(command_text(event)),
+                prefix=prefix,
+                shape=prefix + shape_of(command_text(event)),
                 at=moment,
                 started=start,
                 seconds=seconds,
@@ -423,7 +470,9 @@ def group_runs(runs: list[Run]) -> list[Group]:
         key = shape_id(run.repo, run.shape)
         group = groups.get(key)
         if group is None:
-            group = Group(id=key, repo=run.repo, shape=run.shape, runs=[])
+            group = Group(
+                id=key, repo=run.repo, prefix=run.prefix, shape=run.shape, runs=[]
+            )
             groups[key] = group
         group.runs.append(run)
     return sorted(groups.values(), key=lambda group: -group.seconds)
@@ -679,12 +728,17 @@ def differs(nearest: str, shape: str) -> list[str]:
 
 
 def match_state(event: dict[str, Any], repo: str, ask: Ask) -> str:
-    """What the gate says of a run's patterns: ``yes``, ``since`` or ``no``.
+    """What the gate says of a run's patterns: ``yes``, ``since``, ``no`` or ``unasked``.
 
+    A run refused for its ``--os`` or ``--builder`` is ``unasked``: the gate's answer names no
+    builder, so another builder's pattern would read as a fix of a refusal that still stands.
     A run the gate gave no words matched nothing it can tell of (``no``). One it says
     matched no pattern is ``since`` when a pattern matches its words now, else ``no``; any
     other run with words matched a pattern at the run (``yes``).
     """
+    option = str(event.get("option") or "")
+    if event.get("event") == "refused" and option.startswith(("--os ", "--builder ")):
+        return "unasked"
     sent = event.get("sentWords")
     if not sent:
         return "no"
@@ -781,10 +835,22 @@ def routed_counter(
 
 def routed_count(counter: Counter[tuple[str, str]], group: Group) -> int:
     """How many of the repo's releases of this shape's family went to a builder."""
-    return counter[(group.repo.lower(), census.family_of(group.shape))]
+    return counter[(group.repo.lower(), census.family_of(group.command))]
 
 
 # ---------------------------------------------------------------- report
+
+
+def cost_and_reason(group: Group, reason: str) -> tuple[str, str, str]:
+    """A block's cost and reason facts, and the flag of a shape whose fix failed.
+
+    A local run's are its seconds and ``reason``; a refused one's, how often it was refused
+    and its ``notRouted`` token.
+    """
+    if group.prefix:
+        token = group.latest.event.get("notRouted")
+        return f"refused={len(group.runs)}", f"notRouted={token}", STILL_REFUSED
+    return f"seconds={group.seconds}", f"reason={reason}", STILL_LOCAL
 
 
 def block_of(
@@ -800,6 +866,7 @@ def block_of(
 
     When the latest run's covered gates matched routing patterns, a ``routable inside``
     line follows, and a run that says no reason of its own reads ``routable under parent``.
+    A refused shape has facts of its own (``cost_and_reason``).
     """
     own = patterns_for(patterns, group.repo)
     latest = group.latest
@@ -807,23 +874,24 @@ def block_of(
     reason = reason_of(latest.event)
     if inside and reason == "none":
         reason = ROUTABLE_UNDER_PARENT
+    cost, why, still = cost_and_reason(group, reason)
     facts = [
         f"runs={len(group.runs)}",
-        f"seconds={group.seconds}",
+        cost,
         f"matched={match_state(latest.event, group.repo, ask)}",
         f"routed={routed_count(counter, group)}",
-        f"reason={reason}",
+        why,
     ]
     fallbacks = fell_back(latest.event)
     if fallbacks:
         facts.append(f"fellBack={fallbacks}")
     if entry_for(state, group.id).get("verdict") == "routed":
-        facts.append(STILL_LOCAL)
+        facts.append(still)
     lines = [" ".join([group.id, group.repo, *facts]), f"  shape: {group.shape}"]
-    nearest = nearest_pattern(own, group.shape)
+    nearest = nearest_pattern(own, group.command)
     if nearest is not None:
         lines.append(f"  nearest: {nearest}")
-        changes = differs(nearest, group.shape)
+        changes = differs(nearest, group.command)
         if changes:
             lines.append(f"  differs: {' '.join(changes)}")
     if inside:

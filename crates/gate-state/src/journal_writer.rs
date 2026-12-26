@@ -163,6 +163,20 @@ pub enum JournalEvent {
         /// The parent gate's process id.
         parent_pid: u32,
     },
+    /// The gate's run was refused before it queued, as its pin or its route-only option could not be met: the one line of
+    /// such a gate. Its `--log` may hold an earlier run's file, so the line names no log.
+    Refused {
+        /// The option that asked for the route, with its value, such as `--os macos`; `None` writes no field.
+        option: Option<String>,
+        /// The `notRouted` value of what kept the run from routing, one a `queue` line writes, written after `option`;
+        /// `None` writes no field.
+        not_routed: Option<String>,
+        /// The refusal's line without its leading `gate: `, written after `notRouted`.
+        why: String,
+        /// The words the run's patterns were asked about, as a `queue` line gives them, written after `why` as
+        /// `sentWords`; `None` writes no field.
+        sent_words: Option<String>,
+    },
 }
 
 /// The routing facts of a run, which its `release` line copies from its `queue`, `fallback` and `take` lines and, for
@@ -615,18 +629,12 @@ fn insert_own_fields(line: &mut Map<String, Value>, event: &JournalEvent) {
             desktop_hidden,
         } => {
             line.insert("log".to_owned(), Value::from(log.as_str()));
-            if let Some(not_routed) = not_routed {
-                line.insert("notRouted".to_owned(), Value::from(not_routed.as_str()));
-            }
-            if let Some(reason) = reason {
-                line.insert("reason".to_owned(), Value::from(reason.as_str()));
-            }
+            insert_text(line, "notRouted", not_routed.as_deref());
+            insert_text(line, "reason", reason.as_deref());
             if *pinned {
                 line.insert("pinned".to_owned(), Value::Bool(true));
             }
-            if let Some(sent_words) = sent_words {
-                line.insert("sentWords".to_owned(), Value::from(sent_words.as_str()));
-            }
+            insert_text(line, "sentWords", sent_words.as_deref());
             if *desktop_hidden {
                 line.insert("desktop".to_owned(), Value::from("hidden"));
             }
@@ -681,9 +689,7 @@ fn insert_own_fields(line: &mut Map<String, Value>, event: &JournalEvent) {
             if *cold {
                 line.insert("cold".to_owned(), Value::Bool(true));
             }
-            if let Some(path) = path {
-                line.insert("path".to_owned(), Value::from(path.as_str()));
-            }
+            insert_text(line, "path", path.as_deref());
             if let Some(routing) = routing {
                 insert_routing(line, routing);
             }
@@ -696,13 +702,29 @@ fn insert_own_fields(line: &mut Map<String, Value>, event: &JournalEvent) {
         }
         JournalEvent::Covered { parent_pid, routable } => {
             line.insert("parentPid".to_owned(), Value::from(*parent_pid));
-            if let Some(routable) = routable {
-                line.insert("routable".to_owned(), Value::from(routable.as_str()));
-            }
+            insert_text(line, "routable", routable.as_deref());
         }
         JournalEvent::Parent { parent_pid } => {
             line.insert("parentPid".to_owned(), Value::from(*parent_pid));
         }
+        JournalEvent::Refused {
+            option,
+            not_routed,
+            why,
+            sent_words,
+        } => {
+            insert_text(line, "option", option.as_deref());
+            insert_text(line, "notRouted", not_routed.as_deref());
+            insert_text(line, "why", Some(why));
+            insert_text(line, "sentWords", sent_words.as_deref());
+        }
+    }
+}
+
+/// Inserts `value` as `key`; `None` inserts nothing.
+fn insert_text(line: &mut Map<String, Value>, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        line.insert(key.to_owned(), Value::from(value));
     }
 }
 
@@ -764,6 +786,7 @@ fn event_name(event: &JournalEvent) -> &'static str {
         JournalEvent::Fallback { .. } => "fallback",
         JournalEvent::Covered { .. } => "covered",
         JournalEvent::Parent { .. } => "parent",
+        JournalEvent::Refused { .. } => "refused",
     }
 }
 

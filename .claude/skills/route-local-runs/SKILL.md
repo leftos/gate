@@ -7,6 +7,8 @@ description: Use when the local-run watch reports pending shapes, when a gate se
 
 A gate session keeps a background watch on the journal. When a new kind of heavy gate runs on this PC for 60 s or more, the watch ends and reports it, and the session decides that **shape** at once: routes it, books what blocks it, or records why it stays local. The owner is not asked; each `remote.json` change is listed for them afterwards.
 
+It also reports a run of any length that was **refused** before it queued because no pattern matched it: a `--os`, `--builder`, `--lock`, `--godot` or `--desktop hidden` run never falls back here, so its caller got exit 2 and nothing ran.
+
 The weekly `local-run-census` sorts whole families. This skill works on exact commands as they appear, and shares the census's three states.
 
 ## Arm the watch
@@ -25,11 +27,15 @@ Read the report largest first. In it, `seconds` sums the shape's runs in this re
 
 `reason=` is the gate's own `notRouted` token (`none` when it gave none), or `routable under parent` when a run that gave none is a gate whose command ran gates of its own under it that said they match routing patterns; a `routable inside:` line then names those patterns, and it follows any run whose command ran such gates.
 
+A refused shape reads `shape: refused --os windows: <the command's shape>` (a builder's name is never shown), and its block says `refused=<count>` and `notRouted=<token>` in place of the seconds and the reason. `matched=unasked` stands for one refused with `--os` or `--builder`: the gate's match knows no builder, so `nearest` may name another builder's pattern.
+
 Take the first row that holds, then record the decision with `watch_local.py mark <id>... --verdict routed|local|booked --note "<why>"`, which takes several ids.
 
 | # | The report shows | Decision |
 |---|---|---|
-| 1 | `STILL-LOCAL-AFTER-FIX` | The fix did not take. Find why, book it, mark `booked`. |
+| 1 | `STILL-LOCAL-AFTER-FIX` or `STILL-REFUSED-AFTER-FIX` | The fix did not take. Find why, book it, mark `booked`. |
+| 1a | `refused=` with `notRouted=no pattern` | The caller asked for a builder no pattern sends the command to. Judge it by the clear-route test below, for the builders of the system the shape names. When it passes, add the pattern to that builder's list (the `builders` entry, or the top level for `host`) and mark `routed`; else book what blocks it, or tell the caller by inbox request to drop the option, and mark `booked`. |
+| 1b | `refused=` with `notRouted=no desktop pattern` | The repo's `.gate/desktop.toml` has no pattern for the command. Inbox request to the caller repo, mark `booked`. |
 | 2 | `matched=since` | Covered now. Mark `routed`, note `pattern added since`. |
 | 3 | `fellBack=` | A route failed and fell back. Book it with the reason, mark `booked`. `fellBack=push` with `promisor remote` in the run's log is a partial clone missing objects, not a down builder: the run's repo can run `git backfill`, or the gate now routes it without history refs. |
 | 4 | `reason=declared local` | The repo keeps it here in `.gate/local.toml`. Mark `local`, its reason there as the note. When the block also has a `routable inside:` line, book the caller as in row 5r too (mark `booked`). |

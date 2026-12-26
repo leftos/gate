@@ -33,7 +33,7 @@ impl<'a> Run<'a> {
     /// run of the words it left ([`Run::drop_before_route`]), its repo's `.gate/local.toml` matched against the words as
     /// given too. A routed gate a commit run's slot covers then routes beside
     /// that run, its nesting kept in `beside` ([`Run::route_beside_commit`]), and the run reads its durations
-    /// ([`Run::open_durations`]).
+    /// ([`Run::open_durations`]). A refused run journals its refusal ([`route::refused_event`]), its one line.
     ///
     /// # Errors
     ///
@@ -49,6 +49,11 @@ impl<'a> Run<'a> {
         let given = given.filter(|_| dropped.is_some());
         let (route, placed) = self.route(environment, given.as_deref(), console);
         if let Some(status) = ended_at_route(&route, self.request, &self.log, console) {
+            // Once the log is finished, so it holds what it held before the line.
+            if let Route::Refused(refusal) = &route {
+                let event = route::refused_event(self.request, refusal, self.sent.as_ref());
+                self.journal.write(&event, None, console);
+            }
             return Err(status);
         }
         let local = self.take_local(&route, &placed, dropped, console)?;

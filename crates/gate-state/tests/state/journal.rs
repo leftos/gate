@@ -2465,6 +2465,18 @@ fn a_covered_line_naming_the_routing_pattern_it_matches_is_a_covered_run() {
     );
 }
 
+#[test]
+fn a_lone_refused_line_makes_no_run() {
+    let gate = Gate::new(1, START, COMMAND);
+    let refused = json!({"option": "--os macos", "notRouted": "no pattern", "why": "--os macos cannot route this run"});
+    let lines = vec![gate.line("refused", &ago(5), refused)];
+
+    let history = history_of("a_lone_refused_line_makes_no_run", &lines);
+
+    assert!(history.runs.is_empty(), "a refused gate never queued: {:?}", history.runs);
+    assert!(history.open.is_empty(), "nor is it open: {:?}", history.open);
+}
+
 /// A hand-written v1 journal: a light gate (56000) whose slot is lent to 55000 before it queued, a critical gate (52000)
 /// whose take carries its snapshot and under which 54000 runs covered, and a critical gate (52100) whose snapshot failed.
 const V1_JOURNAL: &str = include_str!("fixtures/v1-journal.jsonl");

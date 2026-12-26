@@ -615,6 +615,51 @@ fn a_covered_line_names_the_routing_pattern_it_matches_after_the_parent_pid() {
 }
 
 #[test]
+fn a_refused_line_carries_its_option_token_why_and_words_after_the_identity() {
+    let refused = JournalEvent::Refused {
+        option: Some("--os macos".into()),
+        not_routed: Some("no pattern".into()),
+        why: "--os macos cannot route this run: no macOS builder's patterns match it".into(),
+        sent_words: Some("dotnet build a.slnx".into()),
+    };
+    // A commit run's: only a line of its slot carries the flag.
+    let identity = JournalIdentity { commit: true, ..identity() };
+    let line = journal_line(&identity, ts(NOW), &refused, None, None);
+
+    assert_eq!((&parsed(&line)["event"], &parsed(&line)["v"]), (&json!("refused"), &json!(1)));
+    assert_eq!(keys(&parsed(&line)), with_common(&["option", "notRouted", "why", "sentWords"]));
+    assert_eq!(
+        own_fields(&line),
+        own_fields(
+            &json!({
+                "command": "the fields after it are the event's own",
+                "option": "--os macos",
+                "notRouted": "no pattern",
+                "why": "--os macos cannot route this run: no macOS builder's patterns match it",
+                "sentWords": "dotnet build a.slnx",
+            })
+            .to_string()
+        )
+    );
+    let under_abandoned_lock = journal_line(&identity, ts(NOW), &refused, None, Some(LOCK_NAME));
+    assert_eq!(own_keys(&under_abandoned_lock), ["option", "notRouted", "why", "sentWords", "abandoned"]);
+}
+
+#[test]
+fn a_refused_line_with_only_a_why_has_no_other_field() {
+    let refused = JournalEvent::Refused {
+        option: None,
+        not_routed: None,
+        why: "not routed: a desktop run never runs here".into(),
+        sent_words: None,
+    };
+    let line = journal_line(&identity(), ts(NOW), &refused, None, None);
+
+    assert_eq!(keys(&parsed(&line)), with_common(&["why"]));
+    assert_eq!(parsed(&line)["why"], "not routed: a desktop run never runs here");
+}
+
+#[test]
 fn a_line_without_a_remote_tag_has_no_remote_field() {
     let events = [
         JournalEvent::Queue {

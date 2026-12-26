@@ -798,9 +798,14 @@ def _link_parents(runs: list[Run]) -> None:
 
 
 def _group_lines(events: Iterable[dict[str, Any]]) -> list[Run]:
-    """Joins the journal lines into runs, each run with its pid and start, a self-test run left out."""
+    """Joins the journal lines into runs, each run with its pid and start, a self-test run left out.
+
+    A ``refused`` line is of a gate that ended before it queued, so it is no run.
+    """
     runs: dict[tuple[Any, Any], Run] = defaultdict(Run)
     for event in events:
+        if event.get("event") == "refused":
+            continue
         if SELFTEST_MARKER in str(event.get("cwd", "")):
             continue
         _add_line(runs[(event.get("pid"), event.get("processStart"))], event)

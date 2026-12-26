@@ -1680,9 +1680,13 @@ Every box slots cache problem of a routed run goes to the run's log only, never 
 
 ### Journal
 
-`events.jsonl` holds one JSON object per line, appended under the journal mutex (`Local\gate-journal`, [Kernel object names](#kernel-object-names)) with a 2 s wait (kept, J1). The events are `queue`, `take`, `release`, `abandon`, `covered`, `parent` and `fallback`. `kind` is `heavy`, `light`, `critical` or `none`.
+`events.jsonl` holds one JSON object per line, appended under the journal mutex (`Local\gate-journal`, [Kernel object names](#kernel-object-names)) with a 2 s wait (kept, J1). The events are `queue`, `take`, `release`, `abandon`, `covered`, `parent`, `fallback` and `refused`. `kind` is `heavy`, `light`, `critical` or `none`.
 
 `gate.exe` writes `covered` for a gate running under its parent's slot; `gate.exe` writes `parent` for a gate lent its light parent's slot while a critical request drains. A gate nested in a lent gate is covered by it and writes `covered` with the lent gate as `parentPid`.
+
+A gate refused before it queued writes `refused`, its one line: every run refused at routing (exit 2, nothing queued), a log in another worktree of the repository included, and a `--builder` or `--os` run a parent's slot covers. The refusal's lines, the exit status and what happens to the `--log` file are the same with or without it.
+
+No `refused` line comes from a gate inside a box run, a usage error, a log inside the state root, an orphan, an `--alone` or critical refusal, or the heavy refusal of a held-back light run.
 
 Every line starts with `v`, `time`, `event`, `pid`, `processStart`, `kind`, `cwd` (the `--cd` folder when given) and `command` (the same text as the claim's [`command`](#claim)), in that order, then the event's own fields, as the PowerShell gate writes them (J1); a routed run adds `remote` (true), `host` (the ssh destination) and `key` (the remote work folder's key) after the event's own fields and before `abandoned`, on its `queue`, `take`, `release`, `abandon` and `fallback` lines, and on none after the `fallback`.
 
@@ -1702,6 +1706,7 @@ The event's own fields:
 | `abandon` | `waitedSeconds`: a Ctrl+C ended the gate while it was still queued: waiting for a slot, as a critical gate waiting for the machine, or, for a routed run, waiting in this PC's desktop queue or for its work folder's key (a routed run's line is remote-tagged) |
 | `parent`, `covered` | `parentPid`; a lent gate writes `parent` after its `queue` when it was lent the slot as it waited, and alone, with no `queue`, when it was lent it before it queued; `covered` adds `routable` (the routing pattern, a string) right after `parentPid`, only when the gate said the routable line ([Output lines](#routing)), and a `covered` line without it is as it always was |
 | `fallback` | `reason`, then `remote`, `host`, `key` (and `routedFor`, `criticalPid` for a light run a critical request sent to a builder): it ends the routed attempt, so a remote `take` that falls back gets no `release`; a `full` fallback, and a `client` fallback with no client built, follow no remote `take` |
+| `refused` | `option` (the option that asked for the route: `--builder <host as given>`, `--os <os>`, `--lock <name>`, `--godot <version>` or `--desktop hidden`), `notRouted` (the token a `queue` line would give: `no pattern`, `no desktop pattern`, `desktop not allowed` or the token of the reason the decision had), `why` (the refusal line without `gate: `), `sentWords`; each but `why` is left out when there is none. No `log`, remote tag or `commit` field |
 
 A release with no run facts writes `wallSeconds: null`, `adjustedSeconds: null` and `verdict: "unknown"`.
 
@@ -1775,6 +1780,8 @@ The verdict comes from the run's end: a kill line matching `^gate: (STALLED|TIME
 The reader starts a run from a lone `parent` line that names a parent: state `parent` and `parentPid`, no queued or started time, and the status and held time of the parent's run. A `parent` line naming no parent is skipped.
 
 A lone `covered` line is its own state, `covered` (`RunState::Covered`), distinct from a run that lent its slot: the run has `parentPid`, no queued or started time, the kind and first time of the `covered` line, and the status and verdict of the parent's released run. The reader reads past a `covered` line's `routable`.
+
+A `refused` line makes no run in the history.
 
 The parent's run is the run of that pid whose first line is the latest at or before the `covered` line, whether or not it had taken its slot by then, so a gate covered by a stand-in reads its end from the stand-in's `release`. A gate covered by a lent gate finds no released run, since a lent gate journals no `release`, so its row has no status, held time or verdict. A covered run is never counted in the summary.
 
@@ -2732,7 +2739,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   It replaces the builder pick and the next-builder list, and a pinned run never takes a slot a light parent lends, so it routes whatever a critical request is doing. The flag is never passed to nested gates.
 
-  A pin the decision refuses is a usage error (exit 2) before any slot or journal line, and before the log is readied, so an earlier file at `--log` is left as it was and the decision's notes go to stderr.
+  A pin the decision refuses is a usage error (exit 2) before any slot, journaled as one `refused` line ([Journal](#journal)), and before the log is readied, so an earlier file at `--log` is left as it was and the decision's notes go to stderr.
 
   It says `gate: --builder <host> cannot route this run: --local keeps it here`, `gate: --builder <host> cannot route this run: its parent gate runs --local`, `... only a heavy or light run routes, and this one is --slot <none|critical>`, `gate: --builder needs a usable remote.json: there is none` (or `<path>: <reason>`, or the `hosts` problem), `gate: --builder <host> is not a builder remote.json lists`, or `gate: --builder <host>: this command is not one the repo routes (none of its patterns matches the command)` (or `(neither <host> nor a routed builder lists repo <repo>)`).
 
@@ -2754,7 +2761,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   Parsing refuses these with exit 2: `gate: <option> takes windows or macos, got '<value>'`; `gate: --os cannot be given with --builder`; `gate: --os <os> cannot route this run: --local keeps it here`; and `gate: --os <os> cannot route this run: only a heavy or light run routes, and this one is --slot <none|critical>`.
 
-  The decision's refusals are usage errors (exit 2) before any slot or journal line. As for a pin, the log is readied only once routing accepted the run, so a refused run leaves an earlier file at `--log` as it was, and the notes go to stderr. A log in another worktree of the repository is refused as under **Routing**.
+  The decision's refusals are usage errors (exit 2) before any slot, each journaled as one `refused` line ([Journal](#journal)). As for a pin, the log is readied only once routing accepted the run, so a refused run leaves an earlier file at `--log` as it was, and the notes go to stderr. A log in another worktree of the repository is refused as under **Routing**.
 
   Without a usable routing file it says `gate: --os needs a usable remote.json: there is none` (or `<path>: <reason>`). Every other refusal says `gate: --os <os> cannot route this run: <why>`, `<why>` being one of:
 
@@ -3135,7 +3142,9 @@ A command that names none of those, whose first positional word is a folder that
 
   Otherwise it stays local silently. Nothing routes that did not before, and the run still snapshots the worktree it runs in. The facts for the tree ([`Facts::worktree_of`], [`Facts::checkout_of`], and, for an unmatched command, `Facts::root_id` of the tree and the run's root and that tree's `.gate/local.toml`) are asked of any command whose outside word names a path, once, the listing checked before the folder ids; a matched command uses the root id it already read.
 
-  A routed run whose log lies in another worktree of the same repository, neither the run's root nor a carried sibling's, is refused before any slot or snapshot: the snapshot is of the gate's folder's worktree, not the log's, so the caller would read another tree's log as this run's. It says `gate: the log <log> is in the worktree <tree>, but the command runs in <root>; run it with --cd <tree>`, the tree written as a `--cd` value, and ends with exit 2 as a refused pin does.
+  A routed run whose log lies in another worktree of the same repository, neither the run's root nor a carried sibling's, is refused before any slot or snapshot: the snapshot is of the gate's folder's worktree, not the log's, so the caller would read another tree's log as this run's.
+
+  It says `gate: the log <log> is in the worktree <tree>, but the command runs in <root>; run it with --cd <tree>`, the tree written as a `--cd` value, and ends with exit 2 and a `refused` journal line, as a refused pin does.
 
   An unpinned run readied its log before it routed, so that file holds the decision's notes and the refusal line, in place of an earlier one; a pinned run (`--builder`) logs only once routing accepted the pin, so an earlier file there is left as it was, and is refused the same way. A run that stays local is not checked, and a light run the critical request would send to a builder is checked when it would be: it keeps waiting here and notes the line for its log.
 
@@ -3271,7 +3280,7 @@ A command that names none of those, whose first positional word is a folder that
 
   Parsing refuses (exit 2) a bad name (`gate: --lock takes a name of lower-case letters, digits and hyphens that starts with a letter or digit, at most 63 characters, not '<value>'`), a second `--lock` (`gate: --lock is given once`), `--local` (`gate: --lock cannot go with --local: a --lock run runs only on a builder`) and `--slot critical` or `none` (`gate: --lock cannot go with --slot critical: a --lock run runs only on a builder`, likewise `none`).
 
-  A `--lock` run never runs here, like a pinned run: a reason that would keep it here refuses it with exit 2 (`PinRefusal::BuilderOnlyCannotRoute`, `builder_only_kept_here`; the line is in [Output lines](#output-lines)), it is never kept here as faster here, and it is never lent a light parent's slot.
+  A `--lock` run never runs here, like a pinned run: a reason that would keep it here refuses it with exit 2 (`PinRefusal::BuilderOnlyCannotRoute`, `builder_only_kept_here`; a commit whose stage would route is `PinRefusal::BuilderOnlyStage`; the line is in [Output lines](#output-lines)), it is never kept here as faster here, and it is never lent a light parent's slot.
   It waits up to its own ceiling, not the 60 s remote wait, for a remote slot and for its work folder's key. A `lock` refusal tries the next builder, and the last one ends the run as the Output lines say. The decision reads it as `Inputs.builder_only`, and `--test-print-request` prints `"lock"` (the name or null) after `"godot"`.
 
   The Windows box refuses a `--lock` run: it says `gate: a Windows builder holds no --lock locks` with the `lock` refusal tag and status 75, before admission and the work lock, so a `--lock` run ends with the `lock` line on its last builder. The Unix box holds the lock ([The Unix box](#the-unix-box), `run`); it refuses `lock` only when the lock stayed held past the run's `RunLockWait`.

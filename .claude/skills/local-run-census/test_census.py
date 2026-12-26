@@ -550,6 +550,19 @@ class RunTests(unittest.TestCase):
         ]
         self.assertEqual(census.group_runs(events, START, END), ([], 0))
 
+    def test_a_refused_line_is_no_run_and_moves_no_figure(self) -> None:
+        at = START + timedelta(hours=1)
+        events = [line("queue", 1, at), line("release", 1, at, wallSeconds=1.0)]
+        refusal = line("refused", 2, at, option="--os macos", notRouted="no pattern")
+
+        def data(*lines: dict[str, object]) -> dict[str, object]:
+            return census.census_data(
+                journal_of(*lines), START, END, census.RepoNamer({}), builders=[]
+            )
+
+        self.assertEqual(census.group_runs([refusal], START, END), ([], 0))
+        self.assertEqual(data(*events, refusal), data(*events))
+
     def test_take_census_counts_routed_local_unfinished_lent_and_local_flag(
         self,
     ) -> None:

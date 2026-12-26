@@ -653,6 +653,9 @@ pub enum PinRefusal {
     OsNoConfig { why: String },
     /// A run given `--os` for `os` cannot route, for `why`.
     OsCannotRoute { os: BuilderOs, why: String },
+    /// No builder of the OS `os` a run was given with `--os` has a pattern that matches its command, one of a repo no
+    /// routed builder lists included.
+    OsNoCandidate { os: BuilderOs },
     /// The log is in the worktree `tree` of the run's repository, neither the run's root `root` nor a carried
     /// sibling's: the snapshot is of the gate's folder's worktree, so the caller would read another tree's log as
     /// this run's.
@@ -678,14 +681,29 @@ pub enum PinRefusal {
     /// A `--desktop hidden` run refused instead of kept here, for `reason`, `None` for one it would keep here silently:
     /// a pinned or `--os` run the decision would keep here, or any run with a required sibling absent.
     HiddenKeptHere { reason: Option<LocalReason> },
-    /// A run given `option`, `--lock` or `--godot`, with `value` that would run here, for `why`: such a run runs only on
-    /// a builder ([`Inputs::builder_only`]).
+    /// A run given `option`, `--lock` or `--godot`, with `value` that would run here, for `reason`, `None` for one the
+    /// decision would keep here silently: such a run runs only on a builder ([`Inputs::builder_only`]).
     BuilderOnlyCannotRoute {
         /// The option as spelled.
         option: &'static str,
         value: String,
-        why: String,
+        reason: Option<LocalReason>,
     },
+    /// A commit given `option`, `--lock` or `--godot`, with `value`: its stage would run on a builder, but the commit
+    /// itself runs here.
+    BuilderOnlyStage {
+        /// The option as spelled.
+        option: &'static str,
+        value: String,
+    },
+}
+
+/// Why a commit's stage refuses a run given `--lock` or `--godot`: the commit itself runs here.
+const BUILDER_ONLY_STAGE_HERE: &str = "a commit's stage runs here";
+
+/// Why a run the decision would keep here, for `reason`, cannot route, on one line; `None` is one kept here silently.
+fn kept_here_why(reason: Option<&LocalReason>) -> String {
+    reason.map_or_else(|| "nothing routes it".to_owned(), LocalReason::reason)
 }
 
 /// Why a desktop run the decision would keep here silently cannot route: no builder left once the macOS ones are
@@ -727,6 +745,11 @@ impl PinRefusal {
             Self::CannotRoute { host, why } => format!("gate: --builder {} cannot route this run: {why}", escaped(host)),
             Self::OsNoConfig { why } => format!("gate: --os needs a usable remote.json: {why}"),
             Self::OsCannotRoute { os, why } => format!("gate: --os {} cannot route this run: {why}", os_word(*os)),
+            Self::OsNoCandidate { os } => format!(
+                "gate: --os {} cannot route this run: no {} builder's patterns match it",
+                os_word(*os),
+                os_name(*os)
+            ),
             Self::LogInOtherWorktree { log, tree, root } => format!(
                 "gate: the log {} is in the worktree {}, but the command runs in {}; run it with --cd {}",
                 escaped(&log.display().to_string()),
@@ -741,11 +764,17 @@ impl PinRefusal {
                 escaped(pattern),
                 problem.as_ref().map_or_else(String::new, |problem| format!(": {problem}"))
             ),
-            Self::HiddenKeptHere { reason } => format!(
-                "gate: --desktop hidden cannot route this run: {}",
-                reason.as_ref().map_or_else(|| "nothing routes it".to_owned(), LocalReason::reason)
-            ),
-            Self::BuilderOnlyCannotRoute { option, value, why } => format!("gate: {option} {} cannot route this run: {why}", escaped(value)),
+            Self::HiddenKeptHere { reason } => format!("gate: --desktop hidden cannot route this run: {}", kept_here_why(reason.as_ref())),
+            Self::BuilderOnlyCannotRoute { option, value, reason } => {
+                format!(
+                    "gate: {option} {} cannot route this run: {}",
+                    escaped(value),
+                    kept_here_why(reason.as_ref())
+                )
+            }
+            Self::BuilderOnlyStage { option, value } => {
+                format!("gate: {option} {} cannot route this run: {BUILDER_ONLY_STAGE_HERE}", escaped(value))
+            }
         }
     }
 
@@ -756,7 +785,7 @@ impl PinRefusal {
         PinRefusal::BuilderOnlyCannotRoute {
             option,
             value: value.to_owned(),
-            why: reason.map_or_else(|| "nothing routes it".to_owned(), LocalReason::reason),
+            reason: reason.cloned(),
         }
     }
 
@@ -3332,7 +3361,7 @@ fn os_config(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result<Co
 /// candidate, as a refusal: the run is not run here, nor on a builder of another OS.
 fn picked_by_os(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result<RemoteRun, PinRefusal> {
     let cannot = |why: String| PinRefusal::OsCannotRoute { os, why };
-    let no_candidate = || cannot(format!("no {} builder's patterns match it", os_name(os)));
+    let no_candidate = || PinRefusal::OsNoCandidate { os };
     let config = os_config(inputs, os, facts)?;
     let (mut opened, drives, sent) = opened_and_sent(&config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
         .map_err(|unopened| unopened_why(unopened).map_or_else(|_| no_candidate(), cannot))?;

@@ -21,6 +21,7 @@ use crate::console::Console;
 use crate::environment::{
     self, BOX_JOB_VARIABLE, COMMIT_SLOT_VARIABLE, LOCAL_PARENT_VARIABLE, SLOT_HELD_VARIABLE, STAGE_HEAD_VARIABLE, STAGE_TREE_VARIABLE, Variables,
 };
+use crate::journal::RunJournal;
 use crate::nesting::Nesting;
 use crate::orphan::{self, Orphan};
 use crate::remote::{self, RemoteClient};
@@ -61,7 +62,7 @@ pub(super) fn admitted<'r>(
     }
     let (request, no_slot_commit) = commit::as_run(request);
     let nesting = Nesting::read(environment, request.slot, root, request.test_seams.parent_job_trusted, console);
-    if let Some(status) = refusal(&nesting, &request, console) {
+    if let Some(status) = refusal(&nesting, &request, root, console) {
         return Err(status);
     }
     if no_slot_commit && takes_own_slot(&nesting, false) {
@@ -82,8 +83,9 @@ pub(super) fn admitted<'r>(
 /// The status of a gate of `request` the `nesting` it runs under refuses, its lines said: a critical or `--alone` gate
 /// inside a commit run's hooks; an `--alone` gate under a parent whose slot covers it or refuses it or inside a box run;
 /// a critical gate under a heavy or light parent's slot; and a gate given `--builder` or `--os` that a parent's slot
-/// covers or that runs inside a box run, which can never route. `None` for a gate it lets run.
-fn refusal(nesting: &Nesting, request: &RunRequest, console: &mut Console) -> Option<u32> {
+/// covers or that runs inside a box run, which can never route, journaled under `root` unless it runs in a box run
+/// ([`journal_covered`]). `None` for a gate it lets run.
+fn refusal(nesting: &Nesting, request: &RunRequest, root: &ResolvedRoot, console: &mut Console) -> Option<u32> {
     if (request.slot == Slot::Critical || request.alone) && nesting.in_commit() {
         console.err(commit::IN_COMMIT_LINE);
         return Some(u32::from(USAGE_STATUS));
@@ -104,9 +106,22 @@ fn refusal(nesting: &Nesting, request: &RunRequest, console: &mut Console) -> Op
         && let Some(refusal) = covered_refusal(request)
     {
         console.err(&refusal.line());
+        journal_covered(nesting, request, &refusal, root, console);
         return Some(u32::from(USAGE_STATUS));
     }
     None
+}
+
+/// Journals the `refusal` of a gate of `request` a parent's slot covers, which ends before its run opens a journal; a gate
+/// inside a box run, or one whose own start cannot be read, journals nothing.
+fn journal_covered(nesting: &Nesting, request: &RunRequest, refusal: &PinRefusal, root: &ResolvedRoot, console: &mut Console) {
+    if matches!(nesting, Nesting::InBox) {
+        return;
+    }
+    let Ok(gate) = ThisGate::read(request) else {
+        return;
+    };
+    RunJournal::open(root, &gate).write(&route::refused_event(request, refusal, None), None, console);
 }
 
 /// The refusal of a run of `request` given `--builder` or `--os` that a parent's slot covers; `None` for any other run.

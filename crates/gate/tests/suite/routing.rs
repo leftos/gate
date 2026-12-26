@@ -433,6 +433,21 @@ fn queue_and_release_facts(events: &[Value]) -> (Value, Value) {
     (queue["sentWords"].clone(), queue.get("notRouted").cloned().unwrap_or(Value::Null))
 }
 
+/// Asserts a refused gate's journal lines, `own`, are one `refused` line: the `option` that asked for the route, the
+/// refusal's `line` without its `gate: ` and the `notRouted` `token`, each absent for `None`, and no log, builder or
+/// commit flag.
+fn assert_refusal_journaled(own: &[Value], option: Option<&str>, line: &str, token: Option<&str>) {
+    assert_eq!(names(own), ["refused"], "{own:#?}");
+    let refused = &own[0];
+    let text = |key: &str| refused.get(key).map(|value| value.as_str().expect("the field is text"));
+    assert_eq!(text("option"), option, "{refused:#}");
+    assert_eq!(text("why"), line.strip_prefix("gate: "), "{refused:#}");
+    assert_eq!(text("notRouted"), token, "{refused:#}");
+    for absent in ["log", "remote", "host", "key", "commit"] {
+        assert!(refused.get(absent).is_none(), "no {absent}: {refused:#}");
+    }
+}
+
 #[test]
 fn a_command_no_pattern_matches_journals_its_sent_words_and_no_pattern() {
     let case = routed_case("routing-no-pattern");
@@ -981,6 +996,8 @@ fn a_lock_run_that_does_not_route_is_refused() {
     );
     assert!(!called, "the client never ran: {outcome:?}");
     assert!(!outcome.stdout.contains("ran-here"), "the command never ran here: {outcome:?}");
+    let line = "gate: --lock mac-signing cannot route this run: nothing routes it";
+    assert_refusal_journaled(&events(&case), Some("--lock mac-signing"), line, Some("no pattern"));
 
     let (outcome, called) = run_recording(&case, &LOCKED, &[r".\tool.exe", "out", "ran-here", FAKE_TOOL]);
 
@@ -993,6 +1010,8 @@ fn a_lock_run_that_does_not_route_is_refused() {
     );
     assert!(!called, "the client never ran: {outcome:?}");
     assert!(!outcome.stdout.contains("ran-here"), "the command never ran here: {outcome:?}");
+    let line = format!("gate: --lock mac-signing cannot route this run: {FAKE_TOOL} is outside the worktree");
+    assert_refusal_journaled(&events(&case)[1..], Some("--lock mac-signing"), &line, Some("outside path"));
 }
 
 /// A case whose routing file sends the pre-commit stage of its repo's commits to the builder, with a change staged.
@@ -1028,6 +1047,8 @@ fn a_lock_commit_stage_is_refused() {
         "{outcome:?}"
     );
     assert!(!called, "the stage never called the builder: {outcome:?}");
+    let line = "gate: --lock mac-signing cannot route this run: a commit's stage runs here";
+    assert_refusal_journaled(&events(&case), Some("--lock mac-signing"), line, None);
 }
 
 /// A `--godot` run runs only on a builder, as a `--lock` run does: one the decision would keep here, silently or
@@ -1040,11 +1061,11 @@ fn a_godot_option_run_that_does_not_route_is_refused() {
     let kept: &[&str] = &[r".\tool.exe", "out", "ran-here", FAKE_TOOL];
     let both = [NAMED_GODOT, LOCKED].concat();
     let runs = [
-        (&NAMED_GODOT[..], unlisted, "--godot 4.8.0", "nothing routes it"),
-        (&NAMED_GODOT[..], kept, "--godot 4.8.0", outside.as_str()),
-        (both.as_slice(), unlisted, "--lock mac-signing", "nothing routes it"),
+        (&NAMED_GODOT[..], unlisted, "--godot 4.8.0", "nothing routes it", "no pattern"),
+        (&NAMED_GODOT[..], kept, "--godot 4.8.0", outside.as_str(), "outside path"),
+        (both.as_slice(), unlisted, "--lock mac-signing", "nothing routes it", "no pattern"),
     ];
-    for (options, command, named, why) in runs {
+    for (earlier, (options, command, named, why, token)) in runs.into_iter().enumerate() {
         let (outcome, called) = run_recording(&case, options, command);
 
         assert_eq!(outcome.code, Some(2), "{outcome:?}");
@@ -1053,6 +1074,7 @@ fn a_godot_option_run_that_does_not_route_is_refused() {
         assert_eq!(outcome.stderr.matches("cannot route this run").count(), 1, "{outcome:?}");
         assert!(!called, "the client never ran: {outcome:?}");
         assert!(!outcome.stdout.contains("ran-here"), "the command never ran here: {outcome:?}");
+        assert_refusal_journaled(&events(&case)[earlier..], Some(named), &line, Some(token));
     }
 }
 
@@ -1067,6 +1089,7 @@ fn a_godot_option_run_of_a_commit_stage_is_refused() {
     let line = "gate: --godot 4.8.0 cannot route this run: a commit's stage runs here";
     assert!(outcome.stderr.lines().any(|said| said == line), "{outcome:?}");
     assert!(!called, "the stage never called the builder: {outcome:?}");
+    assert_refusal_journaled(&events(&case), Some("--godot 4.8.0"), line, None);
 }
 
 #[test]
@@ -2881,6 +2904,8 @@ fn a_desktop_command_naming_a_path_outside_the_worktree_is_refused_not_run_here(
     );
     assert!(!called, "the client never ran: {outcome:?}");
     assert!(!ran, "the command never ran here: {outcome:?}");
+    let line = format!("gate: not routed: {FAKE_TOOL} is outside the worktree; a desktop run never runs here");
+    assert_refusal_journaled(&events(&case), None, &line, None);
 }
 
 #[test]
@@ -2898,6 +2923,8 @@ fn a_desktop_command_with_a_word_that_is_not_unicode_is_refused() {
     );
     assert!(!called, "the client never ran: {outcome:?}");
     assert!(!ran, "the command never ran here: {outcome:?}");
+    let line = "gate: not routed: a word of the command is not valid Unicode; a desktop run never runs here";
+    assert_refusal_journaled(&events(&case), None, line, None);
 }
 
 #[test]
@@ -5898,9 +5925,9 @@ fn a_mac_refusing_version_sends_the_run_on_to_host_which_runs_it() {
 }
 
 /// A run pinned with `--builder` whose command the repo does not route is a usage error said before anything runs: it
-/// exits 2 with the pin's line, runs nothing here or on a builder, and writes no journal line.
+/// exits 2 with the pin's line, runs nothing here or on a builder, and journals its refusal alone.
 #[test]
-fn a_pin_the_router_refuses_exits_2_and_journals_nothing() {
+fn a_pin_the_router_refuses_exits_2_and_journals_the_refusal() {
     let case = two_builder_case("routing-pin-refused");
     let steps = shown(&stub(&case, &["on mac-1", "status 0"]));
     let running = case.start(&routed_words("out.log", &steps, &["--builder", "MAC-1"], &["cmd", "/c", "echo ran here"]));
@@ -5908,21 +5935,34 @@ fn a_pin_the_router_refuses_exits_2_and_journals_nothing() {
     let outcome = running.finish();
 
     assert_eq!(outcome.code, Some(2), "{outcome:?}");
-    assert!(
-        has_line_once(
-            &outcome.stderr,
-            "gate: --builder MAC-1: this command is not one the repo routes (none of its patterns matches the command)"
-        ),
-        "{outcome:?}"
-    );
+    let line = "gate: --builder MAC-1: this command is not one the repo routes (none of its patterns matches the command)";
+    assert!(has_line_once(&outcome.stderr, line), "{outcome:?}");
     assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
-    let journal = fs::read_to_string(case.root().join("events.jsonl")).unwrap_or_default();
-    let own: Vec<Value> = journal
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("a journal line is JSON"))
-        .filter(|event| event["pid"] == pid)
-        .collect();
-    assert!(own.is_empty(), "no journal line of the refused run: {own:#?}");
+    let own = own(&case, pid);
+    assert_refusal_journaled(&own, Some("--builder MAC-1"), line, Some("no pattern"));
+    let keys: Vec<&String> = own[0].as_object().expect("a journal line is an object").keys().collect();
+    assert_eq!(
+        keys,
+        [
+            "v",
+            "time",
+            "event",
+            "pid",
+            "processStart",
+            "kind",
+            "cwd",
+            "command",
+            "option",
+            "notRouted",
+            "why"
+        ],
+        "a pin's patterns journal no words: {own:#?}"
+    );
+    assert_eq!(
+        (&own[0]["v"], &own[0]["kind"], &own[0]["command"]),
+        (&json!(1), &json!("heavy"), &json!(r#"cmd /c "echo ran here""#)),
+        "{own:#?}"
+    );
 }
 
 /// The `builders` entry marked not routed that a pinned case names.
@@ -6132,6 +6172,12 @@ fn a_pin_to_an_unlisted_host_leaves_an_earlier_log_untouched() {
         has_line_once(&outcome.stderr, "gate: --builder nobody is not a builder remote.json lists"),
         "{outcome:?}"
     );
+    assert_refusal_journaled(
+        &events(&case),
+        Some("--builder nobody"),
+        "gate: --builder nobody is not a builder remote.json lists",
+        None,
+    );
     assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
     assert_eq!(
         fs::read_to_string(&log).expect("the earlier log is still there"),
@@ -6155,13 +6201,8 @@ fn a_pin_under_a_covering_parent_is_refused_leaving_an_earlier_log_untouched() {
     let outcome = running.finish();
 
     assert_eq!(outcome.code, Some(2), "{outcome:?}");
-    assert!(
-        has_line_once(
-            &outcome.stderr,
-            "gate: --builder builder cannot route this run: a parent gate's slot covers this gate"
-        ),
-        "{outcome:?}"
-    );
+    let line = "gate: --builder builder cannot route this run: a parent gate's slot covers this gate";
+    assert!(has_line_once(&outcome.stderr, line), "{outcome:?}");
     assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
     assert!(!call.exists(), "no builder was tried");
     assert_eq!(
@@ -6169,11 +6210,7 @@ fn a_pin_under_a_covering_parent_is_refused_leaving_an_earlier_log_untouched() {
         "an earlier run's log\n",
         "the refusal leaves the earlier log as it was"
     );
-    let journal = fs::read_to_string(case.root().join("events.jsonl")).unwrap_or_default();
-    assert!(
-        !journal.contains(&format!(r#""pid":{pid},"#)),
-        "the refused gate journals nothing: {journal}"
-    );
+    assert_refusal_journaled(&own(&case, pid), Some("--builder builder"), line, None);
 }
 
 /// The second macOS `builders` entry of an [`os_case`].
@@ -6200,16 +6237,14 @@ fn os_case(name: &str) -> Case {
 }
 
 /// Asserts the gate `pid` of `case` was refused before it queued, its `outcome`: exit 2 with `line` once, nothing run here,
-/// no journal line, and the log of an earlier run at `out.log` left as it was.
-fn assert_os_refused(case: &Case, pid: u32, outcome: &Outcome, line: &str) {
+/// one `refused` journal line with the `notRouted` `token`, and the log of an earlier run at `out.log` left as it was.
+fn assert_os_refused(case: &Case, pid: u32, outcome: &Outcome, line: &str, token: Option<&str>) {
     assert_eq!(outcome.code, Some(2), "{outcome:?}");
     assert!(has_line_once(&outcome.stderr, line), "{outcome:?}");
     assert!(!outcome.stdout.contains("ran here"), "nothing ran here: {outcome:?}");
-    let journal = fs::read_to_string(case.root().join("events.jsonl")).unwrap_or_default();
-    assert!(
-        !journal.contains(&format!(r#""pid":{pid},"#)),
-        "the refused gate journals nothing: {journal}"
-    );
+    let said = line.strip_prefix("gate: ").expect("a gate's line");
+    let option = said.split(" cannot route").next();
+    assert_refusal_journaled(&own(case, pid), option, line, token);
     assert_eq!(
         fs::read_to_string(case.folder().join("out.log")).expect("the earlier log is still there"),
         "an earlier run's log\n",
@@ -6367,7 +6402,12 @@ fn an_os_run_no_pattern_of_that_os_matches_exits_2_with_nothing_queued() {
     let outcome = running.finish();
 
     let line = "gate: --os macos cannot route this run: no macOS builder's patterns match it";
-    assert_os_refused(&case, pid, &outcome, line);
+    assert_os_refused(&case, pid, &outcome, line, Some("no pattern"));
+    assert_eq!(
+        own(&case, pid)[0]["sentWords"],
+        "cmd /c echo ran here",
+        "the words the patterns were asked about"
+    );
 }
 
 #[test]
@@ -6385,7 +6425,7 @@ fn a_git_commit_given_an_os_is_refused_and_is_no_commit_stage() {
     let outcome = running.finish();
 
     let line = "gate: --os windows cannot route this run: git, a prek command that names no files, and an empty command never route";
-    assert_os_refused(&case, pid, &outcome, line);
+    assert_os_refused(&case, pid, &outcome, line, None);
     assert_eq!(git(&case, &["rev-list", "--all"]).trim(), "", "no commit was made");
 }
 
@@ -6400,7 +6440,7 @@ fn an_os_run_under_a_covering_parent_is_refused() {
     let outcome = running.finish();
 
     let line = "gate: --os macos cannot route this run: a parent gate's slot covers this gate";
-    assert_os_refused(&case, pid, &outcome, line);
+    assert_os_refused(&case, pid, &outcome, line, None);
 }
 
 #[test]
@@ -6414,7 +6454,7 @@ fn an_os_run_with_a_word_that_is_not_valid_unicode_is_refused() {
     let outcome = running.finish();
 
     let line = "gate: --os windows cannot route this run: a word of the command is not valid Unicode";
-    assert_os_refused(&case, pid, &outcome, line);
+    assert_os_refused(&case, pid, &outcome, line, None);
 }
 
 /// `--lock` narrows an `--os` run no further when nothing can take it: the `--os` line is the one said.
@@ -6433,7 +6473,7 @@ fn an_os_run_with_a_lock_and_no_candidate_says_the_os_refusal_alone() {
     let outcome = running.finish();
 
     let line = "gate: --os macos cannot route this run: no macOS builder's patterns match it";
-    assert_os_refused(&case, pid, &outcome, line);
+    assert_os_refused(&case, pid, &outcome, line, Some("no pattern"));
     assert!(!outcome.stderr.contains("gate: --lock"), "{outcome:?}");
 }
 
@@ -8496,6 +8536,13 @@ fn a_heavy_run_logging_into_another_worktree_of_its_repo_sends_no_snapshot_and_s
         log_text.contains(&format!("run it with --cd {tree}")),
         "the log the run readied first holds its line: {log_text}"
     );
+    assert_refusal_journaled(&events(&case), None, other_tree_line(&outcome), None);
+}
+
+/// The line of `outcome` that refuses a log in another worktree.
+fn other_tree_line(outcome: &Outcome) -> &str {
+    let found = outcome.stderr.lines().find(|line| line.contains("run it with --cd "));
+    found.expect("the refusal names the other tree")
 }
 
 #[test]
@@ -8560,6 +8607,7 @@ fn a_pinned_run_logging_into_another_worktree_of_its_repo_is_refused() {
         "earlier\n",
         "an earlier log of a pinned run is left as it was"
     );
+    assert_refusal_journaled(&events(&case), Some("--builder builder"), other_tree_line(&outcome), None);
 }
 
 #[test]

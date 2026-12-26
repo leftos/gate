@@ -55,6 +55,34 @@ def release(
     return event
 
 
+def refused(
+    pid: int,
+    at: datetime,
+    option: str | None = "--os windows",
+    token: str | None = "no pattern",
+    command: str = "cargo build --workspace",
+    **fields: object,
+) -> dict[str, object]:
+    """A ``refused`` line of a gate that ended before it queued."""
+    event: dict[str, object] = {
+        "v": 1,
+        "time": stamp(at),
+        "event": "refused",
+        "pid": pid,
+        "processStart": stamp(at - timedelta(seconds=1)),
+        "kind": "heavy",
+        "cwd": WT,
+        "command": command,
+        "why": f"{option} cannot route this run",
+    }
+    if option is not None:
+        event["option"] = option
+    if token is not None:
+        event["notRouted"] = token
+    event.update(fields)
+    return event
+
+
 def covered_line(parent_pid: int, at: datetime, routable: str) -> dict[str, object]:
     """A ``covered`` line of a light gate under ``parent_pid`` naming the routing pattern ``routable``."""
     return {
@@ -320,6 +348,157 @@ class CountingTests(Case):
         status, text = self.scan(since=START - timedelta(hours=3))
         self.assertEqual(status, 0)
         self.assertIn("cargo build --workspace", text)
+
+
+class RefusalTests(Case):
+    """Runs refused before they queued, for want of a pattern."""
+
+    def test_a_refusal_counts_with_no_minimum_and_says_its_token(self) -> None:
+        self.write_events(refused(1, START), refused(2, START + timedelta(seconds=1)))
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        shape = "refused --os windows: cargo build --workspace"
+        key = watch_local.shape_id("rustling-tulip", shape)
+        self.assertEqual(
+            text.splitlines(),
+            [
+                "local-runs: 1 pending",
+                f"{key} rustling-tulip runs=2 refused=2 matched=unasked routed=0 notRouted=no pattern",
+                f"  shape: {shape}",
+            ],
+        )
+
+    def test_a_light_refusal_and_one_with_no_option_count(self) -> None:
+        self.write_events(
+            refused(1, START, kind="light", token="no desktop pattern", option=None)
+        )
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertIn("notRouted=no desktop pattern", text)
+        self.assertIn("  shape: refused: cargo build --workspace\n", text)
+
+    def test_a_refusal_for_another_token_or_none_does_not_count(self) -> None:
+        self.write_events(
+            refused(1, START, token="outside path"),
+            refused(2, START, token="desktop not allowed"),
+            refused(3, START, token=None),
+        )
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertEqual(text.strip(), "local-runs: nothing pending")
+
+    def test_a_refused_git_a_selftest_and_one_before_the_cursor_do_not_count(
+        self,
+    ) -> None:
+        self.write_events(
+            refused(1, START, command="git commit -m x"),
+            refused(2, START, cwd=r"C:\Temp\gate-selftest\a"),
+            refused(3, START - timedelta(hours=3)),
+        )
+        status, text = self.scan(since=START - timedelta(hours=2))
+        self.assertEqual(status, 0)
+        self.assertEqual(text.strip(), "local-runs: nothing pending")
+
+    def test_a_builder_s_name_is_never_in_the_report(self) -> None:
+        self.write_events(
+            refused(1, START, option="--builder secret-box"),
+            refused(2, START, option="--builder other-box"),
+        )
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertIn("local-runs: 1 pending", text)
+        self.assertIn("  shape: refused --builder: cargo build --workspace\n", text)
+        for kept in (text, self.state.read_text(encoding="utf-8")):
+            self.assertNotIn("secret-box", kept)
+            self.assertNotIn("other-box", kept)
+
+    def test_a_refusal_naming_its_os_or_builder_never_asks_the_gate(self) -> None:
+        for option in ("--os macos", "--builder secret-box"):
+            with self.subTest(option=option):
+                self.state.unlink(missing_ok=True)
+                self.write_events(
+                    refused(1, START, option=option, sentWords="cargo build a.txt")
+                )
+                ask = mock.Mock(return_value=True)
+                status, text = self.scan(ask=ask)
+                self.assertEqual(status, 0)
+                self.assertIn(" matched=unasked ", text)
+                ask.assert_not_called()
+
+    def test_every_other_refusal_asks_the_gate(self) -> None:
+        for option in ("--lock signing", "--godot 4.8.0", "--desktop hidden", None):
+            with self.subTest(option=option):
+                self.state.unlink(missing_ok=True)
+                self.write_events(
+                    refused(1, START, option=option, sentWords="cargo build a.txt")
+                )
+                ask = mock.Mock(return_value=True)
+                status, text = self.scan(ask=ask)
+                self.assertEqual(status, 0)
+                self.assertIn(" matched=since ", text)
+                ask.assert_called_once_with("rustling-tulip", "cargo build a.txt")
+
+    def test_a_refusal_is_a_shape_apart_from_a_local_run_s(self) -> None:
+        pattern = "cargo build --release"
+        self.write_remote({"rustling-tulip": [pattern]})
+        self.write_events(release(1, START))
+        status, alone = self.scan()
+        self.assertEqual(status, 0)
+        self.state.unlink()
+        self.write_events(
+            release(1, START), release(3, START, remote=True), refused(2, START)
+        )
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertIn("local-runs: 2 pending", text)
+        local = alone.splitlines()[1:]
+        self.assertEqual(
+            text.splitlines()[1 : len(local) + 1],
+            [local[0].replace("routed=0", "routed=1"), *local[1:]],
+            "the local run's block is the one it had alone",
+        )
+        block = text.splitlines()[len(local) + 1 :]
+        self.assertIn(" routed=1 ", block[0])
+        self.assertEqual(
+            block[1:],
+            [
+                "  shape: refused --os windows: cargo build --workspace",
+                f"  nearest: {pattern}",
+                "  differs: ---release +--workspace",
+            ],
+            "the pattern is compared with the command alone",
+        )
+
+    def test_a_shape_marked_routed_and_refused_again_is_flagged(self) -> None:
+        self.write_events(refused(1, START))
+        self.scan()
+        shape = "refused --os windows: cargo build --workspace"
+        key = watch_local.shape_id("rustling-tulip", shape)
+        with redirect_stdout(io.StringIO()):
+            watch_local.mark([key], "routed", "added", self.state, now=START)
+        status, text = self.scan(since=START - timedelta(hours=1))
+        self.assertEqual(status, 0)
+        self.assertEqual(text.strip(), "local-runs: nothing pending")
+        self.write_events(refused(2, START + timedelta(minutes=5)))
+        status, text = self.scan(since=START)
+        self.assertEqual(status, 0)
+        self.assertIn("STILL-REFUSED-AFTER-FIX", text)
+        self.assertNotIn("STILL-LOCAL-AFTER-FIX", text)
+
+    def test_a_refusal_wakes_the_watch_once_it_settles(self) -> None:
+        self.write_events(refused(1, START))
+        clock = Clock(START)
+        status, text = self.watch(
+            clock,
+            clock.sleep,
+            since=START - timedelta(minutes=1),
+            settle=60.0,
+            poll=30.0,
+            hours=1.0,
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("refused=1", text)
+        self.assertEqual(clock.moment, START + timedelta(seconds=60))
 
 
 class ReportTests(Case):
