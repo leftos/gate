@@ -1087,7 +1087,8 @@ struct Moves {
 
 /// Moves each of `items` from `stage` into place below `root`, as [`move_one`] does against `manifest`, asking
 /// `go_on`, given the files moved so far, before each one; else the interrupt once `go_on` says no, or why a file
-/// failed, the files handled before it counted and left in place. Each file the run wrote ([`Wrote::ThisRun`]) takes as
+/// failed, the files handled before it counted and left in place. Each folder on the way is made and checked once for
+/// the set of moves. Each file the run wrote ([`Wrote::ThisRun`]) takes as
 /// its last write the `snapshot` time, or this PC's clock as the moves begin when that is earlier; each written before
 /// it ([`Wrote::Earlier`]) keeps the box's last write when that is earlier still. A member whose PC file changed after the
 /// checks ([`Placed::Changed`]) ends them as [`Unmoved::PcChanged`] when none was moved yet, and as the failure naming
@@ -1105,12 +1106,19 @@ fn moved(
         moved: Vec::with_capacity(total),
         in_use: Vec::new(),
     };
+    let mut moving = Moving {
+        stage,
+        root,
+        manifest,
+        stamped,
+        checked: HashSet::new(),
+    };
     for (done, item) in items.iter().enumerate() {
         if !go_on(done) {
             return Err(Unmoved::Interrupted { done });
         }
         let entry = &item.entry;
-        let placed = move_one(stage, root, item, manifest, stamped)
+        let placed = move_one(&mut moving, item)
             .map_err(|error| Unmoved::Failed(format!("{done} of {total} files were installed before {} failed: {error}", entry.path)))?;
         match placed {
             Placed::Moved(stamp) => moves.moved.push(Moved { entry: entry.clone(), stamp }),
@@ -1147,69 +1155,147 @@ enum Placed {
     Changed,
 }
 
-/// Moves the staged file of `item` below `stage` to the same path below `root`, replacing a file there, each folder
-/// between `root` and it made when missing and refused when it is a link, a junction or not a folder. Its last write is
-/// set in the stage, before the move: to `stamped` when the run wrote it ([`Wrote::ThisRun`]), whatever the box wrote;
-/// else to the box's last write the unpack gave the staged file, or `stamped` when that is earlier, a failure to read
-/// it the failure. The PC's file is then checked against `manifest` once more ([`pc_file`]), just before the move, and
-/// one in place is left ([`Placed::InPlace`]): one already holding the member's bytes, or one recording a root that a
-/// PC writer changed or made. One that changed is [`Placed::Changed`], and one the PC deleted during the run is the
-/// failure saying so. Any member whose rename is refused because
-/// something holds a file open ([`held_open`]) is not moved when its PC file is the one held, as it is when that file
-/// cannot be opened for deletion ([`held_against_replacing`]) ([`Placed::InUse`]); else the rename is tried once more,
-/// and its error, a held staged file's included, is the failure. Any other rename error is the failure at once.
-/// The stamp read after the move through a handle opened on the staged file before it, `stamped` included, is returned:
-/// the moved file's own, never that of a file put at its path after the move. None when the handle cannot be opened or
-/// read, which costs the file its hash cache entry only.
-fn move_one(stage: &Path, root: &Path, item: &Item, manifest: &Manifest, stamped: SystemTime) -> io::Result<Placed> {
-    let entry = &item.entry;
-    let path = entry.path.as_str();
-    let source = below(stage, path);
-    let (parents, _) = path.rsplit_once('/').unwrap_or(("", path));
-    let mut folder = root.to_path_buf();
-    for part in parents.split('/').filter(|part| !part.is_empty()) {
-        folder.push(part);
-        match fs::create_dir(&folder) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(in_context(&folder, &error)),
-            _ => check_folder(&folder)?,
+/// The moves' shared state: the stage folder and the worktree root the files move between, the PC's manifest they
+/// are checked against, the last write they clamp to, and the folders they have made or found and checked, each once
+/// for the set of moves.
+struct Moving<'a> {
+    stage: &'a Path,
+    root: &'a Path,
+    manifest: &'a Manifest,
+    stamped: SystemTime,
+    checked: HashSet<PathBuf>,
+}
+
+impl Moving<'_> {
+    /// Makes each folder between the worktree root and the member at the `/`-separated `path`, passing over one the
+    /// moves have already made or found and checked, and checking each one it does; returns the member's path below
+    /// the root. Else why a folder cannot be made or is not a plain folder.
+    fn target_of(&mut self, path: &str) -> io::Result<PathBuf> {
+        let (parents, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut folder = self.root.to_path_buf();
+        for part in parents.split('/').filter(|part| !part.is_empty()) {
+            folder.push(part);
+            if self.checked.contains(&folder) {
+                continue;
+            }
+            match fs::create_dir(&folder) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(in_context(&folder, &error)),
+                _ => check_folder(&folder)?,
+            }
+            self.checked.insert(folder.clone());
+        }
+        Ok(below(self.root, path))
+    }
+
+    /// Takes the folders between the worktree root and the member at the `/`-separated `path` out of the checked set,
+    /// so the folder loop makes and checks each of them again.
+    fn forget_folders(&mut self, path: &str) {
+        let (parents, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut folder = self.root.to_path_buf();
+        for part in parents.split('/').filter(|part| !part.is_empty()) {
+            folder.push(part);
+            self.checked.remove(&folder);
         }
     }
+
+    /// What the PC's file of `entry` below the worktree root is against the manifest ([`Pc`]), as the moves act on
+    /// it: `Ok(None)` when it is as the manifest holds it, so the file is renamed into place; else the [`Placed`] it
+    /// ends as; or why it cannot be read, or that the PC deleted it during the run. The moves read it once before a
+    /// file's first rename and once more when a folder the file was in went missing ([`Moving::retry_missing_folders`]).
+    fn checked(&self, entry: &Entry) -> io::Result<Option<Placed>> {
+        match pc_file(self.root, entry, self.manifest).map_err(io::Error::other)? {
+            Pc::AsHeld => Ok(None),
+            Pc::InPlace => Ok(Some(Placed::InPlace)),
+            Pc::Changed => Ok(Some(Placed::Changed)),
+            Pc::Deleted => Err(io::Error::other(format!("{} was deleted during the run", entry.path))),
+        }
+    }
+
+    /// Makes the folders between the worktree root and `target` again after the rename found them missing
+    /// ([`Moving::target_of`]), reads the PC's file of `entry` once more ([`Moving::checked`]) and renames the staged
+    /// file at `source` over `target` once more only when it is still as the manifest held it, whose error is the
+    /// failure: `Ok(None)` once the file is in place, else the [`Placed`] the second check ends as.
+    fn retry_missing_folders(&mut self, source: &Path, target: &Path, entry: &Entry) -> io::Result<Option<Placed>> {
+        self.forget_folders(entry.path.as_str());
+        self.target_of(entry.path.as_str())?;
+        if let Some(placed) = self.checked(entry)? {
+            return Ok(Some(placed));
+        }
+        fs::rename(source, target)?;
+        Ok(None)
+    }
+
+    /// Renames the staged file at `source` over the target at `target` of `entry`, returning `Ok(None)` once the file
+    /// is in place, or the [`Placed`] the PC's file ends the move as; else why the rename failed. A rename refused
+    /// because a target folder went missing since the moves passed it (a clean on the PC) takes
+    /// [`Moving::retry_missing_folders`]; any other error keeps its path: one held open ([`held_open`]) is
+    /// [`Placed::InUse`] when the PC's file is the one held ([`held_against_replacing`]) and else tried once more, whose
+    /// error is the failure; any other error is the failure at once.
+    fn renamed(&mut self, source: &Path, target: &Path, entry: &Entry) -> io::Result<Option<Placed>> {
+        if let Err(error) = fs::rename(source, target) {
+            if error.kind() == io::ErrorKind::NotFound {
+                return self.retry_missing_folders(source, target, entry);
+            }
+            if !held_open(&error) {
+                return Err(error);
+            }
+            if held_against_replacing(target) {
+                return Ok(Some(Placed::InUse));
+            }
+            // The PC's file is free or missing: the staged file was held, or the PC file's holder let go since. One
+            // more rename tells them apart, and its error is the failure.
+            fs::rename(source, target)?;
+        }
+        Ok(None)
+    }
+}
+
+/// Moves the staged file of `item` from the stage folder of `moving` to the same path below the worktree's root,
+/// replacing a file there, each folder between the root and it made when missing and refused when it is a link, a
+/// junction or not a folder, once for the set of moves ([`Moving::target_of`]). Its last write is set in the stage,
+/// before the move: to the last write the moves clamp to when the run wrote it ([`Wrote::ThisRun`]), whatever the box
+/// wrote; else to the box's last write the unpack gave the staged file, or that clamp when that is earlier, a failure to
+/// read it the failure. The PC's file is then checked against the manifest once more ([`pc_file`]), just before the
+/// move, and one in place is left ([`Placed::InPlace`]): one already holding the member's bytes, or one recording a
+/// root that a PC writer changed or made. One that changed is [`Placed::Changed`], and one the PC deleted during the
+/// run is the failure saying so. Any member whose rename is refused because
+/// something holds a file open ([`held_open`]) is not moved when its PC file is the one held, as it is when that file
+/// cannot be opened for deletion ([`held_against_replacing`]) ([`Placed::InUse`]); else the rename is tried once more,
+/// and its error, a held staged file's included, is the failure. A rename whose target folder went missing during the
+/// moves makes the folders again and checks the PC's file once more ([`Moving::retry_missing_folders`]); any other
+/// rename error is the failure at once.
+/// The stamp read after the move through a handle opened on the staged file before it, that clamp included, is returned:
+/// the moved file's own, never that of a file put at its path after the move. None when the handle cannot be opened or
+/// read, which costs the file its hash cache entry only.
+fn move_one(moving: &mut Moving<'_>, item: &Item) -> io::Result<Placed> {
+    let entry = &item.entry;
+    let path = entry.path.as_str();
+    let source = below(moving.stage, path);
+    let target = moving.target_of(path)?;
     // Its attributes alone: a handle open on the staged file, sharing its deletion, then neither refuses nor is moved.
     let staged = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
         .open(&source)?;
     // The unpack set the box's last write on the staged file; one the run did not write keeps it when it is earlier.
     let last_write = match item.wrote {
-        Wrote::ThisRun => stamped,
-        Wrote::Earlier => staged.metadata()?.modified()?.min(stamped),
+        Wrote::ThisRun => moving.stamped,
+        Wrote::Earlier => staged.metadata()?.modified()?.min(moving.stamped),
     };
     staged.set_modified(last_write)?;
     drop(staged);
     // A file refused here was checked before the moves; one that changed in between is [`Placed::Changed`], which ends a
     // run whose moves began with none as the checks' own refusal did, one deleted in between is the failure saying so,
     // and one in place is left as it is.
-    match pc_file(root, entry, manifest).map_err(io::Error::other)? {
-        Pc::AsHeld => {}
-        Pc::InPlace => return Ok(Placed::InPlace),
-        Pc::Changed => return Ok(Placed::Changed),
-        Pc::Deleted => return Err(io::Error::other(format!("{path} was deleted during the run"))),
+    if let Some(placed) = moving.checked(entry)? {
+        return Ok(placed);
     }
     // Its attributes alone, every sharing given: the handle neither refuses the move nor any other opener.
     let handle = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(&source);
-    let target = below(root, path);
-    if let Err(error) = fs::rename(&source, &target) {
-        if !held_open(&error) {
-            return Err(error);
-        }
-        if held_against_replacing(&target) {
-            return Ok(Placed::InUse);
-        }
-        // The PC's file is free or missing: the staged file was held, or the PC file's holder let go since. One more
-        // rename tells them apart, and its error is the failure.
-        fs::rename(&source, &target)?;
+    if let Some(placed) = moving.renamed(&source, &target, entry)? {
+        return Ok(placed);
     }
     // No stamp is the right answer for a handle that cannot be opened or read: the file is installed, its hash not kept.
     Ok(Placed::Moved(
@@ -1311,8 +1397,8 @@ mod tests {
 
     use super::outputs::{Cause, Narrowed};
     use super::{
-        Bringing, Checked, Index, Installed, Kind as RefusalKind, Moved, Moves, Refused, Skip, Unmet, Unmoved, Unrewritable, cached, checked, ending,
-        install_start_line, moved, own_logs, reasons, rewritten, said, stage_made, success_line, tracked, unmet_of, unpacked,
+        Bringing, Checked, Index, Installed, Kind as RefusalKind, Moved, Moves, Moving, Placed, Refused, Skip, Unmet, Unmoved, Unrewritable, cached,
+        checked, ending, install_start_line, moved, own_logs, reasons, rewritten, said, stage_made, success_line, tracked, unmet_of, unpacked,
     };
     use crate::boxside::outputs::OUTPUTS_BUDGET;
     use crate::outputs::archive::{Entry, PcFiles, UnpackError, pack};
@@ -2208,6 +2294,89 @@ mod tests {
 
         assert_eq!(unmoved, Err(Unmoved::Interrupted { done: 1 }));
         assert_eq!(files_below(&root), ["bin/a.txt"]);
+    }
+
+    #[test]
+    fn a_folder_deleted_during_the_moves_is_made_again_for_the_next_file() {
+        let folder = scratch("move-folder-deleted");
+        let (stage, root) = (folder.join("stage"), folder.join("root"));
+        put(&stage, "fresh/a.txt", b"a");
+        put(&stage, "fresh/b.txt", b"b");
+        fs::create_dir_all(&root).expect("the root can be made");
+        let entries = [entry("fresh/a.txt"), entry("fresh/b.txt")];
+
+        let moved = moved((&stage, &root), &this_run(&entries), &Manifest::default(), an_hour_ago(), |done| {
+            if done == 1 {
+                fs::remove_dir_all(root.join("fresh")).expect("the folder can be removed with its file");
+            }
+            true
+        })
+        .expect("the folder is made again for the next file");
+
+        let paths: Vec<&str> = moved.moved.iter().map(|moved| moved.entry.path.as_str()).collect();
+        assert_eq!(paths, ["fresh/a.txt", "fresh/b.txt"], "both files are installed");
+        assert_eq!(fs::read_to_string(root.join("fresh").join("b.txt")).expect("b is installed"), "b");
+    }
+
+    /// A file the PC deleted with its folder during the moves is not put back when the retry makes the folder again.
+    #[test]
+    fn a_file_deleted_with_its_folder_is_not_put_back() {
+        let folder = scratch("retry-deleted");
+        let (stage, root) = (folder.join("stage"), folder.join("root"));
+        put(&stage, "fresh/a.txt", b"box");
+        fs::create_dir_all(&root).expect("the root can be made");
+        let mut manifest = Manifest::default();
+        manifest.insert(
+            "fresh/a.txt".to_owned(),
+            Held {
+                stamp: Stamp { size: 3, modified: 1 },
+                sha256: "0".repeat(64),
+            },
+        );
+        let source = super::below(&stage, "fresh/a.txt");
+        let target = super::below(&root, "fresh/a.txt");
+        let mut moving = Moving {
+            stage: &stage,
+            root: &root,
+            manifest: &manifest,
+            stamped: an_hour_ago(),
+            checked: HashSet::new(),
+        };
+
+        let error = moving
+            .retry_missing_folders(&source, &target, &member("fresh/a.txt", b"box"))
+            .expect_err("the deleted file is not put back");
+
+        assert!(error.to_string().ends_with("fresh/a.txt was deleted during the run"), "{error}");
+        assert!(!target.exists(), "nothing is put back where the PC deleted it");
+    }
+
+    /// A file the PC made again with its folder during the moves is not overwritten when the retry makes the folder
+    /// again.
+    #[test]
+    fn a_file_made_again_with_its_folder_is_not_overwritten() {
+        let folder = scratch("retry-rebuilt");
+        let (stage, root) = (folder.join("stage"), folder.join("root"));
+        put(&stage, "fresh/a.txt", b"box");
+        put(&root, "fresh/a.txt", b"pc");
+        let manifest = manifest_of(&root, &["fresh/a.txt"]);
+        put(&root, "fresh/a.txt", b"new");
+        let source = super::below(&stage, "fresh/a.txt");
+        let target = super::below(&root, "fresh/a.txt");
+        let mut moving = Moving {
+            stage: &stage,
+            root: &root,
+            manifest: &manifest,
+            stamped: an_hour_ago(),
+            checked: HashSet::new(),
+        };
+
+        let placed = moving
+            .retry_missing_folders(&source, &target, &member("fresh/a.txt", b"box"))
+            .expect("the PC's file is checked");
+
+        assert_eq!(placed, Some(Placed::Changed));
+        assert_eq!(fs::read(&target).expect("the PC's file stays"), b"new");
     }
 
     /// Makes `link` a junction to the folder `target`.

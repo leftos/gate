@@ -4302,6 +4302,10 @@ A command that names none of those, whose first positional word is a folder that
 
     Each file is then moved with a rename, after a link and junction check on the way, its last write set in the stage before the move (the snapshot time below) and the PC file checked against the manifest once more just before the rename (a file found holding the member's bytes only then is left in place, as above).
 
+    Each folder on the way is made and checked once in one unpack and once in one set of moves, at its first file, since that work was half of a large install's time. A folder swapped for a junction part-way is so caught at its first file only.
+
+    A folder that goes missing during the moves (a clean on the PC) is made and checked again when a rename finds no path. The PC's file is then checked against the manifest once more before the rename is tried again: a file deleted with its folder refuses the install and is not put back, and one the PC made again is left as a changed file.
+
     **The snapshot time.** The last write a moved file takes, when the archive's list does not mark it `unwritten` (the run wrote it), whatever the box wrote, is the time the attempt began its snapshot on the PC, clamped to the PC's clock as the moves begin; a sibling pair's roots take the same attempt's time, and a retried attempt takes its own.
 
     A file the list marks `unwritten` (sent because the PC lacks it, or under `OutputsFull`, or because the box's listing before the command failed) takes its own box write time (a member's whole-second tar time, a copy's listed `modified`), clamped to the least of that, the snapshot time and the PC's clock, so an output an earlier build left on the box never looks newer than a source edited after it was built. An archive whose list carries no such key installs every file as written by the run.

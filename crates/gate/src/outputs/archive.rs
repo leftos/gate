@@ -7,7 +7,8 @@
 //! copy from its member or the PC's file, hashing it as it is written. Writer and reader stream: what either holds in
 //! memory does not grow with a file's size.
 
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -200,7 +201,8 @@ fn pack_file<W: Write>(packer: &mut Packer<W>, file: &Found, opened: &File, data
 /// more than `limits.files` files, that decompresses to more than `limits.bytes` bytes, or whose stream as sent passes
 /// zstd's worst case for `limits.bytes` bytes, is refused as it passes the limit; a member whose size or SHA-256
 /// differs from the list's, a member the list lacks or one it holds that the archive lacks is refused after
-/// extraction.
+/// extraction. Each folder of a member's path is made and checked once for the unpack; a later member below it looks
+/// at no folder again.
 ///
 /// Each copy the list holds is then made in the destination, with the last write its item lists: from the first member
 /// holding its SHA-256, else from a file below `pc`'s root that its manifest holds with that SHA-256, found inside the
@@ -232,21 +234,27 @@ fn extract_into(source: impl Read, destination: &Path, limits: Limits, folder_li
         root,
         folders: Folders {
             budget: FolderBudget::new(folder_limit),
+            checked: HashSet::new(),
         },
         pc,
         held: &held,
+        inside: OnceCell::new(),
     };
     extract(source, limits, &held, pc.go_on, &mut place)
 }
 
 /// The Windows box's [`Place`]: each member and copy written below `root`, through the folders it makes there, which
-/// `folders` counts; a copy no member holds made from the first file below `pc`'s root that `held` names for it whose
-/// bytes still hash to it as they are copied ([`copy_from_pc`]), and every copy asking `pc`'s `go_on` after each buffer.
+/// `folders` counts and checks once for the unpack; a copy no member holds made from the first file below `pc`'s root
+/// that `held` names for it whose bytes still hash to it as they are copied ([`Unpacking::copy_from_pc`]), and every
+/// copy asking `pc`'s `go_on` after each buffer. `pc`'s root is resolved once for the unpack, at its first copy from
+/// the PC.
 struct Unpacking<'a> {
     root: PathBuf,
     folders: Folders,
     pc: &'a PcFiles<'a>,
     held: &'a HeldBy<'a>,
+    /// The final path of `pc`'s root, resolved at the first copy from the PC.
+    inside: OnceCell<PathBuf>,
 }
 
 impl Place for Unpacking<'_> {
@@ -271,7 +279,7 @@ impl Place for Unpacking<'_> {
             .map_err(|error| in_context(&target, &error))?;
         match from {
             CopyFrom::Member(member) => copy_member(&below(&self.root, member), &mut file, &target, entry, self.pc.go_on)?,
-            CopyFrom::Pc => copy_from_pc(self.pc, self.held, &mut file, &target, entry)?,
+            CopyFrom::Pc => self.copy_from_pc(&mut file, &target, entry)?,
         }
         file.set_modified(modified)
             .map_err(|error| UnpackError::Fault(in_context(&target, &error)))
@@ -289,30 +297,38 @@ fn copy_member(full: &Path, file: &mut File, target: &Path, entry: &Entry, go_on
     Ok(())
 }
 
-/// Copies into `file`, the new file `target`, the first file below `pc`'s root that `held` names for `entry`'s
-/// SHA-256, in the manifest's order, whose bytes hash to it as they are copied, asking `pc`'s `go_on` after each
-/// buffer. One missing, a link or a junction, outside the root ([`pc_source`]), unreadable, or whose bytes now differ is
-/// passed over for the next. Else the refusal, naming each file tried and why it was passed over ([`no_pc_file`]), or
-/// the interrupt.
-fn copy_from_pc(pc: &PcFiles<'_>, held: &HeldBy<'_>, file: &mut File, target: &Path, entry: &Entry) -> Result<(), UnpackError> {
-    // Resolved as each source's final path is: `canonicalize` is `GetFinalPathNameByHandleW` on the opened folder.
-    let inside = fs::canonicalize(pc.root).map_err(|error| in_context(pc.root, &error))?;
-    let mut tried: Vec<(&str, String)> = Vec::new();
-    for &(path, _) in held.get(entry.sha256.as_str()).into_iter().flatten() {
-        let source = match pc_source(&below(pc.root, path), &inside) {
-            Ok(source) => source,
-            Err(why) => {
-                tried.push((path, why));
-                continue;
-            }
+impl Unpacking<'_> {
+    /// Copies into `file`, the new file `target`, the first file below `pc`'s root that `held` names for `entry`'s
+    /// SHA-256, in the manifest's order, whose bytes hash to it as they are copied, asking `pc`'s `go_on` after each
+    /// buffer. One missing, a link or a junction, outside the root ([`pc_source`]), unreadable, or whose bytes now differ is
+    /// passed over for the next. Else the refusal, naming each file tried and why it was passed over ([`no_pc_file`]), or
+    /// the interrupt. The root is resolved once for the unpack, at this first copy from the PC: its error is the refusal
+    /// of that first copy, and an archive with no such copy never resolves it.
+    fn copy_from_pc(&mut self, file: &mut File, target: &Path, entry: &Entry) -> Result<(), UnpackError> {
+        // Resolved as each source's final path is: `canonicalize` is `GetFinalPathNameByHandleW` on the opened folder.
+        let inside = if let Some(inside) = self.inside.get() {
+            inside.as_path()
+        } else {
+            let resolved = fs::canonicalize(self.pc.root).map_err(|error| in_context(self.pc.root, &error))?;
+            self.inside.get_or_init(|| resolved).as_path()
         };
-        match copy_into(source, file, target, entry.size, pc.go_on)? {
-            Ok((sha256, size)) if sha256 == entry.sha256 && size == entry.size => return Ok(()),
-            Ok(_) => tried.push((path, "other content".to_owned())),
-            Err(error) => tried.push((path, format!("unreadable: {error}"))),
+        let mut tried: Vec<(&str, String)> = Vec::new();
+        for &(path, _) in self.held.get(entry.sha256.as_str()).into_iter().flatten() {
+            let source = match pc_source(&below(self.pc.root, path), inside) {
+                Ok(source) => source,
+                Err(why) => {
+                    tried.push((path, why));
+                    continue;
+                }
+            };
+            match copy_into(source, file, target, entry.size, self.pc.go_on)? {
+                Ok((sha256, size)) if sha256 == entry.sha256 && size == entry.size => return Ok(()),
+                Ok(_) => tried.push((path, "other content".to_owned())),
+                Err(error) => tried.push((path, format!("unreadable: {error}"))),
+            }
         }
+        Err(no_pc_file(entry, &tried))
     }
-    Err(no_pc_file(entry, &tried))
 }
 
 /// The PC file `full` opened as a copy's source: the file itself, never a link's target, whose final path, as the
@@ -360,7 +376,8 @@ pub(crate) fn below(root: &Path, path: &str) -> PathBuf {
     path.split('/').fold(root.to_path_buf(), |full, part| full.join(part))
 }
 
-/// The full path of the member `path` below the folder `root`, making each folder between them that does not exist;
+/// The full path of the member `path` below the folder `root`, making each folder between them that does not exist
+/// and checking it once for the unpack ([`Folders`]), passing over each folder already made or found and checked;
 /// else the refusal, when the full path leaves `root`, a folder on the way is a link, a junction or not a folder, or
 /// `folders` may make no more.
 fn target_below(root: &Path, path: &str, folders: &mut Folders) -> Result<PathBuf, UnpackError> {
@@ -373,15 +390,22 @@ fn target_below(root: &Path, path: &str, folders: &mut Folders) -> Result<PathBu
     let mut folder = root.to_path_buf();
     for part in parents.split('/').filter(|part| !part.is_empty()) {
         folder.push(part);
+        if folders.checked.contains(&folder) {
+            continue;
+        }
         folders.make(&folder)?;
         check_folder(&folder)?;
+        folders.checked.insert(folder.clone());
     }
     Ok(target)
 }
 
-/// The folders an extraction has made, and the most it may make.
+/// The folders an extraction has made or found and checked, each once for the unpack, and the most it may make.
 struct Folders {
     budget: FolderBudget,
+    /// Each folder the unpack has made or found and checked, below the destination; a later member below one adds
+    /// none.
+    checked: HashSet<PathBuf>,
 }
 
 impl Folders {
@@ -419,6 +443,7 @@ pub(crate) fn check_folder(folder: &Path) -> io::Result<()> {
 #[expect(clippy::expect_used, reason = "a test that cannot make its files or archives must fail loudly")]
 mod tests {
     use std::cell::Cell;
+    use std::collections::HashSet;
     use std::fs;
     use std::io::{self, Read, Write};
     use std::os::windows::fs::OpenOptionsExt;
@@ -431,7 +456,7 @@ mod tests {
         Entry, Item, LIST_NAME, LONG_NAME_LIMIT, Limits, MEMBER_LIMIT, UnpackError, WINDOW_LOG_MAX, list_json, read_members, sent_limit,
     };
 
-    use super::{Packer, PcFiles, extract_into, pack, pack_file, unpack};
+    use super::{FolderBudget, Folders, Packer, PcFiles, extract_into, pack, pack_file, target_below, unpack};
     use crate::boxside::outputs::OUTPUTS_BUDGET;
     use crate::outputs::glob::Globs;
     use crate::outputs::hash::sha256_of;
@@ -1392,6 +1417,37 @@ mod tests {
             extract_alone(&archive[..], &made("folders-fit"), LIMIT, 3).is_ok(),
             "three folders fit a cap of three"
         );
+    }
+
+    /// Each folder of an archive's members' paths is in the unpack's [`Folders`] once, and a second path below the
+    /// same folders adds none.
+    #[test]
+    fn an_archive_s_folders_are_each_checked_once_for_the_unpack() {
+        let archive = raw(
+            &[
+                (b"bin/sub/a.dll", EntryType::Regular, b"a"),
+                (b"bin/sub/b.dll", EntryType::Regular, b"b"),
+                (b"bin/c.dll", EntryType::Regular, b"c"),
+            ],
+            &[entry("bin/sub/a.dll", b"a"), entry("bin/sub/b.dll", b"b"), entry("bin/c.dll", b"c")],
+        );
+        let destination = scratch("folders-once");
+        unpack_alone(&archive[..], &destination, LIMIT).expect("the archive extracts");
+        assert_eq!(files_below(&destination), ["bin/c.dll", "bin/sub/a.dll", "bin/sub/b.dll"]);
+
+        let root = made("folders-once-checked");
+        let mut folders = Folders {
+            budget: FolderBudget::new(MEMBER_LIMIT),
+            checked: HashSet::new(),
+        };
+        for path in ["bin/sub/a.dll", "bin/sub/b.dll", "bin/c.dll"] {
+            target_below(&root, path, &mut folders).expect("the member's folders");
+        }
+        let checked = HashSet::from([root.join("bin"), root.join("bin").join("sub")]);
+        assert_eq!(folders.checked, checked, "each folder once for the unpack");
+
+        target_below(&root, "bin/sub/d.dll", &mut folders).expect("a second path below the same folders");
+        assert_eq!(folders.checked, checked, "a second path below them adds none");
     }
 
     #[test]
