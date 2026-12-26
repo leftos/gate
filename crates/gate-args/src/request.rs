@@ -461,6 +461,8 @@ pub struct TestSeams {
     pub poll_ms: Option<u64>,
     /// The poll of a routed run's wait behind the builder drain (`--test-drain-poll-ms`).
     pub drain_poll_ms: Option<u64>,
+    /// The stall window in milliseconds, in place of `--stall` (`--test-stall-ms`): the whole run's, or with
+    /// `remote_watch_call` or `remote_cut_from_line` given, one remote call's alone.
     pub stall_ms: Option<u64>,
     /// Whether the local watchdog's stall window runs only from the command's first output byte, so a quiet start is no
     /// stall.

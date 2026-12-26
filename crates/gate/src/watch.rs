@@ -1390,15 +1390,18 @@ fn escaped_cpu(counted: &[(u32, u64)], times: impl Fn(u32) -> io::Result<Option<
 }
 
 /// What a run of `request` is watched for: its `ceiling` in whole seconds as its take resolved it, its stall window, and
-/// whether it runs through WSL, as a command whose first word names `wsl` does.
+/// whether it runs through WSL, as a command whose first word names `wsl` does. The window is `--test-stall-ms` only
+/// when that is the whole run's: with a remote call named for it, or the run call's from a line, it is `--stall`.
 fn config(request: &RunRequest, ceiling: u64) -> Config {
+    let seams = &request.test_seams;
+    let one_call = seams.remote_watch_call.is_some() || seams.remote_cut_from_line.is_some();
     Config {
         timeout: ceiling,
-        stall: request
-            .test_seams
+        stall: seams
             .stall_ms
+            .filter(|_| !one_call)
             .map_or(Duration::from_secs(request.stall), Duration::from_millis),
-        stall_from_output: request.test_seams.stall_from_output,
+        stall_from_output: seams.stall_from_output,
         wsl: request.command.first().is_some_and(|word| is_wsl_command(&word.to_string_lossy())),
     }
 }
@@ -1792,6 +1795,35 @@ mod tests {
             "wsl.exe by path"
         );
         assert!(!config(&request(&["cargo", "test"]), 60).wsl, "any other command is not a wsl one");
+    }
+
+    #[test]
+    fn the_run_here_takes_the_stall_seam_only_when_it_is_not_one_call_s_window() {
+        let stall_of = |seams: TestSeams| {
+            let mut request = request(&["cargo", "test"]);
+            request.test_seams = seams;
+            config(&request, 60).stall
+        };
+        let seam = || TestSeams {
+            stall_ms: Some(300),
+            ..TestSeams::default()
+        };
+        assert_eq!(stall_of(seam()), Duration::from_millis(300), "the seam alone is the whole run's window");
+        let watched = TestSeams {
+            remote_watch_call: Some("preflight".to_owned()),
+            ..seam()
+        };
+        assert_eq!(stall_of(watched), Duration::from_secs(60), "the named call's window, so --stall here");
+        let from_line = TestSeams {
+            remote_cut_from_line: Some("ready".to_owned()),
+            ..seam()
+        };
+        assert_eq!(
+            stall_of(from_line),
+            Duration::from_secs(60),
+            "the builder's run call's window, so --stall here"
+        );
+        assert_eq!(stall_of(TestSeams::default()), Duration::from_secs(60), "no seam is --stall");
     }
 
     #[test]
