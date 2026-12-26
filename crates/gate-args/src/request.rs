@@ -191,6 +191,9 @@ pub struct BoxSeams {
     /// How long, in milliseconds, `gate box run`'s pack waits once its archive file is made, before it writes the
     /// archive's first byte; `None` without the feature, and the pack does not wait.
     pub pack_delay_ms: Option<u64>,
+    /// How long, in milliseconds, each wait of `gate box` for memory lasts in place of the built-in half second, the first
+    /// try of each file call that waits failing for want of it; `None` without the feature, and no try is made to fail.
+    pub short_memory_ms: Option<u64>,
     /// How long each of `gate box`'s long git steps (`fetch`, `checkout`, `lfs checkout`, `clean`, `add -A`, `push`,
     /// prune's `gc --auto`) may take, in milliseconds, in place of the built-in 30 minutes; a step `git_limit` names keeps that limit.
     /// `None` without the feature.

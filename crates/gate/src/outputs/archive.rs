@@ -31,6 +31,7 @@ pub(crate) use gate_inputs::archive::{Entry, UnpackError, sent_limit};
 
 use crate::outputs::hash::Hashing;
 use crate::outputs::manifest::{Chosen, HeldBy, Manifest, Wrote};
+use crate::outputs::short_memory::{Patient, patient};
 use crate::outputs::walk::{Found, in_context, stamp_of};
 
 /// The most copies of one unpack made at once: a copy reads from the disk and through the virus scanner, so the threads
@@ -57,10 +58,11 @@ pub(crate) struct PcFiles<'a> {
 /// last write are still those the walk found before it was hashed, and that hash is the SHA-256 a member packed before
 /// it was read to or one `held` holds. Every other file is packed as a member: read once, hashed as it is read, its
 /// header holding the size and last write it had when it was opened; one whose size or last write changes while it is
-/// read fails the pack.
+/// read fails the pack. In a box that waits, a call on a file that fails while Windows is short of memory is tried
+/// again ([`patient`]).
 pub(crate) fn pack(sink: impl Write, root: &Path, files: &[Chosen<'_>], held: &HeldBy<'_>) -> io::Result<Packed> {
     // Resolved once, as each file's final path is: `canonicalize` is `GetFinalPathNameByHandleW` on the opened folder.
-    let root = fs::canonicalize(root).map_err(|error| in_context(root, &error))?;
+    let root = patient(|| fs::canonicalize(root)).map_err(|error| in_context(root, &error))?;
     packed_below(sink, files, |_| &root, held)
 }
 
@@ -76,7 +78,7 @@ pub(crate) fn pack_rooted(sink: impl Write, files: &[Chosen<'_>], roots: &[&Path
         if let Some(at) = resolved.iter().position(|(known, _)| known == root) {
             indexes.push(at);
         } else {
-            resolved.push((root, fs::canonicalize(root).map_err(|error| in_context(root, &error))?));
+            resolved.push((root, patient(|| fs::canonicalize(root)).map_err(|error| in_context(root, &error))?));
             indexes.push(resolved.len() - 1);
         }
     }
@@ -104,9 +106,9 @@ fn packed_below<'r>(sink: impl Write, files: &[Chosen<'_>], root_of: impl Fn(usi
 /// now. Else why it failed.
 fn pack_one<W: Write>(packer: &mut Packer<W>, root: &Path, chosen: &Chosen<'_>, known: impl Fn(&str) -> Option<u64>) -> io::Result<()> {
     let file = chosen.file;
-    let opened = open_plain(&file.full)?;
+    let opened = patient(|| open_plain(&file.full))?;
     check_inside(&opened, root, file)?;
-    let before = opened.metadata()?;
+    let before = patient(|| opened.metadata())?;
     let modified = seconds_since_1970(file, before.modified()?)?;
     let copied = chosen
         .sha256
@@ -115,7 +117,7 @@ fn pack_one<W: Write>(packer: &mut Packer<W>, root: &Path, chosen: &Chosen<'_>, 
         .and_then(|sha256| Some((sha256, known(sha256)?)));
     match copied {
         Some((sha256, size)) => packer.copy(&file.path, size, modified, sha256, chosen.wrote),
-        None => pack_file(packer, file, &opened, &opened, chosen.wrote),
+        None => pack_file(packer, file, &opened, Patient::new(&opened), chosen.wrote),
     }
 }
 
@@ -129,7 +131,7 @@ fn seconds_since_1970(file: &Found, written: SystemTime) -> io::Result<u64> {
 
 /// Refuses the open file `opened`, found as `file`, when its final path is not inside the final path `root`.
 fn check_inside(opened: &File, root: &Path, file: &Found) -> io::Result<()> {
-    if final_path(opened)?.starts_with(root) {
+    if patient(|| final_path(opened))?.starts_with(root) {
         Ok(())
     } else {
         Err(refused(format!("{} resolves outside the work folder", file.path)))
@@ -179,11 +181,11 @@ fn open_plain(path: &Path) -> io::Result<File> {
 /// header holds the size and last write `opened` has before the read, and a file whose size or last write
 /// differs after it fails the pack.
 fn pack_file<W: Write>(packer: &mut Packer<W>, file: &Found, opened: &File, data: impl Read, wrote: Wrote) -> io::Result<()> {
-    let before = opened.metadata()?;
+    let before = patient(|| opened.metadata())?;
     let written = before.modified()?;
     let modified = seconds_since_1970(file, written)?;
     packer.add(&file.path, before.len(), modified, data, wrote)?;
-    let after = opened.metadata()?;
+    let after = patient(|| opened.metadata())?;
     if after.len() == before.len() && after.modified()? == written {
         Ok(())
     } else {
@@ -571,6 +573,7 @@ mod tests {
     use crate::outputs::glob::Globs;
     use crate::outputs::hash::sha256_of;
     use crate::outputs::manifest::{Chosen, Held, HeldBy, Manifest, Wrote};
+    use crate::outputs::short_memory::with_faults;
     use crate::outputs::walk::{Found, Stamp, walk};
     use crate::test_support::junction;
 
@@ -1642,6 +1645,38 @@ mod tests {
             full,
             stamp: Stamp { size: 0, modified: 0 },
         }
+    }
+
+    #[test]
+    fn each_call_that_packs_a_member_is_tried_again_when_memory_is_short() {
+        let found = one_file("short-member", "a.dll", b"abc");
+        let root = found.full.parent().expect("the file has a folder");
+        let mut archive = Vec::new();
+
+        let (packed, faults) = with_faults(|| pack(&mut archive, root, &[Chosen::new(&found, Wrote::ThisRun)], &HeldBy::new()));
+
+        let packed = packed.expect("a shortage that passes does not fail the pack");
+        assert_eq!(packed.entries, [entry("a.dll", b"abc")]);
+        assert_eq!(faults, 7, "canonicalize, open, final path, metadata, metadata, one read, metadata");
+        let destination = scratch("short-member-out");
+        unpack_alone(&archive[..], &destination, LIMIT).expect("the archive extracts");
+        assert_eq!(fs::read(destination.join("a.dll")).expect("a.dll came back"), b"abc");
+    }
+
+    #[test]
+    fn each_call_that_packs_a_copy_is_tried_again_when_memory_is_short() {
+        let source = scratch("short-copy");
+        fs::create_dir_all(&source).expect("the folder can be made");
+        written_at(&source, "a.dll", b"abc", 1_600_000_000);
+        let found = walked(&source);
+        let chosen = pre_hashed(&found);
+        let manifest = held_at(&[("held.dll", b"abc")]);
+
+        let (packed, faults) = with_faults(|| pack(io::sink(), &source, &chosen, &manifest.by_hash(&[])));
+
+        let packed = packed.expect("a shortage that passes does not fail the pack");
+        assert_eq!(packed.entries, [entry("a.dll", b"abc")]);
+        assert_eq!(faults, 4, "canonicalize, open, final path, metadata");
     }
 
     #[test]

@@ -18,6 +18,7 @@ use gate_inputs::walk::{Walked, relative_path};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 use crate::outputs::glob::Globs;
+use crate::outputs::short_memory::patient;
 
 pub(crate) use gate_inputs::manifest::Stamp;
 pub(crate) use gate_inputs::walk::Found;
@@ -98,16 +99,20 @@ fn walk_tree(root: &Path, globs: &Globs, noting: bool, skip_virtualenvs: bool) -
 impl Walker<'_> {
     /// Visits each entry of `folder`; else the error that stopped the read. A folder read only to count goes on past an
     /// entry whose metadata cannot be read, which is then not counted: the count only names files the run leaves out.
-    /// A virtualenv below the root is visited not at all, counted or not.
+    /// A virtualenv below the root is visited not at all, counted or not. A folder that is not only counted is listed
+    /// whole before its first visit, its calls tried again in a box that waits while Windows is short of memory.
     fn read(&mut self, folder: &Folder) -> io::Result<()> {
-        if self.skip_virtualenvs && !folder.relative.is_empty() && is_virtualenv(&folder.full)? {
+        if self.skip_virtualenvs && !folder.relative.is_empty() && is_virtualenv(folder)? {
             return Ok(());
         }
-        for entry in fs::read_dir(&folder.full).map_err(|error| in_context(&folder.full, &error))? {
-            let entry = entry.map_err(|error| in_context(&folder.full, &error))?;
-            let visited = self.visit(&entry, folder);
-            if !folder.counting {
-                visited?;
+        if folder.counting {
+            for entry in fs::read_dir(&folder.full).map_err(|error| in_context(&folder.full, &error))? {
+                let entry = entry.map_err(|error| in_context(&folder.full, &error))?;
+                let _ = self.visit(&entry, folder);
+            }
+        } else {
+            for entry in listed(&folder.full)? {
+                self.visit(&entry, folder)?;
             }
         }
         Ok(())
@@ -157,11 +162,20 @@ impl Walker<'_> {
     }
 }
 
+/// Every entry of `folder`, its open and its whole listing made as one call, tried again in a box that waits while
+/// Windows is short of memory ([`patient`]).
+fn listed(folder: &Path) -> io::Result<Vec<DirEntry>> {
+    patient(|| fs::read_dir(folder)?.collect::<io::Result<Vec<_>>>()).map_err(|error| in_context(folder, &error))
+}
+
 /// Whether `folder` is a Python virtualenv: it holds `pyvenv.cfg`, which is no folder. The name is matched in any case,
-/// as NTFS and Python match it here; a name that is gone is no marker, and any other failed look is the error.
-fn is_virtualenv(folder: &Path) -> io::Result<bool> {
-    let marker = folder.join("pyvenv.cfg");
-    match fs::symlink_metadata(&marker) {
+/// as NTFS and Python match it here; a name that is gone is no marker, and any other failed look is the error. The look
+/// is tried again in a box that waits while Windows is short of memory, unless the folder is only counted.
+fn is_virtualenv(folder: &Folder) -> io::Result<bool> {
+    let marker = folder.full.join("pyvenv.cfg");
+    let look = || fs::symlink_metadata(&marker);
+    let looked = if folder.counting { look() } else { patient(look) };
+    match looked {
         Ok(metadata) => Ok(!metadata.is_dir()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(in_context(&marker, &error)),
@@ -204,6 +218,7 @@ pub(crate) mod tests {
 
     use super::{Found, verbatim, walk, walk_outputs, walk_with_refused};
     use crate::outputs::glob::Globs;
+    use crate::outputs::short_memory::with_faults;
 
     /// A scratch folder for one test, emptied first, holding a file at each `/`-separated path of `files`, its text
     /// the path; the output modules' own tests share it.
@@ -468,6 +483,24 @@ pub(crate) mod tests {
     fn a_verbatim_path_keeps_a_unc_share() {
         let full = verbatim(Path::new(r"\\srv\sh\a"), OsStr::new("con")).expect("a UNC path is absolute");
         assert_eq!(full.as_os_str(), r"\\?\UNC\srv\sh\a\con");
+    }
+
+    #[test]
+    fn a_walk_tries_the_probe_and_the_read_of_each_folder_again_when_memory_is_short() {
+        let root = tree("short-walk", &["a.txt", "sub/b.txt"]);
+        let (found, faults) = with_faults(|| walk_outputs(&root, &globs(&["**"])));
+        let found = found.expect("a shortage that passes does not fail the walk");
+        assert_eq!(paths_of(&found), ["a.txt", "sub/b.txt"]);
+        assert_eq!(faults, 3, "the root's read, the folder's probe and the folder's read");
+    }
+
+    #[test]
+    fn a_walk_waits_for_no_folder_it_only_counts() {
+        let root = tree("short-counted", &["x~1/a.dll"]);
+        let (walked, faults) = with_faults(|| walk_with_refused(&root, &globs(&["**/*.dll"])));
+        let walked = walked.expect("a shortage that passes does not fail the walk");
+        assert_eq!(paths_of(&walked.refused), ["x~1/a.dll"]);
+        assert_eq!(faults, 1, "the root's read alone");
     }
 
     #[test]

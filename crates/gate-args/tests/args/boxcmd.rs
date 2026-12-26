@@ -275,6 +275,22 @@ fn the_box_lock_wait_seam_parses_above_zero() {
 
 #[cfg(feature = "test-seams")]
 #[test]
+fn the_box_short_memory_seam_parses_above_zero() {
+    let mut words = vec!["box", "--test-box-short-memory-ms", "1"];
+    words.extend_from_slice(&hold_words(&["--root", r"C:\x", "--holder", "ci 7", "--ceiling", "60"], &["a"])[1..]);
+    let seams = BoxSeams {
+        short_memory_ms: Some(1),
+        ..BoxSeams::default()
+    };
+    assert_eq!(invocation(&words), held_with(seams, 0, vec![OsString::from("a")]));
+    words[2] = "0";
+    let refused = problems(&words);
+    assert_eq!(refused.len(), 1, "a wait of 0 is refused: {refused:?}");
+    assert!(refused[0].contains("--test-box-short-memory-ms"), "{refused:?}");
+}
+
+#[cfg(feature = "test-seams")]
+#[test]
 fn the_box_park_pack_seam_takes_a_path() {
     let mut words = vec!["box", "--test-box-park-pack", "/tmp/park"];
     words.extend_from_slice(&hold_words(&["--root", r"C:\x", "--holder", "ci 7", "--ceiling", "60"], &["a"])[1..]);

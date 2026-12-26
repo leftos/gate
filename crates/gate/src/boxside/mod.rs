@@ -42,6 +42,7 @@ use gate_wire::{PathForm, Payload, version_line};
 
 use crate::answer::{FAILED_STATUS, USAGE_STATUS};
 use crate::console::Console;
+use crate::outputs::short_memory;
 use crate::remote::{INSTALL_STATUS, install_untrusted_line};
 
 /// The most bytes the request line on stdin may take, its newline included.
@@ -70,6 +71,8 @@ pub(crate) fn answer(request: &BoxRequest, console: &mut Console) -> u32 {
     let seams = &request.seams;
     // Before any verb runs git, so every git step of this box takes the seam's bound.
     preflight::set_git_limit(seams);
+    // Before any verb touches a file, so this box, unlike the PC, waits while Windows is short of memory.
+    short_memory::wait_here(seams);
     match request.verb {
         // A verb with no request never reads stdin, which the push script that runs it keeps for its own files.
         BoxVerb::RegisterDesktop => register::register(seams, console),

@@ -5935,6 +5935,13 @@ Built verbs:
   A link or a junction, to a file or to a folder, is neither followed nor listed. A folder that cannot be read, or an entry whose metadata cannot be, fails the walk; a name that is not Unicode does not.
 
   The walks of a run's outputs (each box's pack and listing, and the PC's stale-folder report) also pass over a Python virtualenv: a folder below the root holding a `pyvenv.cfg` that is no folder, looked up by name so the volume's own case rules apply. Nothing in it comes back, whatever the glob, and no line says so. A failed look at `pyvenv.cfg` fails the walk. The PC's manifest and the input walks still enter a virtualenv, so a box that does not pass over one packs only the venv files that differ.
+- Short of memory: on a Windows builder, a file call that fails with os error 1450 (no system resources), 1453 (working set quota) or 1455 (the paging file is too small) is made again every 500 ms, up to 60 times per call (`outputs/short_memory.rs`). After that, and for every other error, the call fails as it would have. No line is printed during a wait, and a stop is not looked at during one.
+
+  The calls are a walk's listing of a folder and its look at `pyvenv.cfg`, the open and reads of a file it hashes (`file_sha256`), and the pack's resolving of a root and its open, checks and reads of each file. A read is made again from the byte it started at. A folder read only to count its skipped files is never waited for.
+
+  The box turns the waiting on for its whole process before any verb runs (`short_memory::wait_here`). On the PC, which shares the code, each call is made once: its interrupt check is asked only between such calls, and a wait would leave Ctrl+C unanswered. Nothing on the Unix box waits.
+
+  `--test-box-short-memory-ms <n>` (above 0, test-seams builds) makes the first try of each such call fail with 1453 and each wait last `n` ms.
 - Manifest: the PC's list of its matching files, sent as one line of JSON and a newline, `{"files":{"<path>":{"size":<bytes>,"modified":<file time>,"sha256":"<hex>"}}}`, paths relative to the worktree root and found without regard to case.
 
   The box's pack takes each file the manifest lacks, and each it holds that the run created or changed (the box's stat listing from just before the command lacks it or holds another size or last write) whose SHA-256 differs from the manifest's, skipping the paths of the run's back commit.

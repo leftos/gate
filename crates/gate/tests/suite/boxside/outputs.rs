@@ -2204,6 +2204,24 @@ fn box_run_with_a_pack_delay_still_packs_its_failed_run_set() {
     assert_eq!(archive_members(&archive_path(&payload)), ["dumps/a.dmp"], "the dump alone");
 }
 
+/// Each file call of a box that is short of memory once is tried again, so a passing run's outputs still come back.
+#[test]
+fn box_run_brings_its_outputs_back_when_each_read_is_short_of_memory_once() {
+    let case = Case::new("box_outputs_short_memory");
+    let command = [FAKE_TOOL, "write", r"bin\a.txt", "a", "write", r"bin\b.txt", "b"];
+    let mut payload = outputs_payload(&case, &command, &["bin/**"]);
+    snapshot(&case, &mut payload, &[IGNORE_BIN]);
+
+    let call = box_call(&case, &["box", "--test-box-short-memory-ms", "1", "run"], &self::payload(&payload));
+    let outcome = finish_with_manifest(call, &manifest(&[]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(has_line(&outcome.stderr, &packed_line(&payload, 2)), "{outcome:?}");
+    assert_eq!(archive_members(&archive_path(&payload)), ["bin/a.txt", "bin/b.txt"]);
+    assert!(!outcome.stderr.contains("os error 1453"), "{outcome:?}");
+    assert!(!outcome.stdout.contains("os error 1453"), "{outcome:?}");
+}
+
 /// The `outputs` payload of the work folder `k`'s archive, asking for a data channel on loopback from loopback with the
 /// case's proofs, and the archive's path, written with `bytes` unless `bytes` is `None`.
 fn channel_payload(case: &Case, bytes: Option<&[u8]>) -> (Value, PathBuf) {
