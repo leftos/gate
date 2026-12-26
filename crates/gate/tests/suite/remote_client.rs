@@ -8526,12 +8526,11 @@ fn a_corrupt_hashes_file_is_ignored_and_replaced() {
     assert_eq!(hashes(&case)["files"], json!({}), "{outcome:?}");
 }
 
-/// While the pending marker stands the manifest takes no hash from the cache, and the cache is saved from the hashes
-/// the build read: a cache saying the PC holds what the builder writes still sees the file come back, and then holds
-/// the hash of the file the outputs step put in place, stamped with the run's snapshot time, which the seam puts an
-/// hour back.
+/// While the pending marker stands the manifest still takes a file's hash from the cache at a matching stamp, exactly
+/// as a manifest without the marker does: a cache saying the PC holds what the builder writes makes the box bring
+/// nothing back, so the file stays as the PC wrote it.
 #[test]
-fn a_pending_marker_builds_the_manifest_without_the_cache_and_saves_it() {
+fn a_pending_marker_s_manifest_takes_its_hashes_from_the_cache() {
     let case = outputs_case("client-hashes-full", &BIN);
     write(&case, r"bin\differs.txt", "pc");
     backdate(&case, r"bin\differs.txt", HOUR);
@@ -8541,23 +8540,18 @@ fn a_pending_marker_builds_the_manifest_without_the_cache_and_saves_it() {
     plant(&case, "bin/differs.txt", &sha256_hex("box"));
     fs::write(pending_marker(&case), "").expect("the pending marker can be made");
     install_from_the_box(&case, "bin/differs.txt", "box");
-    let second = ssh_steps(&case, "second", &["ok", "ok", "ok"]);
+    let second = ssh_steps(&case, "second", &["ok", "ok"]);
     let command = [r".\tool.exe", "out", "ran there"];
 
-    let outcome = finish(aged_snapshot_gate(&case, "second.log", &second, &command));
+    let outcome = finish(client_gate(&case, "second.log", &second, &command));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(
-        outcome.stderr.contains("gate-remote-outputs: 1 "),
-        "the manifest carried the file's own hash: {outcome:?}"
+        outcome.stderr.contains("gate-remote-outputs: 0"),
+        "the manifest carried the cached hash: {outcome:?}"
     );
     let differs = fs::read_to_string(case.folder().join("bin").join("differs.txt")).expect("the file is there");
-    assert_eq!(differs, "box", "{outcome:?}");
-    assert_eq!(
-        hashes(&case)["files"]["bin/differs.txt"]["sha256"],
-        sha256_hex("box"),
-        "the cache holds the hash of the file the outputs step put in place: {outcome:?}"
-    );
+    assert_eq!(differs, "pc", "{outcome:?}");
 }
 
 /// A build that fails saves no hash cache, not even the hash of a settled file it read before the file it could not.

@@ -298,8 +298,8 @@ impl Sent<'_> {
 /// pending marker nor the record of the work folder's last complete outputs pull. One with either reads both, asking for
 /// every output that differs from the PC's ([`Sent::full`]) when the marker is there or that record
 /// ([`v1::outputs_from_path`]) names another builder, builds the manifest over both lists ([`manifest_over`]), polling
-/// the console interrupt as it hashes and taking each hash the worktree's hash cache holds at the file's stamp, unless
-/// the marker is there, saves the cache that build leaves, whatever the run's end, unless it equals the one it read or
+/// the console interrupt as it hashes and taking each hash the worktree's hash cache holds at the file's stamp, saves
+/// the cache that build leaves, whatever the run's end, unless it equals the one it read or
 /// the route withheld the run's outputs or its bins ([`RemoteCall::bins_withheld`]),
 /// and, unless the route withheld its outputs, records the marker's path for [`marked`] to write once the snapshot is
 /// pushed. A run with only failure output globs does so too: a failed command brings back the
@@ -324,10 +324,9 @@ pub(super) fn sent<'a>(attempt: &mut Attempt<'_, 'a>) -> Result<Sent<'a>, End> {
     // nothing back and would otherwise send full for good.
     let full = marker_full || (!call.outputs.is_empty() && !pulled_by(&from, &call.builder.alias));
     let hashes = v1::outputs_hashes_path(call.state_dir, call.builder.id.as_deref(), call.key);
-    // The marker's full send is the recovery path: it reuses no hash that may be wrong, and its own then replace the
-    // cache's. A run sent full only because another builder made the last pull is not: the cache holds this PC's own
-    // hashes, which hold whichever builder the run goes to.
-    let previous = if marker_full { None } else { HashCache::load(&hashes) };
+    // The cache holds under the marker too: an install drops the entries of the files it is about to move, and any other
+    // write gives a file another stamp.
+    let previous = HashCache::load(&hashes);
     let none = HashCache::default();
     let cache = previous.as_ref().unwrap_or(&none);
     let lists = (call.outputs, call.failure_outputs);
@@ -2875,7 +2874,6 @@ mod tests {
 
         use super::super::{Brought, OUTPUTS_FROM_LIMIT, Ran, ended, sent, step_end};
         use super::{HOUR, KEY, NONCE, cached_worktree, scratch, sentinel, written_at};
-        use crate::outputs::hash::sha256_of;
         use crate::remote::client::{Attempt, End};
         use crate::remote::payload::Location;
         use crate::remote::syncback::Synced;
@@ -3310,13 +3308,12 @@ mod tests {
             );
         }
 
-        /// The marker's full send is still the recovery path: it reuses no hash of the cache, since one may be wrong, while
-        /// a send made full only by another builder's pull reads it.
+        /// The marker's full send takes the cache's hash at a matching stamp, as a send made full by another builder's pull does.
         #[test]
-        fn a_marker_full_send_still_bypasses_the_cache() {
-            let (root, cache) = cached_worktree("marker-bypass");
-            let state = state_of("marker-bypass");
-            let log = scratch("marker-bypass-log").join("out.log");
+        fn a_marker_full_send_reads_the_cache() {
+            let (root, cache) = cached_worktree("marker-cache");
+            let state = state_of("marker-cache");
+            let log = scratch("marker-cache-log").join("out.log");
             let globs = ["**/bin/**".to_owned()];
             cache.save(&v1::outputs_hashes_path(&state, None, KEY));
             fs::write(v1::outputs_from_path(&state, KEY), "builder").expect("the record can be written");
@@ -3324,7 +3321,6 @@ mod tests {
             let root = root.to_string_lossy().into_owned();
             let call = on(&crate::test_support::HOST, &root, &globs, &state, &log);
             let transport = nowhere();
-            let (abc, _) = sha256_of(&b"abc"[..]).expect("the file's bytes hash");
 
             let sent = sent(&mut attempt_of(&call, &transport)).expect("the manifest is built");
 
@@ -3335,8 +3331,8 @@ mod tests {
                     .ok()
                     .and_then(|files| files.get("bin/a.dll"))
                     .map(|held| held.sha256.clone()),
-                Some(abc),
-                "the marker's full send hashes the file again rather than reuse a hash that may be wrong"
+                Some(sentinel()),
+                "the marker's full send reuses the cached hash"
             );
         }
 

@@ -296,7 +296,8 @@ pub(super) fn pc_spelling(root: &str) -> io::Result<PathBuf> {
 /// same archive would be refused the same way ([`Kind`]), but one refused only because the PC changed its own copies
 /// leaves a passing run's outputs install 0, keeping those copies ([`Kind::PcChanged`]); a Ctrl+C ends it as an
 /// interrupt, saying how many files were installed when any were ([`ending`]). Every end removes the archive and the
-/// stage folder this run made, never one that was there before, saying a removal that fails; only a success that
+/// stage folder this run made, never one that was there before, saying a removal that fails; the files it was to move
+/// are dropped from the hash cache before the first move ([`forgotten`]), whatever its end, and only a success that
 /// skipped nothing keeps the hashes of the files it put in place ([`cached`]), which no other end does.
 /// With the end, whether the install was complete ([`Installed::complete`]): a success whose skips are all ones a
 /// refetch of the same outputs would clear, and so the one whose files the hash cache may keep, and which records this
@@ -321,11 +322,7 @@ fn installing(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>) -> (End, boo
     });
     let (end, lines, complete, clear) = match install(attempt, fetched, &staged) {
         Ok((done, started)) => {
-            cached(
-                &v1::outputs_hashes_path(attempt.call.state_dir, attempt.call.builder.id.as_deref(), attempt.call.key),
-                &done,
-                started,
-            );
+            cached(&hashes_path(attempt), &done, started);
             let lines = said(bringing, &done, fetched.started.elapsed().as_secs_f64(), fetched.pulled.as_secs_f64());
             let complete = done.complete();
             (End::Status(0), lines, complete, complete)
@@ -395,8 +392,9 @@ fn ending(bringing: Bringing, unmet: Unmet) -> (End, Vec<String>) {
 }
 
 /// Installs the archive `fetched` holds into the attempt's worktree, as [`installed`] says, marking `staged` once the
-/// unpack ended having made the stage folder ([`stage_made`]); what it installed, and the file time its moves began,
-/// which the hash cache keeps their hashes against ([`cached`]).
+/// unpack ended having made the stage folder ([`stage_made`]); it drops from the hash cache the entry of every file it
+/// is about to move ([`forgotten`]), then moves them; and it returns what it installed and the file time its moves
+/// began, which the hash cache keeps their hashes against ([`cached`]).
 fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>) -> Result<(Installed, u64), Unmet> {
     let path = fetched.archive.path();
     let name = path
@@ -451,6 +449,7 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>
     let unrewritten: HashSet<&str> = unrewritable.iter().map(|(path, _)| path.as_str()).collect();
     let items: Vec<Item> = items.into_iter().filter(|item| !unrewritten.contains(item.entry.path.as_str())).collect();
     skipped.extend(unrewritable);
+    forgotten(&hashes_path(attempt), &items);
     let raise = attempt.call.interrupt.filter(|_| attempt.raises_at(INSTALL));
     let total = items.len();
     // The file time the moves begin at, from which the racy rule keeps the hash of a file written long enough before.
@@ -1239,11 +1238,37 @@ fn held_against_replacing(target: &Path) -> bool {
         .is_err_and(|error| held_open(&error))
 }
 
+/// The hash cache path of `attempt`'s work folder on its builder, in the state root.
+fn hashes_path(attempt: &Attempt<'_, '_>) -> PathBuf {
+    v1::outputs_hashes_path(attempt.call.state_dir, attempt.call.builder.id.as_deref(), attempt.call.key)
+}
+
+/// Drops from the hash cache at `path` the entry of every file `items` names, before any of them is moved: a moved file
+/// the run did not write takes the box's own last write, which can match the cache's older entry for that path, so an
+/// install that does not complete would leave the old hash over bytes it replaced ([`cached`]). Saves the cache only
+/// when it dropped at least one entry; a cache that is missing or cannot be read is left as it is.
+fn forgotten(path: &Path, items: &[Item]) {
+    let Some(mut cache) = HashCache::load(path) else {
+        return;
+    };
+    let mut dropped = false;
+    for item in items {
+        if cache.held(&item.entry.path).is_some() {
+            cache.forget(&item.entry.path);
+            dropped = true;
+        }
+    }
+    if dropped {
+        cache.save(path);
+    }
+}
+
 /// Writes the hash cache at `path` for the files an install put in place: an entry for each of `installed.moved`, at
 /// the stamp its handle read after the move and the hash [`unpack`] verified, kept against `started`, the file time the
 /// moves began, so the next run reads no file whose size and last write still match. Nothing is written when the install
 /// is not complete ([`Installed::complete`]): only an archive whose skips a later run repeats none of is one whose files
-/// the run after it may take as the PC's, an incomplete one costing the next run a rehash. A file the install rewrote
+/// the run after it may take as the PC's, and the entries of the files an incomplete one was to move were dropped before
+/// its first move ([`forgotten`]), so the next run hashes them again. A file the install rewrote
 /// ([`records_a_root`]) is left out, its bytes
 /// no longer the hash's, and so is one whose stamp could not be read after its move. The cache the file at `path` holds
 /// is read first, so entries another run saved meanwhile are kept; one missing or corrupt starts empty. The cache is
@@ -2365,18 +2390,20 @@ mod tests {
     #[cfg(feature = "test-seams")]
     mod seams {
         use std::fs::{self, File};
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         use std::process::Command;
         use std::sync::LazyLock;
         use std::time::{Duration, Instant, SystemTime};
 
         use gate_state::StateRoot;
 
-        use super::super::{Fetched, installed};
-        use super::{put, scratch};
+        use gate_win32::Interrupt;
+
+        use super::super::{Fetched, INSTALL, installed};
+        use super::{HashCache, an_hour_ago, file_time_now, files_below, put, scratch, sha256_of, stamp};
         use crate::outputs::archive::pack;
         use crate::outputs::glob::Globs;
-        use crate::outputs::manifest::{Chosen, HeldBy, Manifest, Wrote};
+        use crate::outputs::manifest::{Chosen, Held, HeldBy, Manifest, Wrote};
         use crate::outputs::walk::walk;
         use crate::remote::client::{Attempt, End};
         use crate::remote::outputs::{Archive, Cause, Narrowed};
@@ -2555,6 +2582,161 @@ mod tests {
                 "an incomplete install records no builder"
             );
             assert!(marker.is_file(), "the marker stays, so the next run is full");
+        }
+
+        /// Saves a hash cache at `hashes` holding one settled entry per path of `paths`, returning the entries saved.
+        fn plant_cache(folder: &Path, hashes: &Path, paths: &[&str]) -> Vec<Held> {
+            let aged = put(folder, "aged.bin", b"old");
+            File::options()
+                .write(true)
+                .open(&aged)
+                .and_then(|file| file.set_modified(an_hour_ago()))
+                .expect("the last write can be set");
+            let stamp = stamp(&aged);
+            let entries: Vec<Held> = paths
+                .iter()
+                .map(|path| Held {
+                    stamp,
+                    sha256: sha256_of(path.as_bytes()).expect("the path hashes").0,
+                })
+                .collect();
+            let mut cache = HashCache::default();
+            for (path, held) in paths.iter().zip(&entries) {
+                cache.keep(path, held.stamp, &held.sha256, file_time_now());
+            }
+            cache.save(hashes);
+            entries
+        }
+
+        /// An archive at `folder/save_as` of every file below `source`, each a member the run wrote.
+        fn packed_archive(folder: &Path, source: &Path, save_as: &str) -> PathBuf {
+            let archive = folder.join(save_as);
+            let file = File::create(&archive).expect("the archive can be made");
+            let found = walk(source, &Globs::new(&["**".to_owned()]).expect("a glob")).expect("the source is walked");
+            let chosen: Vec<Chosen<'_>> = found.iter().map(|file| Chosen::new(file, Wrote::ThisRun)).collect();
+            pack(file, source, &chosen, &HeldBy::new()).expect("the archive is packed");
+            archive
+        }
+
+        /// An incomplete install saves no new hash, and the moved file's entry was dropped from the cache before the
+        /// move: the skipped file's entry and one path the archive lacks stay as they were.
+        #[test]
+        fn an_incomplete_install_drops_the_hashes_of_the_files_it_moved() {
+            let folder = scratch("cache-incomplete-drops");
+            let root = folder.join("root");
+            fs::create_dir_all(root.join("bin")).expect("the worktree can be made");
+            git_in(&root, &["init", "--quiet"]);
+            fs::write(root.join("bin").join("tracked.txt"), "pc").expect("the file can be written");
+            git_in(&root, &["add", "bin/tracked.txt"]);
+            fs::remove_file(root.join("bin").join("tracked.txt")).expect("the file can be removed");
+            let source = folder.join("source");
+            put(&source, "bin/tracked.txt", b"box");
+            put(&source, "bin/moved.txt", b"box");
+            let archive = packed_archive(&folder, &source, "outputs.tar.zst");
+            let state = folder.join("state");
+            fs::create_dir_all(state.join("remote")).expect("the remote folder can be made");
+            let key = "app-1a2b3c4d";
+            let marker = gate_state::v1::outputs_pending_path(&state, key);
+            fs::write(&marker, "").expect("the marker can be written");
+            let hashes = gate_state::v1::outputs_hashes_path(&state, None, key);
+            let planted = plant_cache(&folder, &hashes, &["bin/moved.txt", "bin/tracked.txt", "bin/elsewhere.txt"]);
+            let globs = ["**/bin/**".to_owned()];
+            let root = root.to_string_lossy().into_owned();
+            let log = folder.join("out.log");
+            let call = call_in(&root, &state, &log);
+            let transport = nowhere();
+            let mut attempt = Attempt::for_tests(&call, &transport);
+            let held = Archive::new(Path::new(&root), archive);
+            let manifest = Manifest::default();
+            let fetched = Fetched {
+                archive: &held,
+                stage: folder.join("stage"),
+                marker: Some(marker.as_path()),
+                manifest: &manifest,
+                globs: &globs,
+                count: Some(2),
+                main_tree: r"D:\gate-remote\work\app-1a2b3c4d".to_owned(),
+                sibling_trees: Vec::new(),
+                started: Instant::now(),
+                snapshot: SystemTime::now() - Duration::from_hours(1),
+                pulled: Duration::ZERO,
+                reports: None,
+            };
+
+            let (end, complete) = installed(&mut attempt, &fetched);
+
+            assert!(matches!(end, End::Status(0)), "{end:?}");
+            assert!(!complete, "a file git tracks skipped leaves the install incomplete");
+            let cache = HashCache::load(&hashes).expect("the cache can be read");
+            assert_eq!(cache.held("bin/moved.txt"), None, "the moved file's old hash is dropped: {cache:?}");
+            assert_eq!(
+                cache.held("bin/tracked.txt"),
+                Some(&planted[1]),
+                "the skipped file's hash stays: {cache:?}"
+            );
+            assert_eq!(
+                cache.held("bin/elsewhere.txt"),
+                Some(&planted[2]),
+                "a path the archive lacks stays: {cache:?}"
+            );
+        }
+
+        /// An install interrupted after its first move dropped the entries of every file it was to move before the
+        /// first move, so no old hash outlives a file the interrupt kept back.
+        #[test]
+        fn an_interrupted_install_leaves_no_hash_of_a_file_it_was_to_move() {
+            let folder = scratch("cache-interrupted-drops");
+            let root = folder.join("root");
+            fs::create_dir_all(&root).expect("the worktree can be made");
+            git_in(&root, &["init", "--quiet"]);
+            let source = folder.join("source");
+            put(&source, "bin/a.txt", b"a");
+            put(&source, "bin/b.txt", b"b");
+            let archive = packed_archive(&folder, &source, "outputs.tar.zst");
+            let state = folder.join("state");
+            fs::create_dir_all(state.join("remote")).expect("the remote folder can be made");
+            let key = "app-1a2b3c4d";
+            let marker = gate_state::v1::outputs_pending_path(&state, key);
+            fs::write(&marker, "").expect("the marker can be written");
+            let hashes = gate_state::v1::outputs_hashes_path(&state, None, key);
+            let planted = plant_cache(&folder, &hashes, &["bin/a.txt", "bin/b.txt", "bin/kept.txt"]);
+            let globs = ["**/bin/**".to_owned()];
+            let root = root.to_string_lossy().into_owned();
+            let log = folder.join("out.log");
+            let call = RemoteCall {
+                interrupt: Some(Interrupt::install().expect("the console handler is installed")),
+                ..call_in(&root, &state, &log)
+            };
+            let transport = nowhere();
+            let mut attempt = Attempt::for_tests(&call, &transport);
+            attempt.interrupt_at = Some(INSTALL);
+            let held = Archive::new(Path::new(&root), archive);
+            let manifest = Manifest::default();
+            let fetched = Fetched {
+                archive: &held,
+                stage: folder.join("stage"),
+                marker: Some(marker.as_path()),
+                manifest: &manifest,
+                globs: &globs,
+                count: Some(2),
+                main_tree: r"D:\gate-remote\work\app-1a2b3c4d".to_owned(),
+                sibling_trees: Vec::new(),
+                started: Instant::now(),
+                snapshot: SystemTime::now() - Duration::from_hours(1),
+                pulled: Duration::ZERO,
+                reports: None,
+            };
+
+            let (end, complete) = installed(&mut attempt, &fetched);
+
+            assert!(matches!(end, End::Interrupted), "{end:?}");
+            assert!(!complete, "an interrupted install is not complete");
+            let root = Path::new(&root);
+            assert_eq!(files_below(root).len(), 1, "the interrupt let one file move: {end:?}");
+            let cache = HashCache::load(&hashes).expect("the cache can be read");
+            assert_eq!(cache.held("bin/a.txt"), None, "no hash of a file it was to move: {cache:?}");
+            assert_eq!(cache.held("bin/b.txt"), None, "no hash of a file it was to move: {cache:?}");
+            assert_eq!(cache.held("bin/kept.txt"), Some(&planted[2]), "a path the archive lacks stays: {cache:?}");
         }
 
         /// An install of a failed run's reports is complete but brings no outputs back, so it records no builder: the

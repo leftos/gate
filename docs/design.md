@@ -3958,7 +3958,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The stamp read after the move is the snapshot time (below) for a file the run wrote, so a run that took over 2 s keeps those hashes under that rule; a file the run did not write carries its box write time, which may lie further back.
 
-    A member the install rewrites after the hash check (the files that record a box tree's path) is not kept, its bytes no longer being the hash's. The install loads the cache file again, adds its entries and saves once; a failed, refused, partial or interrupted install saves nothing.
+    A member the install rewrites after the hash check (the files that record a box tree's path) is not kept, its bytes no longer being the hash's. The install drops the entries of the files it is about to move, when the cache holds any, before the first move; a complete one then loads the cache file again, adds its entries and saves once. A failed, partial or interrupted install adds none, so the next run hashes the files it moved, and a refused one changes nothing.
 
     An entry is saved only when its modified time is at least 2 s before the moment the walk began, so a file written again within the same tick at the same size is never taken from the cache; a modified time in the future is never saved. A saved entry whose stamp matches is trusted. A file the walk no longer finds drops out at the next save.
 
@@ -3972,7 +3972,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The save writes `<key>.outputs-hashes.<pid>.tmp` beside the cache and renames it over it. The cache belongs to one work folder, its path carrying the folder's key, so the routed runs of one worktree that share a folder are held apart by its key and never save together; only runs in separate lanes run at once, and each lane has a cache of its own ([Routing](#routing), Work folder lanes).
 
-    While the pending marker stands (`OutputsFull`), the manifest is built without reading the cache, and the hashes that build read are saved: the full send is the recovery path, so it reuses no hash that may be wrong. A full send caused only by a builder switch (below) still reads the cache, which holds this PC's own hashes whichever builder ran. A moved worktree, whose key changes, starts with an empty cache, and deleting `remote\<key>.outputs-hashes` resets it.
+    A full send (`OutputsFull`) reads the cache as any other does, whether the pending marker or a builder switch (below) caused it: the marker is left by every failed command, and the cache holds this PC's own hashes, whichever builder ran. An install drops the entries of the files it is about to move before its first move, since a file the run did not write takes the box's own last write, which may equal the cached one; any other write gives a file another last write, and it is hashed. A moved worktree, whose key changes, starts with an empty cache, and deleting `remote\<key>.outputs-hashes` resets it.
 
     Accepted residuals: a copy that keeps a file's size and modified time over other bytes takes the old hash from the cache; a network share whose clock runs more than 2 s behind the PC can write a file whose modified time already reads as settled; and a gate killed mid-save leaves its `<key>.outputs-hashes.<pid>.tmp` beside the cache.
 
@@ -3992,7 +3992,7 @@ A command that names none of those, whose first positional word is a folder that
 
     **Builder switch.** A run with output globs or failure output globs also reads the outputs-from record `<state root>\remote\<key>.outputs-from` ([State root](#state-root), Files), which holds the alias of the builder whose run last brought the worktree's outputs back whole, and sends `OutputsFull` when it names another builder than this run's, since that builder's work folder holds files its own run never wrote.
 
-    Aliases are compared ASCII-case-insensitively; a record that is missing, unreadable, empty or over 512 bytes counts as another builder, so a worktree's first routed run, and its first after the record is gone, sends every output that differs once. A full send caused only by the record reads the hash cache; only the marker's full send rehashes the tree.
+    Aliases are compared ASCII-case-insensitively; a record that is missing, unreadable, empty or over 512 bytes counts as another builder, so a worktree's first routed run, and its first after the record is gone, sends every output that differs once.
 
     The record is written, over whatever it held, by a passing run with output globs whose box packed nothing and whose outputs the route did not withhold, and by a complete outputs install (the install that also keeps the hash cache's entries, above). It is never written by a withheld run, a failed run's report pull, or a failure-only run that brings nothing. A write that fails says `gate: cannot write <path>: <error>` and changes nothing else.
 
@@ -4365,7 +4365,7 @@ A command that names none of those, whose first positional word is a folder that
 
     A glob the matcher cannot compile refuses the install as `the --bring-tracked glob '<glob>' cannot be matched: <detail>`. Nothing in `remote.json` turns the refusal off for a repo.
 
-    A repo whose build regenerates a file it tracks under the globs therefore keeps the pending marker on every routed run, and each next run sends `OutputsFull` without the hash cache, until its caller passes `--bring-tracked`.
+    A repo whose build regenerates a file it tracks under the globs therefore keeps the pending marker on every routed run, and each next run sends `OutputsFull`, until its caller passes `--bring-tracked`.
 
     **Never `.git*` or `.lfsconfig`** (GATE-155): an output glob such as `*`, `*.*` or `**` would match a root `.lfsconfig` or a `.gitattributes` at any depth, since the exclusion arms (`EXCLUDED_ARMS`, compiled once as `EXCLUDED`) leave out only the `.git/`, `.tmp/` and `TestResults/` folders and `.env` files (a glob naming a `TestResults` or a `.tmp` folder lifts that arm for itself; `NEVER_LIFTED_ARMS`, the `.git` and `.env` arms and the gate's own `.tmp` names `EXCLUDED_GATE_FILES`, hold whatever the glob names).
 
