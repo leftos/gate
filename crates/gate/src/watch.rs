@@ -683,15 +683,16 @@ impl<'a> Watcher<'a> {
     }
 
     /// Where the run's time went, read now: the job's CPU and the processes it ever held (both left out when its
-    /// accounting cannot be read), the most it held at one sample, the class the command started in, the machine's
-    /// mean free share once an unpaused sample counted one, and the processes the job remembers that are worth naming
-    /// ([`trace::children`]).
+    /// accounting cannot be read), the most it held at one sample, the most memory it had committed at once (left out
+    /// when it cannot be read), the class the command started in, the machine's mean free share once an unpaused sample
+    /// counted one, and the processes the job remembers that are worth naming ([`trace::children`]).
     pub(crate) fn trace(&self) -> RunTrace {
         let accounting = self.job.accounting().ok();
         RunTrace {
             cpu_seconds: accounting.map(|accounting| trace::ticks_as_seconds(accounting.cpu)),
             processes: accounting.map(|accounting| accounting.total_processes),
             peak_processes: self.peak,
+            peak_commit_bytes: self.job.peak_commit().ok(),
             priority: self.priority.map(priority_name),
             load_free_share: self.watch.free_share(),
             children: trace::children(self.job.traced(), self.since, gate_win32::file_time_now()),

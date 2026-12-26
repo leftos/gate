@@ -62,6 +62,8 @@
 //! mask it allows in hex, in the DACL's order (`dacl null` for a null DACL), and how it holds the NETWORK group as
 //! `network absent`, `network enabled`, `network deny-only` or `network disabled`; `token-to <path>` writes the same
 //! lines to the file at the path, its folders made when missing;
+//! `commit-mib <n>` commits n MiB of memory, touching none of it, holds it until this process ends and goes on to its
+//! next step, so a case knows the least its command's job had committed (`commit` alone is git's word, below);
 //! `echo` writes each line it reads on stdin back to stdout, flushed, until stdin ends; `swallow` reads stdin to its end
 //! and writes nothing; `pid-to <path>` writes this process's pid to the file at the path, its folders made when
 //! missing; `alive <path>` reads a pid from the file at the path and prints `alive <pid>` when that process runs, else
@@ -237,7 +239,7 @@ fn run(args: &[OsString]) -> Result<i32, String> {
 /// The steps a stand-in for the box's MSYS keeper and the command watching it take: `echo`, `swallow`, `pid-to` and
 /// `alive`; `commit`, which does nothing, so a copy named `git.exe` stands in for `git commit`; and `hook-impl`, which
 /// marks `local-hooks.ran` beside this program and says `fake-tool: hook-impl ran` on stderr, its words after it
-/// skipped; any other step is unknown.
+/// skipped; and the later steps `commit-mib`, `run-each` and `desktop-name-to`; any other step is unknown.
 fn keeper_step<'a>(step: &str, steps: &mut impl Iterator<Item = &'a OsString>, stdout: &mut impl Write) -> Result<(), String> {
     match step {
         "commit" => Ok(()),
@@ -252,10 +254,27 @@ fn keeper_step<'a>(step: &str, steps: &mut impl Iterator<Item = &'a OsString>, s
             .map_err(|error| format!("cannot read stdin: {error}")),
         "pid-to" => pid_to(&operand(steps, "pid-to")?),
         "alive" => alive(&operand(steps, "alive")?, stdout),
+        "commit-mib" => commit_mib(&operand(steps, "commit-mib")?),
         "run-each" => run_each(&operand(steps, "run-each")?),
         "desktop-name-to" => desktop_name_to(&operand(steps, "desktop-name-to")?),
         other => Err(format!("unknown step '{other}'")),
     }
+}
+
+/// The `commit-mib <n>` step: commits n MiB in one allocation, which the heap takes from the system committed and
+/// untouched, and never frees it, so it stays committed until this process ends.
+fn commit_mib(text: &str) -> Result<(), String> {
+    let bytes = text
+        .parse::<usize>()
+        .ok()
+        .and_then(|mib| mib.checked_mul(1024 * 1024))
+        .ok_or_else(|| format!("commit-mib takes a count of MiB, got '{text}'"))?;
+    let mut held: Vec<u8> = Vec::new();
+    held.try_reserve_exact(bytes)
+        .map_err(|error| format!("cannot commit {text} MiB: {error}"))?;
+    // Seen by `black_box`, so an optimised build does not drop an allocation nothing reads.
+    let _held = std::mem::ManuallyDrop::new(std::hint::black_box(held));
+    Ok(())
 }
 
 /// The `desktop-name-to` step: writes the name of the desktop this thread is on to the file at `path`, whole, through a

@@ -1229,6 +1229,8 @@ pub fn full_trace() -> RunTrace {
         cpu_seconds: Some(41.26),
         processes: Some(37),
         peak_processes: Some(9),
+        // 1536 MiB and a little over a half of one.
+        peak_commit_bytes: Some(1_611_212_736),
         priority: Some("belowNormal"),
         load_free_share: Some(0.734),
         children: vec![
@@ -1285,6 +1287,7 @@ fn a_release_s_trace_is_written_after_the_verdict_and_before_cold() {
             "cpuSeconds",
             "processes",
             "peakProcesses",
+            "peakCommitMiB",
             "priority",
             "loadFreeShare",
             "children",
@@ -1298,10 +1301,11 @@ fn a_release_s_trace_is_written_after_the_verdict_and_before_cold() {
             &line["cpuSeconds"],
             &line["processes"],
             &line["peakProcesses"],
+            &line["peakCommitMiB"],
             &line["priority"],
             &line["loadFreeShare"]
         ),
-        (&json!(41.3), &json!(37), &json!(9), &json!("belowNormal"), &json!(0.73))
+        (&json!(41.3), &json!(37), &json!(9), &json!(1537), &json!("belowNormal"), &json!(0.73))
     );
     assert_eq!(
         line["children"],
@@ -1322,6 +1326,19 @@ fn a_release_s_trace_is_written_after_the_verdict_and_before_cold() {
 }
 
 #[test]
+fn a_release_s_trace_gives_its_peak_commit_in_the_nearest_whole_mib() {
+    // 1536 MiB and a little under a half of one, exactly a half of one, and nothing committed.
+    for (bytes, mib) in [(1_611_012_736, 1536), (524_288, 1), (524_287, 0), (0, 0)] {
+        let mut event = release(None);
+        if let JournalEvent::Release { trace, .. } = &mut event {
+            trace.peak_commit_bytes = Some(bytes);
+        }
+        let released = journal_line(&identity(), ts(NOW), &event, None, None);
+        assert_eq!(parsed(&released)["peakCommitMiB"], json!(mib), "{bytes} bytes: {released}");
+    }
+}
+
+#[test]
 fn an_empty_trace_writes_none_of_its_fields() {
     let released = journal_line(&identity(), ts(NOW), &release(None), None, None);
 
@@ -1329,6 +1346,7 @@ fn an_empty_trace_writes_none_of_its_fields() {
         "cpuSeconds",
         "processes",
         "peakProcesses",
+        "peakCommitMiB",
         "priority",
         "loadFreeShare",
         "children",

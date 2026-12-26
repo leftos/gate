@@ -77,7 +77,7 @@ use super::watchdog::{self, Cut, Kept, Kill, LINE_CAP};
 use super::worktree_lock::{self, Folder, Locked, Wait};
 use super::{
     BoxKill, FAILED, FAILED_RUN, INSTALL_UNTRUSTED, KeyWait, REFUSED, Refusal, RemoteCall, RemoteClient, RemoteOutcome, Split, WarmEnd, Warmth,
-    adjusted_prefix, install_why, killed_line, refused_line, root_busy_why, root_why, started_line, status_prefix,
+    adjusted_prefix, install_why, killed_line, peak_commit_prefix, refused_line, root_busy_why, root_why, started_line, status_prefix,
 };
 use crate::boxside::outputs::{NAMES_SKIPPED, OUTPUTS_BUDGET};
 use crate::boxside::reboot::REBOOT_PENDING;
@@ -506,6 +506,14 @@ enum Phases {
     DrainPoll,
 }
 
+/// Why `transport` starts nothing for `call`: its program lies inside one of the call's worktrees, which are known only
+/// once the call is made.
+fn judged_outside(transport: &mut dyn Transport, call: &RemoteCall<'_>) -> Result<(), String> {
+    std::iter::once(call.root)
+        .chain(call.siblings.iter().map(super::Sibling::root))
+        .try_for_each(|root| transport.judge(Path::new(root)))
+}
+
 impl RustClient {
     /// One attempt of `call` with fresh limits, making `phases`, and its outcome. A drain poll says neither the raised
     /// stall line nor the missing handler's, which the run's own attempts say.
@@ -514,12 +522,8 @@ impl RustClient {
             Ok(transport) => transport,
             Err(why) => return RemoteOutcome::not_started(why),
         };
-        // The worktrees are known only now: a transport whose program lies inside any of them starts nothing.
-        let roots = std::iter::once(call.root).chain(call.siblings.iter().map(super::Sibling::root));
-        for root in roots {
-            if let Err(why) = transport.judge(Path::new(root)) {
-                return RemoteOutcome::not_started(why);
-            }
+        if let Err(why) = judged_outside(transport, call) {
+            return RemoteOutcome::not_started(why);
         }
         let one = self.watch_call.as_deref();
         let (stall_ms, one_stall) = stall_seam(self.stall_ms, one, self.cut_from_line.is_some());
@@ -569,6 +573,7 @@ impl RustClient {
             pulled_bytes: 0,
             pulled_last: None,
             adjusted: None,
+            peak_commit: None,
             box_killed: None,
             box_kill_pulls: false,
             pc_cut: None,
@@ -1399,6 +1404,9 @@ pub(super) struct Called {
     /// The load-adjusted seconds the box's last adjusted line on standard error said; the status line said beside it is
     /// kept as [`Called::whole`].
     adjusted: Option<f64>,
+    /// The most memory the command's job had committed at once, in bytes: the largest the box's peak commit lines on
+    /// standard error said, as a warm-up says one for each of its commands ([`gate_wire::peak_commit_line`]).
+    peak_commit: Option<u64>,
     /// The command's whole exit code the box's last status line on standard error said ([`gate_wire::status_line`]);
     /// `None` when it said none, as for a kill, or a box too old to say it. [`Called::status`] stays ssh's code, which
     /// keeps only the low byte of the box's exit; only [`status_end`] reads this one, and only where the two agree.
@@ -1520,6 +1528,7 @@ impl Called {
             drain: None,
             box_killed: None,
             adjusted: None,
+            peak_commit: None,
             whole: None,
             written: None,
             received: None,
@@ -1676,6 +1685,9 @@ pub(super) struct Attempt<'c, 'a> {
     /// The load-adjusted seconds the box said it counted for the command, `None` until the run call that counts said
     /// them.
     adjusted: Option<f64>,
+    /// The most memory the box said the command's job had committed at once, in bytes, `None` until the run call that
+    /// counts said it.
+    peak_commit: Option<u64>,
     /// The kill the box's kill tag named, set once the run call that counts heard it, which then ends as the box's own
     /// kill however the call ended.
     box_killed: Option<BoxKill>,
@@ -3591,6 +3603,7 @@ impl Attempt<'_, '_> {
         let mut names_skipped = false;
         let mut cross_not_brought_back = false;
         let mut adjusted = None;
+        let mut peak_commit = None;
         let mut started = false;
         let mut last_error = None;
         // The command's time counts from the start of the call that counts, as its backstop does.
@@ -3613,12 +3626,14 @@ impl Attempt<'_, '_> {
             names_skipped = called.names_skipped;
             cross_not_brought_back = called.cross_not_brought_back;
             adjusted = called.adjusted;
+            peak_commit = called.peak_commit;
             started = called.started;
             last_error.clone_from(&called.last_error);
             Ok(called)
         });
         self.split.command = begun.map_or(Duration::ZERO, |begun| begun.elapsed());
         self.adjusted = adjusted;
+        self.peak_commit = peak_commit;
         let end = made?;
         // `--test-remote-interrupt-at after-run`: the console interrupt raised once the run call has returned.
         if let Some(interrupt) = self.call.interrupt.filter(|_| self.raises_at("after-run")) {
@@ -4582,6 +4597,7 @@ impl Attempt<'_, '_> {
             low_disk: self.low_disk,
             split: self.split,
             adjusted: self.adjusted,
+            peak_commit: self.peak_commit,
             box_killed: self.box_killed,
             pc_cut: self.pc_cut,
             transfer_failed,
@@ -4653,6 +4669,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             pulled_bytes: 0,
             pulled_last: None,
             adjusted: None,
+            peak_commit: None,
             box_killed: None,
             box_kill_pulls: false,
             pc_cut: None,
@@ -4757,6 +4774,7 @@ fn called_of(ended: CallEnd, raised: Raised, mut heard: Heard) -> Result<Called,
         drain: heard.drain,
         box_killed: heard.box_killed,
         adjusted: heard.adjusted,
+        peak_commit: heard.peak_commit,
         whole: heard.whole,
         written: None,
         received: None,
@@ -5407,6 +5425,8 @@ struct Heard {
     drain: Option<Drain>,
     box_killed: Option<BoxKill>,
     adjusted: Option<f64>,
+    /// The largest figure the box's peak commit lines said, in bytes.
+    peak_commit: Option<u64>,
     /// The whole exit code the box's last status line said.
     whole: Option<u32>,
     /// The port the box's data channel line for the call named, the first when it said more than one.
@@ -5421,10 +5441,10 @@ struct Heard {
 
 impl Heard {
     /// Keeps one `line` of standard error when `error`, else of standard output, cut to the cap: a heartbeat, and the
-    /// box's start marker, refusal tag, kill tag, adjusted line, status line or no-back-commit line its reader read the
-    /// line as, `protocol`, only mark the first error line, the latter marking the run started, refused, killed by the
-    /// box, its load-adjusted seconds, its whole exit code, or that its command left the tree as the snapshot had it
-    /// ([`Heard::marked`]).
+    /// box's start marker, refusal tag, kill tag, adjusted line, peak commit line, status line or no-back-commit line its
+    /// reader read the line as, `protocol`, only mark the first error line, the latter marking the run started, refused,
+    /// killed by the box, its load-adjusted seconds, its peak committed memory, its whole exit code, or that its command
+    /// left the tree as the snapshot had it ([`Heard::marked`]).
     fn record(&mut self, line: &str, error: bool, protocol: Option<Protocol>) {
         let line = watchdog::truncated(line);
         if error {
@@ -5446,7 +5466,7 @@ impl Heard {
     }
 
     /// Marks what the box's line read as `protocol` says: the run started, its first refusal, its last kill tag, its last
-    /// load-adjusted seconds, its last whole exit code. The first kill tag raises the interrupt [`Heard::raise_at_kill`] holds.
+    /// load-adjusted seconds, its largest peak committed memory, its last whole exit code. The first kill tag raises the interrupt [`Heard::raise_at_kill`] holds.
     fn marked(&mut self, protocol: Protocol) {
         match protocol {
             Protocol::Started => self.started = true,
@@ -5472,6 +5492,7 @@ impl Heard {
                 }
             }
             Protocol::Adjusted(seconds) => self.adjusted = Some(seconds),
+            Protocol::PeakCommit(bytes) => self.peak_commit = self.peak_commit.max(Some(bytes)),
             Protocol::Status(code) => self.whole = Some(code),
             Protocol::BackNone => self.back_commit_none = true,
             Protocol::Channel(port) => {
@@ -5793,9 +5814,9 @@ struct Reading {
 }
 
 impl Reading {
-    /// The box's start marker, refusal tag, kill tag, adjusted line, status line or no-back-commit line for the run
-    /// that `line` is, of standard error when `error`; `None` for a line of standard output, any line of a call that is
-    /// no run call, and any other line.
+    /// The box's start marker, refusal tag, kill tag, adjusted line, peak commit line, status line or no-back-commit line
+    /// for the run that `line` is, of standard error when `error`; `None` for a line of standard output, any line of a
+    /// call that is no run call, and any other line.
     fn protocol(&self, line: &str, error: bool) -> Option<Protocol> {
         self.lines.as_deref().filter(|_| error).and_then(|lines| lines.of(line))
     }
@@ -5935,8 +5956,8 @@ impl Reader {
     }
 
     /// A whole line, `bytes`, came: it is passed on and kept, unless it is past the cap of a capped reading, which
-    /// stops, `false`. The box's heartbeat, start marker, refusal tag, kill tag, adjusted line, status line and
-    /// no-back-commit line, matched on the line as it came, are kept but never passed on. Every other line is read
+    /// stops, `false`. The box's heartbeat, start marker, refusal tag, kill tag, adjusted line, peak commit line, status
+    /// line and no-back-commit line, matched on the line as it came, are kept but never passed on. Every other line is read
     /// once without its stamp: the log gets it as it came, stamped `gat` now when it came with none, and the console
     /// and what is kept get its text. A process line is logged alone: it is neither echoed nor kept, and marks no
     /// progress.
@@ -6321,6 +6342,13 @@ fn adjusted_seconds(text: &str) -> Option<f64> {
         return None;
     }
     text.parse::<f64>().ok().filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+}
+
+/// The bytes `text` spells when it is exactly what the box's peak commit line carries: ASCII digits alone, at least one,
+/// fitting an unsigned 64-bit count; `None` for anything else.
+fn peak_commit_bytes(text: &str) -> Option<u64> {
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
 }
 
 /// The code `text` spells when it is exactly what the box's status line carries: one or more ASCII digits, no leading
@@ -6851,8 +6879,8 @@ pub(super) fn watchdog_line(cut: Cut, doing: &str) -> Option<String> {
 
 /// A line the box says on a run call's standard error for the client alone, besides its heartbeat: the start marker
 /// said just before the command starts, a refusal tag and the fallback reason it names, the `sent` refusal tag, a kill
-/// tag and the kill it names, the adjusted line and the load-adjusted seconds it carries, the status line and the
-/// command's whole exit code it carries, or the no-back-commit line.
+/// tag and the kill it names, the adjusted line and the load-adjusted seconds it carries, the peak commit line and the
+/// bytes it carries, the status line and the command's whole exit code it carries, or the no-back-commit line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Protocol {
     Started,
@@ -6868,6 +6896,9 @@ enum Protocol {
     Killed(BoxKill),
     /// The box's adjusted line, said once the command's readers drained.
     Adjusted(f64),
+    /// The box's peak commit line, said as its watch of a command ended, and the most memory the command's job had
+    /// committed at once, in bytes, it carries ([`gate_wire::peak_commit_line`]).
+    PeakCommit(u64),
     /// The box's status line, said once a command that exited by itself had its readers drained, and the command's
     /// whole exit code it carries ([`gate_wire::status_line`]).
     Status(u32),
@@ -6905,8 +6936,8 @@ impl CheckoutSaid {
 /// What starts the box's line saying what it sent over a data channel ([`gate_wire::channel_sent_line`]).
 const CHANNEL_SENT: &str = "gate: data channel sent ";
 
-/// The start marker, the thirteen refusal tags, the two kill tags, the adjusted line's prefix, the status line's prefix
-/// and the no-back-commit line of one call, made once for its readers, and the run call's checkout lines.
+/// The start marker, the thirteen refusal tags, the two kill tags, the prefixes of the adjusted line, the peak commit
+/// line and the status line, and the no-back-commit line of one call, made once for its readers, and the run call's checkout lines.
 struct ProtocolLines {
     drain: String,
     started: String,
@@ -6925,6 +6956,8 @@ struct ProtocolLines {
     timed_out: String,
     backstop: String,
     adjusted: String,
+    /// The prefix of the box's peak commit line, its bytes after it ([`gate_wire::peak_commit_prefix`]).
+    peak_commit: String,
     /// The prefix of the box's status line, the command's whole exit code after it ([`gate_wire::status_prefix`]).
     status: String,
     /// The box's no-back-commit line for this run ([`gate_wire::back_none_line`]).
@@ -6967,6 +7000,7 @@ impl ProtocolLines {
             timed_out: killed_line(nonce, BoxKill::TimedOut),
             backstop: killed_line(nonce, BoxKill::Backstop),
             adjusted: adjusted_prefix(nonce),
+            peak_commit: peak_commit_prefix(nonce),
             status: status_prefix(nonce),
             back_none: back_none_line(nonce),
             channel: channel_prefix(nonce),
@@ -6991,9 +7025,10 @@ impl ProtocolLines {
     }
 
     /// What `line`, compared as a whole line, is of the run: its start marker, one of its refusal tags, one of its kill
-    /// tags, its adjusted line with seconds the line may carry ([`adjusted_seconds`]), its status line with a code the
-    /// line may carry ([`whole_code`]) or its no-back-commit line; `None` for any other line, another run's marker, tag,
-    /// adjusted, status or no-back-commit line included, as for a command's own line.
+    /// tags, its adjusted line with seconds the line may carry ([`adjusted_seconds`]), its peak commit line with bytes the
+    /// line may carry ([`peak_commit_bytes`]), its status line with a code the line may carry ([`whole_code`]) or its
+    /// no-back-commit line; `None` for any other line, another run's marker, tag, adjusted, peak commit, status or
+    /// no-back-commit line included, as for a command's own line.
     fn of(&self, line: &str) -> Option<Protocol> {
         [
             (&self.started, Protocol::Started),
@@ -7022,6 +7057,11 @@ impl ProtocolLines {
             line.strip_prefix(self.adjusted.as_str())
                 .and_then(adjusted_seconds)
                 .map(Protocol::Adjusted)
+        })
+        .or_else(|| {
+            line.strip_prefix(self.peak_commit.as_str())
+                .and_then(peak_commit_bytes)
+                .map(Protocol::PeakCommit)
         })
         .or_else(|| line.strip_prefix(self.status.as_str()).and_then(whole_code).map(Protocol::Status))
     }
@@ -7101,7 +7141,8 @@ mod tests {
     use crate::remote::worktree_lock::tests::{held_elsewhere, lock_name};
     use crate::remote::{INSTALL_UNTRUSTED, install_untrusted_line};
     use crate::remote::{
-        Refusal, RemoteCall, RemoteClient, Sibling, WarmEnd, Warmth, adjusted_line, busy_line, carried, refused_line, started_line, status_line,
+        Refusal, RemoteCall, RemoteClient, Sibling, WarmEnd, Warmth, adjusted_line, busy_line, carried, peak_commit_line, refused_line, started_line,
+        status_line,
     };
     use crate::run::CONTROL_C_EXIT;
     use gate_router::{BuilderOs, escaped};
@@ -7291,6 +7332,7 @@ mod tests {
             pulled_bytes: 0,
             pulled_last: None,
             adjusted: None,
+            peak_commit: None,
             box_killed: None,
             box_kill_pulls: false,
             pc_cut: None,
@@ -7937,6 +7979,7 @@ mod tests {
             drain: None,
             box_killed: None,
             adjusted: None,
+            peak_commit: None,
             whole: None,
             written: None,
             received: None,
@@ -10043,6 +10086,47 @@ mod tests {
                 assert!(called.lines.is_empty(), "nor kept: {name}");
             } else {
                 assert_eq!(said, format!("{stdout}{stderr}"), "any other line is passed on: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_peak_commit_line_is_read_from_this_run_s_line_on_standard_error_alone_and_the_largest_kept() {
+        let line = |bytes: &str| format!("gate-remote-peak-commit: {NONCE} {bytes}\n");
+        let cases: [(&str, String, String, Option<u64>); 13] = [
+            (
+                "peak-read",
+                String::new(),
+                format!("{}\n", peak_commit_line(NONCE, 268_435_456)),
+                Some(268_435_456),
+            ),
+            ("peak-zero", String::new(), line("0"), Some(0)),
+            ("peak-most", String::new(), line("18446744073709551615"), Some(u64::MAX)),
+            ("peak-larger-first", String::new(), format!("{}{}", line("900"), line("1000")), Some(1000)),
+            ("peak-larger-last", String::new(), format!("{}{}", line("1000"), line("900")), Some(1000)),
+            ("peak-stdout", line("5"), String::new(), None),
+            (
+                "peak-other-nonce",
+                String::new(),
+                format!("{}\n", peak_commit_line("fedcba9876543210fedcba9876543210", 5)),
+                None,
+            ),
+            ("peak-no-nonce", String::new(), "gate-remote-peak-commit: 5\n".to_owned(), None),
+            ("peak-no-digits", String::new(), line(""), None),
+            ("peak-negative", String::new(), line("-1"), None),
+            ("peak-plus", String::new(), line("+5"), None),
+            ("peak-too-large", String::new(), line("18446744073709551616"), None),
+            ("peak-padded", String::new(), line("5 "), None),
+        ];
+        for (name, stdout, stderr, peak) in cases {
+            let (called, said) = run_call_said(&stdout, &stderr, name);
+            assert_eq!(called.peak_commit, peak, "{name}");
+            if peak.is_some() {
+                assert_eq!(said, "", "this run's peak commit line is not passed on: {name}");
+                assert!(called.lines.is_empty(), "nor kept: {name}");
+            } else {
+                assert_eq!(said, format!("{stdout}{stderr}"), "any other line is passed on: {name}");
+                assert!(!called.lines.is_empty(), "and kept: {name}");
             }
         }
     }

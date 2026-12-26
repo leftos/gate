@@ -1522,6 +1522,47 @@ fn a_routed_release_names_the_snapshot_preflight_and_install_phases() {
     assert_eq!(missing, Vec::<&str>::new(), "{phases:?}");
 }
 
+/// The release of the case's one run, which ended on the builder: its `phases` say so.
+fn routed_release(case: &Case) -> Value {
+    let released = events(case)
+        .into_iter()
+        .find(|event| event["event"] == "release")
+        .expect("the run is released");
+    assert!(released["phases"].is_object(), "a routed release has phases: {released}");
+    released
+}
+
+#[test]
+fn a_routed_release_says_the_peak_commit_the_box_said_and_the_line_is_hidden() {
+    let case = client_case("client-peak-commit");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "commit-mib", "256"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let released = routed_release(&case);
+    assert!(
+        released["peakCommitMiB"].as_u64().is_some_and(|peak| (256..1024).contains(&peak)),
+        "the command held 256 MiB on the builder: {released}"
+    );
+    let log = log_texts(&case.folder().join("out.log"));
+    assert!(!log.contains("gate-remote-peak-commit:"), "not in the log: {log}");
+    assert!(!outcome.stderr.contains("gate-remote-peak-commit:"), "nor on the console: {outcome:?}");
+}
+
+#[test]
+fn a_routed_release_whose_box_said_no_peak_commit_has_no_key_for_it() {
+    let case = client_case("client-no-peak-commit");
+    // The run call answers 0 with nothing said.
+    let steps = ssh_steps(&case, "ssh", &["ok", "exit 0"]);
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "out", "ran there"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let released = routed_release(&case);
+    assert!(released.get("peakCommitMiB").is_none(), "{released}");
+}
+
 /// The request the stand-in of the steps file `steps` was fed by its last call that kept it (`fed-hold`), decoded: its
 /// first line, base64 JSON.
 fn last_request(steps: &Path) -> Value {
@@ -7070,6 +7111,12 @@ fn a_command_the_box_kills_at_its_ceiling_ends_the_run_killed_with_no_stop_or_sy
     let kill = Regex::new(r"(?m)^gate: (TIMED OUT|BACKSTOP) on \S+").expect("the pattern compiles");
     assert!(kill.is_match(&log), "the box's kill line is in the log: {log}");
     assert!(!log.contains("gate-remote-killed:") && !log.contains("gate-remote-adjusted:"), "{log}");
+    assert!(!log.contains("gate-remote-peak-commit:"), "{log}");
+    let released = routed_release(&case);
+    assert!(
+        released["peakCommitMiB"].is_u64(),
+        "a killed command's peak is journalled too: {released}"
+    );
     assert_eq!(calls(&steps), ["preflight", "run"], "no stop");
     assert!(
         work_folder(&case).join("made-on-box.txt").exists(),

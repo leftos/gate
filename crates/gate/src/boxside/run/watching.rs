@@ -3,7 +3,6 @@
 use std::io;
 use std::sync::Arc;
 
-use gate_args::BoxSeams;
 use gate_watchdog::Kill;
 use gate_win32::{Job, Running};
 use gate_wire::stamp::Tag;
@@ -15,7 +14,7 @@ use crate::boxside::run::{Beat, CLOSED_STATUS, FAILED_STATUS, Launched, Of, Stop
 use crate::boxside::stamping;
 use crate::boxside::stop::{Ending, terminate_and_wait};
 use crate::console::Console;
-use crate::remote::status_line;
+use crate::remote::{peak_commit_line, status_line};
 use crate::resolve::{self, Environment};
 use crate::run::end_leftovers;
 
@@ -37,15 +36,19 @@ use crate::boxside::run::{One, ended_whole, not_started};
 /// listed. Under the box's ceiling, a command that passes it has its job ended, the readers drain, then the ceiling
 /// says the kill, and the run goes on as [`Ran::Killed`]; the ceiling's clock stops as the wait ends, and its adjusted
 /// line is said once the readers drained, but for a client gone or a wait that failed. A command that exited by itself
-/// has its whole exit code said in the status line after that, under a ceiling or not ([`status_line`]). The look that finds a kill
-/// hands over the ceiling with it, so a kill is always said by the ceiling that found it.
+/// has its whole exit code said in the status line after that, under a ceiling or not ([`status_line`]). The most memory
+/// the job had committed at once is said once the readers drained ([`say_peak_commit`]): right before the status line of
+/// a command that exited, and before the kill is said of one that was killed. Between the look that finds a kill and the
+/// end of the job nothing is written, so a client that takes no more output cannot keep the command from being ended.
+/// That look hands over the ceiling with the kill, so a kill is always said by the ceiling that found it.
 pub(super) fn watch(started: Started<'_, '_>, console: &mut Console) -> Result<Ran, u32> {
     watch_of(started, Of::Run, console)
 }
 
 /// [`watch`] for a command of `of`: a command that exited by itself has its whole exit code said in the status line once
-/// its readers drained, after any adjusted line; a stage preparation's says no adjusted line, no status line and no kill
-/// line or tag, since the run has not started for the PC and goes on to its hooks or to a refusal ([`killed`]).
+/// its readers drained, after any adjusted line and right after its job's peak commit line; a killed one has its peak
+/// commit line said by [`killed`], once its job was ended. A stage preparation's says no adjusted line, no peak commit
+/// line, no status line and no kill line or tag, since the run has not started for the PC and goes on to its hooks or to a refusal ([`killed`]).
 pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) -> Result<Ran, u32> {
     let for_the_run = of != Of::StagePrep;
     let Started {
@@ -105,6 +108,7 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
             }
             // ssh passes on only the low byte of the box's exit, so the whole code goes to the client as a line.
             if for_the_run {
+                say_peak_commit(job, beat, nonce, console);
                 beat.say_protocol(console, &status_line(nonce, code));
             }
             Ok(Ran::Exited(code))
@@ -112,13 +116,21 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
         WaitEnd::Killed((kill, ceiling)) => {
             let ceiling = ceiling.closed();
             beat.adjusted.set(ceiling.adjusted_seconds());
-            Ok(killed(watched, kill, for_the_run.then_some(&ceiling), beat.seams, console))
+            Ok(killed(watched, kill, for_the_run.then_some((&ceiling, nonce)), beat, console))
         }
         WaitEnd::ClientGone => {
             watched.client_gone(console);
             Ok(Ran::Gone)
         }
         WaitEnd::Failed { status, .. } => Err(watched.wait_failed(status, console)),
+    }
+}
+
+/// Says the most memory the processes of `job` had committed at once, under a ceiling or not, for the run of `nonce`
+/// ([`peak_commit_line`]); nothing for a job that cannot be read, whose run's release then has no figure.
+fn say_peak_commit(job: &Job, beat: &Beat<'_>, nonce: &str, console: &mut Console) {
+    if let Ok(bytes) = job.peak_commit() {
+        beat.say_protocol(console, &peak_commit_line(nonce, bytes));
     }
 }
 
@@ -139,12 +151,16 @@ pub(in crate::boxside) enum Ran {
 
 /// The box's ceiling found the command of `watched` past a limit for `kill`: its job is ended and the readers drain
 /// ([`Watched::killed`]), a client gone meanwhile answered as [`Ran::Gone`], with no kill said; a job that still
-/// holds processes, or could not be ended, is ended once more; then the ceiling says the kill, a note first when the
-/// job was still not ended, and the run goes on as [`Ran::Killed`], a kill whatever the ending left. With no `told`,
-/// a stage preparation's kill, nothing is said here: [`ended_whole`] says what the ending left.
+/// holds processes, or could not be ended, is ended once more. Nothing is written before the job is ended, so the
+/// command's end waits on no client. Then, for the ceiling and the run's nonce of `told`, the job's peak committed
+/// memory is said, unless the job could not be ended ([`say_peak_commit`]), and the ceiling says the kill, a note first
+/// when the job was still not ended: the client reads little past the kill tag, so the peak comes before it. The run
+/// goes on as [`Ran::Killed`], a kill whatever the ending left. With no `told`, a stage preparation's kill, nothing is
+/// said here: [`ended_whole`] says what the ending left.
 /// `--test-box-kill-leaves` stands in for what that last ending leaves.
-fn killed(watched: Watched<'_>, kill: Kill, told: Option<&Ceiling<'_>>, seams: &BoxSeams, console: &mut Console) -> Ran {
+fn killed(watched: Watched<'_>, kill: Kill, told: Option<(&Ceiling<'_>, &str)>, beat: &Beat<'_>, console: &mut Console) -> Ran {
     let job = watched.job;
+    let seams = beat.seams;
     let ending = match watched.killed(console) {
         // The client went while the readers drained, before the kill was said: the closed connection is said instead.
         Err(_) => return Ran::Gone,
@@ -158,7 +174,10 @@ fn killed(watched: Watched<'_>, kill: Kill, told: Option<&Ceiling<'_>>, seams: &
         }),
         None => ending,
     };
-    if let Some(ceiling) = told {
+    if let Some((ceiling, nonce)) = told {
+        if ending.is_ok() {
+            say_peak_commit(job, beat, nonce, console);
+        }
         ceiling.killed(kill, &ending, console);
     }
     Ran::Killed(kill)
@@ -174,7 +193,8 @@ pub(super) struct Started<'s, 'b> {
     pub(super) beat: &'s Beat<'b>,
     pub(super) ceiling: Option<Ceiling<'s>>,
     pub(super) wsl: bool,
-    /// The run's nonce, which the status line of a command that exited names ([`status_line`]).
+    /// The run's nonce, which the peak commit line ([`peak_commit_line`]) and the status line of a command that exited
+    /// ([`status_line`]) name.
     pub(super) nonce: &'s str,
 }
 

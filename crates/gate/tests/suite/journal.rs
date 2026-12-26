@@ -252,6 +252,26 @@ fn a_release_says_where_the_run_s_time_went() {
 }
 
 #[test]
+fn a_release_says_the_most_memory_the_run_had_committed_at_once() {
+    // What the command commits, and a ceiling far over what it and its console add to that, in MiB.
+    const COMMITTED: u64 = 256;
+    const FAR_OVER: u64 = 1024;
+    let case = Case::new("a_release_says_the_most_memory_the_run_had_committed_at_once");
+
+    let outcome = case.run(&run_words("out.log", &[], &[FAKE_TOOL, "commit-mib", &COMMITTED.to_string()]));
+
+    assert_quiet(&outcome, 0);
+    let lines: Vec<Value> = lines_of(&case.root().join("events.jsonl")).iter().map(|line| parsed(line)).collect();
+    let release = lines.iter().find(|line| line["event"] == "release").expect("the run released");
+    assert!(
+        release["peakCommitMiB"]
+            .as_u64()
+            .is_some_and(|peak| (COMMITTED..FAR_OVER).contains(&peak)),
+        "the command held {COMMITTED} MiB: {release}"
+    );
+}
+
+#[test]
 fn a_child_that_lives_between_two_samples_is_named_with_its_image() {
     // The samples are ten minutes apart, so none falls inside the child's life: the job's own memory of its members
     // names it, not a sample's listing.

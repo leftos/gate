@@ -146,6 +146,11 @@ fn box_warm_up_stops_at_a_failing_command() {
         [status_said(&payload, 0), status_said(&payload, 3)],
         "a status line for each command that exited: {outcome:?}"
     );
+    assert_eq!(
+        lines_starting(&outcome, "gate-remote-peak-commit:").len(),
+        2,
+        "a peak commit line for each command that ran: {outcome:?}"
+    );
     not_warm(&outcome, &payload);
     wait_until_closed(Path::new(field(&payload, "Lock")));
 }

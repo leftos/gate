@@ -20,12 +20,13 @@ impl Run<'_> {
     /// Ends a run the client ran to its end: the verdict with the passed line on the run's host and, when the verdict
     /// passes, the lines naming the folders the run left stale ([`stale_lines`](super::restore_hints::stale_lines)); its markers not scanned when the
     /// client killed the run or the console was interrupted, and the facts its release carries, with the adjusted
-    /// seconds the box said. Its verdict is the PC's own cut of the run call first, a stall or the backstop
+    /// seconds and the peak committed memory the box said. Its verdict is the PC's own cut of the run call first, a stall or the backstop
     /// ([`RemoteOutcome::pc_cut`]), which a later kill line of a fetch after the cut never replaces; then the kill the
     /// box's kill tag named; then a transfer that failed; else the client's kill, by the kill line in the log, or the
     /// status.
     pub(super) fn remote_ended(&mut self, outcome: &RemoteOutcome, passing: Passing<'_>, wall: Duration, console: &mut Console) -> Ended {
         self.trace.phases = phases(&outcome.split);
+        self.trace.peak_commit_bytes = outcome.peak_commit;
         let interrupted = self.host.interrupt.is_some_and(Interrupt::is_raised);
         // A client that wrote nothing left no log; the verdict reads one.
         if let Err(error) = OpenOptions::new().append(true).create(true).open(self.log.path()) {

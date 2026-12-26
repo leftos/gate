@@ -15,8 +15,8 @@ use super::ReadBack;
 use super::{
     BoxCall, ENGINE_ENV_NAME, GIT_BIN_STAND_IN, IN_BOX_LINE, QUIET_CLIENT_GONE_GUARD, STALE_ENGINE_ENV, adjusted_seconds, assert_took_no_slot,
     bare_box_call, box_call, ended_within, engine_env, fake_godot, fake_unreal, field, gate_box, godot_root, inner_gate, let_go, lines_starting,
-    owned, pair_payload, pair_snapshot, path_for_run, path_godot, payload as request_line, refused_line, run_box, snapshot, started_line,
-    status_said, stopped_line_for, unreal_root,
+    owned, pair_payload, pair_snapshot, path_for_run, path_godot, payload as request_line, peak_commit_said, refused_line, run_box, snapshot,
+    started_line, status_said, stopped_line_for, unreal_root,
 };
 use crate::support::{
     Case, FAKE_TOOL, HeldDesktop, KeptDesktop, Outcome, box_payload, build_version, copy_tool, desktop_payload, desktop_seams, desktop_unique,
@@ -279,6 +279,8 @@ fn a_desktop_run_passes_the_commands_status_and_output() {
         [status_said(&payload, 256)],
         "one status line, the command's whole status: {outcome:?}"
     );
+    let (_, peak) = peak_commit_said(&outcome, &payload);
+    assert!(peak > 0, "the desktop command's job held its process: {outcome:?}");
     ran_its_command(&outcome, &payload);
 }
 

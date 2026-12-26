@@ -87,7 +87,8 @@ pub(crate) const COLD_NOTE_PREFIX: &str = "gate: remote cold:";
 
 // The protocol lines the box says and the client matches, built once in `gate-wire` for every box.
 pub(crate) use gate_wire::{
-    BoxKill, Refusal, adjusted_line, adjusted_prefix, busy_line, killed_line, layout_line, refused_line, started_line, status_line, status_prefix,
+    BoxKill, Refusal, adjusted_line, adjusted_prefix, busy_line, killed_line, layout_line, peak_commit_line, peak_commit_prefix, refused_line,
+    started_line, status_line, status_prefix,
 };
 
 /// What the box says on standard error, before why, when it refuses to act because the builder's gate install is not
@@ -373,6 +374,9 @@ pub(crate) struct RemoteOutcome {
     pub split: Split,
     /// The load-adjusted seconds the box counted for the command, `None` when it said none.
     pub adjusted: Option<f64>,
+    /// The most memory the box said the command's job had committed at once, in bytes: the largest of a warm-up's
+    /// commands; `None` when it said none.
+    pub peak_commit: Option<u64>,
     /// The kill the box's kill tag named, when the box killed the command itself; the run's verdict comes from it,
     /// never from the log. `None` for any other end, a kill of the client's own included.
     pub box_killed: Option<BoxKill>,

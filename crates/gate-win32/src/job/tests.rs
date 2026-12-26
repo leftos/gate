@@ -452,6 +452,23 @@ fn a_burst_of_short_members_is_remembered_whole_while_they_are_named_apart() {
 }
 
 #[test]
+fn the_peak_commit_of_a_job_is_read_while_its_member_runs_and_kept_once_it_ended() {
+    let job = Job::anonymous_kill_on_close().expect("the job is created");
+    // The member waits on stdin, a pipe whose write end the test holds, so it runs until the test lets it go.
+    let mut member = suspended("set /p line=");
+    let release = member.take_pipes().expect("a piped launch has pipes");
+    let member = member.assign_and_resume(&job).expect("the member is assigned and resumed");
+    let running = job.peak_commit().expect("the peak is read while the member runs");
+
+    drop(release);
+    assert!(member.wait(HANG_GUARD).expect("the wait answers").is_some(), "the member ended");
+    let ended = job.peak_commit().expect("the peak is read after the member ended");
+
+    assert!(running > 0, "a running process has memory committed");
+    assert!(ended >= running, "the peak outlives the member: {ended} after {running}");
+}
+
+#[test]
 fn a_member_reported_twice_is_remembered_once_and_nothing_of_a_forgotten_one_is_kept() {
     let mut job = Job::anonymous_kill_on_close().expect("the job is created");
     job.remember(None).expect("the job remembers");

@@ -696,6 +696,18 @@ impl Job {
         written_bytes(&self.handle)
     }
 
+    /// The most memory the processes of the job had committed at once, in bytes, since the job was made: committed
+    /// memory, not memory in use, so pages reserved in the page file but never touched count. The processes of the jobs
+    /// nested inside it count, and the figure stays once they have exited; a process outside the job, one that broke
+    /// away or that a service started, does not.
+    ///
+    /// # Errors
+    ///
+    /// The system's error when the job cannot be queried.
+    pub fn peak_commit(&self) -> io::Result<u64> {
+        peak_commit(&self.handle)
+    }
+
     /// Ends every process in the job, and in the jobs nested inside it, with `exit_code`.
     ///
     /// # Errors
@@ -1664,6 +1676,29 @@ pub(crate) fn written_bytes(job: &OwnedHandle) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(information.IoInfo.WriteTransferCount)
+}
+
+/// The most memory the processes of the job behind `job` had committed at once, in bytes: its extended limit
+/// information's `PeakJobMemoryUsed`, which the system keeps with no limit set. A handle without `JOB_OBJECT_QUERY`
+/// access gets the system's error.
+pub(crate) fn peak_commit(job: &OwnedHandle) -> io::Result<u64> {
+    let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let length = u32::try_from(size_of_val(&information)).map_err(io::Error::other)?;
+    // SAFETY: the handle is open for the whole call, and one without the `JOB_OBJECT_QUERY` access the call asks for
+    // only makes it fail; `information` is writable for `length` bytes, and no returned length is asked for.
+    let read = unsafe {
+        QueryInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut information).cast(),
+            length,
+            std::ptr::null_mut(),
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u64::try_from(information.PeakJobMemoryUsed).map_err(io::Error::other)
 }
 
 /// Whether the process behind `process` is in the job behind `job`, or in a job nested inside it (`IsProcessInJob`). A

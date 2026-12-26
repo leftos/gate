@@ -474,6 +474,8 @@ pub struct RunTrace {
     pub processes: Option<u32>,
     /// The most processes the job held at one sample (`peakProcesses`).
     pub peak_processes: Option<u32>,
+    /// The most memory the job's processes had committed at once, in bytes (`peakCommitMiB`, the nearest whole MiB).
+    pub peak_commit_bytes: Option<u64>,
     /// The priority class the command started in, as `belowNormal` and the like (`priority`).
     pub priority: Option<&'static str>,
     /// The share of the machine free on average over the run, as the load-adjusted clock counted it (`loadFreeShare`,
@@ -728,8 +730,11 @@ fn insert_text(line: &mut Map<String, Value>, key: &str, value: Option<&str>) {
     }
 }
 
-/// Inserts the fields of `trace` a release has: `cpuSeconds`, `processes`, `peakProcesses`, `priority`,
-/// `loadFreeShare`, `children` and `phases`, in that order.
+/// The bytes of one MiB.
+const MIB: u64 = 1024 * 1024;
+
+/// Inserts the fields of `trace` a release has: `cpuSeconds`, `processes`, `peakProcesses`, `peakCommitMiB`,
+/// `priority`, `loadFreeShare`, `children` and `phases`, in that order.
 fn insert_trace(line: &mut Map<String, Value>, trace: &RunTrace) {
     if let Some(cpu) = trace.cpu_seconds {
         line.insert("cpuSeconds".to_owned(), tenths(cpu));
@@ -739,6 +744,10 @@ fn insert_trace(line: &mut Map<String, Value>, trace: &RunTrace) {
     }
     if let Some(peak) = trace.peak_processes {
         line.insert("peakProcesses".to_owned(), Value::from(peak));
+    }
+    if let Some(bytes) = trace.peak_commit_bytes {
+        let mib = bytes / MIB + u64::from(bytes % MIB >= MIB / 2);
+        line.insert("peakCommitMiB".to_owned(), Value::from(mib));
     }
     if let Some(priority) = trace.priority {
         line.insert("priority".to_owned(), Value::from(priority));

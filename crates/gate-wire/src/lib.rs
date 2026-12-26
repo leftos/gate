@@ -2080,6 +2080,22 @@ pub fn adjusted_prefix(nonce: &str) -> String {
     format!("gate-remote-adjusted: {nonce} ")
 }
 
+/// The line the Windows box says on stderr once its watch of a command of the run whose payload carries `nonce` ended:
+/// the most memory the command's job had committed at once, in whole bytes, `gate-remote-peak-commit: <nonce> <bytes>`.
+/// Said right before the status line ([`status_line`]) of a command that exited, and before the kill tag
+/// ([`killed_line`]) of one the box killed; never said when the job cannot be read.
+#[must_use]
+pub fn peak_commit_line(nonce: &str, bytes: u64) -> String {
+    format!("{}{bytes}", peak_commit_prefix(nonce))
+}
+
+/// The prefix of the peak commit line ([`peak_commit_line`]) of the run whose payload carries `nonce`, its bytes after
+/// it.
+#[must_use]
+pub fn peak_commit_prefix(nonce: &str) -> String {
+    format!("gate-remote-peak-commit: {nonce} ")
+}
+
 /// The line the Windows box says on stderr once a command of the run whose payload carries `nonce` exited by itself and
 /// its readers drained: the command's whole exit code `code`, as an unsigned 32-bit decimal, `gate-remote-status:
 /// <nonce> <code>`. ssh passes on only the low byte of the box's own exit, so the client reads the whole code from this
@@ -2656,8 +2672,8 @@ mod tests {
         use crate::{
             BoxKill, DrainAction, IDENTITY_NAMES, LAYOUT_CHANGING, LAYOUT_SINGLE, PathForm, Payload, Refusal, WARM_READ_LIMIT, adjusted_line,
             adjusted_prefix, busy_line, checkout_done_line, checkout_prefix, checkout_start_line, killed_line, layout_line, layout_text,
-            layout_text_for, names_another_layout, pre_restore_line, readies_single, refused_line, started_line, status_line, status_prefix,
-            tools_line, warm_record_hash,
+            layout_text_for, names_another_layout, peak_commit_line, peak_commit_prefix, pre_restore_line, readies_single, refused_line,
+            started_line, status_line, status_prefix, tools_line, warm_record_hash,
         };
 
         const NONCE: &str = "0123456789abcdef0123456789abcdef";
@@ -2785,6 +2801,19 @@ mod tests {
                 "three decimals always"
             );
             assert!(adjusted_line(NONCE, 7.5).starts_with(&adjusted_prefix(NONCE)));
+        }
+
+        #[test]
+        fn the_peak_commit_line_carries_the_nonce_and_the_whole_bytes() {
+            assert_eq!(
+                peak_commit_line(NONCE, 268_435_457),
+                format!("gate-remote-peak-commit: {NONCE} 268435457")
+            );
+            assert_eq!(peak_commit_line(NONCE, 0), format!("{}0", peak_commit_prefix(NONCE)));
+            assert_eq!(
+                peak_commit_line(NONCE, u64::MAX),
+                format!("gate-remote-peak-commit: {NONCE} 18446744073709551615")
+            );
         }
 
         #[test]

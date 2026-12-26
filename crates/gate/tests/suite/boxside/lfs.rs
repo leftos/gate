@@ -18,8 +18,8 @@ use super::ReadBack;
 use super::channel_pc::{BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, listening, not_completed, pc_connected, proved, with_windows};
 use super::{
     Does, after_checkout, after_checkout_start, back_none_said, box_call, field, gate_box, git, has_ref, lines, pair_payload, pair_snapshot,
-    pair_tree, passed, path_for_run, payload, refused_line, renamed, run_box, run_box_with_env, run_box_with_path, sibling_bare, snapshot,
-    started_line, status_said, stub_git_doing,
+    pair_tree, passed, path_for_run, payload, peak_left_out, refused_line, renamed, run_box, run_box_with_env, run_box_with_path, sibling_bare,
+    snapshot, started_line, status_said, stub_git_doing,
 };
 use crate::support::{Case, FAKE_TOOL, Outcome, Running, box_payload, free_channel_port, shown};
 
@@ -1846,7 +1846,7 @@ fn a_run_with_no_pointers_runs_as_before() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(outcome.stdout, "ran\n", "{outcome:?}");
     assert_eq!(
-        after_checkout(&payload, &outcome.stderr),
+        peak_left_out(&payload, after_checkout(&payload, &outcome.stderr)),
         format!("{}\n{}\n{}\n", started_line(&payload), status_said(&payload, 0), back_none_said(&payload)),
         "only the checkout's lines, the marker, the command's status and the line saying nothing changed: {outcome:?}"
     );
