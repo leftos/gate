@@ -13,6 +13,8 @@ env.toml
 desktop.toml
 windows.toml
 siblings.toml
+spare.toml
+stage.toml
 warmup.toml
 desktop-holder.json
 

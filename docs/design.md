@@ -560,7 +560,7 @@ Test-seams builds accept the hidden `--test-probe-limit-ms <n>` (the 10 s probe 
 
 The repo is found as for the local check (outside a git worktree is `check: not in a git repository`, exit 1). A `remote.json` that is missing, ignored or cannot be found is a stderr line with exit 1: `check: <host>: remote.json not found at <path>`, `check: <host>: remote.json is ignored: <reason>` or `check: <host>: remote.json cannot be found: LOCALAPPDATA is not an absolute folder`. An ssh that cannot be run is `check: <host>: cannot run ssh: <why>` with exit 1, the `why` being one of the `cannot run ssh` errors of [remote.json](#remotejson).
 
-It runs the box's preflight once over ssh with this repo's real work-folder key and the manifest's tools, bounded at 120 s, with no retry and no PC-side lock. A routed run of the same worktree running at the same time may collide with it (GATE-270). The preflight creates the same folders a routed run's preflight would.
+It runs the box's preflight once over ssh with this repo's real work-folder key and the manifest's tools, bounded at 120 s, with no retry and no PC-side lock. The preflight creates the same folders a routed run's preflight would and writes nothing in the work folder, so a routed run of the same worktree at the same time does not collide with it.
 
 A Windows builder whose `remote.json` entry names `data`, whose preflight was not refused and whose box did not refuse its work root, then gets a second box call, `gate box channel-check`, that probes its [data channel](GLOSSARY.md) (item 8 below). A builder without `data`, a macOS builder and one whose preflight or work root was refused get no second call and no line.
 
