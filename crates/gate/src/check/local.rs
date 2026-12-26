@@ -313,17 +313,18 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
             .unwrap_or_else(|panic| Some(Sdk::Skipped(format!("cannot read this PC's SDK list: {}", probe::panic_reason(&*panic)))));
         (tools, sdk)
     });
-    let hooks_problem = hooks_problem(&repo);
-    let carried_folders_problem = carried_folders_problem(&repo);
-    let user_tools_problem = user_tools_problem(&repo);
-    let commits_problem = commits_problem(&repo);
-    let require_siblings_problem = require_siblings_problem(&repo);
-    let siblings_required = siblings_required(&repo);
-    let ssh_problem = ssh_problem();
-    let desktop_session_problem = desktop_session_problem(&repo);
-    let no_outputs_problem = no_outputs_problem(&repo);
-    let cross_build_problems = cross_build_problems();
-    let (allowed, consent_problem) = match allowed_siblings(&repo) {
+    let config = declarations.config.as_ref();
+    let hooks_problem = hooks_problem(&repo, config);
+    let carried_folders_problem = carried_folders_problem(&repo, config);
+    let user_tools_problem = user_tools_problem(&repo, config);
+    let commits_problem = commits_problem(&repo, config);
+    let require_siblings_problem = require_siblings_problem(&repo, config);
+    let siblings_required = siblings_required(&repo, config);
+    let ssh_problem = ssh_problem(config);
+    let desktop_session_problem = desktop_session_problem(&repo, config);
+    let no_outputs_problem = no_outputs_problem(&repo, config);
+    let cross_build_problems = cross_build_problems(config);
+    let (allowed, consent_problem) = match allowed_siblings(&repo, config) {
         None => (None, None),
         Some(Ok(names)) => (Some(names), None),
         Some(Err(problem)) => (Some(Vec::new()), Some(problem)),
@@ -390,14 +391,14 @@ pub(super) struct WarmSources {
 }
 
 impl WarmSources {
-    /// The sources of `repo` on this PC: its routing file's consent, the state root found with no `--state-dir`
-    /// (`GATE_STATE_DIR`, then `%LOCALAPPDATA%\gate\v1`), and its `declarations`.
+    /// The sources of `repo` on this PC: the consent of the routing file `declarations` hold, the state root found with
+    /// no `--state-dir` (`GATE_STATE_DIR`, then `%LOCALAPPDATA%\gate\v1`), and those `declarations`.
     pub(super) fn from_process(repo: &str, declarations: Declarations) -> WarmSources {
         let state = resolve::root(None, &Environment::from_process())
             .map(|state| state.path)
             .map_err(|why| why.strip_prefix("gate: ").map_or_else(|| why.clone(), str::to_owned));
         WarmSources {
-            consent: warmup_consent(repo),
+            consent: warmup_consent(repo, declarations.config.as_ref()),
             state,
             declarations,
         }
@@ -407,11 +408,8 @@ impl WarmSources {
 /// How this PC's routing file answers `repo`'s warm-up consent: a repo its `repos` does not list has none, whatever
 /// the `warmup` value, as the siblings consent is asked only of a listed repo and the route never weighs a warm-up for
 /// one it does not route.
-fn warmup_consent(repo: &str) -> Consent {
-    let Some(path) = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref()) else {
-        return Consent::Refused;
-    };
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
+fn warmup_consent(repo: &str, config: Option<&Config>) -> Consent {
+    let Some(config) = config else {
         return Consent::Refused;
     };
     if config.patterns(repo).is_none() {
@@ -772,78 +770,48 @@ fn sibling(root: &str, name: String) -> Sibling {
 
 /// Why this PC's routing file's `hooks` value cannot be used, if it cannot: the reason the router's `hooks_allowed`
 /// gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own line says it.
-fn hooks_problem(repo: &str) -> Option<String> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return None;
-    };
-    config.hooks_allowed(repo).err().map(str::to_owned)
+fn hooks_problem(repo: &str, config: Option<&Config>) -> Option<String> {
+    config?.hooks_allowed(repo).err().map(str::to_owned)
 }
 
 /// Why this PC's routing file's `carriedFolders` value cannot be used, if it cannot: the reason the router's
 /// `carried_folders` gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own
 /// line says it.
-fn carried_folders_problem(repo: &str) -> Option<String> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return None;
-    };
-    config.carried_folders(repo).err().map(str::to_owned)
+fn carried_folders_problem(repo: &str, config: Option<&Config>) -> Option<String> {
+    config?.carried_folders(repo).err().map(str::to_owned)
 }
 
 /// Why this PC's routing file's `userTools` value cannot be used, if it cannot: the reason the router's `user_tools`
 /// gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own line says it.
-fn user_tools_problem(repo: &str) -> Option<String> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return None;
-    };
-    config.user_tools(repo).err().map(str::to_owned)
+fn user_tools_problem(repo: &str, config: Option<&Config>) -> Option<String> {
+    config?.user_tools(repo).err().map(str::to_owned)
 }
 
 /// Why this PC's routing file's `commits` value cannot be used, if it cannot: the reason the router's `commits_allowed`
 /// gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own line says it.
-fn commits_problem(repo: &str) -> Option<String> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return None;
-    };
-    config.commits_allowed(repo).err().map(str::to_owned)
+fn commits_problem(repo: &str, config: Option<&Config>) -> Option<String> {
+    config?.commits_allowed(repo).err().map(str::to_owned)
 }
 
 /// Why this PC's routing file's `requireSiblings` value cannot be used, if it cannot: the reason the router's
 /// `siblings_required` gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own
 /// line says it.
-fn require_siblings_problem(repo: &str) -> Option<String> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return None;
-    };
-    config.siblings_required(repo).err().map(str::to_owned)
+fn require_siblings_problem(repo: &str, config: Option<&Config>) -> Option<String> {
+    config?.siblings_required(repo).err().map(str::to_owned)
 }
 
 /// Whether this PC's routing file's `requireSiblings` requires the repo's declared siblings, by the router's rule: a value
 /// that cannot be used requires every repo's, and a routing file that cannot be read at all requires none, as its own line
 /// says it.
-fn siblings_required(repo: &str) -> bool {
-    let Some(path) = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref()) else {
-        return false;
-    };
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return false;
-    };
-    config.siblings_required(repo) != Ok(false)
+fn siblings_required(repo: &str, config: Option<&Config>) -> bool {
+    config.is_some_and(|config| config.siblings_required(repo) != Ok(false))
 }
 
 /// Why this PC's routing file's `ssh` value cannot be used, if it cannot: the reason the router's `ssh` gives, or that
 /// the file it names does not exist. A routing file that cannot be read at all is no such problem, as its own line says
 /// it.
-fn ssh_problem() -> Option<String> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return None;
-    };
-    match config.ssh() {
+fn ssh_problem(config: Option<&Config>) -> Option<String> {
+    match config?.ssh() {
         Err(problem) => Some(problem.to_owned()),
         Ok(Some(ssh)) if !ssh.is_file() => Some(format!("ssh {} does not exist", escaped(&ssh.display().to_string()))),
         Ok(_) => None,
@@ -853,35 +821,21 @@ fn ssh_problem() -> Option<String> {
 /// Why this PC's routing file's `desktopSession` value cannot be used, if it cannot: the reason the router's
 /// `allowed_desktop_session` gives, whatever the repo. A routing file that cannot be read at all is no such problem, as
 /// its own line says it.
-fn desktop_session_problem(repo: &str) -> Option<String> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return None;
-    };
-    config.allowed_desktop_session(repo).err().map(str::to_owned)
+fn desktop_session_problem(repo: &str, config: Option<&Config>) -> Option<String> {
+    config?.allowed_desktop_session(repo).err().map(str::to_owned)
 }
 
 /// Why this PC's routing file's `noOutputs` value cannot be used, if it cannot: the reason the router's `no_outputs`
 /// gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own line says it.
-fn no_outputs_problem(repo: &str) -> Option<String> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return None;
-    };
-    config.no_outputs(repo).err().map(str::to_owned)
+fn no_outputs_problem(repo: &str, config: Option<&Config>) -> Option<String> {
+    config?.no_outputs(repo).err().map(str::to_owned)
 }
 
 /// Why each `builders` entry's `crossBuild` in this PC's routing file cannot be used, one reason per such entry in file
 /// order ([`gate_router::Config::cross_build_problems`]), whatever the repo. A routing file that cannot be read at all
 /// gives none, as its own line says it.
-fn cross_build_problems() -> Vec<String> {
-    let Some(path) = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref()) else {
-        return Vec::new();
-    };
-    let Ok(Some(config)) = route::read_remote_json(&path) else {
-        return Vec::new();
-    };
-    config.cross_build_problems().into_iter().map(str::to_owned).collect()
+fn cross_build_problems(config: Option<&Config>) -> Vec<String> {
+    config.map_or_else(Vec::new, |config| config.cross_build_problems().into_iter().map(str::to_owned).collect())
 }
 
 /// The sibling names this PC's routing file allows the repo `repo`, as routing reads them
@@ -889,9 +843,8 @@ fn cross_build_problems() -> Vec<String> {
 /// allows none. `None` when no run of the repo would ever route, so asks no consent: no routing file, one routing
 /// ignores, or one no listing names the repo in, a `builders` entry's routed or not ([`gate_router::Config::lists`]),
 /// since a run pinned to a not-routed entry that lists the repo needs the consent too.
-fn allowed_siblings(repo: &str) -> Option<Result<Vec<String>, String>> {
-    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
-    let config = route::read_remote_json(&path).ok().flatten()?;
+fn allowed_siblings(repo: &str, config: Option<&Config>) -> Option<Result<Vec<String>, String>> {
+    let config = config?;
     if !config.lists(repo) {
         return None;
     }
@@ -904,9 +857,13 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use gate_router::SiblingFolder;
+    use gate_router::{Config, SiblingFolder};
 
-    use super::{Declarations, Declared, declared, place_call, read_manifest, read_pin, read_siblings, read_siblings_file, sdk_of, sibling};
+    use super::{
+        Consent, Declarations, Declared, allowed_siblings, carried_folders_problem, commits_problem, cross_build_problems, declared,
+        desktop_session_problem, hooks_problem, no_outputs_problem, place_call, read_manifest, read_pin, read_siblings, read_siblings_file,
+        require_siblings_problem, sdk_of, sibling, siblings_required, ssh_problem, user_tools_problem, warmup_consent,
+    };
     use crate::check::report::{Found, Sdk, Sibling};
     use crate::remote::git;
     use crate::remote::parity::{Pin, pin_of};
@@ -986,6 +943,31 @@ mod tests {
                 known: true,
             }]
         );
+    }
+
+    #[test]
+    fn the_routing_file_s_helpers_say_nothing_with_no_config_and_why_a_value_is_unusable() {
+        assert!(matches!(warmup_consent("g", None), Consent::Refused));
+        assert_eq!(hooks_problem("g", None), None);
+        assert_eq!(carried_folders_problem("g", None), None);
+        assert_eq!(user_tools_problem("g", None), None);
+        assert_eq!(commits_problem("g", None), None);
+        assert_eq!(require_siblings_problem("g", None), None);
+        assert!(!siblings_required("g", None));
+        assert_eq!(ssh_problem(None), None);
+        assert_eq!(desktop_session_problem("g", None), None);
+        assert_eq!(no_outputs_problem("g", None), None);
+        assert_eq!(cross_build_problems(None), Vec::<String>::new());
+        assert_eq!(allowed_siblings("g", None), None);
+
+        let config = Config::parse(r#"{"host": "builder-1", "repos": {}, "hooks": "g", "commits": [""], "noOutputs": []}"#)
+            .expect("a routing file with unusable soft values is usable");
+        assert_eq!(hooks_problem("g", Some(&config)).as_deref(), Some("hooks must be an array of repo names"));
+        assert_eq!(
+            commits_problem("g", Some(&config)).as_deref(),
+            Some("commits[0] is not a non-empty string")
+        );
+        assert_eq!(no_outputs_problem("g", Some(&config)).as_deref(), Some("noOutputs must be a JSON object"));
     }
 
     #[test]
