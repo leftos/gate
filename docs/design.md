@@ -1236,6 +1236,7 @@ The lines of a run that starts its command:
 
   The late take of a covered gate after its parent ends says it the same way. A take at once, a wait ended by Ctrl+C, a full remote pool or a lend, and the critical gate's take (its `holds the machine ... after <s> s` line) say no took line.
 - A light gate that started ahead of a critical request says `gate: started ahead of the critical request of gate <pid>, which waits for a longer light run: this command's p90 is <n> s over <runs> runs` on stderr and in the log, after the took line when there is one and before the expected-time line, whether or not it waited ([Critical drain and nesting](#critical-drain-and-nesting), "The barrier").
+- A light gate that takes the [short-run slot](#pools-and-names) says `gate: started on the light slot kept for short runs: this command's p90 is <n> s over <runs> runs` on stderr and in the log, after the took line when there is one and before the started-ahead line and the expected-time line, whether or not it waited.
 - The expected-time line, on stderr and in the log, once a run that takes a slot has written its claim and woken the waiters and before the command's output: `gate: expected about <n> s (usual <n> s, p90 <n> s, <runs> runs)`, or in whole minutes from 90 s: `gate: expected about <n> min (usual <n> min, p90 <n> min, <runs> runs)`. A local light or heavy take says it, a critical gate after its holds line, a routed run at its remote take, and a fallback a second one at its local take.
 
   `about` is the mean wall time over the estimate's window (the last 30 passing runs or those within 14 days, whichever holds fewer), `usual` the median of the 5 newest, and every figure is rounded and floored at 1 s (or 1 min).
@@ -1269,10 +1270,14 @@ A slot is a named mutex in the logon session's `Local\` namespace, held by the g
 | Pool | Mutex names (default root) | Who takes it |
 |---|---|---|
 | heavy | `Local\gate-slot-<i>` | `--slot heavy`; a critical gate takes every heavy slot. |
-| light | `Local\gate-light-slot-<i>` | `--slot light`; a critical gate takes every light slot but the beside allowance of its count (K2), and an `--alone` one every light slot. |
+| light | `Local\gate-light-slot-<i>` | `--slot light`; a critical gate takes every light slot but the beside allowance of its count (K2), and an `--alone` one every light slot; both take the [short-run slot](#pools-and-names) too. |
 | remote | `Local\gate-remote-slot-<i>` | a heavy or light run routed to `host`, for the length of its remote attempt (T5). |
 | builder's remote | `Local\gate-remote-<pool id>-slot-<i>` | a heavy or light run routed to a `builders` entry, or pinned to a `hosts` entry, one pool per entry, so a run to one builder never waits behind runs to another. |
 | critical | `Local\gate-critical` | a critical gate, for its whole run, so two critical requests run one at a time in arrival order (K1). |
+
+**The short-run slot.** The light pool has one more slot, index 64 (`SHORT_RUN_SLOT` in `gate-state`), that only a [known-short run](GLOSSARY.md) takes. 64 is past every index of the largest count, so no changed count makes it an ordinary slot. It exists at light counts of 3 and more (`has_short_run_slot`).
+
+Its mutex and claim keep the names and kind of a light slot, so a gate of an earlier build still counts its holder. A known-short run takes an ordinary light slot first and this one only when it gets none ([Taking a slot](#taking-a-slot)). Every critical gate takes it before it holds the machine, at every count ([Critical drain and nesting](#critical-drain-and-nesting)). A [late take](GLOSSARY.md), a remote pool and a run with no learned time have no part in it.
 
 A pool id is the first 8 lower-case hex digits of the SHA-256 of the entry's lower-cased alias (`mac-1` is `1f0efc62`); `host` has none and keeps the plain names. A `hosts` entry has one too, and only a pinned run uses its pool. `gate_router::builder_id` computes it, for the gate and for `gate-state`'s dashboard read alike.
 
@@ -1309,6 +1314,10 @@ A processor count the system will not give is taken as 1, with `gate: cannot rea
 
    A [known-short run](GLOSSARY.md) may start past that allowance ([Critical drain and nesting](#critical-drain-and-nesting), "The barrier").
 
+   A local light gate whose run is known short, and that took none of the count's slots on a pass, tries the [short-run slot](#pools-and-names). It does so only holding the beside mutex, reading the tickets again, and only when the slot is not shut ([Critical drain and nesting](#critical-drain-and-nesting), "The barrier").
+
+   Among the waiting known-short runs the earliest gets it, by the same (`arrived`, pid) order; longer runs waiting ahead do not count.
+
    A local light gate left with no place beside the request may route instead of waiting on.
 
    A remote wait of such a rerouted light gate takes a slot only when it is free at once and another slot of the pool stays free after it: it takes the slot first, then probes the pool, and lets the slot go untaken when none is spare. A pool of one slot never takes such a run, and a slot that cannot be probed counts as no spare. A slot a dead gate left abandoned that the check lets go loses that gate's claim, as a takeover deletes it, and journals no `take`. Two such gates may both let go.
@@ -1319,11 +1328,13 @@ A processor count the system will not give is taken as 1, with `gate: cannot rea
 
    A gate that printed it says `gate: took a <kind> slot after <s.s> s` when it takes its slot ([Output lines](#output-lines)). A gate that waits only behind earlier tickets while a slot is free for it does not print it, and says no took line.
 
+   For a known-short light gate, the waiting line, its busy count, its ETA and its heartbeats also cover the short-run slot while it is open to the gate. Such a gate says no waiting line on a pass that found the beside mutex busy, since it may start on the next one.
+
     A rerouted light gate that goes back to its wait here queues anew, so it may print a second waiting line.
 
    A gate held back by a critical request prints the barrier line instead, on its first pass ([Critical drain and nesting](#critical-drain-and-nesting)); a light gate held back with no room that routes prints the line saying so, and never its local waiting line.
 
-   It prints `gate: still waiting for a <kind> slot (<s> s)` every 30 s from its queueing, on stderr and in the log, so a gate around it does not read the wait as a stall (kept, S4). When a probe of the last pass's slots finds every one busy, the line reads `(<s> s; <n> busy)`, with the ETA before the `)`. Its watchdog starts only once it holds a slot.
+   It prints `gate: still waiting for a <kind> slot (<s> s)` every 30 s from its queueing, on stderr and in the log, so a gate around it does not read the wait as a stall (kept, S4). When a probe of the last pass's slots (and the short-run slot, while open to the gate) finds every one busy, the line reads `(<s> s; <n> busy)`, with the ETA before the `)`. Its watchdog starts only once it holds a slot.
 
    The ETA, on the heavy, light and remote queue lines and these heartbeats, names the soonest expected end among the busy slots, `started + expected.p50` of each holder's live claim. It reads `, the first frees in about <eta>`, or once that end has passed `, the first is <over> past its usual <p50>, ceiling <ceiling>`, the ceiling being the claim's `timeoutSeconds`.
 
@@ -1551,7 +1562,7 @@ The environment carries more names: `GATE_SLOT_HELD`, the slot marker, `GATE_COM
 |---|---|---|
 | `v` | number | 1 |
 | `kind` | string | `heavy`, `light`, `critical` or `remote`; a `none` run writes no claim |
-| `index` | number | slot index; 0 for `gate-critical.json` |
+| `index` | number | slot index; 64 for a light claim on the [short-run slot](#pools-and-names); 0 for `gate-critical.json` |
 | `pid` | number | the gate's pid |
 | `processStart` | string | the gate's start time, ISO UTC |
 | `started` | string | when it took the slot, ISO UTC |
@@ -2131,11 +2142,15 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 
   It does not choose slots to leave; the slots it leaves free are the beside slots of this drain.
 
+  In the same step, at every count, it takes the [short-run slot](#pools-and-names) when it is free, and it does not hold the machine without it, so it waits for the one known-short run there, even within the allowance. It takes it before it can close its lends: a heavy child of that run queued behind closed lends would wait for this gate, and this gate for that run.
+
   It takes no light slot while it waits for a heavy gate or holds fewer than all the heavy slots of the count. In that heavy phase a light gate behind it takes any free light slot by the ordinary queue rule, is never held back or rerouted for it, and says the ordinary light waiting lines.
 
   Once it holds every heavy slot and its drain found no earlier waiter, it writes `heaviesHeld: true` on its ticket under the beside mutex, in the same hold as the pass's light count, so no light gate starts between that rewrite and the count. The write is latched and kept by every later rewrite of the ticket, and a rewrite that fails is tried again on the next pass. A light gate that started just before the last heavy ended may delay the request by up to its run; the gate does not check its expected end. Lends are untouched: `heaviesHeld` neither waits for lend markers nor closes lends.
 
-  In that light phase it takes light slots only on a pass where no more light gates than the allowance run, so it drains past those within the allowance. It counts and takes holding the beside mutex ([Kernel object names](#kernel-object-names)): the light gates running are the light slots of the count some gate has open that it does not hold (a gate between its take and its claim included, and a slot that cannot be probed counted as running) and the other gates' live light claims past the count.
+  In that light phase it takes light slots only on a pass where no more light gates than the allowance run, so it drains past those within the allowance.
+
+  It counts and takes holding the beside mutex ([Kernel object names](#kernel-object-names)): the light gates running are the light slots of the count and the short-run slot that some gate has open and it does not hold (a gate between its take and its claim included, and a slot that cannot be probed counted as running) and the other gates' live light claims past the count.
 
   A pass that cannot take the mutex or list the claims folder takes nothing, and one that took a slot wakes the waiters.
 
@@ -2217,6 +2232,8 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 
   A local light gate whose run is known short, left with no place beside the request that caps it, may still take a free light slot. It may only while more of the other gates' live light claims than the request's allowance are of runs not known short: the request waits for one of those longer runs whatever the short ones do.
 
+  The [short-run slot](#pools-and-names) is open to a known-short light gate until a critical request shuts it, whichever of the two arrived first. A request shuts it once it says `holds` or `lendsClosed`, or once it says its heavies held and no more longer light runs than its allowance are running. One that only waits in the queue does not. A ticket that cannot be read shuts it, and so does a claims folder that cannot be listed while a request is queued.
+
   It decides this holding the beside mutex, reading each critical ticket ahead of it again from its file. It may not once one says `holds` or `lendsClosed`, when one is gone or cannot be read, or when the survey found a ticket it could not read.
 
   It also waits while as many earlier tickets keep their turn as light slots are free: local light waiters with no live claim whose runs are known short, or that arrived before the request. So it can pass an earlier waiter that is not known short and that the request holds back. A gate that may start with a slot free is not held back, so it is never sent to a builder for this request.
@@ -2225,7 +2242,7 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 
   A local light gate the barrier holds back with no room beside the request (a request whose heavies are held and whose allowance is used up, an `--alone` one at once) may leave its wait to route: it is a [rerouted light gate](GLOSSARY.md), described in [Routing](#routing), "What routes".
 
-  The pass that finds no room, with the beside mutex not busy, ends the wait as held back instead of sleeping, once per run and only for a gate that asked the routing decision at its start, is neither lent nor covered, and passed no `--builder`.
+  The pass that finds no room and takes no short-run slot, with the beside mutex not busy, ends the wait as held back instead of sleeping, once per run and only for a gate that asked the routing decision at its start, is neither lent nor covered, and passed no `--builder`.
 - **The lend (N2).**
 
   A heavy gate under a light parent (the one nesting case where the parent's slot does not cover the gate) is lent the parent's slot, whichever light slot the parent holds, takes no slot of its own and says the lend line, while a critical request is pending and none refuses a new lend.
@@ -2241,7 +2258,7 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
   The marker stays from before the command to its end, and a critical gate holds the machine only once no marker is live. The lent gate hands its command its own marker, `GATE_SLOT_HELD=heavy:<its pid>:<its start>[:<h>]`, not the parent's.
 
   Every gate nested in its command is therefore covered by the lend: it journals `covered` with the lent gate as `parentPid`, says `gate: running under the heavy slot of gate <pid>`, and asks for no slot or lend of its own. A critical gate nested there is refused (K7), naming the lent gate. The lent gate journals `parent` with `parentPid` and no `take` or `release`; a gate lent as it waited has its `queue` before the `parent`.
-- **Alone.** `gate run --slot critical --alone` (launcher `-Alone`) is a critical gate that holds the whole machine, the light slots a plain critical gate leaves beside it included, for a timing or profiling run: it waits for every running gate, heavy and light, takes every slot, and later gates queue behind it, save a light run that may start ahead of it ("The barrier").
+- **Alone.** `gate run --slot critical --alone` (launcher `-Alone`) is a critical gate that holds the whole machine, the light slots a plain critical gate leaves beside it included, for a timing or profiling run: it waits for every running gate, heavy and light, takes every slot, the short-run slot included, and later gates queue behind it, save a light run that may start ahead of it ("The barrier").
 
   Its allowance is its own, so it leaves no light gate beside it, and a plain critical request queued ahead of it keeps its two. In every other respect it is critical (High priority, the `crit` durations class, one request at a time). Its ticket says `alone: true` ([Ticket](#ticket)).
 
@@ -2290,13 +2307,14 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 
   On both lines, when no earlier waiter and no earlier critical gate is ahead and every holder the drain waits for has a usual, the status ends `, the last frees in about <eta>`, or `, the last is <over> past its usual <p50>, ceiling <ceiling>`, naming the latest expected end instead of the soonest, in the figures of [Slots](#slots), step 6.
 
-  The holders are the heavy slots some gate has open, the light slots past the count that live claims hold, and of the light slots some gate has open, all but the allowance of those whose usual ends come soonest, each by its live claim's `expected`, and each live lend marker by its own `expected`. It is given when only lent gates block, and dropped when a marker cannot be read or has none.
+  The holders are the heavy slots some gate has open, the light slots past the count that live claims hold, the short-run slot when some gate has it open, and of the other light slots some gate has open, all but the allowance of those whose usual ends come soonest, each by its live claim's `expected`, and each live lend marker by its own `expected`. It is given when only lent gates block, and dropped when a marker cannot be read or has none.
   - `gate: holds the machine (critical) at <yyyy-MM-ddTHH:mm:ss.fffffffZ> after <s.d> s: counts heavy <H>, light <L>; other gates hold <h> heavy and <l> light slots (<r> ... beside it); other live claims: <pid> <kind> <index> <command>, ...`, the claims ending as `none` or `unknown (<reason>)` when they could not be listed.
   - `gate: waiting for a heavy slot behind the critical request of gate <pid>`, from a heavy gate the barrier holds back, on its first pass whether or not a slot is free, with `<pid>` the earliest request's gate; then `gate: still waiting for a heavy slot (<s> s)` on each heartbeat.
   - `gate: waiting for a light slot beside the critical request of gate <pid>`, from a light gate capped beside a request whose heavies are held, likewise (before that it says the ordinary light waiting lines of [Taking a slot](#taking-a-slot)), then `gate: still waiting for a light slot beside the critical request of gate <pid> (<s> s)`. A light gate held back with no room whose command would route prints neither: it says the line below instead.
   - `gate: held back by the critical request of gate <pid>; sending this light run to <alias>`, from a rerouted light gate, then the route lines ([Routing](#routing)), then the run goes on the builder. Prose, not a stable line.
   - `gate: waiting for a light slot behind the request of gate <pid> that holds the machine alone`, and `gate: still waiting for a light slot behind the request of gate <pid> that holds the machine alone (<s> s)`, from a light gate capped beside a request to hold the machine alone whose heavies are held, in place of the two lines above. `<pid>` is the request that caps it.
   - `gate: started ahead of the critical request of gate <pid>, which waits for a longer light run: this command's p90 is <n> s over <runs> runs`, from a known-short light gate that started ahead of the request ("The barrier"), its `similar commands'` in place of `this command's` for a family estimate. It follows the took line when there is one and comes before the expected-time line. Prose, not a stable line.
+  - `gate: started on the light slot kept for short runs: this command's p90 is <n> s over <runs> runs`, from a light gate that takes the short-run slot, its `similar commands'` in place of `this command's` for a family estimate. It follows the took line when there is one and comes before the started-ahead line and the expected-time line. Prose, not a stable line.
   - `gate: took a heavy slot after <s.s> s` or `gate: took a light slot after <s.s> s`, from a gate held back by the barrier once it takes its slot, in place of naming the request: the took line says the slot's kind alone ([Output lines](#output-lines)).
   - `gate: running under the <held kind> slot of gate <pid> while a critical request drains; taking no slot`, from a lent gate, said before its command starts.
   - `gate: interrupted while waiting for the machine`, on Ctrl+C: the journal gets `abandon`, everything taken is released and the exit is 0xC000013A.
@@ -3084,7 +3102,7 @@ A command that names none of those, whose first positional word is a folder that
 
   A routed dotnet command whose verb (the next non-empty word after `dotnet`, in any letter case) is `build`, `test`, `publish`, `pack`, `run` or `msbuild` therefore gets `-p:SourceRevisionId=<the worktree's HEAD sha>` on the builder's words only: after the dotnet command's own words, before its own `--`, else at the end (a wrapped dotnet command gets it before dotnet's own `--` too).
 
-  The word is not added when one of the dotnet command's own words already sets `SourceRevisionId` (a property switch, as [below](#routed-path-map)). The sha comes from `git rev-parse --verify -q HEAD` in the worktree root, asked once of every routed run, whatever its command; when that fails or the branch is unborn the run routes without it.
+  The word is not added when one of the dotnet command's own words already sets `SourceRevisionId` (a property switch, as below). The sha comes from `git rev-parse --verify -q HEAD` in the worktree root, asked once of every routed run, whatever its command; when that fails or the branch is unborn the run routes without it.
 
   A routed dotnet command that keeps its `--no-build` for a send of the PC's build gets neither this word nor the `PathMap` word, since it builds nothing on the builder.
 

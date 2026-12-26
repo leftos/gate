@@ -1,15 +1,16 @@
 //! A critical gate's wait for the machine and its hold of it: the passes that take the critical mutex in arrival order,
 //! wait for the earlier heavy and light gates to drain, and for the light gates running to number no more than may run
-//! beside it, then take every heavy slot and every free light slot but those left for light gates beside it, the lines
-//! it says while it waits and once it holds the machine, the snapshot its `take` journals, and the release of all it
-//! took. Its wake event, ticket, sleep and heartbeat are a slot waiter's ([`Waiter`]).
+//! beside it, then take every heavy slot, every free light slot but those left for light gates beside it and the one
+//! kept for known-short runs ([`SHORT_RUN_SLOT`]), the lines it says while it waits and once it holds the machine, the
+//! snapshot its `take` journals, and the release of all it took. Its wake event, ticket, sleep and heartbeat are a slot
+//! waiter's ([`Waiter`]).
 
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 
 use gate_state::v1::{self, Claim, ClaimKind, Ticket, TicketKind};
-use gate_state::{HeavyLight, KernelObject, MachineSnapshot, OtherClaim, beside_allowance};
+use gate_state::{HeavyLight, KernelObject, MachineSnapshot, OtherClaim, SHORT_RUN_SLOT, beside_allowance};
 use gate_win32::{OwnedMutexGuard, mutex_exists};
 use jiff::Timestamp;
 
@@ -58,12 +59,13 @@ impl Machine {
         self.slots.iter().any(|slot| slot.name() == name)
     }
 
-    /// How many of the slots held are light slots under `root`, by their names.
+    /// How many of the slots held are light slots under `root`, by their names. The one kept for known-short runs
+    /// ([`SHORT_RUN_SLOT`]) is left out: it stands in for none of the count's.
     fn light_held(&self, root: &ResolvedRoot) -> u32 {
         let light = self
             .slots
             .iter()
-            .filter(|slot| slot.name() == root.root.object_name(KernelObject::LightSlot(slot.index())))
+            .filter(|slot| slot.index() != SHORT_RUN_SLOT && slot.name() == root.root.object_name(KernelObject::LightSlot(slot.index())))
             .count();
         u32::try_from(light).unwrap_or(u32::MAX)
     }
@@ -342,9 +344,9 @@ impl<'a> MachineWait<'a> {
         true
     }
 
-    /// Takes free light slots, lowest first, until it holds all but the allowance of the light count
-    /// ([`light_target`]), on a pass where no more light gates than the allowance run beside it, whichever slots they
-    /// hold ([`MachineWait::running_light`]); whether it holds that many. It counts and takes holding the beside mutex
+    /// Takes its light slots ([`MachineWait::take_free_light`]) on a pass where no more light gates than the allowance
+    /// run beside it, whichever slots they hold ([`MachineWait::running_light`]); whether it holds them all and its
+    /// ticket says its heavies held ([`MachineWait::has_light`]). It counts and takes holding the beside mutex
     /// ([`slots::try_beside`]), as every local light gate counts, takes and claims, so a light gate between its take
     /// and its claim is counted, and the slots left free are the beside slots of this drain. The mutex held by another
     /// gate, or the claims folder that cannot be listed, takes nothing this pass.
@@ -353,35 +355,53 @@ impl<'a> MachineWait<'a> {
     /// that same hold of the mutex, so no light gate starts between that rewrite and its count; a rewrite that fails
     /// is tried again on the next pass. A pass that said its heavies held or took a slot wakes the waiters once it
     /// lets the mutex go.
+    ///
+    /// The run on the slot kept for known-short runs is waited for here, before the gate can close its lends
+    /// ([`MachineWait::hold`]): a heavy child of that run queued behind closed lends would wait for this gate, and this
+    /// gate for that run.
     fn take_light(&mut self, survey: &mut Survey, console: &mut Console) -> bool {
         let allowance = self.allowance();
         let target = light_target(self.counts.light, allowance);
-        let mut held = self.machine.light_held(self.root);
-        if held >= target && self.ticket.heavies_held {
+        if self.has_light(target) {
             return true;
         }
         let Some(beside) = self.try_beside(survey, console) else {
             return false;
         };
         let said = !self.ticket.heavies_held && self.say_heavies_held(survey, console);
-        let before = held;
+        let before = self.machine.slots.len();
         let allowance = usize::try_from(allowance).unwrap_or(usize::MAX);
-        if held < target && self.running_light(survey, console).is_ok_and(|running| running <= allowance) {
-            for index in 0..self.counts.light {
-                if held >= target {
-                    break;
-                }
-                let object = KernelObject::LightSlot(index);
-                if !self.machine.holds(&self.root.root.object_name(object)) && self.take(object, index, survey, console) {
-                    held += 1;
-                }
-            }
+        if self.running_light(survey, console).is_ok_and(|running| running <= allowance) {
+            self.take_free_light(target, survey, console);
         }
         drop(beside);
-        if said || held > before {
+        if said || self.machine.slots.len() > before {
             slots::wake_waiters(self.root, survey, console);
         }
-        held >= target
+        self.has_light(target)
+    }
+
+    /// Whether the gate holds `target` of the count's light slots and the one kept for known-short runs
+    /// ([`SHORT_RUN_SLOT`]), and its ticket says its heavies held.
+    fn has_light(&self, target: u32) -> bool {
+        let short = self.root.root.object_name(KernelObject::LightSlot(SHORT_RUN_SLOT));
+        self.ticket.heavies_held && self.machine.light_held(self.root) >= target && self.machine.holds(&short)
+    }
+
+    /// Takes free light slots of the count, lowest first, until it holds `target`, all but the allowance
+    /// ([`light_target`]), then the one kept for known-short runs ([`SHORT_RUN_SLOT`]) when it is free, at every count:
+    /// a run may hold it that took it before the count was lowered.
+    fn take_free_light(&mut self, target: u32, survey: &mut Survey, console: &mut Console) {
+        let mut held = self.machine.light_held(self.root);
+        for index in (0..self.counts.light).chain([SHORT_RUN_SLOT]) {
+            if held >= target && index != SHORT_RUN_SLOT {
+                continue;
+            }
+            let object = KernelObject::LightSlot(index);
+            if !self.machine.holds(&self.root.root.object_name(object)) && self.take(object, index, survey, console) {
+                held += 1;
+            }
+        }
     }
 
     /// Rewrites the gate's ticket as having its heavies held (`heaviesHeld`), which it never unsays, so a light gate
@@ -394,10 +414,10 @@ impl<'a> MachineWait<'a> {
         self.rewrite(ticket, survey, console)
     }
 
-    /// How many other light gates run: the light slots of the count some gate has open that this gate does not hold, so
-    /// a gate between its take and its claim counts, and the other gates' live light claims past the count, where a
-    /// count lowered since they took their slots left them ([`running_light`]); else why the claims folder cannot be
-    /// listed, said once.
+    /// How many other light gates run: the light slots of the count and the one kept for known-short runs some gate has
+    /// open that this gate does not hold, so a gate between its take and its claim counts, and the other gates' live
+    /// light claims past the count, where a count lowered since they took their slots left them ([`running_light`]);
+    /// else why the claims folder cannot be listed, said once.
     fn running_light(&self, survey: &mut Survey, console: &mut Console) -> io::Result<usize> {
         let probe = self.probe_light(survey, console);
         let claims = survey.live_claims(&self.root.path, console)?;
@@ -490,8 +510,9 @@ impl<'a> MachineWait<'a> {
         wait::named_eta(holders, Which::Last)
     }
 
-    /// One probe of the heavy and light slots of the counts, its own left out: each slot's claim kind and index, and
-    /// whether some gate has its mutex open, `None` for one that cannot be probed, said once.
+    /// One probe of the heavy and light slots of the counts and the light one kept for known-short runs, its own left
+    /// out: each slot's claim kind and index, and whether some gate has its mutex open, `None` for one that cannot be
+    /// probed, said once.
     fn probe_slots(&self, survey: &mut Survey, console: &mut Console) -> Vec<SlotProbe> {
         let heavy = (0..self.counts.heavy).map(|index| (KernelObject::HeavySlot(index), ClaimKind::Heavy, index));
         let mut probe = self.probe(heavy, survey, console);
@@ -499,9 +520,12 @@ impl<'a> MachineWait<'a> {
         probe
     }
 
-    /// One probe of the light slots of the count, as [`MachineWait::probe_slots`] probes them.
+    /// One probe of the light slots of the count and the one kept for known-short runs ([`SHORT_RUN_SLOT`]), as
+    /// [`MachineWait::probe_slots`] probes them.
     fn probe_light(&self, survey: &mut Survey, console: &mut Console) -> Vec<SlotProbe> {
-        let light = (0..self.counts.light).map(|index| (KernelObject::LightSlot(index), ClaimKind::Light, index));
+        let light = (0..self.counts.light)
+            .chain([SHORT_RUN_SLOT])
+            .map(|index| (KernelObject::LightSlot(index), ClaimKind::Light, index));
         self.probe(light, survey, console)
     }
 
@@ -551,11 +575,12 @@ impl<'a> MachineWait<'a> {
 }
 
 /// The live light claims of `claims` on slots past a light count of `light`, where a count lowered since they took
-/// their slots left them, each as a claim kind and slot index.
+/// their slots left them, each as a claim kind and slot index. The slot kept for known-short runs is none of them: a
+/// probe of the slots covers it ([`MachineWait::probe_light`]).
 fn past_light(claims: &[Claim], light: u32) -> Vec<(ClaimKind, u32)> {
     claims
         .iter()
-        .filter(|claim| claim.kind == ClaimKind::Light && claim.index >= light)
+        .filter(|claim| claim.kind == ClaimKind::Light && (light..SHORT_RUN_SLOT).contains(&claim.index))
         .map(|claim| (ClaimKind::Light, claim.index))
         .collect()
 }
@@ -591,8 +616,8 @@ fn earlier_waiters(others: &[Ticket], holders: &Holders, order: (u64, u32)) -> u
         .count()
 }
 
-/// How many light slots a critical gate holds for a light count of `light`: every one but the `allowance` of light
-/// gates beside it ([`beside_allowance`]), whichever slots those hold.
+/// How many of the count's light slots a critical gate holds for a light count of `light`: every one but the
+/// `allowance` of light gates beside it ([`beside_allowance`]), whichever slots those hold.
 fn light_target(light: u32, allowance: u32) -> u32 {
     light.saturating_sub(allowance)
 }
@@ -670,12 +695,15 @@ fn waited_for(probe: &[SlotProbe], past: Vec<(ClaimKind, u32)>) -> Option<Vec<(C
     Some(busy)
 }
 
-/// Of the busy slots `busy`, those whose holders a critical gate's drain waits for: every heavy one, and while more
-/// light slots are busy than the `allowance` of light gates beside it, the light ones whose holders' usual ends come
-/// soonest, all but `allowance` of them, by their live claims `claims` at `now`. `None` when such a light holder has no
-/// live claim carrying a usual.
+/// Of the busy slots `busy`, those whose holders a critical gate's drain waits for: every heavy one, the light one kept
+/// for known-short runs ([`SHORT_RUN_SLOT`]), which the critical gate itself takes, and while more of the other light
+/// slots are busy than the `allowance` of light gates beside it, the light ones whose holders' usual ends come soonest,
+/// all but `allowance` of them, by their live claims `claims` at `now`. `None` when such a light holder has no live
+/// claim carrying a usual.
 fn drained_by(claims: &[Claim], busy: Vec<(ClaimKind, u32)>, allowance: usize, now: Timestamp) -> Option<Vec<(ClaimKind, u32)>> {
-    let (light, mut waited): (Vec<_>, Vec<_>) = busy.into_iter().partition(|(kind, _)| *kind == ClaimKind::Light);
+    let (light, mut waited): (Vec<_>, Vec<_>) = busy
+        .into_iter()
+        .partition(|(kind, index)| *kind == ClaimKind::Light && *index != SHORT_RUN_SLOT);
     let over = light.len().saturating_sub(allowance);
     if over == 0 {
         return Some(waited);
@@ -721,20 +749,23 @@ pub(crate) fn holds_line(at: Timestamp, waited: f64, snapshot: &MachineSnapshot,
 #[expect(clippy::expect_used, reason = "a test whose fixed time cannot be read must fail loudly")]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Instant;
 
-    use gate_state::v1::{Ticket, TicketKind};
-    use gate_state::{HeavyLight, MachineSnapshot, OtherClaim, beside_allowance};
+    use gate_args::Slot;
+    use gate_state::v1::{self, Claim, Ticket, TicketKind};
+    use gate_state::{HeavyLight, KernelObject, MachineSnapshot, OtherClaim, SHORT_RUN_SLOT, beside_allowance};
 
     use gate_state::v1::ClaimKind;
     use jiff::{SignedDuration, Timestamp};
 
     use super::{
-        Holders, Machine, drain_waits_for, drained_by, earlier_waiters, eta_blockers, held_of, holds_line, is_earlier, light_target, running_light,
-        status_text, waited_for,
+        Holders, Machine, MachineWait, drain_waits_for, drained_by, earlier_waiters, eta_blockers, held_of, holds_line, is_earlier, light_target,
+        past_light, running_light, status_text, waited_for,
     };
-    use crate::slots;
-    use crate::wait::scratch::holding;
-    use crate::wait::{Which, holder_eta};
+    use crate::console::Console;
+    use crate::slots::{self, Survey, ThisGate};
+    use crate::wait::scratch::{Holder, Scratch, holding, request};
+    use crate::wait::{Arrival, Host, Which, holder_eta};
 
     #[test]
     fn the_critical_eta_names_the_last_holder() {
@@ -834,6 +865,31 @@ mod tests {
     }
 
     #[test]
+    fn the_drain_waits_for_the_run_on_the_slot_kept_for_short_runs_even_within_the_allowance() {
+        let now: Timestamp = "2026-10-13T12:00:00Z".parse().expect("a fixed time");
+        let short = (ClaimKind::Light, SHORT_RUN_SLOT);
+        let claims = [
+            holding(ClaimKind::Light, 0, now, Some(600.0)),
+            holding(ClaimKind::Light, 1, now, Some(60.0)),
+            holding(ClaimKind::Light, 2, now, Some(300.0)),
+            holding(ClaimKind::Light, SHORT_RUN_SLOT, now, Some(900.0)),
+        ];
+        let lights = [(ClaimKind::Light, 0), (ClaimKind::Light, 1), (ClaimKind::Light, 2)];
+
+        assert_eq!(drained_by(&claims, vec![short], 2, now), Some(vec![short]), "alone, within the allowance");
+        assert_eq!(
+            drained_by(&claims, [&lights[..2], &[short]].concat(), 2, now),
+            Some(vec![short]),
+            "once it ends, two light gates run beside the critical gate"
+        );
+        assert_eq!(
+            drained_by(&claims, [&lights[..], &[short]].concat(), 2, now),
+            Some(vec![short, (ClaimKind::Light, 1)]),
+            "and the one of three others that ends soonest"
+        );
+    }
+
+    #[test]
     fn a_light_gate_past_a_lowered_count_is_named_in_the_critical_wait_line() {
         let now: Timestamp = "2026-10-13T12:00:00Z".parse().expect("a fixed time");
         let claims = [
@@ -855,6 +911,58 @@ mod tests {
             holder_eta(&claims, &waited, Which::Last, now).as_deref(),
             Some("the last frees in about 60 s")
         );
+    }
+
+    #[test]
+    fn the_run_on_the_slot_kept_for_short_runs_is_counted_once_with_a_claim_or_without() {
+        let scratch = Scratch::new("short-run-slot-counted");
+        let request = request(Slot::Critical);
+        let process = ThisGate::read(&request).expect("this process's start can be read");
+        let mut gate = ThisGate::read(&request).expect("this process's start can be read");
+        // The critical gate goes by another pid, so the claim naming this test process is another live gate's.
+        gate.pid = 4243;
+        let mut survey = Survey::new(&gate);
+        let mut console = Console::new();
+        let arrival = Arrival {
+            gate: &gate,
+            request: &request,
+            queued: Instant::now(),
+            arrived: 100,
+            builder: None,
+            after_fallback: false,
+            under: None,
+            expected: None,
+        };
+        let host = Host {
+            processors: 4,
+            interrupt: None,
+        };
+        let mut wait = MachineWait::queue(&scratch.root, arrival, host, &mut console);
+        wait.counts = HeavyLight { heavy: 1, light: 3 };
+        let short = KernelObject::LightSlot(SHORT_RUN_SLOT);
+        let holder = Holder::take(scratch.name(short));
+        let running = |wait: &MachineWait<'_>, survey: &mut Survey, console: &mut Console| wait.running_light(survey, console).ok();
+
+        assert_eq!(running(&wait, &mut survey, &mut console), Some(1), "taken, no claim written");
+        let claim = Claim {
+            pid: process.pid,
+            process_start: process.start,
+            ..holding(ClaimKind::Light, SHORT_RUN_SLOT, process.start, None)
+        };
+        let path = v1::claim_path(scratch.path(), short).expect("a light slot has a claim");
+        v1::write_claim(&path, &claim).expect("the claim can be written");
+        assert_eq!(running(&wait, &mut survey, &mut console), Some(1), "with its claim, once");
+        let past = [holding(ClaimKind::Light, 4, process.start, None), claim];
+        assert_eq!(past_light(&past, 3), [(ClaimKind::Light, 4)], "it is past no lowered count");
+
+        drop(holder);
+        for index in [0, SHORT_RUN_SLOT] {
+            assert!(
+                wait.take(KernelObject::LightSlot(index), index, &mut survey, &mut console),
+                "{index} is free"
+            );
+        }
+        assert_eq!(wait.machine.light_held(&scratch.root), 1, "it stands in for no ordinary slot");
     }
 
     /// A ticket of the gate `pid`, started at `pid * 10` ms, of `kind`, arrived at `arrived`.

@@ -13,6 +13,14 @@ use crate::v1::Ticket;
 /// The most light gates that run beside a critical request, whichever light slots they hold.
 pub const CRITICAL_BESIDE_LIGHT: u32 = 2;
 
+/// The index of the light slot kept for known-short runs ([`known_short`]): one more light slot than the pool's count,
+/// taken by one such run at a time once every slot of the count is held or spoken for ([`has_short_run_slot`]). It is
+/// past every index of the largest count ([`SlotCount::MAX`]), so no changed count makes it an ordinary slot, nor an
+/// ordinary slot it.
+pub const SHORT_RUN_SLOT: u32 = 64;
+
+const _: () = assert!(SHORT_RUN_SLOT == SlotCount::MAX as u32);
+
 /// The longest usual p90 of a known-short run ([`known_short`]), in seconds.
 pub const SHORT_RUN_P90_SECONDS: f64 = 60.0;
 
@@ -28,6 +36,14 @@ pub fn known_short(expected: Option<&Map<String, Value>>) -> bool {
     let runs = figure("n").and_then(Value::as_u64);
     let p90 = figure("p90").and_then(Value::as_f64);
     runs.is_some_and(|runs| runs >= SHORT_RUN_MIN_RUNS) && p90.is_some_and(|p90| p90 <= SHORT_RUN_P90_SECONDS)
+}
+
+/// Whether a light pool of `count` slots has the slot kept for known-short runs ([`SHORT_RUN_SLOT`]): only with more
+/// slots than light gates may run beside a critical request, since a critical gate of an earlier build counts the light
+/// gates beside it only while it has a light slot to take.
+#[must_use]
+pub fn has_short_run_slot(count: u32) -> bool {
+    count > CRITICAL_BESIDE_LIGHT
 }
 
 /// How many light gates may run beside the critical request `request`, out of a light pool of `light_count` slots: a
@@ -470,8 +486,9 @@ pub struct SlotRow {
     pub last_line: Option<String>,
     /// True for a held slot of a pool while a gate holds or is taking the critical mutex: the critical gate holds it.
     pub critical: bool,
-    /// For a pool's slot, true when it is past the pool's count and shown only because it has a claim file; `None`, and
-    /// no key, for the critical row.
+    /// For a pool's slot, true when it is past the pool's count and shown only because it has a claim file: one taken
+    /// before the count was lowered, or the light slot kept for known-short runs ([`SHORT_RUN_SLOT`]), which no count
+    /// holds; `None`, and no key, for the critical row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra: Option<bool>,
 }

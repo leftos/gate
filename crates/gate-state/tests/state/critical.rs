@@ -1,6 +1,6 @@
 //! The critical request: its holder row, the slots it holds and the gates waiting for it.
 
-use gate_state::{DashboardState, SHORT_RUN_P90_SECONDS, SlotKind, SlotState, Waiting, known_short};
+use gate_state::{DashboardState, SHORT_RUN_P90_SECONDS, SHORT_RUN_SLOT, SlotCount, SlotKind, SlotState, Waiting, has_short_run_slot, known_short};
 use serde_json::{Value, json};
 
 use crate::support::{CRITICAL_GATE, LIGHT_GATE, Machine, START, claim, pool};
@@ -43,6 +43,16 @@ fn known_short_needs_five_runs_and_a_p90_of_60_s_or_less() {
         assert_eq!(known_short(expected.as_object()), short, "{why}: {expected}");
     }
     assert!(!known_short(None), "no history");
+}
+
+#[test]
+fn the_slot_kept_for_short_runs_is_past_every_count_and_there_from_a_count_of_3() {
+    assert!(
+        (0..u32::from(SlotCount::MAX)).all(|index| index != SHORT_RUN_SLOT),
+        "no count makes it an ordinary slot"
+    );
+    let counts: Vec<u32> = (1..=u32::from(SlotCount::MAX)).filter(|count| has_short_run_slot(*count)).collect();
+    assert_eq!(counts, (3..=u32::from(SlotCount::MAX)).collect::<Vec<u32>>());
 }
 
 #[test]

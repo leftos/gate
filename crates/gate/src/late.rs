@@ -304,7 +304,7 @@ mod tests {
 
     use gate_args::Slot;
     use gate_state::v1::{self, CoveredMarker};
-    use gate_state::{KernelObject, SlotKind};
+    use gate_state::{KernelObject, SHORT_RUN_SLOT, SlotKind};
     use jiff::Timestamp;
     use proc_table::Win32ProcessTable;
     use regex::Regex;
@@ -596,6 +596,26 @@ mod tests {
         );
         let claim = v1::claim_path(scratch.path(), KernelObject::LightSlot(0)).expect("a light slot has a claim");
         assert_eq!(v1::read_claim(&claim).expect("the claim is written").pid, covered.gate.pid);
+    }
+
+    #[test]
+    fn a_late_take_never_takes_the_slot_kept_for_short_runs() {
+        let scratch = Scratch::new("late-short-slot");
+        std::fs::write(v1::counts_path(scratch.path()), r#"{"v":1,"light":3}"#).expect("the counts file can be written");
+        let mut console = Console::new();
+        let mut holders: Vec<Holder> = (0..3).map(|index| Holder::take(scratch.name(KernelObject::LightSlot(index)))).collect();
+        let mut covered = Covered::new(&scratch, GONE, START);
+        let mut late = covered.late(&scratch, &mut console).expect("a gone parent is watched as ended");
+        assert!(!late.step(&mut console), "every slot of the count is held");
+        assert!(!late.step(&mut console), "still held");
+        let short = scratch.name(KernelObject::LightSlot(SHORT_RUN_SLOT));
+        assert!(!gate_win32::mutex_exists(&short).expect("the slot can be probed"), "nothing takes it");
+
+        drop(holders.remove(1));
+        assert!(late.step(&mut console), "a freed slot of the count is taken");
+        drop(late);
+        let slot = covered.held.as_ref().expect("the slot is kept for the release");
+        assert_eq!(slot.taken.held.name(), scratch.name(KernelObject::LightSlot(1)));
     }
 
     #[test]

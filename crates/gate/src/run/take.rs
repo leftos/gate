@@ -188,7 +188,8 @@ impl Run<'_> {
     /// journals the abandon, or a remote pool stayed full past the wait's limit, which deletes the ticket, or a light
     /// parent lent the run its slot, which deletes the ticket and wakes the waiters. A wait that said its waiting line
     /// makes the take say how long it waited, after the claim and its journal line and before the expected-time line, and
-    /// then a light run that started ahead of a critical request says so ([`Wait::passed_line`]).
+    /// then a light run that started for being known to be short, on the slot kept for such runs or ahead of a critical
+    /// request, says so ([`Wait::short_lines`]).
     pub(super) fn take(
         &mut self,
         pool: Pool,
@@ -285,7 +286,7 @@ impl Run<'_> {
         };
         let waited = queued.elapsed().as_secs_f64();
         let took_line = wait.took_line(index, waited);
-        let passed_line = wait.passed_line(estimate.as_ref());
+        let short_lines = wait.short_lines(taken, estimate.as_ref());
         // No listed pool is held back past the take: the ticket goes before any step of the builder taken.
         wait.end(console);
         let took = Instant::now();
@@ -309,7 +310,7 @@ impl Run<'_> {
         let (figures, resolved) = Figures::resolved(self.request.timeout, estimate.as_ref());
         let (mut taker, survey) = self.taker(parent_pid, expected.as_ref(), figures.ceiling);
         taker.took(taken, pool, waited, survey, console);
-        for line in took_line.into_iter().chain(passed_line) {
+        for line in took_line.into_iter().chain(short_lines) {
             console.err(&line);
         }
         say_expected(estimate.as_ref(), resolved, console);

@@ -46,7 +46,7 @@ Write a commit's message to a file new to that commit and pass it with `-F`, so 
 ## Choosing the slot
 
 - **Heavy:** the command itself fans out across cores: a build, `dotnet publish`, an unfiltered `dotnet test`, `cargo nextest run`, `cargo test`, a whole-repo formatter, a test run that builds first.
-- **Light:** the command keeps one or two threads busy for its whole run: a test run filtered to one class with no build, one run of a game engine with no window, a linter on a small project, a script.
+- **Light:** the command keeps one or two threads busy for its whole run: a test run filtered to one class with no build, one run of a game engine with no window, a linter on a small project, a script. A light command gate has seen finish quickly (at least 5 recorded runs, p90 of 60 s or less) may take one extra light slot when the others are taken, at light counts of 3 or more, and says `gate: started on the light slot kept for short runs: ...`.
 - **None:** the command only dispatches or watches remote work and keeps no core busy: `gh run watch`, a deploy that polls. It takes no slot and waits on nothing.
 - **When unsure, heavy.** A light command on a heavy slot only wastes capacity; a heavy command on a light slot oversubscribes the machine. A light command kept on heavy holds a slot others wait for, so follow the cores hint. A light run routes as a heavy one does, unless gate has learned that it is faster here.
 - **Critical:** only for a run that load would skew, such as a profiling or timing measurement, never for a test run. See [Critical requests](#critical-requests).
@@ -132,13 +132,13 @@ A `.cmd` or `.bat` command runs through `cmd.exe` with its words quoted for it. 
 
 ## Critical requests
 
-A critical gate waits for the gates ahead of it, takes every heavy slot and all but a couple of light slots, and runs its command at High priority. Heavy gates that arrive after it wait behind it. Critical requests run one at a time, in arrival order. A critical gate holds up every other session's builds and tests until it ends, so it is never used to jump the queue.
+A critical gate waits for the gates ahead of it, takes every heavy slot, all but a couple of light slots and the extra light slot kept for short runs, and runs its command at High priority. It may wait there for the one short run holding that slot. Heavy gates that arrive after it wait behind it. Critical requests run one at a time, in arrival order. A critical gate holds up every other session's builds and tests until it ends, so it is never used to jump the queue.
 
-Light gates that arrive after it start freely until it holds its heavy slots, then only into the light slots it leaves free. One whose command has at least 5 recorded runs and a p90 of 60 s or less may also start while the request waits for longer light runs.
+Light gates that arrive after it start freely until it holds its heavy slots, then only into the light slots it leaves free. One whose command has at least 5 recorded runs and a p90 of 60 s or less may also start while the request waits for longer light runs, on a free light slot or on the slot kept for short runs.
 
 A critical gate started inside a heavy or light gate's command is refused with exit 2, since it would wait for its parent's slot for good: run it outside that gate.
 
-`--alone` (with `--slot critical` and `--reason "<why>"`) also takes the light slots a plain critical gate leaves free: it waits for every running gate, later gates queue behind it, and once it holds its heavy slots it leaves no light slot beside it, though a light command that short may still start ahead of it. It is for a profiling or timing measurement, never an ordinary test.
+`--alone` (with `--slot critical` and `--reason "<why>"`) also takes the light slots a plain critical gate leaves free: it waits for every running gate, later heavy gates queue behind it, and once it holds its heavy slots it leaves no light slot beside it, though a light command that short may still start ahead of it while a longer light run keeps it waiting. It is for a profiling or timing measurement, never an ordinary test.
 
 It logs a load snapshot before and after the command, since processes outside any gate keep running. It is refused with exit 2 on any other slot (`gate: --alone needs --slot critical`) or from inside a gate's command ([design.md, Critical drain and nesting](https://github.com/leftos/gate/blob/main/docs/design.md#critical-drain-and-nesting)).
 

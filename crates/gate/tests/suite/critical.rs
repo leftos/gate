@@ -8,9 +8,11 @@ use std::fs;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Duration;
 
 use gate_state::v1::{self, Claim, ClaimKind, Ticket, TicketKind};
-use gate_state::{KernelObject, StateRoot};
+use gate_state::{KernelObject, SHORT_RUN_SLOT, StateRoot};
+use gate_win32::{NamedMutex, OwnedMutexGuard};
 use jiff::Timestamp;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -24,7 +26,8 @@ use crate::routing::{
 };
 use crate::support::{
     Case, FAKE_TOOL, GATE, LOCAL_REASON, Outcome, POLL, Running, UNTIL_KILLED, USAGE, assert_in_order, critical_words, events, events_of, finish,
-    git, heavy_words, log_texts, none_words, run_words, shown, start, take_of, wait_for_file, wait_until, write_counts, write_remote_json,
+    git, heavy_words, log_texts, none_words, run_words, shown, start, take_of, wait_for_file, wait_until, wait_until_closed, write_counts,
+    write_remote_json,
 };
 
 /// The status Windows reports for a process Ctrl+C ended, `STATUS_CONTROL_C_EXIT`, as a signed exit code.
@@ -174,7 +177,11 @@ fn a_critical_gate_starts_only_after_every_earlier_holder_has_released() {
     assert_passed(&held.finish());
     assert!(at(&case, "release", held_pid) < at(&case, "take", critical_pid));
     assert!(at(&case, "take", critical_pid) < at(&case, "release", critical_pid));
-    let names = [name(&case, KernelObject::HeavySlot(0)), name(&case, KernelObject::LightSlot(0))];
+    let names = [
+        name(&case, KernelObject::HeavySlot(0)),
+        name(&case, KernelObject::LightSlot(0)),
+        name_of_light(&case, SHORT_RUN_SLOT),
+    ];
     assert_eq!(sorted(&take_of(&case, critical_pid)["slots"]), sorted(&json!(names)));
     let release = events(&case)
         .into_iter()
@@ -1238,6 +1245,8 @@ fn a_light_gate_held_back_after_a_wait_counts_its_remote_take_from_its_queue_lin
     // Proven faster here, the light run stays here at its start, so the critical request can hold it back.
     proven_faster_here(&case, &ROUTED_COMMAND, &[HOST]);
     let (lights, light_go) = light_holders(&case, 3);
+    // Known to be short, the light run would start on the slot kept for short runs, so it is held throughout.
+    let short_slot = hold_mutex(&case, KernelObject::LightSlot(SHORT_RUN_SLOT));
     let call = case.folder().join("call.json");
     let steps = recording_stub(&case, &call);
     let light = light_with_client(&case, "light.log", &steps, &with_heartbeat(), &ROUTED_COMMAND);
@@ -1268,6 +1277,7 @@ fn a_light_gate_held_back_after_a_wait_counts_its_remote_take_from_its_queue_lin
         waited >= gap - 0.5,
         "the remote take counts from the queue line, {gap} s before it: {events:#?}"
     );
+    drop(short_slot);
     let ticket = v1::ticket_path(&case.root(), planted.0, planted.1.as_millisecond().unsigned_abs());
     fs::remove_file(&ticket).expect("the planted ticket can be deleted");
     let_go(&light_go);
@@ -1642,7 +1652,10 @@ fn with_one_light_slot_the_critical_gate_does_not_wait_for_a_light_holder() {
     assert_passed(&outcome);
     assert!(!outcome.stderr.contains(WAITING), "{outcome:?}");
     assert!(light.is_running(), "the light gate runs on beside the critical gate");
-    assert_eq!(take_of(&case, critical_pid)["slots"], json!([name(&case, KernelObject::HeavySlot(0))]));
+    assert_eq!(
+        take_of(&case, critical_pid)["slots"],
+        json!([name(&case, KernelObject::HeavySlot(0)), name_of_light(&case, SHORT_RUN_SLOT)])
+    );
     let_go(&go);
     assert_passed(&light.finish());
     assert!(at(&case, "release", critical_pid) < at(&case, "release", light_pid));
@@ -1662,7 +1675,11 @@ fn one_light_gate_on_slot_0_does_not_hold_the_drain_and_the_critical_gate_leaves
 
     let critical = holder(&case, &critical_words("critical.log", &POLL, &[FAKE_TOOL, "wait", &go_word, "exit", "0"]));
     let critical_pid = critical.id();
-    let names = json!([name(&case, KernelObject::HeavySlot(0)), name(&case, KernelObject::LightSlot(1))]);
+    let names = json!([
+        name(&case, KernelObject::HeavySlot(0)),
+        name(&case, KernelObject::LightSlot(1)),
+        name_of_light(&case, SHORT_RUN_SLOT)
+    ]);
     assert_eq!(sorted(&take_of(&case, critical_pid)["slots"]), sorted(&names));
     assert_eq!(
         events_of(&case, light_pid),
@@ -1717,7 +1734,8 @@ fn two_light_gates_on_the_lowest_slots_run_on_while_the_critical_gate_takes_the_
     let rest = json!([
         name(&case, KernelObject::HeavySlot(0)),
         name(&case, KernelObject::LightSlot(2)),
-        name(&case, KernelObject::LightSlot(3))
+        name(&case, KernelObject::LightSlot(3)),
+        name_of_light(&case, SHORT_RUN_SLOT)
     ]);
     assert_eq!(sorted(&take_of(&case, critical_pid)["slots"]), sorted(&rest));
     assert_eq!(events_of(&case, first.id()), ["queue", "take"], "the first light gate runs on");
@@ -1759,7 +1777,11 @@ fn a_critical_gate_waits_while_more_than_two_light_gates_run_and_a_release_on_th
     let_go(&last_go);
     assert_passed(&last.finish());
     critical.wait_for_journal_event("take");
-    let names = json!([name(&case, KernelObject::HeavySlot(0)), name(&case, KernelObject::LightSlot(2))]);
+    let names = json!([
+        name(&case, KernelObject::HeavySlot(0)),
+        name(&case, KernelObject::LightSlot(2)),
+        name_of_light(&case, SHORT_RUN_SLOT)
+    ]);
     assert_eq!(
         sorted(&take_of(&case, critical_pid)["slots"]),
         sorted(&names),
@@ -1970,12 +1992,15 @@ fn a_light_gate_starts_beside_a_waiting_critical_while_a_heavy_it_waits_on_runs(
     critical.wait_for_journal_event("take");
     assert!(at(&case, "release", heavy_pid) < at(&case, "take", critical_pid));
     assert!(at(&case, "release", first_pid) < at(&case, "take", critical_pid));
-    let mut names = vec![json!(name(&case, KernelObject::HeavySlot(0)))];
+    let mut names = vec![
+        json!(name(&case, KernelObject::HeavySlot(0))),
+        json!(name_of_light(&case, SHORT_RUN_SLOT)),
+    ];
     names.extend(first_slot.as_array().expect("slots is a list").iter().cloned());
     assert_eq!(
         sorted(&take_of(&case, critical_pid)["slots"]),
         sorted(&json!(names)),
-        "the heavy slot and the light slot the first light gate freed"
+        "the heavy slot, the light slot the first light gate freed and the one kept for short runs"
     );
     for light in [&second, &third] {
         assert_eq!(events_of(&case, light.id()), ["queue", "take"], "two light gates run on beside it");
@@ -2403,6 +2428,14 @@ fn a_lend_marker_named_for_a_dead_gate_is_deleted_and_does_not_hold_the_critical
     assert!(!marker.exists(), "the dead gate's marker is deleted");
 }
 
+/// Makes the ticket of the gate `pid` read-only, so the gate cannot rewrite it, or writable again.
+fn set_ticket_read_only(case: &Case, pid: u32, read_only: bool) {
+    let ticket = ticket_file(case, pid);
+    let mut permissions = fs::metadata(&ticket).expect("the ticket's metadata can be read").permissions();
+    permissions.set_readonly(read_only);
+    fs::set_permissions(&ticket, permissions).expect("the ticket's read-only flag can be set");
+}
+
 #[test]
 fn a_critical_gate_whose_ticket_cannot_be_rewritten_as_holding_does_not_hold_the_machine() {
     let case = Case::new("a_critical_gate_whose_ticket_cannot_be_rewritten_as_holding_does_not_hold_the_machine");
@@ -2413,13 +2446,7 @@ fn a_critical_gate_whose_ticket_cannot_be_rewritten_as_holding_does_not_hold_the
     let critical = case.start(&critical_words("critical.log", &with_heartbeat(), &[FAKE_TOOL, "exit", "0"]));
     let critical_pid = critical.id();
     critical.wait_for_stderr(WAITING);
-    let ticket = ticket_file(&case, critical_pid);
-    let set_read_only = |read_only: bool| {
-        let mut permissions = fs::metadata(&ticket).expect("the ticket's metadata can be read").permissions();
-        permissions.set_readonly(read_only);
-        fs::set_permissions(&ticket, permissions).expect("the ticket's read-only flag can be set");
-    };
-    set_read_only(true);
+    set_ticket_read_only(&case, critical_pid, true);
 
     let_go(&go);
     assert_passed(&held.finish());
@@ -2428,7 +2455,7 @@ fn a_critical_gate_whose_ticket_cannot_be_rewritten_as_holding_does_not_hold_the
     wait_for_heartbeat_after(&critical, "0 heavy and 0 light slots held");
     assert_eq!(events_of(&case, critical_pid), ["queue"], "a ticket not rewritten as holding is no hold");
 
-    set_read_only(false);
+    set_ticket_read_only(&case, critical_pid, false);
     let outcome = critical.finish();
     assert_passed(&outcome);
     assert_eq!(outcome.stderr.matches(cannot).count(), 1, "said once: {outcome:?}");
@@ -2756,10 +2783,10 @@ fn behind_alone(pid: u32) -> String {
     format!("gate: waiting for a light slot behind the request of gate {pid} that holds the machine alone\n")
 }
 
-/// Every slot of a count of one heavy and `light` light slots, by name, sorted.
+/// Every slot of a count of one heavy and `light` light slots, and the one kept for short runs, by name, sorted.
 fn every_slot(case: &Case, light: u32) -> Vec<String> {
     let mut names = vec![name(case, KernelObject::HeavySlot(0))];
-    names.extend((0..light).map(|index| name(case, KernelObject::LightSlot(index))));
+    names.extend((0..light).chain([SHORT_RUN_SLOT]).map(|index| name_of_light(case, index)));
     names.sort();
     names
 }
@@ -2855,7 +2882,11 @@ fn a_plain_critical_gate_still_lets_its_beside_light_gates_run() {
     let critical = holder(&case, &critical_words("critical.log", &POLL, &[FAKE_TOOL, "wait", &go_word, "exit", "0"]));
     let critical_pid = critical.id();
     critical.wait_for_stderr("light slots (2 light slots beside it); other live claims: ");
-    let left = [name(&case, KernelObject::HeavySlot(0)), name(&case, KernelObject::LightSlot(0))];
+    let left = [
+        name(&case, KernelObject::HeavySlot(0)),
+        name(&case, KernelObject::LightSlot(0)),
+        name_of_light(&case, SHORT_RUN_SLOT),
+    ];
     assert_eq!(sorted(&take_of(&case, critical_pid)["slots"]), sorted(&json!(left)));
 
     let light_go = case.folder().join("light-go");
@@ -3208,6 +3239,7 @@ fn of_two_known_short_light_gates_with_one_slot_free_the_earlier_starts_ahead_of
     let (first, second) = (ShortRun::new(&case, "first"), ShortRun::new(&case, "second"));
     let (lights, long_go) = light_holders(&case, 2);
     wait_until_no_gate_takes(&case);
+    let short_slot = hold_mutex(&case, KernelObject::LightSlot(SHORT_RUN_SLOT));
     let request = alone_heavies_held();
     let holds = Ticket {
         holds: true,
@@ -3227,6 +3259,14 @@ fn of_two_known_short_light_gates_with_one_slot_free_the_earlier_starts_ahead_of
     wake(&earlier_event);
     earlier.wait_for_journal_event("take");
     assert_still_queued(&case, &later, &still, "no slot is free");
+    assert_eq!(
+        take_of(&case, earlier.id())["slots"],
+        json!([name_of_light(&case, 2)]),
+        "the one free slot"
+    );
+
+    drop(short_slot);
+    assert_starts_on_the_short_slot(&case, &later);
 
     unplant(&case, &request);
     let_go(&long_go);
@@ -3292,10 +3332,11 @@ fn a_known_short_light_gate_that_would_route_starts_here_ahead_of_an_alone_reque
     assert_passed(&alone.finish());
 }
 
-#[test]
-fn a_heavy_child_of_a_run_that_started_ahead_of_an_alone_request_is_lent_its_slot() {
-    // A short name: the parent's key holds the case folder and the child gate's words, and a long key is cut.
-    let case = Case::new("critical-lent-ahead");
+/// Checks that a heavy child of a known-short light gate that started ahead of a request to hold the machine alone,
+/// with `running` longer light runs running of a light count of 3, on the light slot `slot`, is lent that slot, and
+/// that every gate ends.
+fn assert_lends_ahead_of_an_alone_request(name: &str, running: usize, slot: u32) {
+    let case = Case::new(name);
     write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
     let mut child = vec![GATE];
     child.extend(heavy_words("child.log", &[], &[FAKE_TOOL, "out", "nested"]));
@@ -3304,7 +3345,7 @@ fn a_heavy_child_of_a_run_that_started_ahead_of_an_alone_request_is_lent_its_slo
     }
     // The child's own key names its program without `.exe`, so only the parent's key ends so.
     seed(&case, "fake-tool.exe out nested", 2.0, None);
-    let (mut longs, long_go) = light_holders(&case, 1);
+    let (longs, long_go) = light_holders(&case, running);
     let alone = case.start(&alone_words("alone.log", &POLL, &[FAKE_TOOL, "exit", "0"]));
     let alone_pid = alone.id();
     alone.wait_for_stderr(ALONE_WAITING);
@@ -3316,6 +3357,8 @@ fn a_heavy_child_of_a_run_that_started_ahead_of_an_alone_request_is_lent_its_slo
 
     assert_passed(&outcome);
     assert!(outcome.stderr.contains(&started_ahead(alone_pid)), "{outcome:?}");
+    assert_eq!(take_of(&case, parent_pid)["slots"], json!([name_of_light(&case, slot)]));
+    assert_eq!(outcome.stderr.contains(ON_THE_SHORT_SLOT), slot == SHORT_RUN_SLOT, "{outcome:?}");
     let child_log = log_texts(&case.folder().join("child.log"));
     assert!(child_log.contains(&lent(parent_pid)), "{child_log}");
     let child_events = events_of(&case, lent_to(&case, parent_pid));
@@ -3323,8 +3366,21 @@ fn a_heavy_child_of_a_run_that_started_ahead_of_an_alone_request_is_lent_its_slo
     assert_eq!(events_of(&case, alone_pid), ["queue"], "the alone gate still waits for the longer run");
 
     let_go(&long_go);
-    assert_passed(&longs.remove(0).finish());
+    for long in longs {
+        assert_passed(&long.finish());
+    }
     assert_passed(&alone.finish());
+}
+
+// Both cases have a short name: the parent's key holds the case folder and the child gate's words, and a long key is cut.
+#[test]
+fn a_heavy_child_of_a_run_that_started_ahead_of_an_alone_request_is_lent_its_slot() {
+    assert_lends_ahead_of_an_alone_request("critical-lent-ahead", 1, 1);
+}
+
+#[test]
+fn a_heavy_child_of_a_run_on_the_slot_kept_for_short_runs_is_lent_it_while_an_alone_request_waits() {
+    assert_lends_ahead_of_an_alone_request("critical-lent-short", 3, SHORT_RUN_SLOT);
 }
 
 #[test]
@@ -3347,6 +3403,444 @@ fn a_killed_longer_run_lets_no_known_short_light_gate_start_ahead_of_the_request
     unplant(&case, &request);
     short.let_go();
     assert_passed(&waiting.finish());
+}
+
+/// Holds the mutex of `object` in the case's root, as another gate holds one, until the guard is dropped.
+fn hold_mutex(case: &Case, object: KernelObject) -> OwnedMutexGuard {
+    NamedMutex::open(&name(case, object))
+        .expect("the mutex opens")
+        .acquire_owned(Duration::ZERO)
+        .expect("no gate holds the mutex")
+}
+
+/// Checks that a plain critical gate of a light count of `light`, `running` light gates running beside it, no more than
+/// may, does not hold the machine while this test process holds the slot kept for short runs, by a claim too when
+/// `claimed`; and that it then holds it, that slot and every light slot but the two beside it among its own.
+fn assert_waits_for_the_slot_kept_for_short_runs(name: &str, light: u32, running: usize, claimed: bool) {
+    let case = Case::new(name);
+    write_counts(&case.root(), &format!(r#"{{"v":1,"heavy":1,"light":{light}}}"#));
+    let short = hold_mutex(&case, KernelObject::LightSlot(SHORT_RUN_SLOT));
+    if claimed {
+        let own = (process::id(), own_start());
+        write_claim(&case, KernelObject::LightSlot(SHORT_RUN_SLOT), ClaimKind::Light, own);
+    }
+    let (lights, light_go) = light_holders(&case, running);
+
+    let critical = case.start(&critical_words("critical.log", &with_heartbeat(), &[FAKE_TOOL, "exit", "0"]));
+    let critical_pid = critical.id();
+    critical.wait_for_stderr(WAITING);
+    critical.wait_until("the critical gate saying its heavies held", || heavies_held(&case, critical_pid));
+    assert_still_queued(&case, &critical, STILL_WAITING, "a run holds the slot kept for short runs");
+
+    drop(short);
+    assert_passed(&critical.finish());
+    let mut names = vec![name_of_light(&case, SHORT_RUN_SLOT), self::name(&case, KernelObject::HeavySlot(0))];
+    names.extend((0..light.saturating_sub(2)).map(|index| name_of_light(&case, index)));
+    assert_eq!(sorted(&take_of(&case, critical_pid)["slots"]), sorted(&json!(names)));
+    let_go(&light_go);
+    for light in lights {
+        assert_passed(&light.finish());
+    }
+}
+
+#[test]
+fn a_critical_gate_waits_for_the_run_on_the_slot_kept_for_short_runs() {
+    let name = "a_critical_gate_waits_for_the_run_on_the_slot_kept_for_short_runs";
+    assert_waits_for_the_slot_kept_for_short_runs(name, 3, 0, true);
+}
+
+#[test]
+fn a_critical_gate_s_waiting_line_counts_the_run_on_the_slot_kept_for_short_runs_and_says_when_it_ends() {
+    let case = Case::new("a_critical_gate_s_waiting_line_counts_the_run_on_the_slot_kept_for_short_runs");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let slot = KernelObject::LightSlot(SHORT_RUN_SLOT);
+    let short = hold_mutex(&case, slot);
+    write_claim(&case, slot, ClaimKind::Light, (process::id(), own_start()));
+    let path = v1::claim_path(&case.root(), slot).expect("a slot has a claim");
+    let mut claim = v1::read_claim(&path).expect("the claim reads back");
+    // Ten hours past its usual, so the line says the same however long the case takes.
+    claim.started = Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(10))
+        .expect("a moment after the epoch");
+    claim.expected = json!({"p50": 240.0, "p90": 240.0, "n": 5}).as_object().cloned();
+    v1::write_claim(&path, &claim).expect("the claim can be written");
+
+    let critical = case.start(&critical_words("critical.log", &POLL, &[FAKE_TOOL, "exit", "0"]));
+    let said = critical.wait_for_stderr_where("its waiting line", |stderr| {
+        stderr.split_once(WAITING).is_some_and(|(_, rest)| rest.contains('\n'))
+    });
+    let line = said.lines().find(|line| line.starts_with(WAITING)).expect("checked above");
+    let status = "0 heavy and 1 light slots held (2 light slots beside it), 0 earlier waiters, the last is ";
+    assert!(line.starts_with(&format!("{WAITING}: {status}")), "{line}");
+    assert!(line.ends_with(" past its usual 4 min, ceiling 60 s"), "{line}");
+    drop(short);
+    assert_passed(&critical.finish());
+}
+
+#[test]
+fn a_critical_gate_waits_for_a_run_on_the_slot_kept_for_short_runs_that_has_no_claim() {
+    let name = "a_critical_gate_waits_for_a_run_on_the_slot_kept_for_short_runs_that_has_no_claim";
+    assert_waits_for_the_slot_kept_for_short_runs(name, 3, 0, false);
+}
+
+#[test]
+fn a_critical_gate_of_one_light_slot_waits_for_the_run_on_the_slot_kept_for_short_runs() {
+    let name = "a_critical_gate_of_one_light_slot_waits_for_the_run_on_the_slot_kept_for_short_runs";
+    assert_waits_for_the_slot_kept_for_short_runs(name, 1, 1, true);
+}
+
+#[test]
+fn a_critical_gate_of_two_light_slots_waits_for_the_run_on_the_slot_kept_for_short_runs() {
+    let name = "a_critical_gate_of_two_light_slots_waits_for_the_run_on_the_slot_kept_for_short_runs";
+    assert_waits_for_the_slot_kept_for_short_runs(name, 2, 2, true);
+}
+
+#[test]
+fn an_alone_critical_gate_that_cannot_say_its_heavies_held_holds_the_slot_kept_for_short_runs() {
+    let case = Case::new("an_alone_critical_gate_that_cannot_say_its_heavies_held_holds_the_slot_kept_for_short_runs");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let go = case.folder().join("go");
+    let go_word = shown(&go);
+    let held = holder(&case, &heavy_words("holder.log", &POLL, &[FAKE_TOOL, "wait", &go_word, "exit", "0"]));
+    let alone = case.start(&alone_words("alone.log", &with_heartbeat(), &[FAKE_TOOL, "exit", "0"]));
+    let alone_pid = alone.id();
+    alone.wait_for_stderr(ALONE_WAITING);
+    set_ticket_read_only(&case, alone_pid, true);
+
+    let_go(&go);
+    assert_passed(&held.finish());
+    alone.wait_for_stderr("gate: cannot write the ticket ");
+    let still = "gate: still waiting for the machine alone (critical): ";
+    assert_still_queued(&case, &alone, still, "a ticket not rewritten as holding is no hold");
+    assert!(
+        gate_win32::mutex_exists(&name_of_light(&case, SHORT_RUN_SLOT)).expect("the slot can be probed"),
+        "no short run can start beside it while its ticket says nothing"
+    );
+
+    set_ticket_read_only(&case, alone_pid, false);
+    assert_passed(&alone.finish());
+    assert_eq!(sorted(&take_of(&case, alone_pid)["slots"]), every_slot(&case, 3));
+}
+
+#[test]
+fn a_critical_gate_does_not_say_its_heavies_held_while_the_slot_kept_for_short_runs_is_taken_and_not_claimed() {
+    let case = Case::new("a_critical_gate_does_not_say_its_heavies_held_while_the_slot_kept_for_short_runs_is_taken");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let beside_mutex = hold_mutex(&case, KernelObject::CriticalBeside);
+    let short = hold_mutex(&case, KernelObject::LightSlot(SHORT_RUN_SLOT));
+    let critical = case.start(&critical_words("critical.log", &with_heartbeat(), &[FAKE_TOOL, "exit", "0"]));
+    let critical_pid = critical.id();
+    critical.wait_for_stderr(WAITING);
+    assert_still_queued(&case, &critical, STILL_WAITING, "the short run holds the beside mutex");
+    assert!(!heavies_held(&case, critical_pid), "{}", ticket_json(&case, critical_pid));
+
+    drop(beside_mutex);
+    critical.wait_until("the critical gate saying its heavies held", || heavies_held(&case, critical_pid));
+    assert_still_queued(&case, &critical, STILL_WAITING, "the short run holds its slot, claimed or not");
+    drop(short);
+    assert_passed(&critical.finish());
+}
+
+/// The prefix of the first line of a light gate no critical request caps.
+const LIGHT_WAITING: &str = "gate: waiting for a light slot (";
+/// The prefix of every still-waiting line of a light gate, one a critical request caps included.
+const LIGHT_STILL: &str = "gate: still waiting for a light slot";
+
+/// The line of a light gate known to run 2 s that started on the slot kept for short runs.
+const ON_THE_SHORT_SLOT: &str = "gate: started on the light slot kept for short runs: this command's p90 is 2 s over 5 runs\n";
+
+/// Waits until `gate` takes a slot, and checks that it is the one kept for short runs.
+fn assert_starts_on_the_short_slot(case: &Case, gate: &Running) {
+    gate.wait_for_journal_event("take");
+    assert_eq!(take_of(case, gate.id())["slots"], json!([name_of_light(case, SHORT_RUN_SLOT)]));
+}
+
+#[test]
+fn of_two_known_short_light_gates_with_every_slot_held_the_second_waits_for_the_first() {
+    let case = Case::new("of_two_known_short_light_gates_with_every_slot_held_the_second_waits_for_the_first");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":4}"#);
+    let (first, second) = (ShortRun::new(&case, "first"), ShortRun::new(&case, "second"));
+    let (longs, long_go) = light_holders(&case, 4);
+
+    let started = first.start(&case, &POLL);
+    assert_starts_on_the_short_slot(&case, &started);
+    let waiting = second.start(&case, &with_heartbeat());
+    waiting.wait_for_stderr(LIGHT_WAITING);
+    assert_still_queued(&case, &waiting, LIGHT_STILL, "one short run at a time has the slot kept for them");
+
+    first.let_go();
+    let outcome = started.finish();
+    assert_passed(&outcome);
+    assert_in_order(&outcome.stderr, &[ON_THE_SHORT_SLOT, "gate: expected about "]);
+    assert_starts_on_the_short_slot(&case, &waiting);
+    second.let_go();
+    let outcome = waiting.finish();
+    assert_passed(&outcome);
+    let said = ["gate: took a light slot after ", ON_THE_SHORT_SLOT, "gate: expected about "];
+    assert_in_order(&outcome.stderr, &said);
+    assert!(!outcome.stderr.contains(STARTED_AHEAD), "no request is ahead: {outcome:?}");
+    let_go(&long_go);
+    for long in longs {
+        assert_passed(&long.finish());
+    }
+}
+
+#[test]
+fn a_lowered_light_count_lets_no_second_known_short_light_gate_start_beside_the_first() {
+    let case = Case::new("a_lowered_light_count_lets_no_second_known_short_light_gate_start_beside_the_first");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":4}"#);
+    let (first, second) = (ShortRun::new(&case, "first"), ShortRun::new(&case, "second"));
+    let (longs, long_go) = light_holders(&case, 3);
+    let last_go = case.folder().join("last-go");
+    let last_go_word = shown(&last_go);
+    let last = holder(&case, &run_words("last.log", &POLL, &[FAKE_TOOL, "wait", &last_go_word, "exit", "0"]));
+    assert_eq!(take_of(&case, last.id())["slots"], json!([name_of_light(&case, 3)]));
+    let started = first.start(&case, &POLL);
+    started.wait_for_journal_event("take");
+
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let_go(&last_go);
+    assert_passed(&last.finish());
+    let waiting = second.start(&case, &with_heartbeat());
+    waiting.wait_for_stderr(LIGHT_WAITING);
+    assert_still_queued(
+        &case,
+        &waiting,
+        LIGHT_STILL,
+        "slot 3 is free, past the count, and the first short run runs",
+    );
+
+    first.let_go();
+    assert_passed(&started.finish());
+    assert_starts_on_the_short_slot(&case, &waiting);
+    second.let_go();
+    assert_passed(&waiting.finish());
+    let_go(&long_go);
+    for long in longs {
+        assert_passed(&long.finish());
+    }
+}
+
+#[test]
+fn a_light_gate_without_history_waits_while_the_slot_kept_for_short_runs_is_free() {
+    let case = Case::new("a_light_gate_without_history_waits_while_the_slot_kept_for_short_runs_is_free");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let (longs, long_go) = light_holders(&case, 3);
+
+    let waiting = case.start(&run_words("unknown.log", &with_heartbeat(), &[FAKE_TOOL, "exit", "0"]));
+    waiting.wait_for_stderr(LIGHT_WAITING);
+    assert_still_queued(&case, &waiting, LIGHT_STILL, "nothing says the run is short");
+    assert!(
+        !gate_win32::mutex_exists(&name_of_light(&case, SHORT_RUN_SLOT)).expect("the slot can be probed"),
+        "the slot kept for short runs is free"
+    );
+
+    let_go(&long_go);
+    assert_passed(&waiting.finish());
+    for long in longs {
+        assert_passed(&long.finish());
+    }
+}
+
+/// An arrival after every gate of a case, in Unix epoch milliseconds.
+const AFTER_EVERY_GATE: u64 = 9_000_000_000_000;
+
+#[test]
+fn a_critical_request_that_holds_closes_its_lends_or_waits_for_no_longer_run_shuts_the_slot_kept_for_short_runs() {
+    for (index, arrived) in [0, AFTER_EVERY_GATE].into_iter().enumerate() {
+        for flag in ["holds", "lendsClosed", "heaviesHeld"] {
+            let case = Case::new(&format!("a_critical_request_shuts_the_slot_kept_for_short_runs_{flag}_{index}"));
+            write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+            let short = ShortRun::new(&case, "short");
+            // Two longer runs have claims, no more than may run beside a plain request, and no ordinary slot is free.
+            let (longs, long_go) = light_holders(&case, 2);
+            let third = hold_mutex(&case, KernelObject::LightSlot(2));
+            let queued = planted(TicketKind::Critical, (process::id(), own_start()), arrived, false);
+            let request = Ticket {
+                holds: flag == "holds",
+                lends_closed: flag == "lendsClosed",
+                heavies_held: flag == "heaviesHeld",
+                ..queued.clone()
+            };
+            plant(&case, &request);
+
+            let waiting = short.start(&case, &with_heartbeat());
+            assert_still_queued(&case, &waiting, LIGHT_STILL, &format!("{flag}, arrived at {arrived}"));
+
+            plant(&case, &queued);
+            assert_starts_on_the_short_slot(&case, &waiting);
+            unplant(&case, &queued);
+            short.let_go();
+            assert_passed(&waiting.finish());
+            drop(third);
+            let_go(&long_go);
+            for long in longs {
+                assert_passed(&long.finish());
+            }
+        }
+    }
+}
+
+#[test]
+fn no_known_short_light_gate_takes_the_slot_kept_for_them_once_the_last_longer_run_an_alone_request_waits_for_ended() {
+    let case = Case::new("no_known_short_light_gate_takes_the_slot_kept_for_them_once_the_last_longer_run_ended");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let (first, second) = (ShortRun::new(&case, "first"), ShortRun::new(&case, "second"));
+    let (longs, long_go) = light_holders(&case, 3);
+    let alone = case.start(&alone_words("alone.log", &POLL, &[FAKE_TOOL, "exit", "0"]));
+    let alone_pid = alone.id();
+    alone.wait_for_stderr(ALONE_WAITING);
+    alone.wait_until("the alone gate saying its heavies held", || heavies_held(&case, alone_pid));
+    let started = first.start(&case, &POLL);
+    assert_starts_on_the_short_slot(&case, &started);
+    let_go(&long_go);
+    for long in longs {
+        assert_passed(&long.finish());
+    }
+
+    // A slot held with no claim keeps the alone gate waiting once the first short run ends, and is no longer run.
+    let unclaimed = hold_mutex(&case, KernelObject::LightSlot(0));
+    let waiting = second.start(&case, &with_heartbeat());
+    let waiting_pid = waiting.id();
+    first.let_go();
+    assert_passed(&started.finish());
+    assert_still_queued(
+        &case,
+        &waiting,
+        &still_behind_alone(alone_pid),
+        "the slot kept for short runs is free, and the alone gate waits for no longer run",
+    );
+
+    drop(unclaimed);
+    alone.wait_for_journal_event("take");
+    second.let_go();
+    assert_passed(&alone.finish());
+    assert_passed(&waiting.finish());
+    assert!(at(&case, "release", alone_pid) < at(&case, "take", waiting_pid));
+}
+
+#[test]
+fn the_earlier_of_two_known_short_light_gates_takes_the_slot_kept_for_them_past_an_earlier_longer_one() {
+    let case = Case::new("the_earlier_of_two_known_short_light_gates_takes_the_slot_kept_for_them");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let (first, second) = (ShortRun::new(&case, "first"), ShortRun::new(&case, "second"));
+    let (longs, long_go) = light_holders(&case, 2);
+    let last_go = case.folder().join("last-go");
+    let last_go_word = shown(&last_go);
+    let last = holder(&case, &run_words("last.log", &POLL, &[FAKE_TOOL, "wait", &last_go_word, "exit", "0"]));
+    let short_slot = hold_mutex(&case, KernelObject::LightSlot(SHORT_RUN_SLOT));
+    let longer = case.start(&run_words("longer.log", &with_heartbeat(), &[FAKE_TOOL, "exit", "0"]));
+    longer.wait_for_stderr(LIGHT_WAITING);
+    // The earlier short run passes again only when it is woken, so the later one alone tries for the free slot.
+    let earlier = first.start(&case, &WAKE_ONLY);
+    earlier.wait_for_stderr(LIGHT_WAITING);
+    let earlier_event = wake_event(&case, earlier.id());
+    let later = second.start(&case, &with_heartbeat());
+    later.wait_for_stderr(LIGHT_WAITING);
+
+    drop(short_slot);
+    assert_still_queued(&case, &later, LIGHT_STILL, "the free slot is the earlier short run's");
+    assert_still_queued(&case, &longer, LIGHT_STILL, "the free slot is for short runs");
+    wake(&earlier_event);
+    assert_starts_on_the_short_slot(&case, &earlier);
+
+    let_go(&last_go);
+    assert_passed(&last.finish());
+    longer.wait_for_journal_event("take");
+    assert_eq!(
+        take_of(&case, longer.id())["slots"],
+        json!([name_of_light(&case, 2)]),
+        "the next ordinary slot is the longer run's, first in the queue"
+    );
+    assert_passed(&longer.finish());
+
+    let_go(&long_go);
+    first.let_go();
+    second.let_go();
+    for gate in longs.into_iter().chain([earlier, later]) {
+        assert_passed(&gate.finish());
+    }
+}
+
+#[test]
+fn a_critical_gate_does_not_say_its_heavies_held_while_a_known_short_light_gate_is_between_its_take_and_its_claim() {
+    let case = Case::new("a_critical_gate_does_not_say_its_heavies_held_while_a_known_short_light_gate_takes");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let short = ShortRun::new(&case, "short");
+    let (longs, long_go) = light_holders(&case, 3);
+    let claim_go = case.folder().join("claim-go");
+    let claim_go_word = shown(&claim_go);
+    let taking = short.start(&case, &slow_claim(&claim_go_word));
+    let claim = v1::claim_path(&case.root(), KernelObject::LightSlot(SHORT_RUN_SLOT)).expect("a light slot has a claim");
+    taking.wait_until("the short run reaching the seam between its take and its claim", || {
+        reached(&claim_go).exists()
+    });
+    assert!(!claim.exists(), "the short run has taken its slot and not yet claimed it");
+
+    let critical = case.start(&critical_words("critical.log", &with_heartbeat(), &[FAKE_TOOL, "exit", "0"]));
+    let critical_pid = critical.id();
+    critical.wait_for_stderr(WAITING);
+    assert_still_queued(&case, &critical, STILL_WAITING, "four light gates run");
+    assert!(!heavies_held(&case, critical_pid), "{}", ticket_json(&case, critical_pid));
+
+    let_go(&claim_go);
+    assert_starts_on_the_short_slot(&case, &taking);
+    critical.wait_until("the critical gate saying its heavies held", || heavies_held(&case, critical_pid));
+    short.let_go();
+    let_go(&long_go);
+    for gate in longs.into_iter().chain([taking, critical]) {
+        assert_passed(&gate.finish());
+    }
+}
+
+#[test]
+fn a_light_count_of_two_has_no_slot_kept_for_short_runs_until_it_is_raised() {
+    let case = Case::new("a_light_count_of_two_has_no_slot_kept_for_short_runs_until_it_is_raised");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":2}"#);
+    let short = ShortRun::new(&case, "short");
+    let (longs, long_go) = light_holders(&case, 2);
+    let third = hold_mutex(&case, KernelObject::LightSlot(2));
+    let waiting = short.start(&case, &with_heartbeat());
+    waiting.wait_for_stderr(LIGHT_WAITING);
+    assert_still_queued(&case, &waiting, LIGHT_STILL, "a count of 2 has no slot kept for short runs");
+
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    assert_starts_on_the_short_slot(&case, &waiting);
+    short.let_go();
+    assert_passed(&waiting.finish());
+    drop(third);
+    let_go(&long_go);
+    for long in longs {
+        assert_passed(&long.finish());
+    }
+}
+
+#[test]
+fn a_known_short_light_gate_takes_over_the_slot_kept_for_them_from_a_killed_one() {
+    let case = Case::new("a_known_short_light_gate_takes_over_the_slot_kept_for_them_from_a_killed_one");
+    write_counts(&case.root(), r#"{"v":1,"heavy":1,"light":3}"#);
+    let (first, second) = (ShortRun::new(&case, "first"), ShortRun::new(&case, "second"));
+    let (longs, long_go) = light_holders(&case, 3);
+    let killed = first.start(&case, &POLL);
+    assert_starts_on_the_short_slot(&case, &killed);
+    // A gate journals its take before it lets the beside mutex go, so it is killed holding no more than its slot.
+    wait_until_no_gate_takes(&case);
+    killed.kill();
+
+    let next = second.start(&case, &POLL);
+    assert_starts_on_the_short_slot(&case, &next);
+    second.let_go();
+    let outcome = next.finish();
+    assert_passed(&outcome);
+    let line = format!("gate: took {}, which a killed gate had left held", name_of_light(&case, SHORT_RUN_SLOT));
+    assert_eq!(outcome.stderr.matches(&line).count(), 1, "{outcome:?}");
+
+    first.let_go();
+    wait_until_closed(&case.folder().join("first.log"));
+    let_go(&long_go);
+    for long in longs {
+        assert_passed(&long.finish());
+    }
 }
 
 #[test]

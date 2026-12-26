@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gate_args::RunRequest;
 use gate_state::v1::{self, Claim, ClaimKind, Counts, Ticket, TicketKind};
-use gate_state::{Estimate, KernelObject, PoolId, SlotKind, StateRoot, beside_allowance, known_short};
+use gate_state::{Estimate, KernelObject, PoolId, SHORT_RUN_SLOT, SlotKind, StateRoot, beside_allowance, has_short_run_slot, known_short};
 use gate_win32::{Interrupt, NamedEvent, OwnedMutexGuard, mutex_exists};
 use jiff::Timestamp;
 use serde_json::{Map, Value};
@@ -251,13 +251,18 @@ pub(crate) struct Wait<'a> {
     /// carry.
     short: bool,
     /// The gate of the critical request the last pass let this gate start ahead of with no place beside it left
-    /// ([`Wait::licensed_room`]); `None` when it did not.
+    /// ([`Wait::licensed_room`]), or take the slot kept for known-short runs ahead of ([`Wait::try_short_slot`]);
+    /// `None` when it did not.
     passes: Option<u32>,
     /// The local slots the last pass tried, which the still-waiting line probes; none before the first pass. A remote
     /// wait leaves it empty and probes every slot of its listed pools ([`Wait::remote_heartbeat_figures`]).
     range: Range<u32>,
     /// The pause marker this gate keeps while it waits behind a critical request; no marker for a gate under no parent.
     pause: Pause,
+    /// Whether the last pass that could decide it found the slot kept for known-short runs open to this gate, by the
+    /// critical tickets alone ([`Wait::try_short_slot`]): the waiting lines then cover that slot
+    /// ([`Wait::said_slots`]).
+    short_open: bool,
     waiter: Waiter,
     said_waiting: bool,
     said_ignored: bool,
@@ -410,6 +415,7 @@ impl<'a> Wait<'a> {
             passes: None,
             range: 0..0,
             pause,
+            short_open: false,
             waiter,
             said_waiting: false,
             said_ignored: false,
@@ -460,10 +466,12 @@ impl<'a> Wait<'a> {
     /// One pass of the wait, which never sleeps: a remote wait takes its listed pools' pass ([`Wait::remote_pass`]),
     /// and a local wait reads the counts and the tickets, ends the wait when the gate's light parent lends it its slot,
     /// tries the slots a critical request ahead leaves it ([`slot_range`]) when fewer live tickets of the gate's kind
-    /// are ahead of it than those slots are free, and says the gate waits the first time it finds none free. A light gate
-    /// that may start ahead of that request ([`Wait::licensed_room`]) tries every slot, and counts as ahead of it only the
-    /// tickets that keep their turn ([`kept_ahead`]), fewer than the free slots. How the
-    /// wait ended on this pass, or `None` while it goes on.
+    /// are ahead of it than those slots are free, and says the gate waits the first time it finds none free. A light
+    /// gate that may start ahead of that request ([`Wait::licensed_room`]) tries every slot, and counts as ahead of it
+    /// only the tickets that keep their turn ([`kept_ahead`]), fewer than the free slots. A light gate whose run is
+    /// known to be short and that took none of the count's slots tries the one kept for such runs
+    /// ([`Wait::try_short_slot`]). A gate that took no slot and is held back leaves to route when it may
+    /// ([`held_back`]). How the wait ended on this pass, or `None` while it goes on.
     pub(crate) fn pass(&mut self, survey: &mut Survey, console: &mut Console) -> Option<Waited> {
         if self.waiter.interrupted() {
             return Some(Waited::Interrupted);
@@ -481,24 +489,99 @@ impl<'a> Wait<'a> {
         let beside = self.beside(&others, survey, console);
         let (range, room, cap) = self.range(count, &others, &beside, survey, console);
         self.capped = cap.is_some();
-        if cap.is_some() {
-            self.barrier = cap;
-        }
-        self.range = range.clone();
-        if let Some(pid) = held_back(self.pool, self.barrier, room, matches!(beside, Beside::Busy), self.may_route) {
-            drop(beside);
-            return Some(Waited::HeldBack(pid));
-        }
-        let (may_try, probe) = self.may_try(&others, range.clone(), room, survey, console);
-        if may_try && let Some(mut taken) = slots::try_pool(self.root, self.pool, range.clone(), survey, console) {
+        self.barrier = cap.or(self.barrier);
+        self.range = range;
+        let (taken, probe) = self.try_slots((count, room), &others, &beside, survey, console);
+        if let Some(mut taken) = taken {
             taken.beside = beside.into_guard();
             return Some(Waited::Taken { taken, pool: 0 });
         }
+        let busy = matches!(beside, Beside::Busy);
         drop(beside);
-        if !self.said_waiting {
-            self.say_waiting(probe, range, survey, console);
+        if let Some(pid) = held_back(self.pool, self.barrier, room, busy, self.may_route) {
+            return Some(Waited::HeldBack(pid));
+        }
+        if self.first_line_due(busy) {
+            self.say_waiting(probe, survey, console);
         }
         self.pass_ended(console)
+    }
+
+    /// Whether a local wait's first line is due after a pass that took no slot: it was not said yet, and the gate is
+    /// not one whose run is known to be short that found the beside mutex `busy`, which decided nothing and may start
+    /// on its next pass, a moment later.
+    fn first_line_due(&self, busy: bool) -> bool {
+        !(self.said_waiting || (busy && self.short))
+    }
+
+    /// Tries the slots of this pass ([`Wait::range`]) when the gate may ([`Wait::may_try`]), and with none of them
+    /// taken, the one kept for known-short runs of a light count of `count` ([`Wait::try_short_slot`]). The slot taken,
+    /// and the pass's probe of its slots, `None` when it made none.
+    fn try_slots(
+        &mut self,
+        (count, room): (u32, Option<usize>),
+        others: &[Ticket],
+        beside: &Beside,
+        survey: &mut Survey,
+        console: &mut Console,
+    ) -> (Option<Taken>, Option<Probe>) {
+        let range = self.range.clone();
+        let (may_try, probe) = self.may_try(others, range.clone(), room, survey, console);
+        let taken = may_try
+            .then(|| slots::try_pool(self.root, self.pool, range, survey, console))
+            .flatten()
+            .or_else(|| self.try_short_slot(count, beside, survey, console));
+        (taken, probe)
+    }
+
+    /// Tries the light slot kept for known-short runs ([`SHORT_RUN_SLOT`]) for a gate whose run is known to be short,
+    /// with a light count of `count` that has one ([`has_short_run_slot`]), only on a pass that holds the beside mutex:
+    /// a critical request rewrites its ticket and takes its light slots holding it, and this gate keeps it until its
+    /// claim is written.
+    ///
+    /// The tickets are read again holding the mutex, so a request that said since the pass read them that it shuts the
+    /// slot ([`Wait::short_slot_shut`]) does, whichever of the two arrived first. The slot goes to the earliest waiting
+    /// known-short run ([`Wait::short_run_ahead`]). Taken past a request ahead whose heavies are held, that request is
+    /// kept in [`Wait::passes`].
+    fn try_short_slot(&mut self, count: u32, beside: &Beside, survey: &mut Survey, console: &mut Console) -> Option<Taken> {
+        if !self.short || !has_short_run_slot(count) {
+            self.short_open = false;
+            return None;
+        }
+        let Beside::Held(_) = beside else {
+            return None;
+        };
+        let others = live_others(self.root, survey, console);
+        self.short_open = !self.short_slot_shut(count, &others, survey, console);
+        if !self.short_open || self.short_run_ahead(&others, survey, console) {
+            return None;
+        }
+        let taken = slots::try_object(self.root, KernelObject::LightSlot(SHORT_RUN_SLOT), SHORT_RUN_SLOT, survey, console)?;
+        self.passes = capping(&others, self.order).map(|request| request.pid);
+        Some(taken)
+    }
+
+    /// Whether the other gates' live tickets `others`, as the last read of them found them, shut the slot kept for
+    /// known-short runs with a light count of `count` ([`shuts_short_slot`]). A ticket that read could not read, which
+    /// may be a critical request's, shuts it, and so does a claims folder that cannot be listed, said once, while a
+    /// request is queued.
+    fn short_slot_shut(&self, count: u32, others: &[Ticket], survey: &mut Survey, console: &mut Console) -> bool {
+        if survey.unreadable_ticket() {
+            return true;
+        }
+        if !others.iter().any(|ticket| ticket.kind == TicketKind::Critical) {
+            return false;
+        }
+        survey
+            .light_claims(&self.root.path, console)
+            .map_or(true, |claims| shuts_short_slot(others, count, longer_runs(&claims)))
+    }
+
+    /// Whether another light gate whose run is known to be short waits here ahead of this one among the live tickets
+    /// `others` ([`queued_ahead`]); one whose gate a live claim names waits for nothing.
+    fn short_run_ahead(&self, others: &[Ticket], survey: &mut Survey, console: &mut Console) -> bool {
+        let short: Vec<Ticket> = others.iter().filter(|ticket| known_short(ticket.expected.as_ref())).cloned().collect();
+        self.ahead(&short, survey, console) > 0
     }
 
     /// One pass of a remote wait, which never sleeps: reads the tickets, and the claims' holders only when a ticket is
@@ -637,10 +720,16 @@ impl<'a> Wait<'a> {
         self.said_waiting.then(|| took_line(&place, waited))
     }
 
-    /// The line this wait's take says when the gate started ahead of a critical request ([`Wait::licensed_room`]), with
-    /// the `estimate` its run is known to be short by ([`passed_line`]); `None` for any other take.
-    pub(crate) fn passed_line(&self, estimate: Option<&Estimate>) -> Option<String> {
-        Some(passed_line(self.passes?, estimate?))
+    /// The lines the take of `taken` says when the gate's run started for being known to be short, by its `estimate`:
+    /// that it started on the slot kept for such runs ([`short_slot_line`]), then that it started ahead of a critical
+    /// request ([`Wait::passes`], [`passed_line`]); none for any other take.
+    pub(crate) fn short_lines(&self, taken: &Taken, estimate: Option<&Estimate>) -> Vec<String> {
+        let Some(estimate) = estimate else {
+            return Vec::new();
+        };
+        let on_short_slot = taken.held.index() == SHORT_RUN_SLOT && !self.pool.is_remote();
+        let started = on_short_slot.then(|| short_slot_line(estimate));
+        started.into_iter().chain(self.passes.map(|pid| passed_line(pid, estimate))).collect()
     }
 
     /// Whether this pass ended the wait, and how. The console is read first, so a Ctrl+C raised by this pass's own
@@ -901,13 +990,13 @@ impl<'a> Wait<'a> {
     }
 
     /// Says the gate waits, once a wait. Held back by a critical request, it says so whether or not a slot is free.
-    /// Else only when `probe`, this pass's only probe of the slots `range`, made now when the pass needed none, found
-    /// none of them free, with the busy slots of that same probe. A gate that defers to the tickets ahead of it while a
-    /// slot is free for it says nothing; its still-waiting lines report a long wait. The probe may predate a try that
-    /// failed in the same pass, so a pass whose try lost the race for a slot it saw free says nothing until the next
-    /// pass.
-    fn say_waiting(&mut self, probe: Option<Probe>, range: Range<u32>, survey: &mut Survey, console: &mut Console) {
-        let Some(line) = self.barrier_line().or_else(|| self.busy_line(probe, range, survey, console)) else {
+    /// Else only when `probe`, this pass's only probe of the slots it tried, made now when the pass needed none, and
+    /// one of the slot kept for known-short runs while it is open to the gate ([`Wait::said_slots`]) found none of them
+    /// free, with the busy slots of that same probe. A gate that defers to the tickets ahead of it while a slot is free
+    /// for it says nothing; its still-waiting lines report a long wait. The probe may predate a try that failed in the
+    /// same pass, so a pass whose try lost the race for a slot it saw free says nothing until the next pass.
+    fn say_waiting(&mut self, probe: Option<Probe>, survey: &mut Survey, console: &mut Console) {
+        let Some(line) = self.barrier_line().or_else(|| self.busy_line(probe, survey, console)) else {
             return;
         };
         self.said_waiting = true;
@@ -915,26 +1004,41 @@ impl<'a> Wait<'a> {
         self.waiter.said_waiting();
     }
 
-    /// The first line of a gate that finds none of the slots `range` free by `probe`, made now when the pass made
-    /// none, with the busy slots of that same probe and when the first of their holders frees its slot ([`Wait::eta`]);
+    /// The first line of a gate that finds none of its slots ([`Wait::said_slots`]) free, by `probe`, the pass's probe
+    /// of the slots it tried, made now when the pass made none, and one of the slot kept for known-short runs, made
+    /// now; with the busy slots of those probes and when the first of their holders frees its slot ([`Wait::eta`]);
     /// `None` when one is free.
-    fn busy_line(&self, probe: Option<Probe>, range: Range<u32>, survey: &mut Survey, console: &mut Console) -> Option<String> {
-        let probe = probe.unwrap_or_else(|| self.probe(range.clone(), survey, console));
+    fn busy_line(&self, probe: Option<Probe>, survey: &mut Survey, console: &mut Console) -> Option<String> {
+        let mut probe = probe.unwrap_or_else(|| self.probe(self.range.clone(), survey, console));
+        probe.extend(self.probe(self.short_slot(), survey, console));
         if slots_where(&probe, false) != 0 {
             return None;
         }
         let busy = format!("{} busy", slots_where(&probe, true));
-        let figures = with_eta(busy, self.eta(&probe, range, survey, console));
+        let figures = with_eta(busy, self.eta(&probe, survey, console));
         Some(format!("gate: waiting for a {} ({figures})", self.place))
     }
 
-    /// When the first holder of the busy slots of `range` frees its slot, by `probe`, that range's probe, and the
-    /// other gates' live claims as they stand ([`pool_eta`]); `None` when a slot of the probe could not be probed.
-    fn eta(&self, probe: &[Option<bool>], range: Range<u32>, survey: &mut Survey, console: &mut Console) -> Option<String> {
+    /// The slots the figures of a local wait's lines cover: those the last pass tried, then the one kept for
+    /// known-short runs while it is open to this gate ([`Wait::short_slot`]).
+    fn said_slots(&self) -> impl Iterator<Item = u32> {
+        self.range.clone().chain(self.short_slot())
+    }
+
+    /// The index of the slot kept for known-short runs while it is open to this gate ([`Wait::short_open`]).
+    fn short_slot(&self) -> impl Iterator<Item = u32> + use<> {
+        self.short_open.then_some(SHORT_RUN_SLOT).into_iter()
+    }
+
+    /// When the first holder of the busy slots of a local wait's lines ([`Wait::said_slots`]) frees its slot, by
+    /// `probe`, their probe, and the other gates' live claims as they stand ([`pool_eta`]); `None` when a slot of the
+    /// probe could not be probed.
+    fn eta(&self, probe: &[Option<bool>], survey: &mut Survey, console: &mut Console) -> Option<String> {
         if probe.iter().any(Option::is_none) {
             return None;
         }
-        let busy: Vec<u32> = range
+        let busy: Vec<u32> = self
+            .said_slots()
             .zip(probe)
             .filter(|(_, slot)| **slot == Some(true))
             .map(|(index, _)| index)
@@ -970,15 +1074,15 @@ impl<'a> Wait<'a> {
 
     /// Whether some gate has each of the pool's slots `indices` open; `None` for a slot that cannot be probed, said
     /// once, which counts as neither free nor busy.
-    fn probe(&self, indices: Range<u32>, survey: &mut Survey, console: &mut Console) -> Probe {
+    fn probe(&self, indices: impl Iterator<Item = u32>, survey: &mut Survey, console: &mut Console) -> Probe {
         probe_pool(&self.root.root, self.pool, indices, survey, console)
     }
 
     /// Says the still-waiting line when it is due, with the whole seconds since the gate queued; a light gate capped
-    /// beside a critical request ([`Wait::capped`]) names it. Other lines take the figures of the wait: a remote
-    /// wait's over every slot of its listed pools ([`Wait::remote_heartbeat_figures`]), a local wait's over the slots
-    /// of the last pass, which say how many are busy and when the first of their holders frees its slot ([`Wait::eta`])
-    /// when every one is busy.
+    /// beside a critical request ([`Wait::capped`]) names it. Other lines take the figures of the wait: a remote wait's
+    /// over every slot of its listed pools ([`Wait::remote_heartbeat_figures`]), a local wait's over its slots
+    /// ([`Wait::said_slots`]), which say how many are busy and when the first of their holders frees its slot
+    /// ([`Wait::eta`]) when every one is busy.
     pub(crate) fn say_heartbeat(&mut self, survey: &mut Survey, console: &mut Console) {
         let Some(waited) = self.waiter.heartbeat_due() else {
             return;
@@ -1000,19 +1104,18 @@ impl<'a> Wait<'a> {
 
     /// The figures of a still-waiting line, `seconds` waited first: a remote wait takes the figures over all its listed
     /// pools ([`Wait::remote_heartbeat_figures`]); a local wait's carry the busy count and the first holder's ETA when
-    /// a probe of the last pass's slots finds every one busy, else `seconds` alone, as for a gate that waits behind
-    /// earlier tickets while a slot is free, or one whose probe failed.
+    /// a probe of its slots ([`Wait::said_slots`]) finds every one busy, else `seconds` alone, as for a gate that waits
+    /// behind earlier tickets while a slot is free, or one whose probe failed.
     fn heartbeat_figures(&self, seconds: String, survey: &mut Survey, console: &mut Console) -> String {
         if !self.listed.is_empty() {
             return self.remote_heartbeat_figures(seconds, survey, console);
         }
-        let range = self.range.clone();
-        let probe = self.probe(range.clone(), survey, console);
+        let probe = self.probe(self.said_slots(), survey, console);
         if probe.is_empty() || probe.iter().any(|slot| *slot != Some(true)) {
             return seconds;
         }
         let busy = format!("{seconds}; {} busy", probe.len());
-        with_eta(busy, self.eta(&probe, range, survey, console))
+        with_eta(busy, self.eta(&probe, survey, console))
     }
 }
 
@@ -1023,20 +1126,30 @@ fn took_line(place: &str, waited: f64) -> String {
 }
 
 /// The line a light gate says as it starts ahead of the critical request of gate `pid`, whose p90 and runs `estimate`
-/// gives, the p90 as the expected-time line says it.
+/// gives ([`p90_text`]).
 fn passed_line(pid: u32, estimate: &Estimate) -> String {
-    let whose = if estimate.family { "similar commands'" } else { "this command's" };
     format!(
-        "gate: started ahead of the critical request of gate {pid}, which waits for a longer light run: {whose} p90 is {} over {} runs",
-        span_text(estimate.p90),
-        estimate.runs
+        "gate: started ahead of the critical request of gate {pid}, which waits for a longer light run: {}",
+        p90_text(estimate)
     )
+}
+
+/// The line a light gate says as it starts on the slot kept for known-short runs ([`SHORT_RUN_SLOT`]), whose p90 and
+/// runs `estimate` gives.
+fn short_slot_line(estimate: &Estimate) -> String {
+    format!("gate: started on the light slot kept for short runs: {}", p90_text(estimate))
+}
+
+/// The p90 and runs of `estimate`, by which its run is known to be short, the p90 as the expected-time line says it.
+fn p90_text(estimate: &Estimate) -> String {
+    let whose = if estimate.family { "similar commands'" } else { "this command's" };
+    format!("{whose} p90 is {} over {} runs", span_text(estimate.p90), estimate.runs)
 }
 
 /// Whether some gate has each of the slots `indices` of `pool` under the state root `root` open, by the existence of
 /// its mutex alone, none taken; `None` for a slot that cannot be probed, said once, which counts as neither free nor
 /// busy.
-fn probe_pool(root: &StateRoot, pool: Pool, indices: Range<u32>, survey: &mut Survey, console: &mut impl Say) -> Probe {
+fn probe_pool(root: &StateRoot, pool: Pool, indices: impl Iterator<Item = u32>, survey: &mut Survey, console: &mut impl Say) -> Probe {
     indices
         .map(|index| {
             let name = root.object_name(pool.object(index));
@@ -1440,9 +1553,30 @@ fn licensing<'t>(requests: &'t [Ticket], order: (u64, u32), count: u32, claims: 
         return None;
     }
     let request = capping(requests, order)?;
-    let longer = claims.iter().filter(|expected| !known_short(expected.as_ref())).count();
-    let allowance = usize::try_from(beside_allowance(count, request)).unwrap_or(usize::MAX);
-    (longer > allowance).then_some(request)
+    waits_for_a_longer_run(request, count, longer_runs(claims)).then_some(request)
+}
+
+/// How many of the light claims whose expected objects are `claims` are of runs not known to be short.
+fn longer_runs(claims: &[Option<Map<String, Value>>]) -> usize {
+    claims.iter().filter(|expected| !known_short(expected.as_ref())).count()
+}
+
+/// Whether the critical request `request` waits for a longer light run whatever the short ones do, with a light count
+/// of `count` and `longer` light runs not known to be short running: more of them than its allowance
+/// ([`beside_allowance`]).
+fn waits_for_a_longer_run(request: &Ticket, count: u32, longer: usize) -> bool {
+    longer > usize::try_from(beside_allowance(count, request)).unwrap_or(usize::MAX)
+}
+
+/// Whether a critical request of the live tickets `others`, whenever it arrived, shuts the slot kept for known-short
+/// runs ([`SHORT_RUN_SLOT`]) with a light count of `count` and `longer` light runs not known to be short running: one
+/// that holds the machine or closes its lends, or whose heavies are held and that waits for none of those longer runs,
+/// so a run on that slot would be the one it waits for.
+fn shuts_short_slot(others: &[Ticket], count: u32, longer: usize) -> bool {
+    slots::critical_refuses_lends(others)
+        || others
+            .iter()
+            .any(|ticket| ticket.kind == TicketKind::Critical && ticket.heavies_held && !waits_for_a_longer_run(ticket, count, longer))
 }
 
 /// How many of the live tickets `others` keep their turn before a light gate at the place `order` that starts ahead of
@@ -1708,7 +1842,7 @@ pub(crate) mod scratch {
 mod tests {
     use gate_args::Slot;
     use gate_state::v1::{self, Ticket, TicketKind};
-    use gate_state::{Estimate, KernelObject, PoolId, SlotKind, beside_allowance};
+    use gate_state::{Estimate, KernelObject, PoolId, SHORT_RUN_SLOT, SlotKind, beside_allowance};
 
     use std::collections::HashSet;
     use std::fs;
@@ -2091,7 +2225,7 @@ mod tests {
         );
         let held_again = Holder::take(scratch.name(KernelObject::LightSlot(0)));
         wait.barrier = Some(Barrier { pid: 9, alone: false });
-        wait.say_waiting(None, 0..1, &mut survey, &mut console);
+        wait.say_waiting(None, &mut survey, &mut console);
         assert_eq!(
             console.take_notes(),
             ["gate: waiting for a light slot (1 busy)"],
@@ -2772,6 +2906,96 @@ mod tests {
             "the survey found a ticket it could not read"
         );
         assert_eq!(wait.passes, None);
+        wait.end(&mut console);
+    }
+
+    #[test]
+    fn the_lines_of_a_known_short_light_gate_cover_the_slot_kept_for_short_runs_while_no_request_shuts_it() {
+        let scratch = Scratch::new("short-slot-lines");
+        fs::write(v1::counts_path(scratch.path()), r#"{"v":1,"light":3}"#).expect("the counts file can be written");
+        let request = request(Slot::Light);
+        let process = ThisGate::read(&request).expect("this process's start can be read");
+        let mut gate = ThisGate::read(&request).expect("this process's start can be read");
+        // The waiting gate goes by another pid, so the claims and the ticket naming this test process are another gate's.
+        gate.pid = 4243;
+        let mut survey = Survey::new(&gate);
+        let mut console = Console::new();
+        // The run on the slot kept for short runs is far past its usual, and the longer ones have hours left.
+        let long_ago = Timestamp::now()
+            .checked_sub(SignedDuration::from_hours(10))
+            .expect("a moment after the epoch");
+        let holders: Vec<Holder> = [0, 1, 2, SHORT_RUN_SLOT]
+            .into_iter()
+            .map(|index| {
+                let slot = KernelObject::LightSlot(index);
+                let (started, p50) = if index == SHORT_RUN_SLOT {
+                    (long_ago, 240.0)
+                } else {
+                    (Timestamp::now(), 36_000.0)
+                };
+                let claim = v1::Claim {
+                    pid: process.pid,
+                    process_start: process.start,
+                    ..holding(ClaimKind::Light, index, started, Some(p50))
+                };
+                let path = v1::claim_path(scratch.path(), slot).expect("a light slot has a claim");
+                v1::write_claim(&path, &claim).expect("the claim can be written");
+                Holder::take(scratch.name(slot))
+            })
+            .collect();
+        let expected = expecting(2.0);
+        let arrival = Arrival {
+            gate: &gate,
+            request: &request,
+            queued: Instant::now(),
+            arrived: 100,
+            builder: None,
+            after_fallback: false,
+            under: None,
+            expected: expected.as_ref(),
+        };
+        let host = Host {
+            processors: 4,
+            interrupt: None,
+        };
+        let mut wait = Wait::queue(&scratch.root, LIGHT, arrival, host, &mut console);
+        let covers = |lines: Vec<String>, start: &str, end: &str| {
+            assert!(
+                lines.len() == 1 && lines[0].starts_with(start) && lines[0].ends_with(end),
+                "{start} .. {end}: {lines:?}"
+            );
+        };
+        let past = "past its usual 4 min, ceiling 15 min)";
+
+        let beside = Holder::take(scratch.name(KernelObject::CriticalBeside));
+        assert!(wait.pass(&mut survey, &mut console).is_none(), "another gate takes a slot");
+        assert!(
+            console.take_notes().is_empty(),
+            "the gate may start on its next pass, so it says no wait yet"
+        );
+        drop(beside);
+        assert!(wait.pass(&mut survey, &mut console).is_none(), "every slot is held");
+        covers(console.take_notes(), "gate: waiting for a light slot (4 busy, the first is ", past);
+        covers(
+            heartbeat(&mut wait, &mut survey, &mut console),
+            "gate: still waiting for a light slot (N s; 4 busy, the first is ",
+            past,
+        );
+
+        let holds = Ticket {
+            holds: true,
+            start_ms: process.start_ms,
+            ..ticket(TicketKind::Critical, 200, process.pid)
+        };
+        let path = v1::ticket_path(scratch.path(), holds.pid, holds.start_ms);
+        v1::write_ticket(&path, &holds).expect("the ticket can be written");
+        assert!(wait.pass(&mut survey, &mut console).is_none(), "a later request holds the machine");
+        covers(
+            heartbeat(&mut wait, &mut survey, &mut console),
+            "gate: still waiting for a light slot (N s; 3 busy, the first frees in about ",
+            ")",
+        );
+        drop(holders);
         wait.end(&mut console);
     }
 
