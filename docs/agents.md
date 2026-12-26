@@ -132,11 +132,13 @@ A `.cmd` or `.bat` command runs through `cmd.exe` with its words quoted for it. 
 
 ## Critical requests
 
-A critical gate waits for the gates ahead of it, takes every heavy slot and all but a couple of light slots, and runs its command at High priority; gates that arrive after it wait behind it. Critical requests run one at a time, in arrival order. A critical gate holds up every other session's builds and tests until it ends, so it is never used to jump the queue.
+A critical gate waits for the gates ahead of it, takes every heavy slot and all but a couple of light slots, and runs its command at High priority. Heavy gates that arrive after it wait behind it. Critical requests run one at a time, in arrival order. A critical gate holds up every other session's builds and tests until it ends, so it is never used to jump the queue.
+
+Light gates that arrive after it start freely until it holds its heavy slots, then only into the light slots it leaves free. One whose command has at least 5 recorded runs and a p90 of 60 s or less may also start while the request waits for longer light runs.
 
 A critical gate started inside a heavy or light gate's command is refused with exit 2, since it would wait for its parent's slot for good: run it outside that gate.
 
-`--alone` (with `--slot critical` and `--reason "<why>"`) also takes the light slots a plain critical gate leaves free: it waits for every running gate and every later gate queues behind it. It is for a profiling or timing measurement, never an ordinary test.
+`--alone` (with `--slot critical` and `--reason "<why>"`) also takes the light slots a plain critical gate leaves free: it waits for every running gate, later gates queue behind it, and once it holds its heavy slots it leaves no light slot beside it, though a light command that short may still start ahead of it. It is for a profiling or timing measurement, never an ordinary test.
 
 It logs a load snapshot before and after the command, since processes outside any gate keep running. It is refused with exit 2 on any other slot (`gate: --alone needs --slot critical`) or from inside a gate's command ([design.md, Critical drain and nesting](https://github.com/leftos/gate/blob/main/docs/design.md#critical-drain-and-nesting)).
 

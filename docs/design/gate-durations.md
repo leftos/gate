@@ -87,7 +87,7 @@ Each part is a sub-issue of CC-178. Part 1 comes first, part 2 next, and parts 3
 
 ### Part 5: backfill during a critical drain
 
-**Not built.** A critical drain admits no guest. The part is spelled as for the PowerShell gate; building it in the Rust gate follows the last bullet of [In the Rust gate](#in-the-rust-gate).
+**Not built.** A critical drain admits no guest. The part differs from the [known-short rule](../design.md#critical-drain-and-nesting), which is built: backfill kills a guest still running when the drain completes, and that rule kills nothing. The part is spelled as for the PowerShell gate; building it in the Rust gate follows the last bullet of [In the Rust gate](#in-the-rust-gate).
 
 - **Publisher.** In `Enter-Critical`, once the drain is under way, the critical gate prices each blocker (heavy claims, and the light claims beyond the beside allowance of light gates) as `started + p25..p50 remaining`. It writes a window file `%LOCALAPPDATA%\gate\backfill\<pid>.json` with the shadow end (the slowest blocker's expected end) and the slot it lends, checked by pid and start ticks like a ticket. When any blocker is unpriced, it publishes no window.
 

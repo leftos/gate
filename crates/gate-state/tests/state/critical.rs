@@ -1,6 +1,7 @@
 //! The critical request: its holder row, the slots it holds and the gates waiting for it.
 
-use gate_state::{DashboardState, SlotKind, SlotState, Waiting};
+use gate_state::{DashboardState, SHORT_RUN_P90_SECONDS, SlotKind, SlotState, Waiting, known_short};
+use serde_json::{Value, json};
 
 use crate::support::{CRITICAL_GATE, LIGHT_GATE, Machine, START, claim, pool};
 
@@ -14,6 +15,34 @@ fn light_critical(state: &DashboardState) -> Vec<(u32, bool)> {
 
 fn critical_waiting(state: &DashboardState) -> Vec<u32> {
     state.critical.waiting.iter().map(|waiting| waiting.pid).collect()
+}
+
+#[test]
+fn known_short_needs_five_runs_and_a_p90_of_60_s_or_less() {
+    let table: [(Value, bool, &str); 10] = [
+        (
+            json!({"p50": 3.2, "p90": 43.7, "n": 30, "key": "local:: | git commit"}),
+            true,
+            "a short history",
+        ),
+        (json!({"p90": 1.0, "n": 4}), false, "four runs"),
+        (json!({"p90": 1.0, "n": 5}), true, "five runs"),
+        (json!({"p90": SHORT_RUN_P90_SECONDS, "n": 5}), true, "a p90 of the limit"),
+        (json!({"p90": 60.001, "n": 5}), false, "a p90 past the limit"),
+        (json!({"p90": "1", "n": 5}), false, "a p90 that is no number"),
+        (json!({"p90": 1.0, "n": "5"}), false, "a run count that is no number"),
+        (json!({"n": 5}), false, "no p90"),
+        (json!({"p90": 1.0}), false, "no run count"),
+        (
+            json!({"p90": 1.0, "n": 5, "later": {"p90": 900.0}}),
+            true,
+            "a key this build does not know",
+        ),
+    ];
+    for (expected, short, why) in table {
+        assert_eq!(known_short(expected.as_object()), short, "{why}: {expected}");
+    }
+    assert!(!known_short(None), "no history");
 }
 
 #[test]

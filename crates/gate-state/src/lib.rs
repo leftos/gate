@@ -49,7 +49,8 @@ pub use journal_writer::{
 };
 pub use model::{
     BuilderPool, CRITICAL_BESIDE_LIGHT, CoveredRun, CriticalState, CwdReader, DashboardState, Generation, MutexProbe, ParseError, PoolState,
-    QueueTicket, RemotePool, SlotCount, SlotCounts, SlotKind, SlotRow, SlotState, StateInputs, Waiting, beside_allowance,
+    QueueTicket, RemotePool, SHORT_RUN_P90_SECONDS, SlotCount, SlotCounts, SlotKind, SlotRow, SlotState, StateInputs, Waiting, beside_allowance,
+    known_short,
 };
 pub use root::{KernelObject, PoolId, StateRoot, default_root, key_hash, log_hash, normalize_root, root_hash};
 pub use state::dashboard_state;

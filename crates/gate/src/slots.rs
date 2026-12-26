@@ -505,14 +505,15 @@ impl Survey {
             .inspect_err(|error| self.say_once("cannot read the claims in", &v1::slots_dir(root).display().to_string(), error, console))
     }
 
-    /// The pid and slot index of each other gate's live light claim under `root`, as [`Survey::live_claims`] reads
-    /// them; else why the claims folder cannot be listed, said once.
-    pub(crate) fn light_claims(&mut self, root: &Path, console: &mut Console) -> io::Result<Vec<(u32, u32)>> {
+    /// What the durations store expects of the run of each other gate's live light claim under `root`, as
+    /// [`Survey::live_claims`] reads them, `None` for a run without history; else why the claims folder cannot be listed,
+    /// said once.
+    pub(crate) fn light_claims(&mut self, root: &Path, console: &mut Console) -> io::Result<Vec<Option<Map<String, Value>>>> {
         Ok(self
             .live_claims(root, console)?
             .into_iter()
             .filter(|claim| claim.kind == ClaimKind::Light)
-            .map(|claim| (claim.pid, claim.index))
+            .map(|claim| claim.expected)
             .collect())
     }
 

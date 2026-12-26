@@ -13,6 +13,23 @@ use crate::v1::Ticket;
 /// The most light gates that run beside a critical request, whichever light slots they hold.
 pub const CRITICAL_BESIDE_LIGHT: u32 = 2;
 
+/// The longest usual p90 of a known-short run ([`known_short`]), in seconds.
+pub const SHORT_RUN_P90_SECONDS: f64 = 60.0;
+
+/// The fewest runs a known-short run's history holds ([`known_short`]).
+const SHORT_RUN_MIN_RUNS: u64 = 5;
+
+/// Whether the durations store knows a run to be short, by the `expected` object its ticket and its claim carry: at
+/// least 5 runs (`n`) and a `p90` of [`SHORT_RUN_P90_SECONDS`] or less. A run without history, or whose figures are not
+/// numbers, is not known short; no other key of the object counts.
+#[must_use]
+pub fn known_short(expected: Option<&Map<String, Value>>) -> bool {
+    let figure = |key: &str| expected.and_then(|expected| expected.get(key));
+    let runs = figure("n").and_then(Value::as_u64);
+    let p90 = figure("p90").and_then(Value::as_f64);
+    runs.is_some_and(|runs| runs >= SHORT_RUN_MIN_RUNS) && p90.is_some_and(|p90| p90 <= SHORT_RUN_P90_SECONDS)
+}
+
 /// How many light gates may run beside the critical request `request`, out of a light pool of `light_count` slots: a
 /// count, never a set of slot indices. None beside a request that holds the machine alone ([`Ticket::holds_alone`]),
 /// else `min(2, light_count)`. Each request has its own, whatever other requests wait or hold: a request to hold the

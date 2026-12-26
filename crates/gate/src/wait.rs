@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gate_args::RunRequest;
 use gate_state::v1::{self, Claim, ClaimKind, Counts, Ticket, TicketKind};
-use gate_state::{KernelObject, PoolId, SlotKind, StateRoot, beside_allowance};
+use gate_state::{Estimate, KernelObject, PoolId, SlotKind, StateRoot, beside_allowance, known_short};
 use gate_win32::{Interrupt, NamedEvent, OwnedMutexGuard, mutex_exists};
 use jiff::Timestamp;
 use serde_json::{Map, Value};
@@ -244,9 +244,15 @@ pub(crate) struct Wait<'a> {
     /// beside a request ([`Wait::capped`]), the request that caps it ([`beside_cap`]).
     barrier: Option<Barrier>,
     /// Whether the last pass found a critical request ahead of this light gate whose heavies are held, so that it
-    /// started only while a place beside that request was left ([`beside_cap`]); its lines then name that request.
-    /// While none ahead says so, the gate waits as any light gate does, and says so.
+    /// started only while a place beside that request was left ([`beside_cap`]), or, its run known to be short, ahead of
+    /// that request ([`Wait::passes`]); its waiting lines then name that request. While none ahead says so, the gate waits as any light gate does, and says so.
     capped: bool,
+    /// Whether the durations store knows the gate's run to be short ([`known_short`]), by what its ticket and its claim
+    /// carry.
+    short: bool,
+    /// The gate of the critical request the last pass let this gate start ahead of with no place beside it left
+    /// ([`Wait::licensed_room`]); `None` when it did not.
+    passes: Option<u32>,
     /// The local slots the last pass tried, which the still-waiting line probes; none before the first pass. A remote
     /// wait leaves it empty and probes every slot of its listed pools ([`Wait::remote_heartbeat_figures`]).
     range: Range<u32>,
@@ -400,6 +406,8 @@ impl<'a> Wait<'a> {
             under,
             barrier: None,
             capped: false,
+            short: known_short(expected),
+            passes: None,
             range: 0..0,
             pause,
             waiter,
@@ -452,7 +460,9 @@ impl<'a> Wait<'a> {
     /// One pass of the wait, which never sleeps: a remote wait takes its listed pools' pass ([`Wait::remote_pass`]),
     /// and a local wait reads the counts and the tickets, ends the wait when the gate's light parent lends it its slot,
     /// tries the slots a critical request ahead leaves it ([`slot_range`]) when fewer live tickets of the gate's kind
-    /// are ahead of it than those slots are free, and says the gate waits the first time it finds none free. How the
+    /// are ahead of it than those slots are free, and says the gate waits the first time it finds none free. A light gate
+    /// that may start ahead of that request ([`Wait::licensed_room`]) tries every slot, and counts as ahead of it only the
+    /// tickets that keep their turn ([`kept_ahead`]), fewer than the free slots. How the
     /// wait ended on this pass, or `None` while it goes on.
     pub(crate) fn pass(&mut self, survey: &mut Survey, console: &mut Console) -> Option<Waited> {
         if self.waiter.interrupted() {
@@ -627,6 +637,12 @@ impl<'a> Wait<'a> {
         self.said_waiting.then(|| took_line(&place, waited))
     }
 
+    /// The line this wait's take says when the gate started ahead of a critical request ([`Wait::licensed_room`]), with
+    /// the `estimate` its run is known to be short by ([`passed_line`]); `None` for any other take.
+    pub(crate) fn passed_line(&self, estimate: Option<&Estimate>) -> Option<String> {
+        Some(passed_line(self.passes?, estimate?))
+    }
+
     /// Whether this pass ended the wait, and how. The console is read first, so a Ctrl+C raised by this pass's own
     /// still-waiting line is the interrupt, and never a remote pool read as full at the wait's limit. A pass past a
     /// limit above zero that finds a live drain marker of the builder of any listed pool
@@ -732,16 +748,18 @@ impl<'a> Wait<'a> {
     /// holding the beside mutex `beside` ([`Wait::read_again`]); until then it tries every slot with no cap, as any
     /// light gate does. Capped, it counts the light gates beside the request, the other gates' live light claims
     /// whatever their slots, holding that mutex, and has the room the allowance of the request that caps it leaves
-    /// ([`beside_allowance`]); it has none when it cannot list the claims, said once. A light gate that found the
-    /// beside mutex held by another gate has no room this pass, and is capped as the pass read the tickets.
+    /// ([`beside_allowance`]), or that of a run known to be short that may start ahead of it ([`Wait::room_beside`]);
+    /// it has none when it cannot list the claims, said once. A light gate that found the beside mutex held by another
+    /// gate has no room this pass, and is capped as the pass read the tickets.
     fn range(
-        &self,
+        &mut self,
         count: u32,
         others: &[Ticket],
         beside: &Beside,
         survey: &mut Survey,
         console: &mut Console,
     ) -> (Range<u32>, Option<usize>, Option<Barrier>) {
+        self.passes = None;
         let busy = matches!(beside, Beside::Busy).then_some(0);
         let (Pool::Local(kind), Some(_)) = (self.pool, self.barrier) else {
             return (0..count, busy, None);
@@ -764,13 +782,73 @@ impl<'a> Wait<'a> {
         if busy.is_some() {
             return (slot_range(kind, count, 0), busy, Some(barrier));
         }
-        match survey.light_claims(&self.root.path, console) {
-            Ok(claims) => {
-                let room = beside_room(allowance, claims.len());
-                (slot_range(kind, count, room), Some(room), Some(barrier))
-            }
-            Err(_) => (slot_range(kind, count, 0), Some(0), Some(barrier)),
+        let room = self.room_beside((count, allowance), others, beside, survey, console);
+        (slot_range(kind, count, room), Some(room), Some(barrier))
+    }
+
+    /// The room a light count of `count` leaves the gate behind the critical request that caps it, by the other gates'
+    /// live light claims: the places left of the request's `allowance` ([`beside_room`]), and with none left, the free
+    /// slots of a run known to be short that may start ahead of the request ([`Wait::licensed_room`]), which only a
+    /// pass that holds the beside mutex decides. None when the claims cannot be listed, said once.
+    fn room_beside(
+        &mut self,
+        (count, allowance): (u32, u32),
+        others: &[Ticket],
+        beside: &Beside,
+        survey: &mut Survey,
+        console: &mut Console,
+    ) -> usize {
+        let Ok(claims) = survey.light_claims(&self.root.path, console) else {
+            return 0;
+        };
+        let room = beside_room(allowance, claims.len());
+        if room > 0 || !self.short || !matches!(beside, Beside::Held(_)) {
+            return room;
         }
+        self.licensed_room(count, others, &claims, survey, console)
+    }
+
+    /// The free light slots of a count of `count` for this gate, whose run is known to be short, when it may start ahead
+    /// of the critical request that caps it, which it then keeps in [`Wait::passes`]; 0 when it may not. The caller
+    /// holds the beside mutex, under which a request rewrites its ticket and takes its light slots.
+    ///
+    /// It may while the request waits for longer light runs, by the light claims `claims` ([`licensing`]) and the
+    /// critical tickets ahead as read again ([`Wait::requests_now`]), and fewer of the tickets that keep their turn
+    /// before it ([`kept_ahead`]) wait than slots are free. A survey that found a ticket it could not read, which may be
+    /// a critical request's, refuses.
+    fn licensed_room(
+        &mut self,
+        count: u32,
+        others: &[Ticket],
+        claims: &[Option<Map<String, Value>>],
+        survey: &mut Survey,
+        console: &mut Console,
+    ) -> usize {
+        if survey.unreadable_ticket() {
+            return 0;
+        }
+        let requests = self.requests_now(others);
+        let Some(request) = requests.as_deref().and_then(|requests| licensing(requests, self.order, count, claims)) else {
+            return 0;
+        };
+        let holders = survey.holders(&self.root.path, console);
+        let ahead = kept_ahead(others, self.order, request, &holders);
+        let free = slots_where(&self.probe(0..count, survey, console), false);
+        if !may_take(ahead, free, None) {
+            return 0;
+        }
+        self.passes = Some(request.pid);
+        free
+    }
+
+    /// The critical tickets of `others` ahead of the gate, each read again from its file; `None` when one of them is gone
+    /// or cannot be read.
+    fn requests_now(&self, others: &[Ticket]) -> Option<Vec<Ticket>> {
+        others
+            .iter()
+            .filter(|ticket| is_critical_ahead(ticket, self.order))
+            .map(|ticket| v1::read_ticket(&v1::ticket_path(&self.root.path, ticket.pid, ticket.start_ms)).ok())
+            .collect()
     }
 
     /// The other gates' live critical tickets `others` ahead of the gate, each that did not say its heavies held read
@@ -797,8 +875,9 @@ impl<'a> Wait<'a> {
     /// Whether the gate may try the slots `range` with the room `room` left it: some are left it, and fewer live
     /// tickets of its kind of `others` are ahead of it than those slots are free, or than the room when that is less
     /// ([`may_take`]), so a try never takes the slot or the place beside a critical request an earlier waiter would
-    /// get. The slots are probed only when the decision needs it; the pass's probe comes with it, `None` when it made
-    /// none.
+    /// get. A gate that starts ahead of the request ([`Wait::passes`]) has had the tickets that keep their turn counted
+    /// against the free slots already. The slots are probed only when the decision needs it; the pass's probe comes
+    /// with it, `None` when it made none.
     fn may_try(
         &self,
         others: &[Ticket],
@@ -809,6 +888,9 @@ impl<'a> Wait<'a> {
     ) -> (bool, Option<Probe>) {
         if range.is_empty() || room == Some(0) {
             return (false, None);
+        }
+        if self.passes.is_some() {
+            return (true, None);
         }
         let ahead = self.ahead(others, survey, console);
         if ahead == 0 {
@@ -938,6 +1020,17 @@ impl<'a> Wait<'a> {
 /// gate waited for it, in seconds with one decimal. A gate that took its slot at once says none.
 fn took_line(place: &str, waited: f64) -> String {
     format!("gate: took a {place} after {waited:.1} s")
+}
+
+/// The line a light gate says as it starts ahead of the critical request of gate `pid`, whose p90 and runs `estimate`
+/// gives, the p90 as the expected-time line says it.
+fn passed_line(pid: u32, estimate: &Estimate) -> String {
+    let whose = if estimate.family { "similar commands'" } else { "this command's" };
+    format!(
+        "gate: started ahead of the critical request of gate {pid}, which waits for a longer light run: {whose} p90 is {} over {} runs",
+        span_text(estimate.p90),
+        estimate.runs
+    )
 }
 
 /// Whether some gate has each of the slots `indices` of `pool` under the state root `root` open, by the existence of
@@ -1336,6 +1429,33 @@ fn beside_cap(others: &[Ticket], order: (u64, u32), count: u32) -> Option<(Barri
     capping(others, order).map(|ticket| (barrier_of(ticket), beside_allowance(count, ticket)))
 }
 
+/// The critical request a light gate at the place `order` whose run is known to be short may start ahead of, with a
+/// light count of `count`: the one of `requests`, the critical tickets ahead of it, that caps it ([`capping`]), while
+/// more of the other gates' live light claims than its allowance ([`beside_allowance`]) are of runs not known to be
+/// short, by what the durations store expects of each (`claims`). The request waits for one of those longer runs
+/// whatever the short ones do, and a gate that starts by this rule never counts for the next. `None` once any of
+/// `requests` holds the machine or closes its lends.
+fn licensing<'t>(requests: &'t [Ticket], order: (u64, u32), count: u32, claims: &[Option<Map<String, Value>>]) -> Option<&'t Ticket> {
+    if slots::critical_refuses_lends(requests) {
+        return None;
+    }
+    let request = capping(requests, order)?;
+    let longer = claims.iter().filter(|expected| !known_short(expected.as_ref())).count();
+    let allowance = usize::try_from(beside_allowance(count, request)).unwrap_or(usize::MAX);
+    (longer > allowance).then_some(request)
+}
+
+/// How many of the live tickets `others` keep their turn before a light gate at the place `order` that starts ahead of
+/// the critical request `request`: the earlier local light waiters, those of `holders`, the gates a live claim names,
+/// left out, whose runs are known to be short, or that arrived before the request, which does not hold them back.
+fn kept_ahead(others: &[Ticket], order: (u64, u32), request: &Ticket, holders: &HashSet<(u32, u64)>) -> usize {
+    others
+        .iter()
+        .filter(|ticket| queued_ahead(ticket, Pool::Local(SlotKind::Light), order) && !holders.contains(&(ticket.pid, ticket.start_ms)))
+        .filter(|ticket| known_short(ticket.expected.as_ref()) || ticket.queue_order() < request.queue_order())
+        .count()
+}
+
 /// The slots of a local pool of `kind` and `count` a gate behind a critical request tries: none for a heavy gate; for a
 /// light gate every one while `room` places are left beside the request ([`beside_room`]), and none once none is.
 fn slot_range(kind: SlotKind, count: u32, room: usize) -> Range<u32> {
@@ -1588,20 +1708,22 @@ pub(crate) mod scratch {
 mod tests {
     use gate_args::Slot;
     use gate_state::v1::{self, Ticket, TicketKind};
-    use gate_state::{KernelObject, PoolId, SlotKind, beside_allowance};
+    use gate_state::{Estimate, KernelObject, PoolId, SlotKind, beside_allowance};
 
+    use std::collections::HashSet;
     use std::fs;
     use std::time::{Duration, Instant};
 
     use gate_state::v1::ClaimKind;
     use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Map, Value, json};
 
     use super::PoolNow;
     use super::scratch::{Holder, Scratch, holding, request};
     use super::{
         Arrival, Barrier, Beside, Host, LendFacts, Wait, Waited, Which, barrier, beside_cap, beside_of, beside_place, beside_room, first_frees_in,
-        first_heartbeat, held_back, holder_eta, lends, light_barrier, may_take, pool_eta, probe_pool, queue_wait, queued_ahead, slot_range,
-        spare_left, took_line,
+        first_heartbeat, held_back, holder_eta, kept_ahead, lends, licensing, light_barrier, may_take, passed_line, pool_eta, probe_pool, queue_wait,
+        queued_ahead, slot_range, spare_left, took_line,
     };
     use crate::console::Console;
     use crate::slots::BesideTry;
@@ -2464,6 +2586,218 @@ mod tests {
         assert!(may_take(1, 4, Some(2)), "two places, one for each");
         assert!(may_take(1, 4, None), "no request holds it back: the free slots alone");
         assert!(!may_take(2, 2, None));
+    }
+
+    /// What the durations store expects of a run of `p90` seconds over five runs.
+    fn expecting(p90: f64) -> Option<Map<String, Value>> {
+        json!({"p50": p90, "p90": p90, "n": 5, "key": "local:: | git commit"})
+            .as_object()
+            .cloned()
+    }
+
+    /// One row of the licence table: the critical tickets ahead of a light gate at arrival 100, pid 7, the other light
+    /// claims' expected objects, the pid of the request it may start ahead of with five light slots, and why.
+    type LicenceRow<'t> = (&'t [Ticket], &'t [Option<Map<String, Value>>], Option<u32>, &'t str);
+
+    #[test]
+    fn a_known_short_run_is_licensed_only_while_more_longer_runs_than_the_allowance_run_and_no_request_holds() {
+        let order = ticket(TicketKind::Light, 100, 7).queue_order();
+        let held = |pid: u32, alone: bool| Ticket {
+            alone,
+            heavies_held: true,
+            ..ticket(TicketKind::Critical, 50, pid)
+        };
+        let (plain, alone) = ([held(12, false)], [held(21, true)]);
+        let running = [Ticket {
+            heavies_held: false,
+            ..held(21, true)
+        }];
+        let holds = [Ticket {
+            holds: true,
+            ..held(21, true)
+        }];
+        let closes = [Ticket {
+            lends_closed: true,
+            ..held(21, true)
+        }];
+        let both = [held(12, false), held(21, true)];
+        let one_holds = [holds[0].clone(), held(12, false)];
+        let (short, long) = (expecting(60.0), expecting(60.001));
+        let table: [LicenceRow<'_>; 16] = [
+            (&alone, &[], None, "alone, no light run"),
+            (&alone, &[short.clone(), short.clone()], None, "alone, only short runs"),
+            (&alone, std::slice::from_ref(&long), Some(21), "alone, one longer run"),
+            (&alone, &[None], Some(21), "alone, one run without history"),
+            (&alone, &[short.clone(), None], Some(21), "alone, a mix"),
+            (&plain, &[None, long.clone()], None, "plain, two longer runs, its allowance"),
+            (&plain, &[None, long.clone(), short.clone()], None, "plain, over it by a short run alone"),
+            (
+                &plain,
+                &[short.clone(), short.clone(), short.clone()],
+                None,
+                "plain, over it by short runs",
+            ),
+            (&plain, &[None, long.clone(), None], Some(12), "plain, three longer runs"),
+            (&running, &[None], None, "the request's heavies still run: it caps nothing"),
+            (&holds, &[None], None, "the request holds the machine"),
+            (&closes, &[None], None, "the request closes its lends"),
+            (&both, &[None], Some(21), "two requests: the least allowance caps"),
+            (&one_holds, &[None, None, None], None, "one of two requests holds the machine"),
+            (&[], &[None], None, "no request"),
+            (&plain, &[], None, "plain, no light run"),
+        ];
+        for (requests, claims, expected, why) in table {
+            assert_eq!(licensing(requests, order, 5, claims).map(|request| request.pid), expected, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_run_started_ahead_of_a_request_keeps_the_turn_of_earlier_short_runs_and_of_runs_ahead_of_the_request() {
+        let order = ticket(TicketKind::Light, 100, 7).queue_order();
+        let request = ticket(TicketKind::Critical, 50, 12);
+        let waiter = |arrived: u64, pid: u32, expected: Option<Map<String, Value>>| Ticket {
+            expected,
+            ..ticket(TicketKind::Light, arrived, pid)
+        };
+        let short = waiter(60, 1, expecting(2.0));
+        let remote = Ticket {
+            remote: Some(true),
+            ..short.clone()
+        };
+        let table = [
+            (short.clone(), 1, "an earlier short run"),
+            (waiter(60, 1, expecting(600.0)), 0, "an earlier longer run the request holds back"),
+            (waiter(60, 1, None), 0, "an earlier run without history the request holds back"),
+            (waiter(40, 1, None), 1, "a run ahead of the request itself"),
+            (waiter(150, 1, expecting(2.0)), 0, "a later short run"),
+            (remote, 0, "a remote waiter"),
+            (ticket(TicketKind::Heavy, 40, 1), 0, "a heavy waiter"),
+        ];
+        for (other, expected, why) in table {
+            assert_eq!(kept_ahead(&[request.clone(), other], order, &request, &HashSet::new()), expected, "{why}");
+        }
+        let holders = HashSet::from([(short.pid, short.start_ms)]);
+        assert_eq!(kept_ahead(&[short], order, &request, &holders), 0, "a gate that holds a slot already");
+    }
+
+    #[test]
+    fn a_known_short_light_gate_reads_the_requests_ahead_again_before_it_starts_ahead_of_them() {
+        let scratch = Scratch::new("licence");
+        let request = request(Slot::Light);
+        let process = ThisGate::read(&request).expect("this process's start can be read");
+        let mut gate = ThisGate::read(&request).expect("this process's start can be read");
+        // The waiting gate goes by another pid, so the claim naming this test process is another live gate's.
+        gate.pid = 4243;
+        let mut survey = Survey::new(&gate);
+        let mut console = Console::new();
+        let expected = expecting(2.0);
+        let arrival = Arrival {
+            gate: &gate,
+            request: &request,
+            queued: Instant::now(),
+            arrived: 100,
+            builder: None,
+            after_fallback: false,
+            under: None,
+            expected: expected.as_ref(),
+        };
+        let host = Host {
+            processors: 4,
+            interrupt: None,
+        };
+        let mut wait = Wait::queue(&scratch.root, LIGHT, arrival, host, &mut console);
+        let claim = v1::Claim {
+            pid: process.pid,
+            process_start: process.start,
+            ..holding(ClaimKind::Light, 0, process.start, None)
+        };
+        let claim_path = v1::claim_path(scratch.path(), KernelObject::LightSlot(0)).expect("a light slot has a claim");
+        v1::write_claim(&claim_path, &claim).expect("the claim can be written");
+        let ahead = Ticket {
+            alone: true,
+            heavies_held: true,
+            ..ticket(TicketKind::Critical, 0, 4242)
+        };
+        let others = [ahead.clone()];
+        let path = v1::ticket_path(scratch.path(), ahead.pid, ahead.start_ms);
+        wait.barrier = barrier(&others, wait.order);
+        let named = Some(Barrier { pid: 4242, alone: true });
+        let beside = beside_of(slots::try_beside(&scratch.root, &mut survey, &mut console), true);
+        assert!(matches!(beside, Beside::Held(_)), "no other gate holds the beside mutex");
+        let refused = (5..5, Some(0), named);
+
+        v1::write_ticket(&path, &ahead).expect("the ticket can be written");
+        let (range, room, cap) = wait.range(5, &others, &beside, &mut survey, &mut console);
+        assert_eq!(held_back(LIGHT, cap, room, false, true), None, "a licensed run is not sent to a builder");
+        assert_eq!(
+            (range, room, cap),
+            (0..5, Some(5), named),
+            "every slot is free, and a longer run is running"
+        );
+        assert_eq!(wait.passes, Some(4242));
+
+        assert_eq!(
+            wait.range(5, &others, &Beside::Untaken, &mut survey, &mut console),
+            refused,
+            "without the mutex"
+        );
+        assert_eq!(wait.passes, None, "each pass decides anew");
+        let said = [
+            Ticket {
+                holds: true,
+                ..ahead.clone()
+            },
+            Ticket {
+                lends_closed: true,
+                ..ahead.clone()
+            },
+        ];
+        for again in said {
+            v1::write_ticket(&path, &again).expect("the ticket can be written");
+            assert_eq!(wait.range(5, &others, &beside, &mut survey, &mut console), refused, "{again:?}");
+        }
+        fs::remove_file(&path).expect("the ticket can be deleted");
+        assert_eq!(wait.range(5, &others, &beside, &mut survey, &mut console), refused, "a ticket now gone");
+        fs::write(&path, "not a ticket").expect("the file can be written");
+        assert_eq!(
+            wait.range(5, &others, &beside, &mut survey, &mut console),
+            refused,
+            "a ticket that cannot be read"
+        );
+        survey.live_tickets(scratch.path(), &mut console);
+        v1::write_ticket(&path, &ahead).expect("the ticket can be written");
+        assert_eq!(
+            wait.range(5, &others, &beside, &mut survey, &mut console),
+            refused,
+            "the survey found a ticket it could not read"
+        );
+        assert_eq!(wait.passes, None);
+        wait.end(&mut console);
+    }
+
+    #[test]
+    fn the_line_of_a_run_started_ahead_of_a_request_names_it_and_the_p90_it_is_known_by() {
+        let estimate = Estimate {
+            p50: 3.2,
+            p90: 43.7,
+            p99: 50.0,
+            adjusted_p90: None,
+            adjusted_p99: None,
+            mean: 8.0,
+            runs: 30,
+            key: "local:: | git commit".to_owned(),
+            family: false,
+            cold_gap: None,
+        };
+        assert_eq!(
+            passed_line(4242, &estimate),
+            "gate: started ahead of the critical request of gate 4242, which waits for a longer light run: this command's p90 is 44 s over 30 runs"
+        );
+        let family = Estimate { family: true, ..estimate };
+        assert_eq!(
+            passed_line(4242, &family),
+            "gate: started ahead of the critical request of gate 4242, which waits for a longer light run: similar commands' p90 is 44 s over 30 runs"
+        );
     }
 
     const LIGHT: Pool = Pool::Local(SlotKind::Light);
