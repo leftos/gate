@@ -518,6 +518,8 @@ A `carriedFolders` table that cannot be used is said the same way, `check: <wher
 
 A `desktopSession` value of `remote.json` that cannot be used is said the same way, `check: <where>: remote.json: <problem>` counted missing, whatever the repo. So is a `commits` value that cannot be used, right after the `hooks` one.
 
+A `noOutputs` value that cannot be used is said the same way, `check: here: remote.json: <problem>` counted missing, whatever the repo. With `--builder` it is not said.
+
 An `ssh` value that cannot be used is said as `check: here: remote.json: <problem>`, and a named ssh that does not exist as `check: here: remote.json: ssh <path> does not exist`, both counted missing.
 
 #### The warm-up items
@@ -877,7 +879,7 @@ Test-seams builds accept hidden options on `prune` and no `--test-print-request`
 
 A missing or unusable `remote.json` prints one `remote: ` line on stderr (the refusal texts below for the file) and exits 1. It takes no `--builder`, `--tag` or `--dry-run`. The local-run watcher asks it in place of a matcher of its own.
 
-`<section>` is one of `repos`, `first`, `outputs`, `failureOutputs`, `inputs`, `desktop`, `desktopSession`, `siblings` or `carriedFolders`, and `<repo>` a key of that section.
+`<section>` is one of `repos`, `first`, `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `desktop`, `desktopSession`, `siblings` or `carriedFolders`, and `<repo>` a key of that section.
 
 A section's entries are the patterns of a command-matching list, the folder names of `siblings` or the folder globs of `carriedFolders`; the word `<pattern>` stands for any of them.
 
@@ -889,7 +891,7 @@ The file is rewritten as it stood: key order, indent (spaces or tabs), line endi
 
 Before it writes, the command checks that the result passes the router's parse, changes nothing outside the one list and adds no problem the file did not have, then re-reads the file and compares its bytes with what it edited. The write is `gate_state::write_text_replacing_synced`, an atomic replace whose temporary file is flushed to disk first.
 
-A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
+A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `noOutputs` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
 
 A write that changes the file first makes a backup beside it, `remote.json.bak-[<tag>-]<yyyyMMddTHHmmssZ>` (UTC; `-2` to `-99` is appended when the name is taken), created new before the replace. `--tag` names the backup (1 to 40 of `A-Za-z0-9_-`) and is for `add` only. A no-op or a `--dry-run` makes no backup and writes nothing.
 
@@ -903,7 +905,7 @@ Exit 0 on success, 1 on a refusal and 2 on usage.
 
 Usage errors print their `gate: ` line before the usage: `gate: remote: missing the verb add, remove or match` (likewise a missing section, repo, pattern or, for `match`, `the text`), `unknown verb <v>; add, remove or match`, `<option> is for add and remove only; match changes nothing`, `match takes a repo and one text, and not <word>`.
 
-Others are `unknown section <s>; one of repos, first, outputs, failureOutputs, inputs, desktop, desktopSession, siblings, carriedFolders`, `a builder has no section <s>; with --builder, one of repos, first, outputs, failureOutputs`, `--tag is for add only; remove makes no backup to name` and `--tag must be 1 to 40 ASCII letters, digits, '_' and '-', got '<v>'`.
+Others are `unknown section <s>; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, desktopSession, siblings, carriedFolders`, `a builder has no section <s>; with --builder, one of repos, first, outputs, failureOutputs`, `--tag is for add only; remove makes no backup to name` and `--tag must be 1 to 40 ASCII letters, digits, '_' and '-', got '<v>'`.
 
 The shared `--<opt> is given twice`, `unknown option <w>` and `--<opt> needs a value` are also said (an option word or `--` after `--tag` or `--builder` is never its value).
 
@@ -1107,6 +1109,8 @@ The lines of a run that starts its command:
 - A routed run, on stderr and in the log, says first `gate: routed <given> as <name>` when it sent the command's first word, which named a program by an absolute path outside the worktree, as the program's name (`<given>` the word as given, `<name>` the name sent, each escaped; [Routing](#routing), the in-worktree path rewrite).
 
   After that line and any `gate: dropped --no-build: the last build may have run on the other machine` (the routed dropped line, which a run with a send leaves to its client, as [Routing](#routing) says; the local one is the line above) and `gate: outputs: bins not brought back for a --no-build command` (said when a dotnet `--no-build` command's word was dropped) lines, it says `gate: routed with siblings: <name> (<path>), ...` when the run carries siblings.
+
+  For a command `noOutputs` lists, `gate: remote.json declares that this command brings nothing back (noOutputs)` stands where the bins line would.
 
   The line names each carried sibling in declared order with its root as routing spells it. When declared siblings are absent (nothing at the name beside the worktree root) it then says `gate: routed without sibling <name>: not beside the worktree`, or `gate: routed without siblings <a>, <b>: not beside the worktree` for more, the names in declared order, right after the `routed with siblings` line when there is one.
 
@@ -1435,7 +1439,7 @@ For any other root, every kernel object name carries `<h>`, the first 8 lower-ca
 | `durations.json` | every slot-taking gate that reaches a verdict, inside the journal mutex right after its `release` line; a rebuilding gate swaps one in | gates, `gate expect` (no lock); ops-tower does not read it | The learned durations store, `{"v":1,"keyVersion":2,"keys":{…}}`, at most 30 samples per key and, apart from them, at most 10 passing cold runs in a per-key `cold` list (left out when empty) ([design/gate-durations.md](design/gate-durations.md), Store). Written to a temporary sibling and moved over. A gate rebuilds a missing, stale or torn file from the journal and the archive once it has released, outside the journal hold, leaving out `--slot none` runs; a run whose release was filed into a current store does not rebuild, and the store is read again just before the rebuild claim. A store whose `keyVersion` is above this build's is read as no history, and neither filed into nor rebuilt. |
 | `durations.rebuilding`, `durations.rebuilding.<pid>.tmp` | the gate rebuilding the store | other gates | JSON `{"pid":<pid>,"start":<ms>}`; one gate rebuilds at a time, and a marker whose holder is dead or that cannot be read is taken over. Both exist only while a rebuild runs; a Ctrl+C during it swaps nothing and removes the marker. |
 | `backfill\<pid>.json` and the backfill bar record | gates | gates | Reserved for backfill guests (GATE-7; [design/gate-durations.md](design/gate-durations.md)). |
-| `remote\<key>.outputs-pending` | the Rust remote client | the same | Empty file. The Rust client writes it after the push and before a routed run's run call when the run has output globs, or when the route withheld its outputs (a dotnet `--no-build` command the builder built, whose bin globs are dropped; that marker no end clears, and a routed `dotnet test` or `run` whose send of the PC's build landed, which builds nothing there, writes none), so a run refused at the preflight or by the parity check leaves none, removes it after an accepted `gate-remote-outputs: 0`, an install that skipped no file or only files it cannot rewrite, or a refusal of the archive's members for what they are, and sends `OutputsFull` while it stands, whichever builder ran the run that left it and whichever the next goes to: the marker, like the nothing-back record, is PC-wide in `remote\`, never in a builder's folder ([The remote client's run](#routing)). `gate prune --builders` removes it once every builder pruned the key ([`gate prune`](#gate-prune)). |
+| `remote\<key>.outputs-pending` | the Rust remote client | the same | Empty file. The Rust client writes it after the push and before a routed run's run call when the run has output globs, or when the route withheld its outputs (a dotnet `--no-build` command the builder built, whose bin globs are dropped; that marker no end clears, and a routed `dotnet test` or `run` whose send of the PC's build landed, which builds nothing there, writes none), or in the worktree's own work folder when `noOutputs` dropped its globs (a marker no end of that run clears, its send landed or not), so a run refused at the preflight or by the parity check leaves none, removes it after an accepted `gate-remote-outputs: 0`, an install that skipped no file or only files it cannot rewrite, or a refusal of the archive's members for what they are, and sends `OutputsFull` while it stands, whichever builder ran the run that left it and whichever the next goes to: the marker, like the nothing-back record, is PC-wide in `remote\`, never in a builder's folder ([The remote client's run](#routing)). `gate prune --builders` removes it once every builder pruned the key ([`gate prune`](#gate-prune)). |
 | `remote\<key>.outputs-hashes` | the Rust remote client | the same | The hash cache: one outputs manifest line, `{"files":{"<path>":{"size":…,"modified":…,"sha256":"…"}}}`, of the files of the worktree's last built manifest last written at least 2 s before that build. Saved after each manifest the client builds, except one of a run whose bins the route withheld (its manifest covers no bin glob, and a dropped `--no-build` run's none either), and by a complete outputs install (one that skipped no file but ones it cannot rewrite), for the files it put in place, through `<key>.outputs-hashes.<pid>.tmp` and a rename; one that cannot be read, is not a manifest line or is over 64 MiB gives no hash and is replaced by the next save, and deleting the file resets the cache ([The remote client's run](#routing), Manifest time). A `builders` entry's cache sits in its own folder, `remote\<id>\<key>.outputs-hashes`, `<id>` being the entry's 8 lower-case hex digits; `host` and a `hosts` entry keep `remote\<key>.outputs-hashes`. `gate prune --builders` removes a builder's once that builder pruned the key ([`gate prune`](#gate-prune)). |
 | `remote\<key>.outputs-from` | the Rust remote client, when a run brings the worktree's outputs back whole | the same | The outputs-from record: the alias of the builder (`host`'s or a `builders` entry's, as the routing file names it) whose run last brought the worktree's outputs back whole, overwritten by each such run. Written on a passing run with output globs whose box packed nothing and whose outputs the route did not withhold, and on a complete outputs install of a run whose outputs the route did not withhold; never on a withheld run (a dropped `--no-build` run included, whatever its other globs brought back), a failed run's report pull or a failure-only run that brings nothing. A run on another builder sends `OutputsFull`; a record that is missing, unreadable, empty or over 512 bytes counts as another builder. PC-wide in `remote\`, never in a builder's folder ([The remote client's run](#routing), Outputs). |
 | `remote\<key>.inputs-hashes` | the Rust remote client | the same | The inputs' hash cache, in the outputs cache's shape and saved as it is, kept apart from it since the outputs saves drop every file the outputs walk no longer finds. Saved after an inputs manifest the client builds changes it; a file whose hash the pack finds wrong is dropped from it, and deleting the file resets the cache ([The remote client's run](#routing), Inputs). A `builders` entry's is `remote\<id>\<key>.inputs-hashes`, as the outputs cache's. `gate prune --builders` removes a builder's once that builder pruned the key ([`gate prune`](#gate-prune)). A sibling pair keeps one more for each sibling, `remote\<key>.<sibling>.inputs-hashes`, which prune and the carried-copies clear remove too. `gate prune --builders` lists the cache folder for them and, when it cannot (a missing folder is an empty list), says `gate: prune: could not list <folder>: <error>` and counts that key's files as not removed. |
@@ -1869,7 +1873,9 @@ Two rolls within one second collide on the archive name: the second archive fail
 
 ### remote.json
 
-`remote.json` keeps the PowerShell gate's format (T1), read by `gate-router` as [Routing](#routing) describes: `host`, `slots`, `repos`, the optional `first`, the optional `data`, the optional `ssh`, the optional `hosts`, the optional `builders` and the optional per-repo `outputs`, `failureOutputs`, `inputs`, `siblings` and `desktop` and the optional `warmup`, `hooks`, `commits`, `sendBuild` and `declarations`, read afresh by each routed gate and ignored as a whole with one line when unusable. [`gate remote`](#gate-remote) edits the pattern lists.
+`remote.json` keeps the PowerShell gate's format (T1), read by `gate-router` as [Routing](#routing) describes: `host`, `slots`, `repos`, the optional `first`, the optional `data`, the optional `ssh`, the optional `hosts`, the optional `builders` and the optional per-repo `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `siblings` and `desktop` and the optional `warmup`, `hooks`, `commits`, `sendBuild` and `declarations`.
+
+The file is read afresh by each routed gate and ignored as a whole with one line when unusable. [`gate remote`](#gate-remote) edits the pattern lists.
 
 A minimal file, at `%LOCALAPPDATA%\gate\remote.json`, routes one repo's builds and tests to one Windows builder:
 
@@ -1915,7 +1921,7 @@ A bad entry, an alias that repeats the top-level `host`, an earlier `builders` e
 A `macos` entry's `outputs` are honoured, since the Unix box brings outputs back.
 
 `crossBuild` is an optional object of repo name (matched in any letter case) to a runtime identifier (`Rid`) such as `win-x64`, on a `macos` entry alone: it opts the repo's routed `dotnet build` and `dotnet test` on that builder into a cross build, so the outputs come back built for Windows ([The Unix box](#the-unix-box)).
-A routed run of an opted-in repo that carries no cross build (a verb that is no build, a word that blocks it, or a target that is no one project, Routing) brings back no `bin` globs, whether it sends outputs or only `failureOutputs` (a failure-only run, or a `--no-build` run whose word was dropped): the entry's `outputs` and `failureOutputs` globs with a `bin` path segment and no `TestResults` segment are not sent, and with none left no `Outputs` key is sent.
+A routed run of an opted-in repo that carries no cross build (a verb that is no build, a word that blocks it, a target that is no one project, or a command `noOutputs` lists, Routing) brings back no `bin` globs, whether it sends outputs or only `failureOutputs` (a failure-only run, or a `--no-build` run whose word was dropped): the entry's `outputs` and `failureOutputs` globs with a `bin` path segment and no `TestResults` segment are not sent, and with none left no `Outputs` key is sent.
 Such a run always counts as not having brought everything back, so the nothing-back record is written and the PC's next `--no-build` rebuilds first, whatever the globs; the drop is a best effort, applied only to a glob with a `bin` segment, so the entry's bin globs should name one.
 Its `Rid` is held to the box's rule (ASCII letters, digits, `-` and `.`, not starting with `.`), and the repo needs a non-empty list in the same entry's `outputs`.
 A bad `crossBuild` is a soft problem, never an unusable file: a value that is no object, a `crossBuild` on a `windows` entry, a `Rid` that is no string or no runtime identifier, or a repo without a non-empty `outputs` list on the entry drops that entry's cross builds alone, and the rest of the file is read as it stands.
@@ -1923,6 +1929,12 @@ A bad `crossBuild` is a soft problem, never an unusable file: a value that is no
 `failureOutputs` is an optional object of repo name to an array of globs, beside `outputs`, with the same glob rules (non-empty `-like` patterns, no `[` or `]`) and the same key on a `builders` entry, whose list wins for a run on that builder (an entry that does not name the repo has none). It is absent by default and has no default or derived globs. The files under them come back only from a failed command, and only those that run created or changed (Routing, Outputs).
 
 A bad value makes the file unusable, with the refusals of `outputs`: `failureOutputs must be a JSON object`, `failureOutputs.<repo>[<i>] is not a non-empty string`, `failureOutputs.<repo>[<i>] is not a valid wildcard pattern`, `failureOutputs.<repo>[<i>] is not a valid output glob: '[' and ']' are not allowed`, and the `builders[N].failureOutputs...` forms.
+
+`noOutputs` is an optional object of repo name (matched in any letter case) to an array of `-like` patterns for the commands that bring nothing back. It is top-level only, a `builders` entry has none, and it applies on every builder.
+
+Its patterns are read as `repos` patterns are and matched on the same words. A listed command carries no output glob and no failure output glob, so neither its outputs, its test reports nor its failure output files come back ([Routing](#routing), Commands that bring nothing back).
+
+A bad value is a soft problem, never an unusable file: it lists no command for any repo, and `gate check` says why (`noOutputs must be a JSON object`, `noOutputs."<repo>" is not an array of strings`, `noOutputs."<repo>"[<i>] is not a non-empty string` or `noOutputs."<repo>"[<i>] is not a valid wildcard pattern`).
 
 The transport root, the box line, the pack commands, the push URL, the payload paths, the path map and the PC's caches follow the entry's profile (`Profile`: alias, `os`, `root`). A Windows builder's `root` is honoured; a macOS builder's box line is `<root>/bin/gate-box box <verb> --stdin`, its job is named `gate-remote-<key>-<12 hex>` and its paths are joined with `/`.
 
@@ -2981,7 +2993,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A put first says `gate: sending the PC's build to <builder>: <n> file(s)`, after the diff and before the pack, and then `gate: sent build: <n> file(s), <x> MB (<y> MB compressed) in <s> s`; a diff that needs nothing says `gate: sent build: <n> file(s) unchanged` in the log.
 
-  A send that lands runs the kept words with the run payload's `SentDigest`, and writes neither the outputs-pending marker nor the nothing-back record.
+  A send that lands runs the kept words with the run payload's `SentDigest`, and writes neither the outputs-pending marker nor the nothing-back record, save the marker of a command `noOutputs` lists (Outputs).
 
   The two restore files name the PC's package folder, so on a work folder the builder has never restored every package import is skipped by its `Exists` condition, `IsTestingPlatformApplication` evaluates empty, and `dotnet test` in Microsoft.Testing.Platform mode says `No test projects were found.` The box therefore restores each sent project before the command (the box side, below); a restore that fails refuses the run `sent`, and the client takes the drop.
 
@@ -3355,6 +3367,12 @@ A command that names none of those, whose first positional word is a folder that
 
   `failureOutputs` is an optional object of the same shape with the same `[`/`]` ban, read by the same table reader; the route puts the repo's list (the builder entry's own for a `builders` entry) in `RemoteRun.failure_outputs`, none when the repo is not named, with no default.
 
+  **Commands that bring nothing back.** `noOutputs` (`Config::no_outputs`) is matched against the text the `repos` pattern matched. A match drops every output and failure output glob the run would have had (`run_globs`), so the route plans no cross build, withholds nothing and sets `RemoteRun.declared_no_outputs`.
+
+  Such a run says `gate: remote.json declares that this command brings nothing back (noOutputs)`, in place of the bins-not-brought-back line for a dropped `--no-build`. It may take a later work folder (Work folder lanes, below), and in the worktree's own work folder it leaves the outputs pending marker (Outputs, below).
+
+  It has no outputs step, so it counts as not having brought its outputs back: a dotnet build among these writes the nothing-back record. A listed command of a repo with no globs that apply had nothing to drop: it says no line and leaves no marker. A `noOutputs` value that cannot be used lists no command, and the run says nothing of it.
+
   `inputs` is an optional object of the same shape with the same `[`/`]` ban (`is not a valid input glob: '[' and ']' are not allowed`), read by the same table reader; a repo with no `inputs` entry sends nothing, and there is no default list. The route carries the repo's list as `RemoteRun.inputs` and `RemoteCall.inputs`, kept for a dotnet `--no-build` command, whose bin globs alone are withheld.
 
   `sendBuild` is an optional array of repo names, matched in any letter case, whose routed `dotnet test <project> -c <configuration> --no-build` may send the PC's build so the builder keeps the word, whether or not the project was built here (`Config::send_build_allowed`); a repo it does not name, or a file without the key, sends no build by this rule.
@@ -3460,7 +3478,7 @@ A command that names none of those, whose first positional word is a folder that
 
   A desktop run waits for the work folder's key (a warm-up holding it included, not sent `busy`) and for its remote slots out of one budget equal to its ceiling (the floor of an `auto:` ceiling), the key wait spending from it, and a locked one first waits in this PC's desktop queue, holding no key or slot, that wait spending from it too (The phases, Desktop queue). A run takes its remote slot with a claim of kind `remote` of its own and calls the remote client with the route, the log and the limits (`--stall` as given, the interrupt).
 
-  **Work folder lanes.** Up to three routed runs of one worktree that bring no outputs back (no `outputs` and no failure outputs, or outputs withheld, as a dotnet `--no-build` run whose word the builder dropped) run at once, in the work folders `<key>`, `<key>-2` and `<key>-3`, its lanes; the last two are the later work folders.
+  **Work folder lanes.** Up to three routed runs of one worktree that bring no outputs back (no `outputs` and no failure outputs, a command `noOutputs` lists among them, or outputs withheld, as a dotnet `--no-build` run whose word the builder dropped) run at once, in the work folders `<key>`, `<key>-2` and `<key>-3`, its lanes; the last two are the later work folders.
 
   Such a run tries lane 1's key, waits one key-wait slice for it, then tries lanes 2 and 3 without waiting; a fourth run waits as before (the same wait and heartbeat lines) and takes whichever folder frees first. A lone run is unchanged.
 
@@ -3995,6 +4013,8 @@ A command that names none of those, whose first positional word is a folder that
 
     A warm-up touches no outputs state (it reads, saves and marks none, whatever globs the call holds) and syncs nothing back; a lost connection is handled as a run's is. The key mutex a caller holds around it can be taken with a wait (`hold_key_waiting` in `remote/client.rs`): it waits in slices of 100 ms, looks at the console interrupt between them, and a Ctrl+C ends the wait.
   - **Outputs.** In `remote/outputs.rs`, for a run with output globs or failure output globs (`failureOutputs`); a run without either sends `Outputs` `[]` and `OutputsFull` false, no manifest, and says nothing here, and writes no marker unless the route withheld its outputs (a dotnet `--no-build` command the builder built): that run writes the pending marker after the push, as below, and no end of it clears the marker.
+
+    A command `noOutputs` lists is such a run too, and in the worktree's own work folder it writes the pending marker after the push, whether or not a send of the PC's build landed, since its command may write files there that the PC lacks. No end of it clears the marker, so the next run that brings outputs back sends `OutputsFull`. In a later work folder it writes none, as no run that brings outputs back uses that folder.
 
     The client builds the manifest ([The outputs module](#the-box-side)) before the run call, hashing every matching file.
 

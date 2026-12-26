@@ -741,6 +741,7 @@ fn call_of<'a>(
         outputs: &[],
         outputs_withheld: false,
         bins_withheld: false,
+        declared_no_outputs: false,
         pre_restore: None,
         failure_outputs: &[],
         dropped_no_build: false,

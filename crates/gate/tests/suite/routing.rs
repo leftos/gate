@@ -11,7 +11,7 @@ use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use gate_router::{DROPPED_NO_BUILD_LINE, DROPPED_UNSENT_LINE, NO_OUTPUTS_LINE, repo_name, work_folder_key};
+use gate_router::{DECLARED_NO_OUTPUTS_LINE, DROPPED_NO_BUILD_LINE, DROPPED_UNSENT_LINE, NO_OUTPUTS_LINE, repo_name, work_folder_key};
 use gate_state::{KernelObject, StateRoot, key_hash};
 use gate_win32::NamedMutex;
 use serde_json::{Value, json};
@@ -6688,18 +6688,19 @@ fn a_held_work_folder_key_runs_here_without_trying_the_next_builder() {
     assert_eq!(first.finish().code, Some(0));
 }
 
-/// A run in a later work folder of its worktree, refused by its first builder, whose run there brings nothing back:
-/// the next builder's run brings outputs back, which only the worktree's own work folder may, so the run never goes
-/// there and runs here.
-#[test]
-fn a_run_in_a_later_work_folder_never_tries_a_builder_whose_run_brings_outputs_back() {
+/// A `.\tool.exe out <word>` of the case `name`, run in the second work folder of its worktree, the first held, and refused
+/// busy by its first builder `win-2`, whose run there brings nothing back. The next builder's run brings `**/bin/**` back,
+/// unless `no_outputs`, the case's patterns in `noOutputs`, lists the command. The case, how the run ended, and the
+/// second work folder on the next builder.
+fn refused_in_a_later_work_folder(name: &str, word: &str, no_outputs: &[&str]) -> (Case, Outcome, PathBuf) {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let case = client_case("routing-lane-outputs-builder");
+    let case = client_case(name);
     let routing = json!({
         "host": HOST,
         "repos": { repo(&case): ["*tool*"] },
         "outputs": { repo(&case): ["**/bin/**"] },
+        "noOutputs": { repo(&case): no_outputs },
         "builders": [{ "host": "win-2", "os": "windows", "repos": { repo(&case): ["*tool*"] }, "outputs": { repo(&case): [] } }],
     });
     write_remote_json(&case, &routing.to_string());
@@ -6725,19 +6726,40 @@ fn a_run_in_a_later_work_folder_never_tries_a_builder_whose_run_brings_outputs_b
         ..Tuned::default()
     };
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]));
+    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", word]));
 
     drop(held);
     drop(box_lock);
+    let folder = next.join("work").join(format!("{key}-2"));
+    (case, outcome, folder)
+}
+
+/// A run in a later work folder of its worktree, refused by its first builder, whose run there brings nothing back:
+/// the next builder's run brings outputs back, which only the worktree's own work folder may, so the run never goes
+/// there and runs here.
+#[test]
+fn a_run_in_a_later_work_folder_never_tries_a_builder_whose_run_brings_outputs_back() {
+    let (case, outcome, folder) = refused_in_a_later_work_folder("routing-lane-outputs-builder", "ran here", &[]);
+
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(has_line(&outcome.stderr, "gate: remote win-2 busy; running here"), "{outcome:?}");
     assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
-    assert!(
-        !next.join("work").join(format!("{key}-2")).exists(),
-        "the next builder was never tried: {outcome:?}"
-    );
+    assert!(!folder.exists(), "the next builder was never tried: {outcome:?}");
     let note = "gate: builder not tried: its run there keeps the worktree's one work folder, and this run holds a later work folder of the worktree";
     assert!(log_text(&case, "out.log").lines().any(|line| line.ends_with(note)), "{outcome:?}");
+}
+
+/// The next builder's run would bring outputs back, but `noOutputs` lists the command on every builder: the run goes there
+/// in the later work folder it holds.
+#[test]
+fn a_declared_run_in_a_later_work_folder_tries_the_builder_whose_run_would_bring_outputs_back() {
+    let (case, outcome, folder) = refused_in_a_later_work_folder("routing-lane-declared-builder", "listed", &["*tool* out listed*"]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(&outcome.stderr, &["gate: remote win-2 busy; trying builder", DECLARED_NO_OUTPUTS_LINE]);
+    assert!(folder.is_dir(), "the next builder ran it in the same later work folder: {outcome:?}");
+    let key = work_folder_key(&git(&case, &["rev-parse", "--show-toplevel"]));
+    assert!(!gate_state::v1::outputs_pending_path(&case.root(), &key).exists(), "{outcome:?}");
 }
 
 #[test]

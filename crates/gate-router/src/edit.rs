@@ -13,11 +13,12 @@ use crate::escape::escaped;
 use crate::like::eq_ignoring_case;
 
 /// The sections `gate remote` edits: each an object of repo names to lists of strings.
-pub const EDIT_SECTIONS: [&str; 9] = [
+pub const EDIT_SECTIONS: [&str; 10] = [
     "repos",
     "first",
     "outputs",
     "failureOutputs",
+    "noOutputs",
     "inputs",
     "desktop",
     "desktopSession",

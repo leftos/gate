@@ -265,7 +265,25 @@ fn an_unknown_section_is_refused() {
     let refusal = add(BASE, "nonsense", "gate", &["x"]).expect_err("refused");
     assert_eq!(
         refusal.to_string(),
-        "unknown section nonsense; one of repos, first, outputs, failureOutputs, inputs, desktop, desktopSession, siblings, carriedFolders"
+        "unknown section nonsense; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, desktopSession, siblings, carriedFolders"
+    );
+}
+
+#[test]
+fn a_no_outputs_pattern_is_added_and_removed_and_a_builder_has_no_such_section() {
+    let edited = add(BASE, "noOutputs", "GATE", &["cargo clippy*"]).expect("the edit is made");
+    assert_eq!(edited.lines, ["remote: noOutputs.GATE: + cargo clippy*"]);
+    assert_eq!(value(&edited.text)["noOutputs"]["GATE"], serde_json::json!(["cargo clippy*"]));
+    let more = add(&edited.text, "noOutputs", "gate", &["cargo doc*"]).expect("the edit is made");
+    assert_eq!(more.lines, ["remote: noOutputs.GATE: + cargo doc*"], "the file's spelling is kept");
+    let removed = remove(&more.text, "noOutputs", "gate", &["cargo clippy*"]).expect("the edit is made");
+    assert_eq!(removed.lines, ["remote: noOutputs.GATE: - cargo clippy*"]);
+    assert_eq!(value(&removed.text)["noOutputs"]["GATE"], serde_json::json!(["cargo doc*"]));
+
+    let refusal = edit(BUILDERS, EditVerb::Add, "noOutputs", Some("two@example"), "gate", &["y*"]).expect_err("refused");
+    assert_eq!(
+        refusal.to_string(),
+        "a builder has no section noOutputs; one of repos, first, outputs, failureOutputs"
     );
 }
 
@@ -372,7 +390,7 @@ struct SoftTable {
 }
 
 /// The list tables `gate remote` edits whose problems the soft-problem guard compares.
-const SOFT_TABLES: [SoftTable; 4] = [
+const SOFT_TABLES: [SoftTable; 5] = [
     SoftTable {
         section: "siblings",
         good: "src",
@@ -408,6 +426,15 @@ const SOFT_TABLES: [SoftTable; 4] = [
         planted_bad_json: "3",
         added_bad: "",
         reason: "is not a non-empty string",
+    },
+    SoftTable {
+        section: "noOutputs",
+        good: "cargo clippy*",
+        bad: "[a",
+        other_bad_json: r#""[b""#,
+        planted_bad_json: r#""[a""#,
+        added_bad: "[b",
+        reason: "is not a valid wildcard pattern",
     },
 ];
 

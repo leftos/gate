@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use gate_router::{DROPPED_NO_BUILD_LINE, DROPPED_UNSENT_LINE, repo_name, work_folder_key};
+use gate_router::{DECLARED_NO_OUTPUTS_LINE, DROPPED_NO_BUILD_LINE, DROPPED_UNSENT_LINE, repo_name, work_folder_key};
 use gate_state::{KernelObject, StateRoot, normalize_root, root_hash};
 use gate_win32::{NamedEvent, NamedMutex, OwnedMutexGuard};
 use gate_wire::stamp::{Tag, is_process_line, unstamped};
@@ -2659,6 +2659,95 @@ fn a_routed_run_that_brings_outputs_back_keeps_its_one_work_folder_and_falls_bac
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_in_order(&outcome.stderr, &[KEY_WAITING, BUSY_LINE]);
     assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
+    assert_eq!(calls(&steps), Vec::<String>::new(), "the run made no ssh call");
+    assert_eq!(fallbacks(&own(&case, pid)), ["busy"]);
+}
+
+/// An [`outputs_case`] bringing back [`BIN`] whose routing file lists the commands with the word `listed` in `noOutputs`.
+fn declared_case(name: &str) -> Case {
+    let case = outputs_case(name, &BIN);
+    let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let routing = json!({
+        "host": HOST, "slots": 2, "repos": { &repo: ["*tool*"] }, "outputs": { &repo: BIN }, "noOutputs": { &repo: ["*tool* out listed*"] },
+    });
+    write_remote_json(&case, &routing.to_string());
+    case
+}
+
+/// The remote slot take the run `pid` journalled: the key of the work folder it ran in.
+fn taken_key(case: &Case, pid: u32) -> Value {
+    let own = own(case, pid);
+    let take = own.iter().find(|event| event["event"] == "take").expect("the run took a remote slot");
+    take["key"].clone()
+}
+
+#[test]
+fn a_command_declared_to_bring_nothing_back_takes_a_later_work_folder_and_leaves_no_marker() {
+    let case = declared_case("client-lanes-declared");
+    let key = base_key(&case);
+    let held = hold_folder_mutex(&case, &key);
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+
+    // A run that kept the one folder would fall back busy at once rather than wait out its own bound.
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "100"],
+        ..Tuned::default()
+    };
+
+    let (pid, outcome) = finish_with_pid(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "listed"]));
+
+    drop(held);
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(outcome.stderr.lines().any(|line| line == DECLARED_NO_OUTPUTS_LINE), "{outcome:?}");
+    assert!(!outcome.stderr.contains(BUSY_LINE), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{outcome:?}");
+    assert_eq!(taken_key(&case, pid), format!("{key}-2").as_str(), "{outcome:?}");
+    assert!(
+        !pending_marker(&case).exists(),
+        "no run that brings outputs back uses that folder: {outcome:?}"
+    );
+}
+
+/// The record names the builder both runs go to, so the marker alone makes the second run ask for every output.
+#[test]
+fn a_command_declared_to_bring_nothing_back_marks_the_first_work_folder_and_the_next_pull_asks_for_all() {
+    let case = declared_case("client-declared-marker");
+    let steps = ssh_steps(&case, "first", &["ok", "ok"]);
+
+    let (pid, outcome) = finish_with_pid(client_gate(&case, "first.log", &steps, &[r".\tool.exe", "out", "listed"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{outcome:?}");
+    assert_eq!(taken_key(&case, pid), base_key(&case).as_str(), "{outcome:?}");
+    assert!(pending_marker(&case).exists(), "the next run asks for every output: {outcome:?}");
+
+    plant_outputs_from(&case, HOST);
+    // The run call keeps its request: it waits on the case folder, which is there already.
+    let fed = format!("fed-hold {}", shown(&case.folder()));
+    let next_steps = ssh_steps(&case, "next", &["ok", &fed, "ok"]);
+    let next = finish(client_gate(&case, "next.log", &next_steps, &[r".\tool.exe", "out", "pulls"]));
+
+    assert_eq!(next.code, Some(0), "{next:?}");
+    assert!(!next.stderr.contains(DECLARED_NO_OUTPUTS_LINE), "{next:?}");
+    let request = last_request(&next_steps);
+    assert_eq!(request["OutputsFull"], json!(true), "{request}");
+}
+
+#[test]
+fn a_command_not_declared_in_a_repo_that_declares_others_still_falls_back_busy() {
+    let case = declared_case("client-lanes-undeclared");
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "100"],
+        ..Tuned::default()
+    };
+
+    let (pid, outcome) = finish_with_pid(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran here"]));
+
+    drop(held);
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(&outcome.stderr, &[KEY_WAITING, BUSY_LINE]);
     assert_eq!(calls(&steps), Vec::<String>::new(), "the run made no ssh call");
     assert_eq!(fallbacks(&own(&case, pid)), ["busy"]);
 }

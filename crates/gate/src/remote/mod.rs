@@ -243,6 +243,10 @@ pub(crate) struct RemoteCall<'a> {
     /// Whether the route dropped the run's bin globs, its macOS builder cross-building the repo but not this run
     /// ([`gate_router::RemoteRun::bins_withheld`]): what comes back is never every output.
     pub bins_withheld: bool,
+    /// Whether the routing file declares that the command brings nothing back, so the route dropped every glob it had
+    /// ([`gate_router::RemoteRun::declared_no_outputs`]): in the worktree's own work folder ([`RemoteCall::base_key`]) the
+    /// run leaves the outputs pending marker, as a withheld one does.
+    pub declared_no_outputs: bool,
     /// The failure output globs a failed run brings back beside its test reports
     /// ([`gate_router::RemoteRun::failure_outputs`]).
     pub failure_outputs: &'a [String],
@@ -681,6 +685,7 @@ mod snapshot_only {
                 outputs: &[],
                 outputs_withheld: false,
                 bins_withheld: false,
+                declared_no_outputs: false,
                 pre_restore: None,
                 failure_outputs: &[],
                 dropped_no_build: false,
@@ -1422,6 +1427,7 @@ mod scripted {
                 outputs: &[],
                 outputs_withheld: false,
                 bins_withheld: false,
+                declared_no_outputs: false,
                 pre_restore: None,
                 failure_outputs: &[],
                 dropped_no_build: false,

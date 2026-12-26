@@ -1105,6 +1105,59 @@ fn an_unusable_send_build_value_lets_no_repo_send_and_keeps_the_rest_of_the_file
     }
 }
 
+/// The routing file listing `g` with `noOutputs` holding `value`.
+fn no_outputs_file(value: &str) -> Config {
+    Config::parse(&format!(
+        r#"{{"host": "builder-1", "slots": 2, "repos": {{"g": ["x"]}}, "siblings": {{"g": ["b"]}}, "noOutputs": {value}}}"#
+    ))
+    .expect("routing reads the file whatever noOutputs holds")
+}
+
+/// The texts of the patterns `noOutputs` lists for `repo`, or why it cannot be used.
+fn no_outputs_texts<'a>(config: &'a Config, repo: &str) -> Result<Vec<&'a str>, &'a str> {
+    config.no_outputs(repo).map(|patterns| patterns.iter().map(Pattern::as_str).collect())
+}
+
+#[test]
+fn no_outputs_gives_a_repo_s_patterns_in_any_letter_case() {
+    let config = no_outputs_file(r#"{"Yaat": ["pytest *", "cargo clippy*"], "gate": []}"#);
+
+    assert_eq!(
+        no_outputs_texts(&config, "yaat"),
+        Ok(vec!["pytest *", "cargo clippy*"]),
+        "the repo name in any case"
+    );
+    assert_eq!(no_outputs_texts(&config, "gate"), Ok(Vec::new()), "an empty list");
+    assert_eq!(no_outputs_texts(&config, "g"), Ok(Vec::new()), "a repo it does not name");
+    let keyed = Config::parse(r#"{"host": "builder-1", "repos": {}, "NOOUTPUTS": {"g": ["x[ab]"]}}"#).expect("usable");
+    assert_eq!(
+        no_outputs_texts(&keyed, "G"),
+        Ok(vec!["x[ab]"]),
+        "the key in any case, a set as repos takes one"
+    );
+    let absent = Config::parse(r#"{"host": "builder-1", "repos": {"g": ["x"]}}"#).expect("usable");
+    assert_eq!(no_outputs_texts(&absent, "g"), Ok(Vec::new()), "no key lists none");
+}
+
+#[test]
+fn an_unusable_no_outputs_value_lists_none_and_keeps_the_rest_of_the_file() {
+    for (value, problem) in [
+        (r#"["g"]"#, "noOutputs must be a JSON object"),
+        ("null", "noOutputs must be a JSON object"),
+        (r#"{"g": "x"}"#, r#"noOutputs."g" is not an array of strings"#),
+        (r#"{"g": ["x", ""]}"#, r#"noOutputs."g"[1] is not a non-empty string"#),
+        (r#"{"g": [3]}"#, r#"noOutputs."g"[0] is not a non-empty string"#),
+        (r#"{"g": ["x"], "h": ["[a"]}"#, r#"noOutputs."h"[0] is not a valid wildcard pattern"#),
+    ] {
+        let config = no_outputs_file(value);
+        assert_eq!(no_outputs_texts(&config, "g"), Err(problem), "{value}");
+        assert_eq!(config.host(), "builder-1", "{value}");
+        assert_eq!(config.slots(), 2, "{value}");
+        assert_eq!(pattern_texts(&config, "g"), ["x"], "{value}");
+        assert_eq!(config.allowed_siblings("g"), Ok(&["b".to_owned()][..]), "{value}");
+    }
+}
+
 /// The routing file listing `g` with `declarations` holding `value`.
 fn declarations_file(value: &str) -> Config {
     Config::parse(&format!(

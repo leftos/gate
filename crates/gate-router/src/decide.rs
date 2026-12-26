@@ -26,6 +26,9 @@ pub const DROPPED_UNSENT_LINE: &str = "gate: dropped --no-build: the PC's build 
 /// The line said when a `--no-build` command's word was dropped: the builder built, so the run's bins are not brought
 /// back.
 pub const NO_OUTPUTS_LINE: &str = "gate: outputs: bins not brought back for a --no-build command";
+/// The line said for a run whose command the routing file's `noOutputs` lists, in place of [`NO_OUTPUTS_LINE`]: neither its
+/// outputs nor its failure outputs are brought back.
+pub const DECLARED_NO_OUTPUTS_LINE: &str = "gate: remote.json declares that this command brings nothing back (noOutputs)";
 
 const NO_BUILD: &str = "--no-build";
 /// The word a routed dotnet command loses, so the builder restores its work folder for itself ([`without_no_restore`]),
@@ -1056,11 +1059,13 @@ pub struct RemoteRun {
     /// Whether the rewrite sent the command's first word as a program's name ([`Rewritten::program_named`]):
     /// [`RemoteRun::lines`] says the word as given and the name it is sent as.
     pub program_named: bool,
-    /// The output globs the run brings back; for a dotnet `--no-build` command whose word was dropped, only those that
+    /// The output globs the run brings back: none for a command `noOutputs` lists ([`RemoteRun::declared_no_outputs`]);
+    /// for a dotnet `--no-build` command whose word was dropped, only those that
     /// name no `bin` folder ([`names_bin_folder`]).
     pub outputs: Vec<String>,
     /// The failure output globs a failed run brings back beside its test reports: the routing file's `failureOutputs`
-    /// for the repo on the builder, none when it names none; kept for a dotnet `--no-build` command.
+    /// for the repo on the builder, none when it names none or `noOutputs` lists the command
+    /// ([`RemoteRun::declared_no_outputs`]); kept for a dotnet `--no-build` command.
     pub failure_outputs: Vec<String>,
     /// The input globs the run sends: the repo's `inputs` list, none when it has no entry, then the exact path of each
     /// gitignored file the command names, then `<folder>/**` for each `carriedFolders` folder a word names a path in,
@@ -1077,6 +1082,10 @@ pub struct RemoteRun {
     /// globs: the builder builds, so its globs that name a `bin` folder are dropped and the rest come back, while the
     /// run never counts as a whole outputs pull.
     pub outputs_withheld: bool,
+    /// Whether the routing file's `noOutputs` lists the command ([`Config::no_outputs`]) and so dropped every output and
+    /// failure output glob it would have had, the bins of a dropped `--no-build` among them; `false` for a listed command
+    /// of a repo with no globs that apply, which had nothing to drop.
+    pub declared_no_outputs: bool,
     /// How the run uses the builder's desktop, `None` for not at all: the mode of the first `.gate/desktop.toml` pattern
     /// its rewritten words match, which `remote.json` allows the repo ([`check_desktop`]).
     pub desktop: Option<DesktopMode>,
@@ -1252,7 +1261,8 @@ impl RemoteRun {
     }
 
     /// The lines the gate says for this route, in order: [`RemoteRun::program_line`], [`DROPPED_NO_BUILD_LINE`] unless
-    /// the run has a send, whose client says it only when the send does not land, [`NO_OUTPUTS_LINE`], then, for a run
+    /// the run has a send, whose client says it only when the send does not land, [`DECLARED_NO_OUTPUTS_LINE`] for a
+    /// command `noOutputs` lists, else [`NO_OUTPUTS_LINE`] for one whose bins are withheld, then, for a run
     /// carrying siblings, `gate: routed with siblings: {name} ({root}), ...` naming each in declared order, then, for a
     /// run with absent siblings, the line naming them ([`absent_line`]), then, for a `carriedFolders` that cannot be
     /// used, why ([`carried_folders_line`]), then, for a command kept from its cross build
@@ -1266,9 +1276,7 @@ impl RemoteRun {
         if self.dropped_no_build && self.send.is_none() {
             lines.push(DROPPED_NO_BUILD_LINE.to_owned());
         }
-        if self.outputs_withheld {
-            lines.push(NO_OUTPUTS_LINE.to_owned());
-        }
+        lines.extend(self.outputs_line().map(str::to_owned));
         if !self.siblings.is_empty() {
             let named: Vec<String> = self
                 .siblings
@@ -1290,6 +1298,15 @@ impl RemoteRun {
             lines.push(blocked.line());
         }
         lines
+    }
+
+    /// The line saying the route dropped the run's globs: [`DECLARED_NO_OUTPUTS_LINE`] for a command `noOutputs` lists,
+    /// else [`NO_OUTPUTS_LINE`] for a withheld one; `None` for a run that keeps its globs.
+    fn outputs_line(&self) -> Option<&'static str> {
+        if self.declared_no_outputs {
+            return Some(DECLARED_NO_OUTPUTS_LINE);
+        }
+        self.outputs_withheld.then_some(NO_OUTPUTS_LINE)
     }
 
     /// The line `gate: routed {given} as {name}`, for a run whose rewrite sent the command's first non-empty word as a
@@ -1513,6 +1530,7 @@ fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts)
         dropped_no_build: false,
         send: None,
         outputs_withheld: false,
+        declared_no_outputs: false,
         desktop: None,
         source_revision: None,
         later: Vec::new(),
@@ -4753,7 +4771,8 @@ fn switch_glob(subfolder: &str, value: &str) -> Option<String> {
 /// The routed run of a matched command: its target, its rewritten words with `--no-build` dropped, then marked and
 /// stamped as [`builder_words`] marks and stamps them, the worktree's `HEAD` sha, asked once whatever the command, and
 /// the builders the run may try next ([`RemoteRun::later`]), which the config alone gives, with the send of the PC's
-/// build it plans ([`planned_send`]).
+/// build it plans ([`planned_send`]). A command `noOutputs` lists carries no globs ([`run_globs`]), so nothing of it is
+/// withheld and it plans no cross build.
 ///
 /// # Errors
 ///
@@ -4763,6 +4782,7 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         target,
         pattern,
         words: sent,
+        sent: matched_text,
         program_named,
         desktop,
         later,
@@ -4771,7 +4791,6 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         ..
     } = matched;
     let sent_count = sent.len();
-    let cargo = is_cargo(&sent);
     let send = planned_send(config, &target, &built_here, given, facts)?.map(|(bin, entry)| {
         let mut kept = sent.clone();
         mark_bare_first_word(&mut kept, facts, program_named);
@@ -4783,14 +4802,17 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         }
     });
     let fallback = without_no_build(given.to_vec());
-    let mut outputs = run_outputs(config, &target, &sent, &subfolder, cargo);
+    let Globs {
+        mut outputs,
+        mut failure_outputs,
+        declared_none,
+    } = run_globs(config, &target, (&sent, &matched_text), &subfolder);
     // The builder builds a dropped `--no-build` run, so its bins must not come back over the PC's build; its other
     // globs (data the command writes, switch files, test reports) still do.
     let outputs_withheld = fallback.len() != given.len() && !outputs.is_empty();
     if outputs_withheld {
         outputs.retain(|glob| !names_bin_folder(glob));
     }
-    let mut failure_outputs = config.failure_outputs_on(&target.builder, &target.repo);
     // Opted in whatever the run's outputs: a failure-only run or a dropped `--no-build` one still builds the Mac's bins.
     let opted_rid = match (target.builder.os, config.cross_build_rid(&target.builder, &target.repo)) {
         (BuilderOs::Macos, Ok(Some(rid))) => Some(rid.to_owned()),
@@ -4840,6 +4862,7 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         dropped_no_build,
         send,
         outputs_withheld,
+        declared_no_outputs: declared_none,
         desktop,
         source_revision,
         later,
@@ -4849,6 +4872,39 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         bins_withheld,
         pre_restore,
     })
+}
+
+/// The globs of the files a routed run brings back, before a dropped `--no-build` or a missing cross build takes its bins
+/// out.
+struct Globs {
+    outputs: Vec<String>,
+    failure_outputs: Vec<String>,
+    /// Whether both are empty because `noOutputs` lists the command, which would otherwise have had one.
+    declared_none: bool,
+}
+
+/// The globs of the routed run from the gate's folder `subfolder` on `target`, of a command whose rewritten words are
+/// `sent` and whose routing pattern matched `matched_text` ([`Matched::sent`]): its output globs ([`run_outputs`]) and
+/// the repo's failure output globs on that builder, or none of either when a `noOutputs` pattern matches that text too
+/// ([`Config::no_outputs`]). A `noOutputs` that cannot be used lists no command: `gate check` says why.
+fn run_globs(config: &Config, target: &Target, (sent, matched_text): (&[String], &str), subfolder: &str) -> Globs {
+    let outputs = run_outputs(config, target, sent, subfolder, is_cargo(sent));
+    let failure_outputs = config.failure_outputs_on(&target.builder, &target.repo);
+    let listed = config
+        .no_outputs(&target.repo)
+        .is_ok_and(|patterns| first_match_text(patterns, matched_text).is_some());
+    if listed && !(outputs.is_empty() && failure_outputs.is_empty()) {
+        return Globs {
+            outputs: Vec::new(),
+            failure_outputs: Vec::new(),
+            declared_none: true,
+        };
+    }
+    Globs {
+        outputs,
+        failure_outputs,
+        declared_none: false,
+    }
 }
 
 /// The output globs of the routed run of `sent` (its rewritten words, `cargo` whether it is a cargo command) from the

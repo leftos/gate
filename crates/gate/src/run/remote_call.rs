@@ -152,6 +152,7 @@ pub(super) fn call_of<'r>(parts: CallParts<'r>, remote: &'r RemoteRun) -> Result
         outputs: &remote.outputs,
         outputs_withheld: remote.outputs_withheld,
         bins_withheld: remote.bins_withheld,
+        declared_no_outputs: remote.declared_no_outputs,
         failure_outputs: &remote.failure_outputs,
         dropped_no_build: remote.dropped_no_build,
         send: remote.send.as_ref(),

@@ -3271,6 +3271,7 @@ mod tests {
             outputs: &[],
             outputs_withheld: false,
             bins_withheld: false,
+            declared_no_outputs: false,
             pre_restore: None,
             failure_outputs: &[],
             dropped_no_build: false,
@@ -4296,6 +4297,7 @@ mod tests {
             outputs: &[],
             outputs_withheld: false,
             bins_withheld: false,
+            declared_no_outputs: false,
             pre_restore: None,
             failure_outputs: &[],
             dropped_no_build: false,
@@ -6116,6 +6118,7 @@ mod tests {
             cross_build: None,
             cross_build_blocked: None,
             bins_withheld: false,
+            declared_no_outputs: false,
             pre_restore: None,
         };
         let state = StateRoot::new(r"C:\gate-sync-back-tests", None);

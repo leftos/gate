@@ -321,6 +321,7 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
     let siblings_required = siblings_required(&repo);
     let ssh_problem = ssh_problem();
     let desktop_session_problem = desktop_session_problem(&repo);
+    let no_outputs_problem = no_outputs_problem(&repo);
     let cross_build_problems = cross_build_problems();
     let (allowed, consent_problem) = match allowed_siblings(&repo) {
         None => (None, None),
@@ -354,6 +355,7 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
         siblings_required,
         ssh_problem,
         desktop_session_problem,
+        no_outputs_problem,
         cross_build_problems,
         root_problem: None,
         siblings,
@@ -857,6 +859,16 @@ fn desktop_session_problem(repo: &str) -> Option<String> {
         return None;
     };
     config.allowed_desktop_session(repo).err().map(str::to_owned)
+}
+
+/// Why this PC's routing file's `noOutputs` value cannot be used, if it cannot: the reason the router's `no_outputs`
+/// gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own line says it.
+fn no_outputs_problem(repo: &str) -> Option<String> {
+    let path = route::remote_json_path(std::env::var_os("LOCALAPPDATA").as_deref())?;
+    let Ok(Some(config)) = route::read_remote_json(&path) else {
+        return None;
+    };
+    config.no_outputs(repo).err().map(str::to_owned)
 }
 
 /// Why each `builders` entry's `crossBuild` in this PC's routing file cannot be used, one reason per such entry in file

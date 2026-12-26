@@ -80,7 +80,9 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 2. Set the builder up ([Builder setup](#builder-setup)). A session installs what a routed repo needs, at the repo's pinned version, and changes the builder's configuration (PATH, ACLs, environment) directly over ssh.
 
    A change to the builder's toolchains, tools, work root or git config is also made in `tools/builder/install-toolchains.ps1` in the same item, so a new builder gets the same setup. A change to the machine's provisioning goes to claude-config as a repo inbox note with what changed and the exact commands. Run `gate check --builder <alias>` from the repo (the builder's `remote.json` host).
-3. Add the repo's patterns with `gate remote add repos <repo> <pattern>...`, plus `outputs`, `failureOutputs`, `inputs`, `siblings`, `desktop` and `desktopSession` entries the same way where the repo needs them ([design.md, `gate remote`](design.md#gate-remote)). It backs `remote.json` up beside it (`remote.json.bak-[<tag>-]<UTC stamp>`), re-reads the file just before writing and changes only that one list: other sessions edit it too. `warmup`, `hooks`, `commits` and `sendBuild` consent are flat lists it does not edit; add those by hand, after a backup of your own. `gate remote match <repo> "<text>"` prints the first pattern of the repo that matches a text (a journal line's `sentWords`) and exits 0, or prints nothing and exits 1.
+3. Add the repo's patterns with `gate remote add repos <repo> <pattern>...`, plus `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `siblings`, `desktop` and `desktopSession` entries the same way where the repo needs them ([design.md, `gate remote`](design.md#gate-remote)).
+
+   It backs `remote.json` up beside it (`remote.json.bak-[<tag>-]<UTC stamp>`), re-reads the file just before writing and changes only that one list: other sessions edit it too. `warmup`, `hooks`, `commits` and `sendBuild` consent are flat lists it does not edit; add those by hand, after a backup of your own. `gate remote match <repo> "<text>"` prints the first pattern of the repo that matches a text (a journal line's `sentWords`) and exits 0, or prints nothing and exits 1.
 
    Routing is opt-out: a repo routes each test, lint, check and format verb whole (`cargo nextest run *`, `dotnet test *`), and what must stay here goes in its `.gate/local.toml` ([A repo with a command that stays on this PC](#a-repo-with-a-command-that-stays-on-this-pc)). A build routes whole when `outputs` bring back everything this PC uses from it; otherwise its pattern names the builds that qualify.
 
@@ -95,6 +97,12 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
    An `outputs` or `failureOutputs` glob brings back a file below a `.tmp` folder only when its folder segment is exactly `.tmp` (`.tmp/dumps/**`, `**/.tmp/x.json`; `**` and `.t*p/x` do not reach), and only a file this run created or changed. The gate's own `.tmp` files never come back.
 
    No glob brings back a file from inside a Python virtualenv (a folder holding `pyvenv.cfg`), so a builder's `.venv` never lands in the worktree. A Python repo with nothing to bring back sets its `outputs` to `[]`, since the default globs would otherwise apply.
+
+   A repo with outputs can name the commands that bring nothing back in `noOutputs`, an object of repo to patterns written as `repos` patterns are, such as `gate remote add noOutputs <repo> 'cargo clippy *'`. It is top-level only and applies on every builder. Declare a command whose files this PC never uses, such as a lint or a check: it can then run in a later [lane](GLOSSARY.md) instead of waiting for the worktree's one work folder.
+
+   Such a run says `gate: remote.json declares that this command brings nothing back (noOutputs)`. It loses everything a run brings back, on a failure and a kill too: no `outputs`, no test reports and no `failureOutputs` files. So a command whose reports or dumps you read is not declared.
+
+   A declared run in the worktree's own work folder makes the next run that brings outputs back ask for every output that differs. A declared dotnet build also counts as having brought nothing back, so a later `--no-build` run may build first. A bad `noOutputs` value declares nothing, and `gate check` says why ([design.md, remote.json](design.md#remotejson)).
 
   A failure output over 256 MiB, or past 1 GiB in all, stays on the builder and the box says so (`gate: remote failure output left on the builder: ...`). A run whose command the builder kills at its ceiling brings back the same set as a failed command (its `TestResults` globs' files and the `failureOutputs` files, never the full `outputs`) and still ends 124. A run the PC cuts by a stall or the PC backstop brings the same set back after its stop and still ends as the cut's verdict. A run whose connection is lost after its command started, before the builder said its own end, brings the same set back and still ends lost. A builder backstop kill, a restarted or unreachable builder, a lost connection after the builder's own end lines and Ctrl+C bring nothing back.
 
@@ -517,7 +525,7 @@ So a script that starts many such runs in parallel from one worktree runs them o
 
 To fan out, loop over the runs inside one gate call (a tracked wrapper script the repo routes), which keeps one warm folder and pays one push. A fan-out of long, independent runs can use one worktree per lane instead, each lane a cold folder on its first run.
 
-Concurrent runs that bring no outputs back are not held to one folder: up to three run at once (never a sibling pair, desktop, `--lock`, `--godot` or commit-stage run), the second and third in the worktree's later [lanes](GLOSSARY.md), each a work folder of its own ([design.md](design.md#routing), Work folder lanes).
+Concurrent runs that bring no outputs back, a command `noOutputs` lists among them, are not held to one folder: up to three run at once (never a sibling pair, desktop, `--lock`, `--godot` or commit-stage run), the second and third in the worktree's later [lanes](GLOSSARY.md), each a work folder of its own ([design.md](design.md#routing), Work folder lanes).
 
 ## A repo that builds a Godot project
 

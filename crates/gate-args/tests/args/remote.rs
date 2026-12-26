@@ -123,8 +123,8 @@ fn remote_unknown_verbs_sections_and_options_are_usage_errors() {
     assert_eq!(
         problems(&["remote", "add", "warmup", "gate", "x"]),
         [concat!(
-            "gate: remote: unknown section warmup; one of repos, first, outputs, failureOutputs, inputs, desktop, ",
-            "desktopSession, siblings, carriedFolders"
+            "gate: remote: unknown section warmup; one of repos, first, outputs, failureOutputs, noOutputs, inputs, ",
+            "desktop, desktopSession, siblings, carriedFolders"
         )]
     );
     assert_eq!(
@@ -161,6 +161,20 @@ fn remote_add_and_remove_take_the_first_section_with_and_without_a_builder() {
             builder: Some("mac@example".to_owned()),
             ..remote(RemoteVerb::Remove, "first", "gate", &["pwsh *"])
         })
+    );
+}
+
+#[test]
+fn remote_add_and_remove_take_the_no_outputs_section_and_no_builder_has_it() {
+    for (word, verb) in [("add", RemoteVerb::Add), ("remove", RemoteVerb::Remove)] {
+        assert_eq!(
+            invocation(&["remote", word, "noOutputs", "gate", "cargo clippy*"]),
+            Invocation::Remote(remote(verb, "noOutputs", "gate", &["cargo clippy*"]))
+        );
+    }
+    assert_eq!(
+        problems(&["remote", "add", "noOutputs", "gate", "x", "--builder", "one@example"]),
+        ["gate: remote: a builder has no section noOutputs; with --builder, one of repos, first, outputs, failureOutputs"]
     );
 }
 

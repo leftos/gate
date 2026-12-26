@@ -2084,7 +2084,8 @@ impl Attempt<'_, '_> {
 
     /// The send of the PC's build the route plans ([`inputs::sent_build`]), after the inputs and the LFS content. Once it
     /// landed, the builder keeps `--no-build` and builds nothing: the withheld-outputs marker is taken out of `sent`, so
-    /// none is written, and the run's outcome no longer counts `--no-build` dropped. `None` with no send planned, and for
+    /// none is written, but a run declared to bring nothing back keeps its own ([`outputs::sent`]), and the run's outcome
+    /// no longer counts `--no-build` dropped. `None` with no send planned, and for
     /// a send that did not land or was not made while the last build's outputs are not back ([`Attempt::outputs_not_back`]),
     /// the dropped line then said; else the end a Ctrl+C or an `install` refusal ended it on.
     fn sent_build(&mut self, location: &Location, sent: &mut outputs::Sent<'_>) -> Result<Option<Landed>, End> {
@@ -7265,6 +7266,7 @@ mod tests {
             outputs: &[],
             outputs_withheld: false,
             bins_withheld: false,
+            declared_no_outputs: false,
             pre_restore: None,
             failure_outputs: &[],
             dropped_no_build: false,
@@ -11222,6 +11224,7 @@ mod tests {
             outputs: &[],
             outputs_withheld: false,
             bins_withheld: false,
+            declared_no_outputs: false,
             pre_restore: None,
             failure_outputs: &[],
             dropped_no_build: false,
@@ -11293,6 +11296,7 @@ mod tests {
             outputs: &globs,
             outputs_withheld: true,
             bins_withheld: false,
+            declared_no_outputs: false,
             pre_restore: None,
             failure_outputs: &[],
             dropped_no_build: false,

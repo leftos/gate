@@ -1271,6 +1271,27 @@ fn check_says_an_unusable_hooks_value() {
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
 }
 
+/// A `noOutputs` value that cannot be used declares no command and fails the check once, saying why.
+#[test]
+fn check_says_an_unusable_no_outputs_value() {
+    let case = repo_case("check_bad_no_outputs_value");
+    write_remote_json(&case, r#"{"host": "builder-1", "repos": {"app": ["*"]}, "noOutputs": {"app": "x"}}"#);
+
+    let outcome = check(&case, &[], &[]);
+
+    assert_eq!(
+        lines(&outcome.stdout),
+        [
+            format!("check: here: app at {}", root(&case)).as_str(),
+            "check: here: app declares no toolchain",
+            r#"check: here: remote.json: noOutputs."app" is not an array of strings"#,
+            "check: here: 1 missing, 0 too old",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+}
+
 /// A routing file whose `commits` is no array of repo names.
 const BAD_COMMITS_ROUTING: &str = r#"{"host": "builder-1", "repos": {"app": ["*"]}, "commits": "app"}"#;
 

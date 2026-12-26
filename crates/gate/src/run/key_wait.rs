@@ -743,7 +743,8 @@ fn free_lane<'k>(client: &dyn RemoteClient, call: &RemoteCall<'k>, lanes: &'k [S
 }
 
 /// Whether the routed run `remote` pulls outputs back whole, which keeps it to its worktree's own work folder: it has
-/// output or failure output globs, and the route did not withhold its outputs.
+/// output or failure output globs, and the route did not withhold its outputs. A command the routing file declares to
+/// bring nothing back ([`RemoteRun::declared_no_outputs`]) has neither.
 fn pulls_outputs(remote: &RemoteRun) -> bool {
     (!remote.outputs.is_empty() || !remote.failure_outputs.is_empty()) && !remote.outputs_withheld
 }
