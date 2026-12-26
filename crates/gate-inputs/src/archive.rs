@@ -95,6 +95,19 @@ pub trait Place {
     /// holds; else why not. It must check the bytes it wrote against `entry`'s size and SHA-256, else refuse the copy
     /// with [`copy_mismatch`]; a copy no file of its own still holds is refused with [`no_pc_file`].
     fn copy(&mut self, entry: &Entry, modified: SystemTime, from: CopyFrom<'_>) -> Result<(), UnpackError>;
+
+    /// Writes `copies` in their order, asking `go_on` before each copy and refusing with [`stopped`] once it says no,
+    /// else the refusal of the first copy that fails. A place that can make copies together overrides this; the
+    /// default makes each with [`Place::copy`].
+    fn copies(&mut self, copies: &[Copying<'_>], go_on: &dyn Fn() -> bool) -> Result<(), UnpackError> {
+        for copy in copies {
+            if !go_on() {
+                return Err(stopped());
+            }
+            self.copy(copy.entry, copy.modified, copy.from)?;
+        }
+        Ok(())
+    }
 }
 
 /// Where a copy's bytes are: the path of the first member before it holding its SHA-256, or a file the PC holds.
@@ -102,6 +115,14 @@ pub trait Place {
 pub enum CopyFrom<'a> {
     Member(&'a str),
     Pc,
+}
+
+/// One copy for a [`Place`] to write: the entry it writes, the last write it gives the file and where its bytes are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Copying<'a> {
+    pub entry: &'a Entry,
+    pub modified: SystemTime,
+    pub from: CopyFrom<'a>,
 }
 
 /// The most an archive may bring back: `bytes` once decompressed, copies included, and `files` paths.
@@ -130,27 +151,32 @@ pub fn extract(
     Ok(items)
 }
 
-/// Hands `place` each copy of `items`, asking `go_on` before each: from the first member holding its SHA-256, else from
-/// the PC. Each copy takes the last write its item lists. Else the refusal, or the interrupt once `go_on` says no.
+/// Hands `place` the copies of `items` in one call: each from the first member holding its SHA-256, else from the PC,
+/// with the last write its item lists. A copy whose last write is refused is refused only after the copies before it
+/// are handed on. Else the refusal, or the interrupt once `go_on` says no.
 fn hand_copies(items: &[Item], go_on: &dyn Fn() -> bool, place: &mut impl Place) -> Result<(), UnpackError> {
     let now = SystemTime::now();
     let mut members: HashMap<&str, &str> = HashMap::new();
+    let mut copies: Vec<Copying<'_>> = Vec::new();
     for Item { entry, copy, .. } in items {
         let Some(seconds) = copy else {
             members.entry(entry.sha256.as_str()).or_insert(entry.path.as_str());
             continue;
         };
-        if !go_on() {
-            return Err(stopped());
-        }
-        let modified = copy_last_write(&entry.path, *seconds, now)?;
+        let modified = match copy_last_write(&entry.path, *seconds, now) {
+            Ok(modified) => modified,
+            Err(error) => {
+                place.copies(&copies, go_on)?;
+                return Err(error);
+            }
+        };
         let from = match members.get(entry.sha256.as_str()) {
             Some(member) => CopyFrom::Member(member),
             None => CopyFrom::Pc,
         };
-        place.copy(entry, modified, from)?;
+        copies.push(Copying { entry, modified, from });
     }
-    Ok(())
+    place.copies(&copies, go_on)
 }
 
 /// The interrupt of an unpack its `go_on` stopped while its copies were made.

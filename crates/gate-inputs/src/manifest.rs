@@ -4,9 +4,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
 
 use gate_router::escaped;
 use gate_wire::{SHA256_DIGITS, is_lower_hex, ordinal_upper};
@@ -14,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::hash::sha256_of;
 use crate::names::{is_git_s, is_lfs_config, is_plain_path};
+use crate::threads::{in_order, parallelism};
 use crate::walk::Found;
 
 /// The most a manifest line may hold, its newline included: 64 MiB, what the box reads and the client sends at most.
@@ -302,7 +300,7 @@ impl<'found> Chosen<'found> {
 ///
 /// `listing` `None` counts every file outside a `.tmp` folder as changed (`OutputsFull` without a listing), so each
 /// that differs from the PC's comes back, and chooses no file below one. Paths compare without regard to case. The
-/// files to hash are hashed on several threads ([`hashed_on_threads`]). Else the error of the first hash that fails.
+/// files to hash are hashed on several threads ([`in_order`]). Else the error of the first hash that fails.
 ///
 /// Each chosen file is marked [`Wrote::ThisRun`] when `listing` shows the run wrote it ([`Listing::written`],
 /// `OutputsFull` aside), else [`Wrote::Earlier`]; with no `listing`, every one is `Earlier`.
@@ -322,7 +320,10 @@ pub fn select<'found>(
             Planned::Hashed { file, .. } => Some(*file),
         })
         .collect();
-    let hashes = hashed_on_threads(&to_hash, hashing_threads(), &hash)?;
+    let Some(hashes) = in_order(to_hash.len(), parallelism(HASHING_THREADS), &|index, _| hash(to_hash[index]), &|| true) else {
+        return Err(io::Error::other("the hash was stopped although go_on always says yes"));
+    };
+    let hashes = hashes?;
     Ok(chosen_from(decisions, hashes))
 }
 
@@ -399,8 +400,8 @@ enum Planned<'found, 'manifest> {
 
 /// Hashes each of `chosen` not hashed yet whose size, as the walk found it, another of `chosen` or a file of `manifest`
 /// has: only such a file can be a copy of another, which the pack then lists without packing its bytes. Every other file
-/// is hashed by the pack's own read. The files to hash are hashed on several threads ([`hashed_on_threads`]). Else the
-/// error of the first hash that fails.
+/// is hashed by the pack's own read. The files to hash are hashed on several threads ([`in_order`]). Else the error of
+/// the first hash that fails.
 pub fn hash_possible_copies(chosen: &mut [Chosen<'_>], manifest: &Manifest, hash: impl Fn(&Found) -> io::Result<String> + Sync) -> io::Result<()> {
     let mut sizes: HashMap<u64, usize> = HashMap::new();
     for item in chosen.iter() {
@@ -418,65 +419,14 @@ pub fn hash_possible_copies(chosen: &mut [Chosen<'_>], manifest: &Manifest, hash
         .map(|(index, _)| index)
         .collect();
     let files: Vec<&Found> = indexes.iter().map(|&index| chosen[index].file).collect();
-    let hashes = hashed_on_threads(&files, hashing_threads(), &hash)?;
+    let Some(hashes) = in_order(files.len(), parallelism(HASHING_THREADS), &|index, _| hash(files[index]), &|| true) else {
+        return Err(io::Error::other("the hash was stopped although go_on always says yes"));
+    };
+    let hashes = hashes?;
     for (index, sha256) in indexes.into_iter().zip(hashes) {
         chosen[index].sha256 = Some(sha256);
     }
     Ok(())
-}
-
-/// The number of threads that hash files at once: the machine's available parallelism, at most [`HASHING_THREADS`] and
-/// at least one.
-fn hashing_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, NonZeroUsize::get).min(HASHING_THREADS)
-}
-
-/// Hashes `files` in their order, each through `hash`, on up to `threads` threads (at least one, and never more than the
-/// files), answering the hashes in that order, else the error of the first file in it whose hash failed. The calling
-/// thread is one of the workers; up to `threads - 1` more are started, and a thread the system refuses is done without.
-/// Workers take the next index from a shared counter and take no new one once any hash has failed; every index handed
-/// out before a failure is hashed, so the first error in file order is the one reported. One file, or one thread, hashes
-/// on the calling thread, and with no worker started the calling thread hashes every file. A worker's panic propagates.
-fn hashed_on_threads(files: &[&Found], threads: usize, hash: &(impl Fn(&Found) -> io::Result<String> + Sync)) -> io::Result<Vec<String>> {
-    let count = files.len();
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let (sender, receiver) = mpsc::channel::<(usize, io::Result<String>)>();
-    let work = |sender: &mpsc::Sender<(usize, io::Result<String>)>| {
-        while !failed.load(Ordering::Acquire) {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(file) = files.get(index) else {
-                break;
-            };
-            let answer = hash(file);
-            if answer.is_err() {
-                failed.store(true, Ordering::Release);
-            }
-            if sender.send((index, answer)).is_err() {
-                break;
-            }
-        }
-    };
-    std::thread::scope(|scope| {
-        let helpers = threads.saturating_sub(1).min(count.saturating_sub(1));
-        for _ in 0..helpers {
-            let sender = sender.clone();
-            let work = &work;
-            // A thread the system refuses is done without: the calling thread and any started workers hash what remains.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, move || work(&sender));
-        }
-        work(&sender);
-    });
-    drop(sender);
-    let mut answers: Vec<Option<io::Result<String>>> = (0..count).map(|_| None).collect();
-    for (index, answer) in receiver {
-        answers[index] = Some(answer);
-    }
-    let mut hashes = Vec::with_capacity(count);
-    for answer in answers.into_iter().flatten() {
-        hashes.push(answer?);
-    }
-    Ok(hashes)
 }
 
 #[cfg(test)]
@@ -485,12 +435,9 @@ mod tests {
     use std::collections::HashMap;
     use std::io;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex};
-    use std::thread::ThreadId;
-    use std::time::{Duration, Instant};
+    use std::sync::Mutex;
 
-    use super::{Held, Listing, Manifest, Stamp, Wrote, hash_possible_copies, hashed_on_threads, read_sent, select, tree_split};
+    use super::{Held, Listing, Manifest, Stamp, Wrote, hash_possible_copies, read_sent, select, tree_split};
     use crate::hash::sha256_of;
     use crate::walk::Found;
 
@@ -1001,128 +948,5 @@ mod tests {
             ],
             "without a listing no file is written"
         );
-    }
-
-    /// A wait no passing test reaches: a wait that outlasts it fails as "hung".
-    const HANG_GUARD: Duration = Duration::from_secs(60);
-
-    /// The threads that reached a test's hash and whether the last file has been entered.
-    #[derive(Default)]
-    struct Arrivals {
-        seen: Vec<ThreadId>,
-        last_entered: bool,
-    }
-
-    /// The files `file/0` to `file/<count>` for `hashed_on_threads`'s tests.
-    fn numbered(count: usize) -> Vec<Found> {
-        (0..count).map(|index| found(&format!("file/{index}"), stamp(1, 10))).collect()
-    }
-
-    /// The number after `file/` in a found file's path.
-    fn number(file: &Found) -> usize {
-        file.path
-            .strip_prefix("file/")
-            .expect("a numbered file")
-            .parse()
-            .expect("a numbered file")
-    }
-
-    /// Two thread ids reach the hash together, and index 0 is held until index 2 has been entered, so hashes kept in
-    /// arrival order fail. A one-thread run holds index 0 at the condvar until the hang guard fails it as hung. The
-    /// hashes come back in file order.
-    #[test]
-    fn hashed_on_threads_hashes_on_more_than_one_thread_in_file_order() {
-        let files = numbered(3);
-        let refs: Vec<&Found> = files.iter().collect();
-        let arrivals = Mutex::new(Arrivals::default());
-        let entered_last = Condvar::new();
-        let hash = |file: &Found| {
-            let index = number(file);
-            let mut state = arrivals.lock().expect("the arrivals' lock is not poisoned");
-            let id = std::thread::current().id();
-            if !state.seen.contains(&id) {
-                state.seen.push(id);
-            }
-            if index == 2 {
-                state.last_entered = true;
-                entered_last.notify_all();
-            }
-            if index == 0 {
-                let deadline = Instant::now() + HANG_GUARD;
-                while !state.last_entered {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    let (guard, waited) = entered_last.wait_timeout(state, left).expect("the arrivals' lock is not poisoned");
-                    state = guard;
-                    if waited.timed_out() {
-                        return Err(io::Error::other(format!("hung: index 2 was not entered within {HANG_GUARD:?}")));
-                    }
-                }
-            }
-            Ok(format!("hash-{index}"))
-        };
-
-        let hashes = hashed_on_threads(&refs, 2, &hash).expect("every file hashes");
-
-        assert_eq!(hashes, ["hash-0", "hash-1", "hash-2"], "each file's hash in file order");
-        let state = arrivals.lock().expect("the arrivals' lock is not poisoned");
-        assert_eq!(state.seen.len(), 2, "two different threads hashed the files");
-    }
-
-    /// Two failing files, of which the later fails first while the earlier is held until it has, report the earlier
-    /// file's error. A one-thread run holds the earlier file at the condvar until the hang guard fails it as hung.
-    #[test]
-    fn hashed_on_threads_reports_the_error_of_the_first_failed_file_in_order() {
-        let files = numbered(2);
-        let refs: Vec<&Found> = files.iter().collect();
-        let later_failed = Mutex::new(false);
-        let failed = Condvar::new();
-        let hash = |file: &Found| {
-            if number(file) == 0 {
-                let mut state = later_failed.lock().expect("the failure's lock is not poisoned");
-                let deadline = Instant::now() + HANG_GUARD;
-                while !*state {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    let (guard, waited) = failed.wait_timeout(state, left).expect("the failure's lock is not poisoned");
-                    state = guard;
-                    if waited.timed_out() {
-                        return Err(io::Error::other(format!("hung: file/1 did not fail within {HANG_GUARD:?}")));
-                    }
-                }
-                Err(io::Error::other("earlier"))
-            } else {
-                *later_failed.lock().expect("the failure's lock is not poisoned") = true;
-                failed.notify_all();
-                Err(io::Error::other("later"))
-            }
-        };
-
-        let hashes = hashed_on_threads(&refs, 2, &hash);
-
-        assert_eq!(hashes.map_err(|error| error.to_string()), Err("earlier".to_owned()));
-    }
-
-    /// After file/0 fails, not all 10,000 files are hashed. The other files sleep 10 ms each, so hashing them all would
-    /// take most of a minute on two threads, while a stop that works ends far sooner on any machine. Nothing asserts a
-    /// time.
-    #[test]
-    fn a_failed_hash_stops_hashed_on_threads_before_every_file_is_hashed() {
-        let files = numbered(10_000);
-        let refs: Vec<&Found> = files.iter().collect();
-        let hashed = AtomicUsize::new(0);
-        let hash = |file: &Found| {
-            hashed.fetch_add(1, Ordering::Relaxed);
-            if number(file) == 0 {
-                Err(io::Error::other("denied"))
-            } else {
-                std::thread::sleep(Duration::from_millis(10));
-                Ok(format!("hash-{}", file.path))
-            }
-        };
-
-        let answer = hashed_on_threads(&refs, 2, &hash);
-
-        assert_eq!(answer.map_err(|error| error.to_string()), Err("denied".to_owned()));
-        let count = hashed.load(Ordering::Relaxed);
-        assert!(count < 10_000, "fewer files hashed than the 10,000: {count}");
     }
 }

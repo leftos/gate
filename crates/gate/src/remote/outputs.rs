@@ -7,18 +7,18 @@
 //! to put into the worktree.
 
 use std::cell::Cell;
+use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroU64;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use gate_inputs::failure;
+use gate_inputs::threads::{in_order, parallelism};
 use gate_router::escaped;
 use gate_state::v1;
 use gate_wire::{PathForm, archive_file_name, channel_sent_line, trees};
@@ -1221,9 +1221,6 @@ const THREADED_FROM: usize = 64;
 /// processor, and 16 threads were measured no faster than 8.
 const STAMPING_THREADS: usize = 8;
 
-/// How long the calling thread waits for a worker's report before asking `go_on` again.
-const STAMP_POLL: Duration = Duration::from_millis(100);
-
 /// The manifest line, newline included, of the files under `globs` in the worktree `root`, the manifest it holds, and
 /// the hash cache the next build may reuse. When `cache` holds at least [`THREADED_FROM`] of the walk's files, workers
 /// first open each cached file, with no `go_on` before each open, on up to [`STAMPING_THREADS`] threads
@@ -1290,7 +1287,13 @@ fn manifest_line(
 /// `files`, and `None` at every other index; `None` once `go_on` says no. Checked on up to [`STAMPING_THREADS`]
 /// threads.
 fn cached_stamps(files: &[Found], inside: &Path, cache: &HashCache, go_on: impl Fn() -> bool) -> Option<Vec<Option<(String, Stamp)>>> {
-    checked_on_threads(files.len(), stamping_threads(), |index| cached_stamp(&files[index], inside, cache), go_on)
+    in_order(
+        files.len(),
+        parallelism(STAMPING_THREADS),
+        &|index, _| -> Result<_, Infallible> { Ok(cached_stamp(&files[index], inside, cache)) },
+        &go_on,
+    )
+    .and_then(Result::ok)
 }
 
 /// The cached hash of `file` and the stamp its open handle reads, when the cache holds the file at that stamp and the
@@ -1301,66 +1304,6 @@ fn cached_stamp(file: &Found, inside: &Path, cache: &HashCache) -> Option<(Strin
     let opened = opened_inside(&file.full, inside).ok()?;
     let stamp = stamp_of(&opened.metadata().ok()?);
     (held.stamp == stamp).then(|| (held.sha256.clone(), stamp))
-}
-
-/// The number of threads that check cached files at once: the machine's available parallelism, at most
-/// [`STAMPING_THREADS`] and at least one.
-fn stamping_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, NonZeroUsize::get).min(STAMPING_THREADS)
-}
-
-/// Checks the `count` indices `0..count` with `check` on up to `threads` threads (at least one), returning each index's
-/// answer in index order, or `None` once `go_on` says no with every worker stopped before it returns. `go_on` is asked on
-/// the calling thread after each report is taken, and at least every [`STAMP_POLL`] while none comes. A worker's panic
-/// propagates.
-fn checked_on_threads(
-    count: usize,
-    threads: usize,
-    check: impl Fn(usize) -> Option<(String, Stamp)> + Sync,
-    go_on: impl Fn() -> bool,
-) -> Option<Vec<Option<(String, Stamp)>>> {
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let (sender, receiver) = mpsc::channel();
-    std::thread::scope(|scope| {
-        for _ in 0..threads.max(1) {
-            let sender = sender.clone();
-            let check = &check;
-            let (next, stop) = (&next, &stop);
-            scope.spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= count {
-                        break;
-                    }
-                    let answer = check(index);
-                    if sender.send((index, answer)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(sender);
-        let mut answers: Vec<Option<(String, Stamp)>> = (0..count).map(|_| None).collect();
-        loop {
-            match receiver.recv_timeout(STAMP_POLL) {
-                Ok((index, answer)) => {
-                    answers[index] = answer;
-                    if !go_on() {
-                        stop.store(true, Ordering::Relaxed);
-                        return None;
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    if !go_on() {
-                        stop.store(true, Ordering::Relaxed);
-                        return None;
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => return Some(answers),
-            }
-        }
-    })
 }
 
 /// The SHA-256 of the file a walk `found` and the stamp its handle reads, taken before the hash. `go_on` is asked first,
@@ -1657,17 +1600,14 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex};
-    use std::thread::ThreadId;
     use std::time::{Duration, Instant, SystemTime};
 
     use gate_router::DEFAULT_OUTPUTS;
 
     use super::{
         Archive, Bringing, Brought, Cause, MANIFEST_LIMIT, Manifest, Manifested, Narrowed, NonZeroU64, PARTIAL, PAST_THE_CAP, Unbuilt, accepted,
-        cached_stamp, checked_on_threads, hashed, holds_outputs, keep_outputs_lines, manifest_line, manifest_over, mb_size, not_brought_back,
-        pending, sha256_for, stopped_reason, turned_reason, within_cap,
+        cached_stamp, hashed, holds_outputs, keep_outputs_lines, manifest_line, manifest_over, mb_size, not_brought_back, pending, sha256_for,
+        stopped_reason, turned_reason, within_cap,
     };
     use crate::outputs::cache::{HashCache, file_time_now};
     use crate::outputs::glob::Globs;
@@ -2665,107 +2605,6 @@ mod tests {
 
         manifest_line(&few, &globs, MANIFEST_LIMIT, &few_cache, go_on).expect("the manifest is built");
         assert_eq!(asked.get(), 63, "no threaded check below the threshold, one ask per file in order");
-    }
-
-    /// A wait no passing test reaches: a wait that outlasts it fails as "hung".
-    const HANG_GUARD: Duration = Duration::from_secs(60);
-
-    /// The threads that reached a test's check and whether index 2 has been entered, and the condvar index 0 waits on.
-    #[derive(Default)]
-    struct Arrivals {
-        seen: Vec<ThreadId>,
-        two_entered: bool,
-    }
-
-    /// The gate between a test's checks and its `go_on`: checks wait until `go_on` has said no, and `go_on` waits until a
-    /// check has started.
-    #[derive(Default)]
-    struct Gate {
-        started: usize,
-        asked: bool,
-    }
-
-    /// Two thread ids reach the check together, and index 1's report always comes before index 0's: index 0 is held
-    /// until index 2 has been entered, so answers kept in arrival order fail. A one-thread run holds index 0 at the
-    /// condvar until the hang guard fails it as hung. The answers come back in index order.
-    #[test]
-    fn checked_on_threads_checks_on_more_than_one_thread() {
-        let arrivals = Mutex::new(Arrivals::default());
-        let enough = Condvar::new();
-        let check = |index: usize| {
-            let mut state = arrivals.lock().expect("the arrivals' lock is not poisoned");
-            let id = std::thread::current().id();
-            if !state.seen.contains(&id) {
-                state.seen.push(id);
-            }
-            if index == 2 {
-                state.two_entered = true;
-                enough.notify_all();
-            }
-            if index == 0 {
-                let deadline = Instant::now() + HANG_GUARD;
-                while !state.two_entered {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    let (guard, waited) = enough.wait_timeout(state, left).expect("the arrivals' lock is not poisoned");
-                    state = guard;
-                    assert!(!waited.timed_out(), "hung: index 2 was not entered within {HANG_GUARD:?}");
-                }
-            }
-            Some((index.to_string(), Stamp { size: 1, modified: 0 }))
-        };
-
-        let answers = checked_on_threads(3, 2, check, || true).expect("all three checks finish");
-
-        let expected: Vec<Option<(String, Stamp)>> = (0..3).map(|index| Some((index.to_string(), Stamp { size: 1, modified: 0 }))).collect();
-        assert_eq!(answers, expected, "each index's answer in index order");
-        let state = arrivals.lock().expect("the arrivals' lock is not poisoned");
-        assert_eq!(state.seen.len(), 2, "two different threads made the checks");
-    }
-
-    /// `go_on` says no once a check has started: fewer than all 10,000 indices are checked and the answer is `None`.
-    #[test]
-    fn an_interrupt_stops_checked_on_threads_before_every_index_is_checked() {
-        let gate = Mutex::new(Gate::default());
-        let entered = Condvar::new();
-        let release = Condvar::new();
-        let made = AtomicUsize::new(0);
-        let check = |_index: usize| {
-            made.fetch_add(1, Ordering::Relaxed);
-            let mut state = gate.lock().expect("the gate's lock is not poisoned");
-            state.started += 1;
-            entered.notify_all();
-            let deadline = Instant::now() + HANG_GUARD;
-            while !state.asked {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let (guard, waited) = release.wait_timeout(state, left).expect("the gate's lock is not poisoned");
-                state = guard;
-                assert!(!waited.timed_out(), "hung: go_on was never asked");
-            }
-            drop(state);
-            // Each check after the release sleeps 10 ms, so all 10,000 would take most of a minute on two threads, while
-            // a stop that works ends far sooner on any machine. Nothing asserts a time.
-            std::thread::sleep(Duration::from_millis(10));
-            None
-        };
-        let go_on = || {
-            let mut state = gate.lock().expect("the gate's lock is not poisoned");
-            let deadline = Instant::now() + HANG_GUARD;
-            while state.started == 0 {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let (guard, waited) = entered.wait_timeout(state, left).expect("the gate's lock is not poisoned");
-                state = guard;
-                assert!(!waited.timed_out(), "hung: no check started before go_on was asked");
-            }
-            state.asked = true;
-            release.notify_all();
-            false
-        };
-
-        let answers = checked_on_threads(10_000, 2, check, go_on);
-
-        assert_eq!(answers, None, "an interrupt is answered with None");
-        let checked = made.load(Ordering::Relaxed);
-        assert!(checked < 10_000, "fewer checks than indices: {checked}");
     }
 
     #[test]

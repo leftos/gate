@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gate_inputs::archive::{
-    CopyFrom, FolderBudget, Item, Limits, Place, copy_mismatch, extract, held_size, no_pc_file, outside_destination, refused, stopped,
+    CopyFrom, Copying, FolderBudget, Item, Limits, Place, copy_mismatch, extract, held_size, no_pc_file, outside_destination, refused, stopped,
 };
 use gate_inputs::pack::{Packed, Packer, window_log};
+use gate_inputs::threads::{in_order, parallelism};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
@@ -31,6 +32,10 @@ pub(crate) use gate_inputs::archive::{Entry, UnpackError, sent_limit};
 use crate::outputs::hash::Hashing;
 use crate::outputs::manifest::{Chosen, HeldBy, Manifest, Wrote};
 use crate::outputs::walk::{Found, in_context, stamp_of};
+
+/// The most copies of one unpack made at once: a copy reads from the disk and through the virus scanner, so the threads
+/// spend much of their time waiting on more than the processor.
+const COPYING_THREADS: usize = 8;
 
 /// The PC's own files a copy may be made from: the worktree root, and the manifest of the files below it that the PC
 /// sent the box, each path holding a copy's SHA-256 tried in turn; and `go_on`, asked before each copy is made and
@@ -245,16 +250,20 @@ fn extract_into(source: impl Read, destination: &Path, limits: Limits, folder_li
 
 /// The Windows box's [`Place`]: each member and copy written below `root`, through the folders it makes there, which
 /// `folders` counts and checks once for the unpack; a copy no member holds made from the first file below `pc`'s root
-/// that `held` names for it whose bytes still hash to it as they are copied ([`Unpacking::copy_from_pc`]), and every
-/// copy asking `pc`'s `go_on` after each buffer. `pc`'s root is resolved once for the unpack, at its first copy from
-/// the PC.
+/// that `held` names for it whose bytes still hash to it as they are copied ([`Copier::copy_from_pc`]). A list of
+/// copies first has each target's folders made on the calling thread in list order, asking `go_on` before each target
+/// after the first and ending as [`stopped`] when it says no (the first copy's ask is [`in_order`]'s), then makes the
+/// copies on up to [`COPYING_THREADS`] threads over [`in_order`]. `pc`'s root is resolved once before those threads
+/// start when any copy comes from the PC, and the first copy from the PC carries its failure at its place in the order;
+/// every copy asks `go_on` after each buffer.
 struct Unpacking<'a> {
     root: PathBuf,
     folders: Folders,
     pc: &'a PcFiles<'a>,
     held: &'a HeldBy<'a>,
-    /// The final path of `pc`'s root, resolved at the first copy from the PC.
-    inside: OnceCell<PathBuf>,
+    /// The final path of `pc`'s root, resolved once for the unpack when a copy comes from the PC; else why it could not
+    /// be resolved.
+    inside: OnceCell<Result<PathBuf, Unresolved>>,
 }
 
 impl Place for Unpacking<'_> {
@@ -272,17 +281,152 @@ impl Place for Unpacking<'_> {
 
     fn copy(&mut self, entry: &Entry, modified: SystemTime, from: CopyFrom<'_>) -> Result<(), UnpackError> {
         let target = target_below(&self.root, &entry.path, &mut self.folders)?;
+        let copy = Copying { entry, modified, from };
+        self.copy_one(&target, &copy, self.pc.go_on)
+    }
+
+    fn copies(&mut self, copies: &[Copying<'_>], go_on: &dyn Fn() -> bool) -> Result<(), UnpackError> {
+        let mut targets: Vec<PathBuf> = Vec::with_capacity(copies.len());
+        let mut refused: Option<UnpackError> = None;
+        for (index, copy) in copies.iter().enumerate() {
+            if index > 0 && !go_on() {
+                return Err(stopped());
+            }
+            match target_below(&self.root, &copy.entry.path, &mut self.folders) {
+                Ok(target) => targets.push(target),
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        let made = targets.len();
+        let inside = self.pc_inside(copies.iter().any(|copy| copy.from == CopyFrom::Pc));
+        let copier = Copier {
+            root: &self.root,
+            pc_root: self.pc.root,
+            inside,
+            held: self.held,
+        };
+        let work = |index: usize, go_on: &dyn Fn() -> bool| copier.copy(&targets[index], &copies[index], go_on);
+        match in_order(made, parallelism(COPYING_THREADS), &work, go_on) {
+            None => Err(stopped()),
+            Some(Err(error)) => Err(error),
+            Some(Ok(_)) => match refused {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
+/// Why the PC's root could not be resolved for an unpack's copies: the error's kind and text, which a copy from the PC
+/// carries when it is the first one in list order.
+#[derive(Debug)]
+struct Unresolved {
+    kind: io::ErrorKind,
+    said: String,
+}
+
+impl Unresolved {
+    /// The error `error`, met resolving the PC's root, as an unresolved root.
+    fn of(error: &io::Error) -> Unresolved {
+        Unresolved {
+            kind: error.kind(),
+            said: error.to_string(),
+        }
+    }
+
+    /// The error a copy from the PC carries for this unresolved root.
+    fn error(&self) -> io::Error {
+        io::Error::new(self.kind, self.said.clone())
+    }
+}
+
+/// What the copies of one unpack read: the destination `root` they are written below, the PC's `root` and the final
+/// path it resolved to when a copy comes from the PC, and the PC files `held` by SHA-256.
+struct Copier<'a, 'm> {
+    root: &'a Path,
+    pc_root: &'a Path,
+    inside: Option<&'a Result<PathBuf, Unresolved>>,
+    held: &'a HeldBy<'m>,
+}
+
+impl Copier<'_, '_> {
+    /// Writes the copy `copy` at the target `target` below the root: makes the file anew (`create_new`), copies its
+    /// bytes from its member or from a PC file, hashing them as they pass, checks them against `copy`'s entry, asking
+    /// `go_on` after each buffer of a member copy, and sets its last write. Else the refusal.
+    fn copy(&self, target: &Path, copy: &Copying<'_>, go_on: &dyn Fn() -> bool) -> Result<(), UnpackError> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&target)
-            .map_err(|error| in_context(&target, &error))?;
-        match from {
-            CopyFrom::Member(member) => copy_member(&below(&self.root, member), &mut file, &target, entry, self.pc.go_on)?,
-            CopyFrom::Pc => self.copy_from_pc(&mut file, &target, entry)?,
+            .open(target)
+            .map_err(|error| in_context(target, &error))?;
+        match copy.from {
+            CopyFrom::Member(member) => copy_member(&below(self.root, member), &mut file, target, copy.entry, go_on)?,
+            CopyFrom::Pc => self.copy_from_pc(&mut file, target, copy.entry, go_on)?,
         }
-        file.set_modified(modified)
-            .map_err(|error| UnpackError::Fault(in_context(&target, &error)))
+        file.set_modified(copy.modified)
+            .map_err(|error| UnpackError::Fault(in_context(target, &error)))
+    }
+
+    /// Copies into `file`, the new file `target`, the first file below the PC's root that `held` names for `entry`'s
+    /// SHA-256, in the manifest's order, whose bytes hash to it as they are copied, asking `go_on` after each buffer.
+    /// One missing, a link or a junction, outside the root ([`pc_source`]), unreadable, or whose bytes now differ is
+    /// passed over for the next. Else the refusal, naming each file tried and why it was passed over ([`no_pc_file`]),
+    /// or the interrupt. A root that could not be resolved is carried as the refusal of the copy from the PC.
+    fn copy_from_pc(&self, file: &mut File, target: &Path, entry: &Entry, go_on: &dyn Fn() -> bool) -> Result<(), UnpackError> {
+        let Some(inside) = self.inside else {
+            return Err(UnpackError::Fault(io::Error::other(
+                "the PC's root was not resolved for a copy from the PC",
+            )));
+        };
+        let inside = match inside {
+            Ok(inside) => inside.as_path(),
+            Err(unresolved) => return Err(unresolved.error().into()),
+        };
+        let mut tried: Vec<(&str, String)> = Vec::new();
+        for &(path, _) in self.held.get(entry.sha256.as_str()).into_iter().flatten() {
+            let source = match pc_source(&below(self.pc_root, path), inside) {
+                Ok(source) => source,
+                Err(why) => {
+                    tried.push((path, why));
+                    continue;
+                }
+            };
+            match copy_into(source, file, target, entry.size, go_on)? {
+                Ok((sha256, size)) if sha256 == entry.sha256 && size == entry.size => return Ok(()),
+                Ok(_) => tried.push((path, "other content".to_owned())),
+                Err(error) => tried.push((path, format!("unreadable: {error}"))),
+            }
+        }
+        Err(no_pc_file(entry, &tried))
+    }
+}
+
+impl Unpacking<'_> {
+    /// The final path of `pc`'s root, resolved once for the unpack when `needed`, else why it could not be resolved;
+    /// `None` when no copy comes from the PC.
+    fn pc_inside(&self, needed: bool) -> Option<&Result<PathBuf, Unresolved>> {
+        let pc_root = self.pc.root;
+        needed.then(|| {
+            // Resolved as each source's final path is: `canonicalize` is `GetFinalPathNameByHandleW` on the opened folder.
+            self.inside
+                .get_or_init(|| fs::canonicalize(pc_root).map_err(|error| Unresolved::of(&in_context(pc_root, &error))))
+        })
+    }
+
+    /// Makes the single copy `copy` at the target `target`, asking `go_on` after each buffer of a member copy. Else the
+    /// refusal.
+    fn copy_one(&self, target: &Path, copy: &Copying<'_>, go_on: &dyn Fn() -> bool) -> Result<(), UnpackError> {
+        let inside = self.pc_inside(copy.from == CopyFrom::Pc);
+        let copier = Copier {
+            root: &self.root,
+            pc_root: self.pc.root,
+            inside,
+            held: self.held,
+        };
+        copier.copy(target, copy, go_on)
     }
 }
 
@@ -295,40 +439,6 @@ fn copy_member(full: &Path, file: &mut File, target: &Path, entry: &Entry, go_on
         return Err(copy_mismatch(entry, size, &sha256));
     }
     Ok(())
-}
-
-impl Unpacking<'_> {
-    /// Copies into `file`, the new file `target`, the first file below `pc`'s root that `held` names for `entry`'s
-    /// SHA-256, in the manifest's order, whose bytes hash to it as they are copied, asking `pc`'s `go_on` after each
-    /// buffer. One missing, a link or a junction, outside the root ([`pc_source`]), unreadable, or whose bytes now differ is
-    /// passed over for the next. Else the refusal, naming each file tried and why it was passed over ([`no_pc_file`]), or
-    /// the interrupt. The root is resolved once for the unpack, at this first copy from the PC: its error is the refusal
-    /// of that first copy, and an archive with no such copy never resolves it.
-    fn copy_from_pc(&mut self, file: &mut File, target: &Path, entry: &Entry) -> Result<(), UnpackError> {
-        // Resolved as each source's final path is: `canonicalize` is `GetFinalPathNameByHandleW` on the opened folder.
-        let inside = if let Some(inside) = self.inside.get() {
-            inside.as_path()
-        } else {
-            let resolved = fs::canonicalize(self.pc.root).map_err(|error| in_context(self.pc.root, &error))?;
-            self.inside.get_or_init(|| resolved).as_path()
-        };
-        let mut tried: Vec<(&str, String)> = Vec::new();
-        for &(path, _) in self.held.get(entry.sha256.as_str()).into_iter().flatten() {
-            let source = match pc_source(&below(self.pc.root, path), inside) {
-                Ok(source) => source,
-                Err(why) => {
-                    tried.push((path, why));
-                    continue;
-                }
-            };
-            match copy_into(source, file, target, entry.size, self.pc.go_on)? {
-                Ok((sha256, size)) if sha256 == entry.sha256 && size == entry.size => return Ok(()),
-                Ok(_) => tried.push((path, "other content".to_owned())),
-                Err(error) => tried.push((path, format!("unreadable: {error}"))),
-            }
-        }
-        Err(no_pc_file(entry, &tried))
-    }
 }
 
 /// The PC file `full` opened as a copy's source: the file itself, never a link's target, whose final path, as the
@@ -1591,5 +1701,148 @@ mod tests {
         let error = pack(io::sink(), &root, &chosen, &HeldBy::new()).expect_err("a file outside the work folder is refused");
 
         assert!(error.to_string().ends_with("bin/a.dll resolves outside the work folder"), "{error}");
+    }
+
+    /// 200 copies, from members and from PC files, over nested folders: each comes back with its bytes and its listed
+    /// last write.
+    #[test]
+    fn two_hundred_copies_from_members_and_pc_files_come_back_with_their_bytes_and_last_writes() {
+        let folder = scratch("many-copies");
+        let root = folder.join("pc");
+        fs::create_dir_all(&root).expect("the PC root can be made");
+        let member_data: &[u8] = b"the member's bytes";
+        let pc_data: &[u8] = b"the PC's bytes";
+        fs::write(root.join("held.bin"), pc_data).expect("the PC file can be written");
+        let manifest = held_at(&[("held.bin", pc_data)]);
+        let mut listed = vec![member("members/base.bin", member_data)];
+        let mut copies: Vec<(String, &[u8])> = Vec::new();
+        for index in 0..200 {
+            let data = if index % 2 == 0 { member_data } else { pc_data };
+            let path = format!("out/group{}/deep/file-{index}.bin", index % 17);
+            listed.push(copy_of(&path, data));
+            copies.push((path, data));
+        }
+        let archive = raw_items(&[(b"members/base.bin", EntryType::Regular, member_data)], &listed);
+        let destination = folder.join("stage");
+
+        let entries = unpack_from_pc(&archive, &destination, &root, &manifest).expect("the archive unpacks");
+
+        assert_eq!(entries.len(), 201, "the member and 200 copies");
+        let written = UNIX_EPOCH + Duration::from_secs(COPY_WRITTEN);
+        for (path, data) in &copies {
+            let full = destination.join(path);
+            assert_eq!(fs::read(&full).expect("the copy was made"), *data, "{path}");
+            let modified = fs::metadata(&full).and_then(|metadata| metadata.modified()).expect("a last write");
+            assert_eq!(modified, written, "{path}");
+        }
+        assert_eq!(
+            fs::read(destination.join("members").join("base.bin")).expect("the member was made"),
+            member_data
+        );
+    }
+
+    /// Two copies whose PC source changed: the refusal names the one earlier in the list.
+    #[test]
+    fn a_refusal_names_the_earlier_of_two_copies_whose_pc_source_changed() {
+        let folder = scratch("two-changed-copies");
+        let root = folder.join("pc");
+        fs::create_dir_all(&root).expect("the PC root can be made");
+        let wanted: &[u8] = b"wanted";
+        let held = root.join("held.bin");
+        fs::write(&held, wanted).expect("the PC file can be written");
+        let manifest = held_at(&[("held.bin", wanted)]);
+        fs::write(&held, b"other bytes").expect("the PC file changes");
+        let archive = raw_items(&[], &[copy_of("first.bin", wanted), copy_of("second.bin", wanted)]);
+        let destination = folder.join("stage");
+
+        let error = unpack_from_pc(&archive, &destination, &root, &manifest).expect_err("both PC sources changed");
+
+        assert!(!error.members(), "{error}");
+        let (sha256, _) = sha256_of(wanted).expect("bytes hash");
+        assert_eq!(
+            error.to_string(),
+            format!("no PC file still holds the content of first.bin, SHA-256 {sha256}: tried held.bin (other content)")
+        );
+        assert!(!destination.exists(), "the stage is removed");
+    }
+
+    /// A `go_on` that says no at the second copy's target ends the unpack as the interrupt and leaves no stage folder.
+    #[test]
+    fn a_stop_while_the_copies_folders_are_made_ends_the_unpack() {
+        let destination = scratch("stop-folders");
+        let data: &[u8] = b"copy data";
+        let mut listed = vec![member("base.bin", data)];
+        for folder in ["one", "two", "three"] {
+            listed.push(copy_of(&format!("out/{folder}/file.bin"), data));
+        }
+        let archive = raw_items(&[(b"base.bin", EntryType::Regular, data)], &listed);
+        let manifest = Manifest::default();
+        let asked = Cell::new(0_usize);
+        let made = Cell::new(false);
+        let go_on = || {
+            asked.set(asked.get() + 1);
+            made.set(destination.join("out").join("two").exists());
+            asked.get() < 1
+        };
+        let pc = PcFiles {
+            root: Path::new(r"C:\no-pc-files"),
+            manifest: &manifest,
+            go_on: &go_on,
+        };
+
+        let error = unpack(
+            &archive[..],
+            &destination,
+            Limits {
+                bytes: LIMIT,
+                files: MEMBER_LIMIT,
+            },
+            &pc,
+        )
+        .expect_err("the stop ends the unpack");
+
+        assert!(error.is_fault(io::ErrorKind::Interrupted), "{error}");
+        assert_eq!(error.to_string(), "the unpack was stopped while its copies were made");
+        assert_eq!(asked.get(), 1, "the target loop asked before the second target");
+        assert!(!made.get(), "the second target's folders were not made yet when go_on said no");
+        assert!(!destination.exists(), "the stage is removed");
+    }
+
+    /// A `go_on` that says no part-way ends the unpack as the interrupt and leaves no stage folder.
+    #[test]
+    fn a_go_on_that_says_no_part_way_ends_the_unpack_as_the_interrupt_and_leaves_no_stage_folder() {
+        let destination = scratch("stop-part-way");
+        let data: &[u8] = b"copy data";
+        let mut listed = vec![member("a.bin", data)];
+        for index in 0..200 {
+            listed.push(copy_of(&format!("out/file-{index}.bin"), data));
+        }
+        let archive = raw_items(&[(b"a.bin", EntryType::Regular, data)], &listed);
+        let manifest = Manifest::default();
+        let asked = Cell::new(0_usize);
+        let go_on = || {
+            asked.set(asked.get() + 1);
+            asked.get() < 3
+        };
+        let pc = PcFiles {
+            root: Path::new(r"C:\no-pc-files"),
+            manifest: &manifest,
+            go_on: &go_on,
+        };
+
+        let error = unpack(
+            &archive[..],
+            &destination,
+            Limits {
+                bytes: LIMIT,
+                files: MEMBER_LIMIT,
+            },
+            &pc,
+        )
+        .expect_err("the stop ends the unpack");
+
+        assert!(error.is_fault(io::ErrorKind::Interrupted), "{error}");
+        assert_eq!(error.to_string(), "the unpack was stopped while its copies were made");
+        assert!(!destination.exists(), "the stage is removed");
     }
 }
