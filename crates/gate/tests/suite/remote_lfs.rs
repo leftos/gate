@@ -310,6 +310,31 @@ fn an_object_the_pc_lacks_falls_back_lfs_naming_git_lfs_fetch() {
     assert!(not_sent(&case, "out.log").contains("a.bin"), "the line names the path");
 }
 
+/// An object this PC lacks is this PC's failure, which every builder would meet, so the run comes here at once.
+#[test]
+fn an_object_the_pc_lacks_is_not_tried_on_the_next_builder() {
+    let case = client_case("client-lfs-pc-lacks-two");
+    with_lfs_file(&case);
+    let repo = repo_name(&leaf(&case));
+    let routing = json!({
+        "host": "builder",
+        "slots": 2,
+        "repos": { &repo: ["cmd *"] },
+        "outputs": { &repo: [] },
+        "builders": [{ "host": "builder-a", "os": "windows", "slots": 2, "repos": { &repo: ["cmd *"] } }],
+    });
+    crate::support::write_remote_json(&case, &routing.to_string());
+    fs::remove_file(pc_object(&case)).expect("the object can be removed");
+    let steps = ssh_steps(&case, "ssh", &["ok"; 8]);
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &PRINT));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "lfs"], "the first builder's calls alone: {outcome:?}");
+    assert!(has_line(&outcome.stderr, "gate: remote builder-a lfs; running here"), "{outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), ["lfs"]);
+}
+
 #[test]
 fn an_object_whose_bytes_differ_from_its_pointer_falls_back_lfs() {
     let case = lfs_case("client-lfs-pc-differs");

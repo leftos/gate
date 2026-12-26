@@ -302,7 +302,7 @@ pub(super) fn left_after(figures: Figures, spent: Duration) -> Figures {
 
 impl<'r> Run<'r> {
     /// Runs the routed command on the builder, and on the later builders of the route after a refusal for a reason
-    /// worth another builder ([`RETRIED`]): a locked desktop run first takes this PC's desktop queue, waiting up to its
+    /// worth another builder ([`worth_another_builder`]): a locked desktop run first takes this PC's desktop queue, waiting up to its
     /// ceiling behind another locked desktop run of this PC and ending `desktop` past it; then the run takes the
     /// client's work-folder key lock once, the worktree's on every builder, both held until the remote attempt ends
     /// ([`Run::take_locks`]), then tries each builder in turn ([`Run::attempt`]), its remote slot taken into `hold` and
@@ -435,13 +435,14 @@ impl<'r> Run<'r> {
         let Refusal { reason, outcome, held } = refusal;
         let said = self.drop_warm_record(current, reason);
         self.forget_builder(current, reason, console);
-        // A connection lost once the command started ends the walk: the command may have run once already.
+        // A run that never runs here ends its walk when the connection was lost once the command started, as the command
+        // may have run once already; any other run goes on to its next builder, as a fallback here would run it again.
         let never_here = self.never_here(current);
         let early = never_here.map(|_| {
             if outcome.lost_mid_run {
                 Next::Here
             } else {
-                self.next_candidate(first, reason, walk, console)
+                self.next_candidate(first, reason, &outcome, walk, console)
             }
         });
         if let (Some(Next::Here), Some(not_here)) = (&early, never_here) {
@@ -453,7 +454,7 @@ impl<'r> Run<'r> {
         let host = self.give_up(reason, &outcome, held, console);
         let found = match early {
             Some(next) => next,
-            None => self.next_candidate(first, reason, walk, console),
+            None => self.next_candidate(first, reason, &outcome, walk, console),
         };
         let next = match found {
             Next::Interrupted => {
@@ -530,10 +531,10 @@ impl<'r> Run<'r> {
     /// not tried, each looked at counted as tried, at most once a builder ([`Walk::tried`]): `first` itself when a
     /// several-pool wait took another builder's slot, else the first of its later candidates that is built
     /// ([`route::later_run`]), or was built for that wait, one skipped for a reason noted in the log naming it; here
-    /// when the reason is not worth another builder ([`RETRIED`]) or no builder is left. A Ctrl+C raised before a
+    /// when the fallback is not worth another builder ([`worth_another_builder`]) or no builder is left. A Ctrl+C raised before a
     /// candidate is built, or by the time its build returned, built or skipped, ends the walk.
-    fn next_candidate(&self, first: &RemoteRun, reason: FallbackReason, walk: &mut Walk, console: &mut Console) -> Next {
-        if !RETRIED.contains(&reason) {
+    fn next_candidate(&self, first: &RemoteRun, reason: FallbackReason, outcome: &RemoteOutcome, walk: &mut Walk, console: &mut Console) -> Next {
+        if !worth_another_builder(reason, outcome) {
             return Next::Here;
         }
         let Some(decision) = self.would.as_ref() else {
@@ -1135,12 +1136,25 @@ pub(super) fn not_here_line(host: &str, reason: FallbackReason, outcome: &Remote
     }
 }
 
-/// The fallback reasons worth another builder: a builder that is full, busy, cannot be reached, is wedged, or lacks the version,
-/// parity, install, tools or `--lock` the run needs may be one another builder has. Every other reason runs here, and an
-/// `--os`, desktop, `--lock` or `--godot` run ends instead: the PC's own failures (`client`, a copy of a user tool this PC cannot read
-/// among them, `inputs`, `lfs`, and `push`, a snapshot push that failed other than as a connection fails) and those of
-/// the worktree, the desktop or a lost run.
-const RETRIED: [FallbackReason; 9] = [
+/// Whether a run that fell back for `reason` with `outcome` is worth another builder. `inputs` and `lfs` are only when
+/// the box itself refused at its run call ([`RemoteOutcome::run_called`]): before it, the cause is mostly this PC's, such
+/// as a file or an LFS object it cannot send, and every builder would cost a slot wait, a preflight, a push and a
+/// transfer to fail the same way. `push` is unless the client gave its partial-clone hint ([`RemoteOutcome::detail`]),
+/// as objects this PC's clone lacks fail a push to any builder. Every other reason is when [`RETRIED`] lists it.
+fn worth_another_builder(reason: FallbackReason, outcome: &RemoteOutcome) -> bool {
+    match reason {
+        FallbackReason::Inputs | FallbackReason::Lfs => outcome.run_called,
+        FallbackReason::Push => outcome.detail.is_none(),
+        _ => RETRIED.contains(&reason),
+    }
+}
+
+/// The fallback reasons always worth another builder, as another may not share them: a builder may be full, busy,
+/// unreachable or wedged, may lack the version, parity, install, tools or `--lock` the run needs, may have rebooted, and
+/// may hold a work folder of another layout or a refused work root. `inputs`, `lfs` and `push` depend on the outcome
+/// ([`worth_another_builder`]). `client` (this PC could not make the call) and `desktop` are never worth one: they run
+/// here, and an `--os`, desktop, `--lock` or `--godot` run ends instead.
+const RETRIED: [FallbackReason; 12] = [
     FallbackReason::Full,
     FallbackReason::Busy,
     FallbackReason::Unreachable,
@@ -1150,6 +1164,9 @@ const RETRIED: [FallbackReason; 9] = [
     FallbackReason::Tools,
     FallbackReason::Lock,
     FallbackReason::Wedged,
+    FallbackReason::Layout,
+    FallbackReason::Rebooted,
+    FallbackReason::Root,
 ];
 
 /// A line holding a failure marker: its number, counted from 1, and its text as printed.

@@ -6510,13 +6510,40 @@ fn a_run_both_builders_refuse_runs_here_after_trying_each_once() {
     assert!(own[5..].iter().all(has_no_remote_fields), "{own:#?}");
 }
 
+/// A fallback of the first builder, told as the scripted client's steps end it, then the reason it names.
+type Refused = (&'static [&'static str], &'static str);
+
+/// The first builder's steps: its own, then none of the next builder's.
+fn first_builder_steps<'a>(refused: &[&'a str], next: &[&'a str]) -> Vec<&'a str> {
+    [&["on mac-1"][..], refused, &["on builder"], next].concat()
+}
+
 #[test]
 fn every_retried_reason_from_the_first_builder_tries_the_next() {
     let case = two_builder_case("routing-retried-reasons");
-    for reason in ["full", "busy", "unreachable", "version", "parity", "install", "tools", "wedged"] {
-        let refuse = format!("refuse {reason}");
-        let steps = shown(&stub(&case, &["on mac-1", &refuse, "on builder", "status 0"]));
-        let log = format!("{reason}.log");
+    let rows: &[Refused] = &[
+        (&["refuse full"], "full"),
+        (&["refuse busy"], "busy"),
+        (&["refuse unreachable"], "unreachable"),
+        (&["refuse version"], "version"),
+        (&["refuse parity"], "parity"),
+        (&["refuse install"], "install"),
+        (&["refuse tools"], "tools"),
+        (&["refuse lock"], "lock"),
+        (&["refuse wedged"], "wedged"),
+        (&["refuse push"], "push"),
+        (&["run-called", "refuse inputs"], "inputs"),
+        (&["run-called", "refuse lfs"], "lfs"),
+        (&["refuse layout"], "layout"),
+        (&["run-called", "refuse layout"], "layout"),
+        (&["refuse rebooted"], "rebooted"),
+        (&["run-called", "refuse rebooted"], "rebooted"),
+        (&["refuse root"], "root"),
+        (&["run-called", "refuse root"], "root"),
+    ];
+    for (row, &(refused, reason)) in rows.iter().enumerate() {
+        let steps = shown(&stub(&case, &first_builder_steps(refused, &["status 0"])));
+        let log = format!("{row}-{reason}.log");
         // A `full` builder is waited for, not gone on from, so a 1 ms budget spends that wait at once. What the wait,
         // its spent budget and the next builder's take prove is
         // `a_builder_slot_wait_that_spends_the_budget_hands_the_run_to_the_next_builder`.
@@ -6525,52 +6552,62 @@ fn every_retried_reason_from_the_first_builder_tries_the_next() {
         let pid = running.id();
         let outcome = running.finish();
 
-        assert_eq!(outcome.code, Some(0), "{reason}: {outcome:?}");
-        let line = format!("gate: remote mac-1 {reason}; trying builder");
-        assert!(has_line(&outcome.stderr, &line), "{reason}: {outcome:?}");
-        assert!(!outcome.stderr.contains("running here"), "{reason}: {outcome:?}");
+        assert_eq!(outcome.code, Some(0), "{refused:?}: {outcome:?}");
+        let line = match reason {
+            "push" => "gate: the snapshot push to mac-1 failed; trying builder".to_owned(),
+            _ => format!("gate: remote mac-1 {reason}; trying builder"),
+        };
+        assert!(has_line(&outcome.stderr, &line), "{refused:?}: {outcome:?}");
+        assert!(!outcome.stderr.contains("running here"), "{refused:?}: {outcome:?}");
         let own = own(&case, pid);
-        assert_eq!(names(&own), ["queue", "take", "fallback", "take", "release"], "{reason}: {own:#?}");
-        assert_eq!(own[3]["host"], HOST, "{reason}: {own:#?}");
+        assert_eq!(names(&own), ["queue", "take", "fallback", "take", "release"], "{refused:?}: {own:#?}");
+        assert_eq!(own[3]["host"], HOST, "{refused:?}: {own:#?}");
     }
 }
 
 #[test]
 fn every_other_reason_from_the_first_builder_runs_here_without_trying_host() {
     let case = two_builder_case("routing-not-retried");
-    for reason in ["client", "inputs", "lfs", "layout", "desktop", "rebooted", "root"] {
-        let call = case.folder().join(format!("{reason}.json"));
-        let refuse = format!("refuse {reason}");
+    let rows: &[Refused] = &[
+        (&["refuse client"], "client"),
+        (&["run-called", "refuse client"], "client"),
+        (&["refuse desktop"], "desktop"),
+        (&["run-called", "refuse desktop"], "desktop"),
+        (&["refuse inputs"], "inputs"),
+        (&["refuse lfs"], "lfs"),
+        (&["detail a partial clone lacks objects", "refuse push"], "push"),
+    ];
+    for (row, &(refused, reason)) in rows.iter().enumerate() {
+        let call = case.folder().join(format!("{row}.json"));
         let record = format!("record {}", shown(&call));
-        let steps = shown(&stub(&case, &["on mac-1", &refuse, "on builder", &record, "status 0"]));
-        let log = format!("{reason}.log");
+        let steps = shown(&stub(&case, &first_builder_steps(refused, &[&record, "status 0"])));
+        let log = format!("{row}-{reason}.log");
         let running = case.start(&routed_words(&log, &steps, &[], &[r".\tool.exe", "out", "ran here"]));
         let pid = running.id();
         let outcome = running.finish();
 
-        assert_eq!(outcome.code, Some(0), "{reason}: {outcome:?}");
-        assert!(outcome.stdout.contains("ran here"), "{reason}: {outcome:?}");
+        assert_eq!(outcome.code, Some(0), "{refused:?}: {outcome:?}");
+        assert!(outcome.stdout.contains("ran here"), "{refused:?}: {outcome:?}");
         let fell = outcome
             .stderr
             .lines()
-            .find(|line| line.starts_with("gate: remote mac-1 "))
-            .expect("the fallback line names the Mac");
-        assert!(fell.ends_with("; running here"), "{reason}: {fell}");
-        assert!(!outcome.stderr.contains("trying"), "{reason}: {outcome:?}");
-        assert!(!call.exists(), "{reason}: host was never called");
+            .find(|line| line.contains("mac-1") && line.ends_with("; running here"));
+        assert!(fell.is_some(), "{refused:?}: the fallback line names the Mac and ends here: {outcome:?}");
+        assert!(!outcome.stderr.contains("trying"), "{refused:?}: {outcome:?}");
+        assert!(!call.exists(), "{refused:?}: host was never called");
         let own = own(&case, pid);
-        assert_eq!(names(&own), ["queue", "take", "fallback", "take", "release"], "{reason}: {own:#?}");
-        assert_eq!(hosts(&own), [Some(MAC), Some(MAC), Some(MAC), None, None], "{reason}: {own:#?}");
+        assert_eq!(names(&own), ["queue", "take", "fallback", "take", "release"], "{refused:?}: {own:#?}");
+        assert_eq!(hosts(&own), [Some(MAC), Some(MAC), Some(MAC), None, None], "{refused:?}: {own:#?}");
         assert_eq!(own[2]["reason"], reason, "{own:#?}");
     }
 }
 
-/// A first builder whose snapshot push failed falls back `push` and runs here: the second builder is never called, as
-/// the push failed for no reason another builder would not share. A push that failed as a connection fails is
-/// `unreachable`, which [`every_retried_reason_from_the_first_builder_tries_the_next`] covers.
+/// A first builder whose snapshot push failed is followed by the next builder, which runs the command: the push may have
+/// failed for the builder's own disk or repository. A push that failed as a connection fails is `unreachable`, which
+/// [`every_retried_reason_from_the_first_builder_tries_the_next`] covers.
 #[test]
-fn a_failed_push_is_not_tried_on_the_next_builder() {
-    let case = two_builder_case("routing-push-not-retried");
+fn a_failed_push_is_tried_on_the_next_builder() {
+    let case = two_builder_case("routing-push-retried");
     let call = case.folder().join("push.json");
     let record = format!("record {}", shown(&call));
     let steps = shown(&stub(&case, &["on mac-1", "refuse push", "on builder", &record, "status 0"]));
@@ -6579,17 +6616,33 @@ fn a_failed_push_is_not_tried_on_the_next_builder() {
     let outcome = running.finish();
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
+    assert!(!outcome.stdout.contains("ran here"), "{outcome:?}");
     assert!(
-        has_line(&outcome.stderr, "gate: the snapshot push to mac-1 failed; running here"),
+        has_line(&outcome.stderr, "gate: the snapshot push to mac-1 failed; trying builder"),
         "{outcome:?}"
     );
-    assert!(!outcome.stderr.contains("trying"), "{outcome:?}");
-    assert!(!call.exists(), "host was never called");
+    assert!(call.exists(), "host was called");
     let own = own(&case, pid);
     assert_eq!(names(&own), ["queue", "take", "fallback", "take", "release"], "{own:#?}");
-    assert_eq!(hosts(&own), [Some(MAC), Some(MAC), Some(MAC), None, None], "{own:#?}");
+    assert_eq!(hosts(&own), [Some(MAC), Some(MAC), Some(MAC), Some(HOST), Some(HOST)], "{own:#?}");
     assert_eq!(own[2]["reason"], "push", "{own:#?}");
+}
+
+#[test]
+fn a_run_every_builder_fails_to_take_a_push_for_runs_here() {
+    let case = two_builder_case("routing-push-every-builder");
+    let steps = shown(&stub(&case, &["on mac-1", "refuse push", "on builder", "refuse push"]));
+    let outcome = finish(case.gate(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "ran here"])));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(
+        &outcome.stderr,
+        &[
+            "gate: the snapshot push to mac-1 failed; trying builder",
+            "gate: the snapshot push to builder failed; running here",
+        ],
+    );
+    assert_eq!(outcome.stdout.matches("ran here").count(), 1, "{outcome:?}");
 }
 
 #[test]

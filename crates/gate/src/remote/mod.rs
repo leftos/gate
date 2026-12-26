@@ -775,6 +775,8 @@ mod snapshot_only {
 /// <alias>` starts a block of steps that run only for a call to that builder; the steps before the first `on` line run
 /// for every builder without a block of its own, and an alias has one block at most. `lost-after-start` marks the
 /// outcome as a connection lost after the command started, for a `refuse unreachable` or `refuse rebooted` beside it.
+/// `run-called` marks the run call as begun, so a `refuse` beside it is the box's own, and `detail <text>` sets the
+/// outcome's detail, as a failed push's partial-clone hint does.
 #[cfg(feature = "test-seams")]
 mod scripted {
     use std::fs;
@@ -850,6 +852,10 @@ mod scripted {
         InterruptAt(usize),
         /// Ends the client's call of this number as this refusal.
         RefuseAt(usize, FallbackReason),
+        /// Marks the run's call as begun, so a `refuse` step is the builder's own at the run call.
+        RunCalled,
+        /// Sets the outcome's detail, as a failed push's partial-clone hint does.
+        Detail(String),
     }
 
     pub(crate) struct ScriptedClient {
@@ -1021,6 +1027,7 @@ mod scripted {
             "warm-deleted" => Ok(Step::WarmDeleted),
             "cold" => Ok(Step::Cold),
             "lost-after-start" => Ok(Step::LostAfterStart),
+            "run-called" => Ok(Step::RunCalled),
             other => Err(format!("unknown step, or a step without its value: '{other}'")),
         }
     }
@@ -1032,6 +1039,7 @@ mod scripted {
             "record" => Ok(Step::Record(PathBuf::from(operand))),
             "wait" => Ok(Step::Wait(PathBuf::from(operand))),
             "fail-start" => Ok(Step::FailStart(operand.to_owned())),
+            "detail" => Ok(Step::Detail(operand.to_owned())),
             "status" => operand
                 .parse()
                 .map(Step::Status)
@@ -1133,6 +1141,8 @@ mod scripted {
             Step::Interrupt => call.interrupt.into_iter().for_each(Interrupt::raise),
             Step::Killed => outcome.killed = true,
             Step::Status(status) => outcome.status = *status,
+            Step::RunCalled => outcome.run_called = true,
+            Step::Detail(text) => outcome.detail = Some(text.clone()),
             Step::Adjusted(seconds) => outcome.adjusted = Some(*seconds),
             Step::BoxKilled(kill) => {
                 outcome.killed = true;
@@ -1309,7 +1319,7 @@ mod scripted {
             let text = "out ran there\nerr error CS1002: x\n\nrecord C:\\a b\\call.json\r\nwait go\ninterrupt\nkilled\n\
                         status -1\nrefuse rebooted\nfail-start no pwsh\nrefuse cold\nwarmed\n\
                         warm-failed commands command stopped with status 2\nwarm-failed refused the builder refused: busy\n\
-                        warm-deleted\ncold\n";
+                        warm-deleted\ncold\nrun-called\ndetail a hint\n";
             assert_eq!(
                 parse(text),
                 Ok(vec![
@@ -1328,6 +1338,8 @@ mod scripted {
                     Step::WarmFailed(WarmFailure::Refused, "the builder refused: busy".to_owned()),
                     Step::WarmDeleted,
                     Step::Cold,
+                    Step::RunCalled,
+                    Step::Detail("a hint".to_owned()),
                 ])
             );
             assert_eq!(parse(""), Ok(Vec::new()), "no steps");

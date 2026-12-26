@@ -2053,6 +2053,35 @@ fn a_failed_push_falls_back_push_and_names_it() {
     assert!(!outcome.stderr.contains("partial clone"), "no partial-clone hint: {outcome:?}");
 }
 
+/// A push that fails as a partial clone's does, git saying its promisor remote could not give an object (here the
+/// builder's `pre-receive` hook says so), would fail to every builder, so the run comes here at once, its line saying
+/// the hint.
+#[test]
+fn a_partial_clone_push_is_not_tried_on_the_next_builder() {
+    let case = next_builder_case("client-push-partial-two");
+    let first_steps = ssh_steps(&case, "first", &["ok"; 8]);
+    let first = finish(client_gate(&case, "first.log", &first_steps, &[r".\tool.exe", "out", "a"]));
+    assert_eq!(first.code, Some(0), "{first:?}");
+    let hooks = Path::new(&bare_of(&case)).join("hooks");
+    fs::create_dir_all(&hooks).expect("the hooks folder can be made");
+    let hook = "#!/bin/sh\necho 'could not fetch an object from promisor remote' >&2\nexit 1\n";
+    fs::write(hooks.join("pre-receive"), hook).expect("the hook can be written");
+    write(&case, "a.txt", "changed\n");
+    let steps = ssh_steps(&case, "second", &["ok"; 8]);
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "out", "ran here"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight"], "the first builder's call alone: {outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), ["push"], "{outcome:?}");
+    let head = format!("gate: the snapshot push to {FIRST_BUILDER} failed (");
+    let line = outcome.stderr.lines().find(|line| line.starts_with(&head));
+    assert!(
+        line.is_some_and(|line| line.ends_with("; running here")),
+        "the hint, then here: {outcome:?}"
+    );
+}
+
 /// A worktree whose runs alternate between `builder-a` and `host` bridges each push on the snapshot that builder last
 /// received, kept at a ref of its own: going back to `builder-a` after `host` sends only the difference, never host's
 /// snapshot and its whole tree.
