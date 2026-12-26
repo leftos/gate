@@ -10010,14 +10010,14 @@ enum Held {
     Waiting,
 }
 
-/// The path the command of a [`Held::Waiting`] run waits for, which the case creates once it has asserted the run's
-/// outcome.
+/// The path the command of a [`Held::Waiting`] run, or the box of a lost-connection run ([`lost_and_booted`]), waits
+/// for, created once the client has ended.
 fn let_go_path(case: &Case) -> PathBuf {
     case.folder().join("ssh").join("let-go")
 }
 
 /// Creates the let-go path of its case ([`let_go_path`]) when dropped, so the command of a [`Held::Waiting`] run, and
-/// the box's run with it, ends whether the case's assertions passed or not.
+/// the box's run with it, or a box parked at that path, ends whether what came before the drop passed or panicked.
 struct LetGo<'c>(&'c Case);
 
 impl Drop for LetGo<'_> {
@@ -10431,7 +10431,8 @@ const CHANGING_WITH_A_DUMP: [&str; 9] = [r".\tool.exe", "write", "new.txt", "x",
 enum Parked {
     /// It finds its client gone, which lets it go, and packs the failed run's set.
     UntilGone,
-    /// It stays parked until the case creates [`let_go_path`], so the outputs call after the loss finds its run going.
+    /// It stays parked until [`lost_and_booted`] lets it go once the client has ended, so the outputs call after the
+    /// loss finds its run going.
     UntilLetGo,
 }
 
@@ -10439,7 +10440,8 @@ enum Parked {
 /// the stand-in's job, until the box parks before its pack (`--test-box-park-outputs` at [`let_go_path`]); the run
 /// call's connection is then lost (`away-then-drop`), the box running on as `parked` says. The preflight and the boot
 /// query after the loss say the same boot time, so the loss is a lost connection, not a restart; the stand-in passes
-/// the stop and the calls after it. The client is also given the words `extra`. Its case, steps file and outcome.
+/// the stop and the calls after it. The client is also given the words `extra`. Once the client has ended, the box is
+/// let go and seen to end ([`let_go_and_see_the_box_end`]). Its case, steps file and outcome.
 fn lost_after_its_start(name: &str, failure: &[&str], command: &[&str], parked: Parked, extra: &[&str]) -> (Case, PathBuf, Outcome) {
     lost_and_booted(name, (failure, command), parked, extra, BOOTED)
 }
@@ -10465,7 +10467,11 @@ fn lost_and_booted(name: &str, (failure, command): (&[&str], &[&str]), parked: P
     };
     let mut gate = client_gate_tuned(&case, "out.log", &steps, &tuned, command);
     gate.env(BOX_SEAMS_VARIABLE, seams);
-    let outcome = finish(gate);
+    let outcome = {
+        let _let_go = LetGo(&case);
+        finish(gate)
+    };
+    let_go_and_see_the_box_end(&case);
     (case, steps, outcome)
 }
 
@@ -10523,7 +10529,6 @@ fn a_lost_run_whose_pack_outlasts_the_cut_wait_says_transfer_failed_and_stays_lo
         Parked::UntilLetGo,
         &["--test-remote-cut-wait-ms", "500"],
     );
-    let _let_go = LetGo(&case);
 
     assert_eq!(outcome.code, Some(255), "{outcome:?}");
     assert!(outcome.stderr.contains(LOST_LINE), "{outcome:?}");
