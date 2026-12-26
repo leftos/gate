@@ -7,7 +7,7 @@
 - [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
 - [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
 - [ ] GATE-1293 Find why the Windows builder's work volume wedges, and say a wedged builder is not unreachable — Urgent · Remote
-- [ ] GATE-1367 Let a short run start when every light slot holds a long one — High · Local gate
+- [/] GATE-1367 Let a short run start when every light slot holds a long one — High · Local gate
 - [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
 - [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
@@ -19,11 +19,9 @@
 - [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
 - [ ] GATE-1361 Keep the runs on the Windows builder from using all its memory — High · Remote
 - [/] GATE-1363 Offer the Mac mini every test, format and check it can run — High · Remote
-- [/] GATE-1364 Journal a run refused at routing, and report it to the local-run watch — High · Remote
-- [/] GATE-1365 Try the other builders before a routed run falls back to this PC, whatever the reason — High · Remote
-- [ ] GATE-1366 Journal a run's peak memory, and log a builder's commit against its limit — High · Remote
-- [/] GATE-1368 Say a Windows builder's committed memory and limit in the run's log — High · Remote
-- [/] GATE-1369 Write a run's peak committed memory on its release line — High · Remote
+- [/] GATE-1370 Let a command that brings nothing back use a later work folder, whatever its repo's outputs — High · Remote
+- [ ] GATE-1375 End the box a lost-connection suite case leaves parked on the builder — High · Remote
+- [ ] GATE-1377 Refuse a long run here that no routing pattern covers, unless it gives a reason — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
@@ -365,6 +363,8 @@
 - [!] GATE-1338 Route career-driver's Godot exports once its own export template is on the builder
 - [ ] GATE-1340 Say in a run's log that it waits behind a builder's drain, instead of repeating the version line
 - [ ] GATE-1351 Keep a drain record another run is removing from failing a routed run's slot step
+- [ ] GATE-1374 Let no write to a stalled client delay the Windows box's kill of a command past its ceiling
+- [ ] GATE-1376 Report long light runs in the local-run watch, not heavy ones alone
 
 ## Cutover sweep
 
@@ -531,6 +531,8 @@
 - [ ] GATE-1314 Start gate.exe without loading user32 through ole32
 - [ ] GATE-1316 Keep a stop marker that another job's stop would overwrite on the Unix box
 - [ ] GATE-1359 Decide whether a routed run waits longer than 60 s for a slot when this PC is busy too
+- [ ] GATE-1371 Give a commit's hooks here the time they need when builders refuse its stage
+- [ ] GATE-1372 Fall back here when a partial clone cannot give git write-tree an object
 
 ## Design files
 
