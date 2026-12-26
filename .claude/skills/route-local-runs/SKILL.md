@@ -1,11 +1,13 @@
 ---
 name: route-local-runs
-description: Use when the local-run watch reports pending shapes, when a gate session starts and arms its watches, when a heavy gate ran on this PC that looks as if it should have routed, or when asked why a command ran locally or to sweep or fix local heavy runs.
+description: Use when the local-run watch reports pending shapes, when a gate session starts and arms its watches, when a heavy or a long light gate ran on this PC that looks as if it should have routed, or when asked why a command ran locally or to sweep or fix local runs.
 ---
 
 # Route local runs
 
-A gate session keeps a background watch on the journal. When a new kind of heavy gate runs on this PC for 60 s or more, the watch ends and reports it, and the session decides that **shape** at once: routes it, books what blocks it, or records why it stays local. The owner is not asked; each `remote.json` change is listed for them afterwards.
+A gate session keeps a background watch on the journal. When a new kind of heavy gate runs on this PC for 60 s or more, or a light one for 180 s or more, the watch ends and reports it, and the session decides that **shape** at once: routes it, books what blocks it, or records why it stays local. The owner is not asked; each `remote.json` change is listed for them afterwards.
+
+A light run the gate itself kept here because it is proven faster here (`faster here`) is never reported.
 
 It also reports a run of any length that was **refused** before it queued because no pattern matched it: a `--os`, `--builder`, `--lock`, `--godot` or `--desktop hidden` run never falls back here, so its caller got exit 2 and nothing ran.
 

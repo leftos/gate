@@ -1,7 +1,8 @@
-"""Wake a gate session when a new kind of heavy gate ran on this PC.
+"""Wake a gate session when a new kind of long gate run stayed on this PC.
 
-Reads the gate journal's release lines, groups the heavy runs that stayed here for
-at least a minimum time into normalized command shapes, beside them the runs of any
+Reads the gate journal's release lines, groups the heavy runs of at least a minute and
+the light runs of at least three that stayed here into normalized command shapes (a
+light run the gate kept here as faster here never counts), beside them the runs of any
 kind refused before they queued for want of a pattern, each a shape of its own, and
 prints for each pending shape whether a pattern matched its latest run, as the gate
 journalled it, or matches its words now, as ``gate remote match`` says, how many of the
@@ -53,6 +54,7 @@ NUMBER_TOKEN = re.compile(r"(?<=[\s=])\d[\d.,:-]*(?=\s|$)")
 CURSOR_HOURS = 24
 ARCHIVE_DAYS = 7
 DEFAULT_MIN_SECONDS = 60.0
+DEFAULT_MIN_LIGHT_SECONDS = 180.0
 DEFAULT_SETTLE = 300.0
 DEFAULT_HOURS = 8.0
 DEFAULT_POLL = 30.0
@@ -65,6 +67,8 @@ UNREAD = object()
 GATE_KEYS = {"claude-config": "claude"}
 # The `notRouted` token of a command none of its repo's patterns matched.
 NO_PATTERN = "no pattern"
+# The `notRouted` token of a light run the gate itself kept here.
+FASTER_HERE = "faster here"
 # The `notRouted` tokens of a refused run that a pattern would have let route.
 MISSING_PATTERN = (NO_PATTERN, "no desktop pattern")
 # What asks the gate which pattern a command of a repo matches, without the two operands.
@@ -110,6 +114,7 @@ class Options:
     remote: Path
     state: Path
     min_seconds: float = DEFAULT_MIN_SECONDS
+    min_light_seconds: float = DEFAULT_MIN_LIGHT_SECONDS
     settle: float = DEFAULT_SETTLE
     poll: float = DEFAULT_POLL
     hours: float = DEFAULT_HOURS
@@ -340,18 +345,34 @@ def kept_here(command: str) -> bool:
     return not named
 
 
-def counts(event: dict[str, Any], cursor: datetime, min_seconds: float) -> bool:
-    """Whether a journal line is a heavy local run after the cursor that took long enough."""
-    if event.get("event") != "release" or event.get("kind") != "heavy":
+def counts(event: dict[str, Any], cursor: datetime, options: Options) -> bool:
+    """Whether a journal line is a local run after the cursor that took long enough.
+
+    A heavy run takes a minute and a light one three, by the options' minimums.
+    """
+    if event.get("event") != "release":
         return False
     if event.get("remote") is True:
         return False
     if not after_cursor(event, cursor):
         return False
-    seconds = wall_seconds(event)
-    if seconds is None or seconds < min_seconds:
+    return long_enough(event, options) and not left_out(event)
+
+
+def long_enough(event: dict[str, Any], options: Options) -> bool:
+    """Whether a release line's time reaches its kind's minimum.
+
+    Only a heavy or a light run has one, and a light run kept here as faster here has none.
+    """
+    kind = event.get("kind")
+    if kind == "heavy":
+        minimum = options.min_seconds
+    elif kind == "light" and event.get("notRouted") != FASTER_HERE:
+        minimum = options.min_light_seconds
+    else:
         return False
-    return not left_out(event)
+    seconds = wall_seconds(event)
+    return seconds is not None and seconds >= minimum
 
 
 def left_out(event: dict[str, Any]) -> bool:
@@ -441,7 +462,7 @@ def counted_runs(
     runs: list[Run] = []
     for event in events:
         refused = counts_refusal(event, cursor)
-        if not refused and not counts(event, cursor, options.min_seconds):
+        if not refused and not counts(event, cursor, options):
             continue
         moment = census.parse_time(event.get("time"))
         start = started_at(event)
@@ -1096,7 +1117,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(
         prog="watch_local.py",
-        description="Report the heavy gate runs that stayed on this PC and need a routing decision.",
+        description="Report the heavy gate runs of a minute and the light ones of three "
+        "that stayed on this PC and need a routing decision.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
@@ -1108,6 +1130,9 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--remote", type=Path, default=default_remote())
         command.add_argument("--state", type=Path, default=default_state())
         command.add_argument("--min-seconds", type=float, default=DEFAULT_MIN_SECONDS)
+        command.add_argument(
+            "--min-light-seconds", type=float, default=DEFAULT_MIN_LIGHT_SECONDS
+        )
         command.add_argument("--since", type=iso_time, default=None)
         command.set_defaults(
             settle=DEFAULT_SETTLE, hours=DEFAULT_HOURS, poll=DEFAULT_POLL
@@ -1130,6 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
             remote=args.remote,
             state=args.state,
             min_seconds=args.min_seconds,
+            min_light_seconds=args.min_light_seconds,
             settle=args.settle,
             poll=args.poll,
             hours=args.hours,

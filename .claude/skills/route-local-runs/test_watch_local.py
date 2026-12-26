@@ -274,7 +274,7 @@ class ShapeTests(unittest.TestCase):
 
 
 class CountingTests(Case):
-    """What counts as a heavy run that stayed here, one rule per case."""
+    """What counts as a run that stayed here, one rule per case."""
 
     def test_a_short_run_does_not_count(self) -> None:
         self.write_events(
@@ -331,11 +331,69 @@ class CountingTests(Case):
         self.assertEqual(status, 0)
         self.assertEqual(text.strip(), "local-runs: nothing pending")
 
-    def test_a_light_run_does_not_count(self) -> None:
-        self.write_events(release(1, START, kind="light"))
+    def test_a_light_run_under_three_minutes_does_not_count(self) -> None:
+        self.write_events(release(1, START, kind="light", wall=179.0))
         status, text = self.scan()
         self.assertEqual(status, 0)
         self.assertEqual(text.strip(), "local-runs: nothing pending")
+
+    def test_a_light_run_of_three_minutes_counts(self) -> None:
+        self.write_events(release(1, START, kind="light", wall=180.0))
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertIn("  shape: cargo build --workspace", text)
+
+    def test_a_light_run_kept_here_as_faster_does_not_count(self) -> None:
+        self.write_events(
+            release(1, START, kind="light", wall=600.0, notRouted="faster here")
+        )
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertEqual(text.strip(), "local-runs: nothing pending")
+
+    def test_a_routed_light_run_does_not_count(self) -> None:
+        self.write_events(release(1, START, kind="light", wall=600.0, remote=True))
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertEqual(text.strip(), "local-runs: nothing pending")
+
+    def test_a_critical_run_does_not_count(self) -> None:
+        self.write_events(release(1, START, kind="critical", wall=600.0))
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertEqual(text.strip(), "local-runs: nothing pending")
+
+    def scan_command(self, *extra: str) -> str:
+        """What ``scan`` prints on the command line with ``extra`` options and no state."""
+        self.state.unlink(missing_ok=True)
+        argv = ["scan", "--journal", str(self.journal), "--remote", str(self.remote)]
+        argv += ["--state", str(self.state), "--since", "2026-11-02T11:00:00Z"]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            status = watch_local.main([*argv, *extra])
+        self.assertEqual(status, 0)
+        return out.getvalue()
+
+    def test_a_light_run_s_minimum_is_its_own_option(self) -> None:
+        self.write_events(release(1, START, kind="light", wall=61.0))
+        self.assertIn(
+            "  shape: cargo build --workspace",
+            self.scan_command("--min-light-seconds", "60"),
+        )
+        self.assertEqual(
+            self.scan_command("--min-seconds", "1").strip(),
+            "local-runs: nothing pending",
+        )
+
+    def test_a_heavy_and_a_light_run_of_one_command_are_one_shape(self) -> None:
+        self.write_events(
+            release(1, START, wall=70.0),
+            release(1, START + timedelta(minutes=1), kind="light", wall=200.0),
+        )
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        self.assertIn("runs=2 seconds=270", text)
+        self.assertEqual(text.count("  shape: "), 1)
 
     def test_a_run_before_the_cursor_does_not_count(self) -> None:
         self.write_events(release(1, START - timedelta(hours=2)))
