@@ -7104,6 +7104,8 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   To count git processes, set `GIT_TRACE2_EVENT=<folder>`: each git writes a trace file there, at near-zero cost. A process tracer built on WMI is too heavy to time with, since it slows the very starts it counts.
 - **What a routed case costs.** A routed case's time is about its git process count divided by the PC's git start rate, so 16 test threads queue on git starts, not on CPU. A change that makes the suite faster removes git processes or makes each start cheaper; adding threads does not.
+
+  The suite uses every core. A cap on how many cases run at once does not make other repos' short runs on the same builder faster, so it has none.
 - **Test seams.**
 
   Hidden `--test-*` flags, compiled only with the `test-seams` cargo feature, set the timing knobs: `--test-sample-ms` (sample period), `--test-heartbeat-ms` (wait heartbeat; on `gate box` the command heartbeat's period), `--test-poll-ms` (fallback poll), `--test-stall-ms` (stall window below a second) and `--test-stall-from-output` (the local watchdog's stall window runs only from the command's first output byte, so a quiet start is no stall; `--test-print-request` shows it as `testSeams.stallFromOutput`) and `--test-load-window-ms` (the length of each window of an `--alone` run's load snapshot, in place of 3 s; `--test-print-request` shows it as `testSeams.loadWindowMs`, after `stallMs`).
