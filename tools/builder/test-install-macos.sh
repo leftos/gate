@@ -2,7 +2,9 @@
 # Tests install-macos.sh without downloading anything or touching the real HOME: the argument handling, the Homebrew
 # and FFmpeg steps' dry run, their --admin refusals, the System step's dry run with its prune-job plist (linted where
 # plutil exists), the builder-home parse of dscl's output, the Login PATH block in a temporary HOME, the Cargo config
-# step's build.incremental merge in a temporary CARGO_HOME, the Private home step and the root refusal. Runs on macOS and in Git Bash.
+# step's build.incremental merge in a temporary CARGO_HOME, the Private home step, the PowerShell startup profile step
+# against a stub pwsh (the profile installed read-only and replaced on rerun, no profile written, no pwsh) and the root
+# refusal. Runs on macOS and in Git Bash.
 # Usage: bash tools/builder/test-install-macos.sh
 set -euo pipefail
 
@@ -20,7 +22,8 @@ run_as() {
     local uid="$1"
     shift
     set +e
-    env HOME="$home" CARGO_HOME="$scratch/cargo" INSTALL_MACOS_TEST_UID="$uid" bash "$script" "$@" >"$scratch/out" 2>&1
+    env HOME="$home" XDG_CACHE_HOME="$home/.cache" CARGO_HOME="$scratch/cargo" INSTALL_MACOS_TEST_UID="$uid" \
+        bash "$script" "$@" >"$scratch/out" 2>&1
     rc=$?
     set -e
 }
@@ -91,6 +94,7 @@ expected_steps='Private home
 .NET SDK 11.0.101
 .NET workload wasm-tools
 PowerShell 7.6.6
+PowerShell startup profile
 Node.js 24.20.0
 pnpm 12.5.1
 uv 0.12.18 and prek 0.5.0
@@ -443,6 +447,53 @@ case_private_home_refuses_a_link() {
     expect rc_is 1 && expect has 'is a symlink; point HOME at the builder'"'"'s own folder'
 }
 
+pwsh_cache="$home/.cache/powershell"
+pwsh_profile="$pwsh_cache/StartupProfileData-NonInteractive"
+
+# Makes $1 a prefix whose bin/pwsh runs the line in $2 when called as the step calls it, and does nothing otherwise,
+# so the summary's --version call writes no profile. An old, writable profile stands in the test HOME's cache.
+pwsh_stub() {
+    mkdir -p "$1/bin" "$pwsh_cache"
+    printf '%s\n' '#!/usr/bin/env bash' \
+        '[ "$*" = "-NoProfile -NonInteractive -Command '"'ok'"'" ] || exit 0' "$2" >"$1/bin/pwsh"
+    chmod +x "$1/bin/pwsh"
+    rm -f "$pwsh_profile"
+    printf 'old profile' >"$pwsh_profile"
+}
+
+case_pwsh_profile() {
+    local prefix="$scratch/p-profile" pass
+    pwsh_stub "$prefix" \
+        'mkdir -p "$XDG_CACHE_HOME/powershell" && printf stub >"$XDG_CACHE_HOME/powershell/StartupProfileData-NonInteractive"'
+    for pass in first second; do
+        run --prefix "$prefix" --only 'PowerShell startup'
+        expect rc_is 0 &&
+            expect [ "$(cat "$pwsh_profile")" = stub ] &&
+            expect absent "$pwsh_cache/.StartupProfileData-NonInteractive.new" &&
+            expect absent "$prefix/downloads/pwsh-profile" || return 1
+        # Git Bash cannot hold a file's mode, so it is checked on the Unix boxes only.
+        case "$(uname -s)" in
+            Darwin | Linux) expect [ "$(mode_of "$pwsh_profile")" = 444 ] || return 1 ;;
+        esac
+    done
+}
+
+case_pwsh_profile_not_written() {
+    local prefix="$scratch/p-profile-none"
+    pwsh_stub "$prefix" 'exit 0'
+    run --prefix "$prefix" --only 'PowerShell startup'
+    expect rc_is 1 &&
+        expect has 'pwsh wrote no startup profile' &&
+        expect [ "$(cat "$pwsh_profile")" = 'old profile' ] &&
+        expect absent "$prefix/downloads/pwsh-profile"
+}
+
+case_pwsh_profile_no_pwsh() {
+    local prefix="$scratch/p-profile-missing"
+    run --prefix "$prefix" --only 'PowerShell startup'
+    expect rc_is 1 && expect has "$prefix/bin/pwsh is missing: run the PowerShell step first"
+}
+
 case_root_refused() {
     run_as 0 --prefix "$scratch/p-root" --only cargo-nextest
     expect rc_is 2 && expect has "running as root: the toolchain steps must land in the builder user's home" &&
@@ -458,9 +509,9 @@ case_root_step_beside_system_refused() {
 case_list_homebrew() {
     run --list
     expect rc_is 0 &&
-        expect [ "$(sed -n '18p' "$scratch/out")" = 'Homebrew' ] &&
-        expect [ "$(sed -n '19p' "$scratch/out")" = 'FFmpeg' ] &&
-        expect [ "$(sed -n '20p' "$scratch/out")" = 'Login PATH' ]
+        expect [ "$(sed -n '19p' "$scratch/out")" = 'Homebrew' ] &&
+        expect [ "$(sed -n '20p' "$scratch/out")" = 'FFmpeg' ] &&
+        expect [ "$(sed -n '21p' "$scratch/out")" = 'Login PATH' ]
 }
 
 # The dry run comes before the steps may change the machine: it prints both steps' commands and logs SKIP for both.
@@ -573,6 +624,9 @@ check 'the Cargo config step finds quoted and dotted build keys' case_cargo_conf
 check 'the Cargo config step refuses an inline build table and an incremental key set twice' case_cargo_config_refusals
 check 'the Private home step makes the home mode 0700 and says so only when it changes it' case_private_home
 check 'a home that is a link is refused' case_private_home_refuses_a_link
+check 'the PowerShell startup profile step installs the profile read-only, and again on rerun' case_pwsh_profile
+check 'a pwsh that writes no startup profile fails the step and leaves the old one' case_pwsh_profile_not_written
+check 'the PowerShell startup profile step without pwsh fails' case_pwsh_profile_no_pwsh
 check 'a toolchain step as root is refused' case_root_refused
 check 'a toolchain step beside System under --system as root is refused' case_root_step_beside_system_refused
 

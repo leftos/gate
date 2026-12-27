@@ -276,6 +276,29 @@ step_pwsh() {
     ln -sfn "$dir/pwsh" "$prefix/bin/pwsh"
 }
 
+# Every pwsh reads and rewrites one startup profile under the cache folder. Processes that start together write it over
+# each other, and a damaged one crashes later starts before they run their script (dotnet/runtime#121977,
+# PowerShell/PowerShell#26528). A read-only profile is still read and never rewritten, so the step has one pwsh write
+# it into a scratch cache and renames a read-only copy over the real one, which a pwsh starting meanwhile reads whole.
+step_pwsh_profile() {
+    local scratch="$prefix/downloads/pwsh-profile" name=StartupProfileData-NonInteractive
+    local dir="${XDG_CACHE_HOME:-$HOME/.cache}/powershell"
+    [ -x "$prefix/bin/pwsh" ] || fail "$prefix/bin/pwsh is missing: run the PowerShell step first"
+    rm -rf "$scratch"
+    mkdir -p "$scratch"
+    XDG_CACHE_HOME="$scratch" "$prefix/bin/pwsh" -NoProfile -NonInteractive -Command "'ok'" </dev/null >/dev/null 2>&1
+    if [ ! -s "$scratch/powershell/$name" ]; then
+        rm -rf "$scratch"
+        fail 'pwsh wrote no startup profile'
+    fi
+    mkdir -p "$dir"
+    rm -f "$dir/.$name.new"
+    cp "$scratch/powershell/$name" "$dir/.$name.new"
+    chmod 444 "$dir/.$name.new"
+    mv -f "$dir/.$name.new" "$dir/$name"
+    rm -rf "$scratch"
+}
+
 step_node() {
     # From https://nodejs.org/dist/v24.20.0/SHASUMS256.txt
     fetch 'https://nodejs.org/dist/v24.20.0/node-v24.20.0-darwin-arm64.tar.gz'
@@ -926,6 +949,7 @@ step '.NET SDK 8.0.428' step_dotnet_8
 step '.NET SDK 11.0.101' step_dotnet_11
 step '.NET workload wasm-tools' step_wasm_tools
 step 'PowerShell 7.6.6' step_pwsh
+step 'PowerShell startup profile' step_pwsh_profile
 step 'Node.js 24.20.0' step_node
 step 'pnpm 12.5.1' step_pnpm
 step 'uv 0.12.18 and prek 0.5.0' step_uv_prek
