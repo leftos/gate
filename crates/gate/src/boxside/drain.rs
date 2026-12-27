@@ -305,17 +305,14 @@ fn command_jobs(root: &Path, now: SystemTime) -> Result<CommandJobs, String> {
     Ok(found)
 }
 
-/// The entry `name` beneath `folder`, opened for reading, sharing everything; `None` when nothing has the name.
+/// The entry `name` beneath `folder`, opened for reading, sharing everything; `None` when nothing has the name or its
+/// delete is pending.
 pub(super) fn existing(folder: &File, name: &str) -> io::Result<Option<File>> {
-    match gate_win32::open_beneath(folder, name, Share::All) {
-        Ok(found) => Ok(Some(found)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    gate_win32::open_beneath_if_there(folder, name, FILE_GENERIC_READ, Share::All, Make::Open)
 }
 
 /// The text of the file `name` beneath `folder` and the Unix second of its last write; `None` when nothing has the
-/// name.
+/// name or its delete is pending.
 pub(super) fn read_text(folder: &File, name: &str) -> io::Result<Option<(String, u64)>> {
     let Some(mut file) = existing(folder, name)? else {
         return Ok(None);
@@ -339,7 +336,7 @@ pub(super) fn write_text(folder: &File, name: &str, text: &str, security: &Descr
 }
 
 /// Whether the file `name` beneath `folder` is held open, shared with no one, by a live process: one that cannot be
-/// deleted for sharing. A dead one is removed.
+/// deleted for sharing. A dead one is removed; one whose delete is already pending counts as gone, not held.
 pub(super) fn held_open(folder: &File, name: &str) -> io::Result<bool> {
     match removed(folder, name) {
         Ok(_) => Ok(false),
@@ -358,13 +355,12 @@ pub(super) fn held_share_none(folder: &File, name: &str, security: &Descriptor) 
     }
 }
 
-/// Removes the entry `name` beneath `folder` as itself; whether there was one. A file another process holds open
-/// without delete sharing is the system's sharing violation.
+/// Removes the entry `name` beneath `folder` as itself; whether there was one, none for a file whose delete is already
+/// pending. A file another process holds open without delete sharing is the system's sharing violation.
 pub(super) fn removed(folder: &File, name: &str) -> io::Result<bool> {
-    match gate_win32::open_beneath_as(folder, name, DELETE | FILE_READ_ATTRIBUTES, Share::All, Make::Open) {
-        Ok(found) => gate_win32::delete_opened(&found).map(|()| true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+    match gate_win32::open_beneath_if_there(folder, name, DELETE | FILE_READ_ATTRIBUTES, Share::All, Make::Open)? {
+        Some(found) => gate_win32::delete_opened(&found).map(|()| true),
+        None => Ok(false),
     }
 }
 
@@ -1055,6 +1051,8 @@ mod tests {
     use crate::console::Console;
 
     use super::{barrier_stands, root_text};
+    use super::{existing, held_open, read_text, removed};
+    use gate_win32::Share;
 
     /// A payload naming the session `session` with the nonce `nonce`.
     fn payload_of(nonce: &str, session: &str) -> gate_wire::Payload {
@@ -1638,5 +1636,88 @@ mod tests {
             .err()
             .expect("an outputs renewal whose drain lock stays held fails, its run having nothing to fall back to");
         assert_eq!(why, held_line(&root.join("drain").join("lock")), "it says the same line as today");
+    }
+
+    /// Marks `path`'s delete pending through a handle opened with `DELETE` access, as the legacy delete does, and
+    /// closes that handle; returns the handle that holds the file open, keeping its name and its delete pending.
+    fn mark_delete_pending(path: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
+
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(Share::All.mode())
+            .open(path)
+            .expect("a second handle holds the pending file");
+        let marker = fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(Share::All.mode())
+            .open(path)
+            .expect("the pending file can be opened to delete");
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).expect("the structure is small");
+        // SAFETY: the handle is open for the whole call, and `info` is a filled-in structure of `size` bytes.
+        let marked = unsafe { SetFileInformationByHandle(marker.as_raw_handle(), FileDispositionInfo, (&raw const info).cast(), size) };
+        assert_ne!(marked, 0, "the legacy delete is set: {}", std::io::Error::last_os_error());
+        drop(marker);
+        assert!(path.exists(), "the name stays while the holder's handle is open");
+        holder
+    }
+
+    #[test]
+    fn a_record_whose_delete_is_pending_counts_as_removed() {
+        let (root, held) = scratch_root("pending-removed");
+        fs::write(root.join("record"), "text").expect("the record can be written");
+        let holder = mark_delete_pending(&root.join("record"));
+        let answered = |result: std::io::Result<bool>| result.map_err(|error| error.raw_os_error());
+
+        assert_eq!(answered(removed(&held, "record")), Ok(false), "a pending delete is no file to remove");
+        assert_eq!(answered(held_open(&held, "record")), Ok(false), "and no live holder");
+
+        drop(holder);
+        assert!(!root.join("record").exists(), "the record goes with its last handle");
+        drop(held);
+        fs::remove_dir_all(&root).expect("the scratch root can be removed");
+    }
+
+    #[test]
+    fn a_record_whose_delete_is_pending_reads_as_none() {
+        let (root, held) = scratch_root("pending-read");
+        fs::write(root.join("record"), "text").expect("the record can be written");
+        let holder = mark_delete_pending(&root.join("record"));
+
+        let found = existing(&held, "record").map(|found| found.is_some());
+        let read = read_text(&held, "record");
+
+        assert_eq!(
+            found.map_err(|error| error.raw_os_error()),
+            Ok(false),
+            "a pending delete opens as no file"
+        );
+        assert_eq!(read.map_err(|error| error.raw_os_error()), Ok(None), "and reads as no text");
+        drop(holder);
+        drop(held);
+        fs::remove_dir_all(&root).expect("the scratch root can be removed");
+    }
+
+    #[test]
+    fn a_record_held_without_sharing_is_held_open() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let (root, held) = scratch_root("held-open");
+        fs::write(root.join("record"), "text").expect("the record can be written");
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(Share::None.mode())
+            .open(root.join("record"))
+            .expect("the record can be held");
+
+        assert_eq!(held_open(&held, "record").map_err(|error| error.raw_os_error()), Ok(true));
+
+        drop(holder);
+        drop(held);
+        fs::remove_dir_all(&root).expect("the scratch root can be removed");
     }
 }

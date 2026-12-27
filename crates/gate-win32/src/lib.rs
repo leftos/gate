@@ -104,7 +104,7 @@ pub fn check_plain_file(file: &std::fs::File) -> io::Result<()> {
 pub use file::{
     DiskSpace, Fresh, ListedEntry, Make, NotDeleted, Share, delete_fresh_beneath, delete_opened, delete_pending, delete_tree_opened, disk_space,
     entries_beneath, file_id, make_file_beneath, make_folder_beneath, move_no_replace, names_beneath, on_network_volume, open_beneath,
-    open_beneath_as, rename_beneath, rename_beneath_no_replace, reopen_through_filter, same_file,
+    open_beneath_as, open_beneath_if_there, rename_beneath, rename_beneath_no_replace, reopen_through_filter, same_file,
 };
 pub use security::{
     Descriptor, box_job_descriptor, inherit_security, is_inheriting_unlabelled, is_protected_file, is_protected_folder, protected_descriptor,

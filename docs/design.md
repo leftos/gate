@@ -6004,7 +6004,7 @@ Built verbs:
   - `barrier`: `{"Raised","Lapses","Generation"}`, written by a raise. It lapses 30 minutes after the last raise, and a raise while it stands raises the generation by one. A barrier file that does not read stands as one raised at its last write, so a damaged one holds the drain for one lapse and no longer.
   - `lapsed` and `lifted`: `{"At"}`, the time the barrier lapsed or was lifted. A lift removes `barrier` and `lapsed` and writes `lifted`.
   - `tickets\{seq:08}-{session}`: `{"Session","Polled"}`, one per run waiting in line; a ticket is live for 120 s after its last poll, the box's boot or the last lift or lapse, whichever is latest.
-  - `sessions\{session}`: `{"Pc","Repo","Command","Job","Called"}`, one per admitted run, live for 120 s after its last call. `sessions\{session}.{pid}` is the holder each admitted box process keeps open, shared with no one, so a session is live while its process lives.
+  - `sessions\{session}`: `{"Pc","Repo","Command","Job","Called"}`, one per admitted run, live for 120 s after its last call. `sessions\{session}.{pid}` is the holder each admitted box process keeps open, shared with no one, so a session is live while its process lives. A record or holder whose delete is pending, as its own process ends while another handle has it open, counts as gone, though Windows refuses to open it with access denied.
 
   A call that reads the drain answers with one line each, in this order: `gate: drain barrier {raised} {lapses}` (Unix seconds), `gate: drain barrier none` or `gate: drain barrier lapsed {at}`.
 

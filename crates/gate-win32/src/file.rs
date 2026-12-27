@@ -87,6 +87,29 @@ pub fn open_beneath_as(folder: &File, name: &str, access: u32, share: Share, mak
     )
 }
 
+/// Opens or makes `name` as [`open_beneath_as`] does, giving `None` when nothing in the folder has that name, or when
+/// the file of that name has its delete pending (a legacy delete while another handle holds it): it goes with that
+/// handle and cannot be opened by anyone. A refusal of access is an error, though `io::Error` shows both as access
+/// denied.
+///
+/// # Errors
+///
+/// As [`open_beneath_as`]'s, but for the missing name, which is `None`.
+pub fn open_beneath_if_there(folder: &File, name: &str, access: u32, share: Share, make: Make) -> io::Result<Option<File>> {
+    one_name(name)?;
+    let wide: Vec<u16> = OsStr::new(name).encode_wide().collect();
+    open_walked(
+        folder,
+        &wide,
+        Opening {
+            access,
+            share,
+            make,
+            security: None,
+        },
+    )
+}
+
 /// Makes a new folder `name`, one name, inside the open folder `folder` with the security `security` names, its owner,
 /// DACL and label included, so the folder is never seen with any other security, not even the one its folder hands
 /// down; opened with the access `access` (plus `SYNCHRONIZE`), sharing what `share` says.
@@ -150,9 +173,9 @@ fn open_wide(folder: &File, name: &[u16], opening: Opening<'_>) -> io::Result<Fi
     open_wide_status(folder, name, opening)?.map_err(status_error)
 }
 
-/// [`open_wide`] for [`delete_fresh_beneath`]'s walk: `None` when the entry is gone, a file whose delete is pending (a
-/// legacy delete while another handle holds it, which the open refuses with `STATUS_DELETE_PENDING`) included, as it
-/// goes with that handle and cannot be opened by anyone.
+/// [`open_wide`] for a caller to whom a missing entry is an answer: `None` when the entry is gone, a file whose delete
+/// is pending (a legacy delete while another handle holds it, which the open refuses with `STATUS_DELETE_PENDING`)
+/// included, as it goes with that handle and cannot be opened by anyone.
 fn open_walked(folder: &File, name: &[u16], opening: Opening<'_>) -> io::Result<Option<File>> {
     match open_wide_status(folder, name, opening)? {
         Ok(file) => Ok(Some(file)),
@@ -1067,13 +1090,15 @@ mod tests {
         FILE_READ_ATTRIBUTES, FileDispositionInfo, READ_CONTROL, SetFileInformationByHandle,
     };
 
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION,
+    };
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_ID_128, FILE_ID_INFO};
 
     use super::{
         Fresh, Make, Share, delete_fresh_beneath, delete_opened, delete_pending, delete_tree_opened, deleted_if_fresh, identity_by_either,
-        make_file_beneath, move_no_replace, names_beneath, open_beneath, open_beneath_as, rename_beneath, rename_beneath_no_replace, same_file,
-        verbatim,
+        make_file_beneath, move_no_replace, names_beneath, open_beneath, open_beneath_as, open_beneath_if_there, rename_beneath,
+        rename_beneath_no_replace, same_file, verbatim,
     };
 
     #[test]
@@ -1141,6 +1166,41 @@ mod tests {
         assert!(!fresh_file.exists(), "the fresh file goes");
         drop(holder);
         assert!(!pending.exists(), "the pending file goes with its last handle");
+        std::fs::remove_dir_all(&folder).expect("the folder can be removed");
+    }
+
+    #[test]
+    fn open_beneath_if_there_gives_no_file_for_a_missing_name_or_a_pending_delete_and_keeps_a_refusal() {
+        let folder = folder("open-if-there");
+        let (pending, ordinary, exclusive) = (folder.join("pending.txt"), folder.join("ordinary.txt"), folder.join("exclusive.txt"));
+        std::fs::write(&pending, "pending").expect("the pending file can be written");
+        std::fs::write(&ordinary, "ordinary").expect("the ordinary file can be written");
+        std::fs::write(&exclusive, "exclusive").expect("the exclusive file can be written");
+        let holder = mark_delete_pending(&pending);
+        let held_exclusive = OpenOptions::new()
+            .read(true)
+            .share_mode(Share::None.mode())
+            .open(&exclusive)
+            .expect("the file can be opened sharing nothing");
+        let held = held(&folder);
+        let answer = |name: &str| {
+            open_beneath_if_there(&held, name, FILE_GENERIC_READ, Share::All, Make::Open)
+                .map(|found| found.is_some())
+                .map_err(|error| error.raw_os_error())
+        };
+
+        assert_eq!(answer("ordinary.txt"), Ok(true), "an ordinary file is opened");
+        assert_eq!(answer("gone.txt"), Ok(false), "no such file");
+        assert_eq!(answer("pending.txt"), Ok(false), "a delete pending with a handle still open");
+        assert_eq!(
+            answer("exclusive.txt"),
+            Err(Some(ERROR_SHARING_VIOLATION.cast_signed())),
+            "a file sharing nothing is the system's error"
+        );
+
+        drop(held_exclusive);
+        drop(holder);
+        drop(held);
         std::fs::remove_dir_all(&folder).expect("the folder can be removed");
     }
 
