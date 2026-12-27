@@ -157,9 +157,7 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot, started
         Ok(admitted) => admitted,
         Err(status) => return status,
     };
-    if let Some(old) = &environment.handed_over {
-        console.note(&format!("gate: run handed over by gate {}", old.to_string_lossy()));
-    }
+    say_handover(environment, console);
     if let Some(orphan) = orphan_refusal(&nesting) {
         say_orphan(&orphan, console);
         return u32::from(USAGE_STATUS);
@@ -230,6 +228,7 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot, started
         late: None,
         durations: None,
         load_blocks: Vec::new(),
+        tail_from: 0,
         here_nesting: None,
         heavy_store: Some(&mut heavy),
         trace: RunTrace::default(),
@@ -285,6 +284,13 @@ impl Run<'_> {
         // Held until the run has released its slot and finished its log, so no other gate readies or writes it meanwhile.
         drop(log_guard);
         status
+    }
+}
+
+/// Notes in the log the gate that handed this run over, when one did.
+fn say_handover(environment: &Environment, console: &mut Console) {
+    if let Some(old) = &environment.handed_over {
+        console.note(&format!("gate: run handed over by gate {}", old.to_string_lossy()));
     }
 }
 
@@ -387,6 +393,10 @@ struct Run<'a> {
     /// Each block of load lines a run holding the machine alone wrote to its log ([`Run::log_load`]), which the log's
     /// tail leaves out, so they reach the log only.
     load_blocks: Vec<Vec<String>>,
+    /// The byte of the log the run's closing tail starts from: 0, or for a commit whose stage ran on a builder, the
+    /// log's length as its command started ([`Run::staged_command`]), so the stage's lines, said live, are not said
+    /// again.
+    tail_from: u64,
     /// Where the run's time went, which its `release` line says: what the watch of a command run here found
     /// ([`Watcher::trace`](crate::watch::Watcher::trace)), or the parts of a routed run the client timed; empty for a run that reached neither.
     trace: RunTrace,

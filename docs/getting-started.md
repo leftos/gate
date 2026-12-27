@@ -61,7 +61,7 @@ The command's whole output goes to the log, one line per output line, each stamp
 
 A command that exits 0 still fails when its log holds a failure marker: a line `Build FAILED.`, `error CS<number>`, `: error `, `Test run summary: Failed!`, `No test projects were found`, a line `failed: <n>` with `n` above 0, or one of gate's own kill lines. gate then says `gate: command exited 0 but its log reports a failure -> <log>`, prints the marker lines and exits 1. `--no-markers` makes the command's status the whole verdict.
 
-A failed run ends with `gate: FAILED (status <n>). Full output: <log>`. The exit codes are in [design.md, Exit codes](design.md#exit-codes).
+A failed run ends with `gate: FAILED (status <n>). Full output: <log>`, with `on <builder>` after the status when it ran on one. The exit codes are in [design.md, Exit codes](design.md#exit-codes).
 
 ### The cores hint
 

@@ -2959,7 +2959,11 @@ fn a_failing_client_status_is_the_gates_and_the_log_is_scanned() {
 
     assert_eq!((failed.code, passed.code), (Some(1), Some(0)), "{failed:?} {passed:?}");
     assert!(failed.stdout.contains(":error CS1002: x"), "the marker line is said: {failed:?}");
-    assert!(failed.stderr.contains("gate: FAILED (status 1)"), "{failed:?}");
+    let line = format!(
+        "gate: FAILED (status 1) on builder. Full output: {}",
+        shown(&case.folder().join("failed.log"))
+    );
+    assert!(failed.stderr.lines().any(|said| said == line), "{line}: {failed:?}");
     assert!(
         passed
             .stdout

@@ -148,14 +148,24 @@ impl Log {
         markers_in(BufReader::new(File::open(&self.path)?), MARKER_LINES)
     }
 
-    /// The last `count` lines, read back from the end of the log, at most 1 MiB of it, each shown as its unstamped
-    /// text and cut for printing; the gate's process lines are passed over.
+    /// The log's length in bytes.
     ///
     /// # Errors
     ///
     /// The system's error when the log cannot be read.
-    pub(crate) fn tail(&self, count: u64) -> io::Result<Vec<String>> {
-        tail_in(&mut File::open(&self.path)?, count, TAIL_CHUNK, TAIL_BYTES)
+    pub(crate) fn len(&self) -> io::Result<u64> {
+        Ok(fs::metadata(&self.path)?.len())
+    }
+
+    /// The last `count` lines from the byte `from` on, read back from the end of the log, at most 1 MiB of it, each
+    /// shown as its unstamped text and cut for printing; the gate's process lines are passed over. No byte before
+    /// `from` is read, so a line starting there is whole, and a `from` past the end gives none.
+    ///
+    /// # Errors
+    ///
+    /// The system's error when the log cannot be read.
+    pub(crate) fn tail(&self, from: u64, count: u64) -> io::Result<Vec<String>> {
+        tail_in(&mut File::open(&self.path)?, from, count, TAIL_CHUNK, TAIL_BYTES)
     }
 
     /// The log's last line for which `wanted` holds, read line by line from the start and never whole, only the last
@@ -294,17 +304,19 @@ fn is_process_entry(line: &[u8]) -> bool {
 /// The last `count` lines of `file` that are not the gate's process lines ([`is_process_entry`]), read back from its
 /// end in pieces of `chunk` bytes until they hold that many or `most` bytes were read, each shown as its unstamped text
 /// and cut for printing. A tail that needs more than `most` bytes shows the whole lines that fit, or, for a last line
-/// longer than that, its end ([`line_end`]).
-fn tail_in(file: &mut (impl Read + Seek), count: u64, chunk: u64, most: u64) -> io::Result<Vec<String>> {
+/// longer than that, its end ([`line_end`]). The byte `from` is the file's start for the tail: nothing before it is
+/// read, a line starting there is whole, and one past the end leaves nothing.
+fn tail_in(file: &mut (impl Read + Seek), from: u64, count: u64, chunk: u64, most: u64) -> io::Result<Vec<String>> {
     let wanted = usize::try_from(count).unwrap_or(usize::MAX);
     if wanted == 0 {
         return Ok(Vec::new());
     }
     let end = file.seek(SeekFrom::End(0))?;
+    let from = from.min(end);
     let mut start = end;
     let mut buffer = Vec::new();
     loop {
-        let step = chunk.min(start).min(most - (end - start));
+        let step = chunk.min(start - from).min(most - (end - start));
         start -= step;
         let mut piece = vec![0; usize::try_from(step).map_err(io::Error::other)?];
         file.seek(SeekFrom::Start(start))?;
@@ -314,8 +326,8 @@ fn tail_in(file: &mut (impl Read + Seek), count: u64, chunk: u64, most: u64) -> 
         let lines = split(&buffer)?;
         // The first line may have begun before the bytes read, so only the lines after it are surely whole.
         let whole = lines.iter().skip(1).filter(|line| !is_process_entry(line)).count();
-        if start == 0 || end - start >= most || whole >= wanted {
-            return Ok(last_lines(lines, wanted, start == 0));
+        if start == from || end - start >= most || whole >= wanted {
+            return Ok(last_lines(lines, wanted, start == from));
         }
     }
 }
@@ -403,7 +415,11 @@ mod tests {
     }
 
     fn tail(text: &str, count: u64, chunk: u64, most: u64) -> Vec<String> {
-        tail_in(&mut Cursor::new(text.as_bytes()), count, chunk, most).expect("a string reads")
+        tail_from(text, 0, count, chunk, most)
+    }
+
+    fn tail_from(text: &str, from: u64, count: u64, chunk: u64, most: u64) -> Vec<String> {
+        tail_in(&mut Cursor::new(text.as_bytes()), from, count, chunk, most).expect("a string reads")
     }
 
     fn numbered(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
@@ -514,6 +530,35 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_from_a_line_s_start_shows_from_that_line_on() {
+        let text = "one\ntwo\nthree\nfour\n";
+
+        for chunk in 1..=8 {
+            assert_eq!(tail_from(text, 4, 3, chunk, 1024), ["two", "three", "four"], "chunk {chunk}");
+            assert_eq!(
+                tail_from(text, 8, 10, chunk, 1024),
+                ["three", "four"],
+                "chunk {chunk}: fewer lines lie after it"
+            );
+            assert_eq!(tail_from(text, 14, 2, chunk, 1024), ["four"], "chunk {chunk}: a step would pass it");
+        }
+    }
+
+    #[test]
+    fn a_tail_from_the_end_or_past_it_is_empty() {
+        let text = "one\ntwo\n";
+
+        for from in [8, 9, u64::MAX] {
+            assert!(tail_from(text, from, 5, 3, 1024).is_empty(), "from {from}");
+        }
+    }
+
+    #[test]
+    fn a_tail_from_the_start_is_the_whole_tail() {
+        assert_eq!(tail_from("one\ntwo\n", 0, 5, 3, 1024), ["one", "two"]);
+    }
+
+    #[test]
     fn the_tail_is_read_back_across_pieces() {
         let text = "one\r\ntwo\nthree\rfour\r\nfive\n";
 
@@ -570,8 +615,8 @@ mod tests {
         let log = Log::new(&folder.join("out.log"));
         fs::write(log.path(), b"first\nok \xff\xfe bad\nlast").expect("the log can be written");
 
-        assert_eq!(log.tail(2).expect("the log reads"), ["ok \u{fffd}\u{fffd} bad", "last"]);
-        assert_eq!(log.tail(20).expect("the log reads"), ["first", "ok \u{fffd}\u{fffd} bad", "last"]);
+        assert_eq!(log.tail(0, 2).expect("the log reads"), ["ok \u{fffd}\u{fffd} bad", "last"]);
+        assert_eq!(log.tail(0, 20).expect("the log reads"), ["first", "ok \u{fffd}\u{fffd} bad", "last"]);
         fs::remove_dir_all(&folder).expect("the test folder can be removed");
     }
 

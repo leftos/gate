@@ -77,7 +77,7 @@ impl Run<'_> {
     /// for the passed line, `None` when it never started; a run the gate ended itself is `unscanned`, its markers not
     /// read. `diagnostics` is the block a kill wrote to the log: the log keeps it, and the tail leaves exactly its lines
     /// out. A routed run's tail is not said: its command's output was already shown live, as the box sent it, so saying
-    /// the last lines again would repeat them.
+    /// the last lines again would repeat them. The failed line of a run on a builder names the builder.
     pub(super) fn verdict(
         &mut self,
         exited: i64,
@@ -111,7 +111,7 @@ impl Run<'_> {
         }
         let closing = match passing {
             Some(passed) if status == 0 => self.passed_lines(passed, &shown),
-            _ => vec![Said::Err(format!("gate: FAILED (status {status}). Full output: {shown}"))],
+            _ => vec![Said::Err(failed_line(passing, status, &shown))],
         };
         // A routed build whose restore here is still to run, and a failed routed run whose hint is still to be checked,
         // keep their verdict line for after it ([`Run::restore_and_close`]).
@@ -148,8 +148,9 @@ impl Run<'_> {
     }
 
     /// The log's first marker lines, none when the run turned the scan off or is `unscanned`, and its tail: the last
-    /// [`RunRequest::tail`](gate_args::RunRequest::tail) lines of the log with the block `diagnostics` a kill wrote dropped by position, so the
-    /// command's own output and the kill's lines fill the tail whatever the block's size.
+    /// [`RunRequest::tail`](gate_args::RunRequest::tail) lines of the log from [`Run::tail_from`] with the block
+    /// `diagnostics` a kill wrote dropped by position, so the command's own output and the kill's lines fill the tail
+    /// whatever the block's size.
     fn read_back(&self, unscanned: bool, diagnostics: &[String]) -> io::Result<(Vec<Marker>, Vec<String>)> {
         let found = if self.request.no_markers || unscanned {
             Vec::new()
@@ -158,7 +159,7 @@ impl Run<'_> {
         };
         let dropped = diagnostics.len() + self.load_blocks.iter().map(Vec::len).sum::<usize>();
         let wanted = self.request.tail.saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
-        let mut lines = self.log.tail(wanted)?;
+        let mut lines = self.log.tail(self.tail_from, wanted)?;
         for block in &self.load_blocks {
             if let Some(at) = last_run(&lines, block) {
                 lines.drain(at..at + block.len());
@@ -186,6 +187,18 @@ fn last_run(lines: &[String], block: &[String]) -> Option<usize> {
     (0..=lines.len().checked_sub(block.len())?)
         .rev()
         .find(|&at| &lines[at..at + block.len()] == block)
+}
+
+/// The failed line of a run that ended with `status`, its log shown as `shown`: a run on a builder, as `passing` says,
+/// names the builder after the status.
+fn failed_line(passing: Option<Passing<'_>>, status: i64, shown: &str) -> String {
+    let on = match passing {
+        Some(Passing {
+            pass: Pass::On(host, ..), ..
+        }) => format!(" on {host}"),
+        _ => String::new(),
+    };
+    format!("gate: FAILED (status {status}){on}. Full output: {shown}")
 }
 
 /// The passed line of a run that ran as `pass`, its ceiling as `ceiling` whole seconds and its log shown as `shown`.

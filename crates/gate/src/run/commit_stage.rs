@@ -139,7 +139,8 @@ impl Run<'_> {
 
     /// Runs the command under `figures` once the run holds its slot: a commit with a `stage` first runs its pre-commit
     /// hooks on that builder ([`Run::stage`]) and starts only as the stage says, its child pointed at the forwarder
-    /// hooks folder once the hooks passed there ([`Run::skip_hooks`]).
+    /// hooks folder once the hooks passed there ([`Run::skip_hooks`]). The closing tail of a commit with a `stage`
+    /// whose command goes on starts where the stage ended ([`Run::start_tail_here`]).
     pub(super) fn staged_command(&mut self, plan: Plan, stage: Option<&RemoteRun>, figures: Figures, console: &mut Console) -> Ended {
         let Some(remote) = stage else {
             return self.command(plan, figures, console);
@@ -156,7 +157,20 @@ impl Run<'_> {
                 Err(ended) => return ended,
             },
         };
+        self.start_tail_here(console);
         self.command(plan, figures, console)
+    }
+
+    /// Starts the run's closing tail at the log's end now ([`Run::tail_from`]). The log is open, so every line said
+    /// so far is in it. A length that cannot be read is noted in the log, and the tail starts at the log's start.
+    fn start_tail_here(&mut self, console: &mut Console) {
+        match self.log.len() {
+            Ok(length) => self.tail_from = length,
+            Err(error) => console.note(&format!(
+                "gate: cannot read the length of the log {}, so its tail may repeat the stage's lines: {error}",
+                self.log.path().display()
+            )),
+        }
     }
 
     /// The plan of a commit's child once its stage on `remote` passed, having `checked` what it did: the old forwarder

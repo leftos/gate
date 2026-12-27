@@ -172,7 +172,7 @@ A script that runs each of its busy commands through the launcher runs bare, wit
 The command's output goes to the log. The console gets gate's own lines and the last lines of a local run's output (a routed run's output shows as it goes). The last line is the verdict:
 
 - `gate: passed in <s> s (...). Full output: <log>`, or `gate: passed in <s> s on <builder> (...). Full output: <log>` for a routed run;
-- `gate: FAILED (status <n>). Full output: <log>`.
+- `gate: FAILED (status <n>). Full output: <log>`, or `gate: FAILED (status <n>) on <builder>. Full output: <log>` for a routed run.
 
 A run's own verdict line without `on <builder>` means its command ran on this PC, though a commit's hooks may still have run on a builder. Such a line further up in a routed run's output comes from a gate nested in its command, which ran on the builder.
 
