@@ -1137,6 +1137,33 @@ fn a_routed_run_sends_an_env_path_in_the_worktree_as_its_place_in_the_work_folde
     assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "no fallback");
 }
 
+/// A routed run's `--env APPDATA` naming a folder in the worktree, a profile of the run's own, reaches the builder's
+/// command as that folder's path in the builder's work folder, its line naming the variable.
+#[test]
+fn a_routed_run_sends_an_appdata_folder_in_the_worktree_as_its_place_in_the_work_folder() {
+    let case = client_case("client-env-appdata");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let profile = format!("APPDATA={}\\.tmp\\profile", case.folder().display());
+    let tuned = Tuned {
+        extra: &["--env", profile.as_str()],
+        ..Tuned::default()
+    };
+
+    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "env", "APPDATA"]));
+    let expected = work_folder(&case).join(r".tmp\profile").display().to_string();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"]);
+    assert!(
+        outcome.stdout.lines().any(|line| line == expected.as_str()),
+        "the command sees the work folder's path {expected}: {outcome:?}"
+    );
+    let said = "gate: remote: --env APPDATA named a path in the worktree and was sent as its place in the builder's work folder";
+    let lines = outcome.stderr.lines().filter(|line| *line == said).count();
+    assert_eq!(lines, 1, "the line is said once: {outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "no fallback");
+}
+
 /// A pair routed run's `--env` values naming paths in the main worktree and in a sibling's tree reach the builder's
 /// command as their places in the pair's trees in the builder's work folder: the main tree in `{work}\{leaf}`, the
 /// sibling's beside it.

@@ -451,6 +451,16 @@ fn run_env_refuses_ue_root_as_a_machine_path() {
     );
 }
 
+/// `APPDATA` may name a folder of the run's own, given as a value; forwarding the gate's own is a machine path.
+#[test]
+fn run_env_takes_appdata_with_a_folder_and_refuses_it_forwarded() {
+    assert_eq!(run_with(&["--env", r"APPDATA=X:\a", "--", "cmd"]).env, pairs(&[("APPDATA", r"X:\a")]));
+    assert_eq!(
+        problems_with(&["--env", "APPDATA", "--", "cmd"]),
+        ["gate: --env sets APPDATA, a machine path the gate keeps for the command"]
+    );
+}
+
 /// `UseSharedCompilation` is one of the gate's own settings: it is off for every command the gate starts, local or
 /// routed, so a caller's `--env` value for it is refused (GATE-383).
 #[test]

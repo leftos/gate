@@ -121,6 +121,8 @@ A name is one or more printable ASCII characters, U+0021 to U+007E, `=` excepted
 
 The gate refuses a name it sets itself (the build-server settings, `UseSharedCompilation`, `GATE_SLOT_HELD`, `GATE_COMMIT_SLOT`, `GATE_LOCAL_PARENT`, `GATE_HANDED_OVER`, `GATE_STATE_DIR`, the box's `GATE_BOX_JOB` and `GATE_BOX_EXE` and the rest listed under [Command launching](#command-launching) and [The box side](#the-box-side)), any `GATE_` name, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG` and the machine paths the box keeps (`GODOT_PATH` and `UE_ROOT` among them, which a routed run sets itself).
 
+One machine path may be set: `APPDATA`, in any letter case, to an absolute path (a drive path, or one starting `/`), so a program that keeps its state there, as Godot keeps `user://`, can be given a folder of the run's own. An empty or relative value is refused, and so is the bare `--env APPDATA`, which would forward this PC's own folder.
+
 The refusal is the same on both sides so one `--env` is accepted or refused alike on the PC and on a builder.
 
 It also refuses a name given twice in any ASCII case, and more than 64 names or 32 KiB of names and values together. The gate's own settings are applied after the caller's pairs, so no pair undoes one.
@@ -5174,7 +5176,7 @@ Built verbs:
 
   It refuses a name the gate sets (`GATE_SLOT_HELD`, `GATE_COMMIT_SLOT`, `GATE_LOCAL_PARENT`, `GATE_HANDED_OVER`, `GATE_STATE_DIR`, `SharedCompilationId`, `MSBUILDNODEHANDSHAKESALT`, `_MSPDBSRV_ENDPOINT_`, `MSBUILDUSESERVER`, `DOTNET_CLI_USE_MSBUILD_SERVER`, `UseSharedCompilation`, `MSBUILDDISABLENODEREUSE`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, and .NET's Event Log logging settings in any spelling: the `__` and `:` forms, a `DOTNET_` or `ASPNETCORE_` prefix, the provider's full type name).
 
-  It also refuses `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG` (git reads them over the gate's own `safe.directory` entry), any `GATE_` name, and the machine paths `PATH`, `PATHEXT`, `TEMP`, `TMP`, `SystemRoot`, `windir`, `ComSpec`, `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA` and `ProgramData`, and `GODOT_PATH` and `UE_ROOT`, which a run sets itself (the command's environment, below). Names are compared without regard to ASCII case.
+  It also refuses `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG` (git reads them over the gate's own `safe.directory` entry), any `GATE_` name, and the machine paths `PATH`, `PATHEXT`, `TEMP`, `TMP`, `SystemRoot`, `windir`, `ComSpec`, `USERPROFILE`, `HOME`, `APPDATA` (but for an absolute path), `LOCALAPPDATA` and `ProgramData`, and `GODOT_PATH` and `UE_ROOT`, which a run sets itself (the command's environment, below). Names are compared without regard to ASCII case.
 
   A name given twice in any ASCII case is refused; names are ASCII, so that is also how Windows compares them. A refusal line shows the name shortened to 200 characters and escaped.
 

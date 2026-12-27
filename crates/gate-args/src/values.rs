@@ -433,6 +433,9 @@ pub const GATE_NAME_PREFIX: &str = "GATE_";
 /// The names of machine paths the gate keeps for the command: the builder's own, which a caller's value would move out
 /// from under it, `GODOT_PATH`, which a routed run of a repo pinning one Godot sets to the install it resolved, and
 /// `UE_ROOT`, which a routed run of a repo pinning one Unreal Engine sets to the engine it resolved.
+///
+/// One exception: `APPDATA` with a value that is an absolute path is accepted ([`env_refusal`]), so a program that keeps
+/// its state under `APPDATA`, as Godot keeps `user://`, can be given a folder of the run's own.
 pub const MACHINE_PATH_NAMES: &[&str] = &[
     "PATH",
     "PATHEXT",
@@ -462,6 +465,10 @@ pub const MOST_ENV_BYTES: usize = 32 * 1024;
 /// name git would read over the gate's own git settings ([`GIT_READ_NAMES`]), a `GATE_` name and a machine path
 /// ([`MACHINE_PATH_NAMES`]) are the gate's own: refusing them is what makes one `--env` mean the same thing on the PC
 /// and on a builder. Names are compared without regard to ASCII case.
+///
+/// One machine path may be set: `APPDATA`, when `value` is an absolute path ([`absolute_path`]), so a program that keeps
+/// its state under `APPDATA` (Godot's `user://`) can be given a folder of the run's own. Every other value of it, an
+/// empty one included, is refused as a machine path.
 #[must_use]
 pub fn env_refusal(name: &str, value: &str) -> Option<EnvRefusal> {
     if let Some(refusal) = malformed(name, value) {
@@ -476,7 +483,18 @@ pub fn env_refusal(name: &str, value: &str) -> Option<EnvRefusal> {
     if starts_with_ignoring_case(name, GATE_NAME_PREFIX) {
         return Some(EnvRefusal::GateName);
     }
-    named(name, MACHINE_PATH_NAMES).then_some(EnvRefusal::MachinePath)
+    (named(name, MACHINE_PATH_NAMES) && !own_app_data(name, value)).then_some(EnvRefusal::MachinePath)
+}
+
+/// Whether the pair gives `APPDATA`, in any letter case, a folder of the run's own: an absolute path.
+fn own_app_data(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("APPDATA") && absolute_path(value)
+}
+
+/// Whether `value` starts as an absolute path: a drive letter, `:` and `\` or `/`, or a `/`, the form a value takes once
+/// sent to a Unix box.
+fn absolute_path(value: &str) -> bool {
+    matches!(value.as_bytes(), [b'/', ..]) || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 /// Why the pair is malformed: a name holding a character no name may hold ([`name_characters`]), or a value holding a
@@ -630,13 +648,16 @@ impl EnvRefusal {
 
 /// A `--env` word as a pair: `NAME=value` split at its first `=`, an empty value allowed; or a bare `NAME`, the
 /// `position`-th word among the run's `--env` words, whose value `forward` gives from the gate's own environment. The
-/// pair is then refused as any pair is ([`env_refusal`]).
+/// pair is then refused as any pair is ([`env_refusal`]), except that a bare `NAME` of a machine path
+/// ([`MACHINE_PATH_NAMES`]) is refused by name, whatever the value forwarded.
 pub(crate) fn env_pair(word: &str, position: usize, forward: impl Fn(&str) -> Option<OsString>) -> Result<(String, String), Problem> {
-    let (name, value) = match word.split_once('=') {
-        Some((name, value)) => (name.to_owned(), value.to_owned()),
-        None => forwarded(word, position, forward)?,
+    let (name, value, forwarded_path) = if let Some((name, value)) = word.split_once('=') {
+        (name.to_owned(), value.to_owned(), false)
+    } else {
+        let (name, value) = forwarded(word, position, forward)?;
+        (name, value, named(word, MACHINE_PATH_NAMES))
     };
-    match env_refusal(&name, &value) {
+    match forwarded_path.then_some(EnvRefusal::MachinePath).or_else(|| env_refusal(&name, &value)) {
         Some(refusal) => Err(Problem::EnvRefused { refusal, name, position }),
         None => Ok((name, value)),
     }
@@ -818,6 +839,21 @@ mod tests {
         }
         for name in ["PATHS", "HOMEDRIVE", "TMPDIR"] {
             assert_eq!(env_refusal(name, "x"), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn appdata_takes_an_absolute_folder_of_the_run_s_own_in_any_letter_case() {
+        for name in ["APPDATA", "appdata"] {
+            for value in [r"X:\a", "x:/a", "/a/b"] {
+                assert_eq!(env_refusal(name, value), None, "{name}={value}");
+            }
+            for value in ["", r"a\b", "X:a", r"\\server\share"] {
+                assert_eq!(env_refusal(name, value), Some(EnvRefusal::MachinePath), "{name}={value}");
+            }
+        }
+        for name in ["LOCALAPPDATA", "USERPROFILE"] {
+            assert_eq!(env_refusal(name, r"X:\a"), Some(EnvRefusal::MachinePath), "{name}");
         }
     }
 

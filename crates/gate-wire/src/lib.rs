@@ -2968,6 +2968,16 @@ mod tests {
         }
 
         #[test]
+        fn a_caller_env_keeps_an_appdata_folder_of_the_run_s_own() {
+            for folder in [r"D:\w\k\profile", "/w/k/profile"] {
+                assert_eq!(
+                    payload(&json!({ "Env": { "APPDATA": folder } })).caller_env(),
+                    Ok(vec![("APPDATA".to_owned(), folder.to_owned())])
+                );
+            }
+        }
+
+        #[test]
         fn a_caller_env_is_kept_unless_a_pair_is_refused() {
             assert_eq!(payload(&json!({})).caller_env(), Ok(Vec::new()), "no Env sets nothing");
             assert_eq!(

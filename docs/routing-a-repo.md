@@ -545,6 +545,8 @@ A repo that tests under two engines runs its suite once per version with `gate r
 
 The two engines share the worktree's one work folder, `.godot` included, as they do in one checkout on a PC, and such runs take turns on it. A caller that wants them apart, or running at once, uses a worktree per engine.
 
+Godot keeps `user://` under `%APPDATA%`, which every run on a builder shares. A scene that writes there gets a profile of its own with `--env APPDATA=<a folder of the worktree>`, which a routed run sends as its place in the builder's work folder.
+
 Ignore `*.tmp` and `~RF*.TMP` in the repo's `.gitignore`. Godot saves a file by writing a temporary beside it and swapping it in, so a crash mid-save leaves those names behind, and the sync-back brings back every untracked file a run leaves, as a local run would leave it in the worktree.
 
 ## A repo that builds with Unreal Engine
