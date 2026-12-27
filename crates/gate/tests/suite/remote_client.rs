@@ -2950,8 +2950,153 @@ fn a_command_declared_to_bring_nothing_back_takes_a_later_work_folder_and_leaves
     assert_eq!(taken_key(&case, pid), format!("{key}-2").as_str(), "{outcome:?}");
     assert!(
         !pending_marker(&case).exists(),
-        "no run that brings outputs back uses that folder: {outcome:?}"
+        "the marker stands for the worktree's own work folder alone: {outcome:?}"
     );
+}
+
+/// The line of a run that waits for the worktree of `case` while another run holds it.
+fn worktree_waiting(case: &Case) -> String {
+    let folder = case.folder();
+    let leaf = folder.file_name().expect("the case folder has a name").to_string_lossy();
+    format!("gate: remote waiting for the worktree {leaf}: another run holds it")
+}
+
+/// The arrival file of a park of `--test-remote-park` whose file is `go`.
+fn park_reached(go: &Go) -> PathBuf {
+    let mut reached = go.path().as_os_str().to_owned();
+    reached.push(".reached");
+    PathBuf::from(reached)
+}
+
+/// Two runs whose `--no-build` was dropped, in two work folders of one worktree, each bring two data files back. Both are
+/// past their snapshots before either installs, so the one line of a wait for the worktree is the second's install's.
+#[test]
+fn two_installs_of_one_worktree_never_overlap() {
+    let case = data_glob_case("client-installs-apart");
+    let (first_go, second_go) = (Go(case.folder().join("ssh").join("go-1")), Go(case.folder().join("ssh").join("go-2")));
+    let park = Go(case.folder().join("ssh").join("park"));
+    let parked = format!("install-moved:{}", shown(park.path()));
+    let first_steps = ssh_steps(&case, "first", &["ok", &format!("hold {}", shown(first_go.path())), "ok"]);
+    let second_steps = ssh_steps(&case, "second", &["ok", &format!("hold {}", shown(second_go.path())), "ok"]);
+    let first_tuned = Tuned {
+        extra: &[&PATIENT[..], &["--test-remote-park", &parked]].concat(),
+        ..Tuned::default()
+    };
+    let second_tuned = Tuned {
+        extra: &PATIENT,
+        ..Tuned::default()
+    };
+    let first_words = ["write", r".tmp\a1.jsonl", "a1", "write", r".tmp\a2.jsonl", "a2"];
+    let second_words = ["write", r".tmp\b1.jsonl", "b1", "write", r".tmp\b2.jsonl", "b2"];
+    let first_command = wrapped_dotnet(&first_words, &NO_BUILD_RELEASE_TEST);
+    let second_command = wrapped_dotnet(&second_words, &NO_BUILD_RELEASE_TEST);
+
+    let first = start(client_gate_tuned(&case, "first.log", &first_steps, &first_tuned, &first_command));
+    first.wait_until("the first run's run call", || calls(&first_steps).len() == 2);
+    let second = start(client_gate_tuned(&case, "second.log", &second_steps, &second_tuned, &second_command));
+    second.wait_until("the second run's run call", || calls(&second_steps).len() == 2);
+    fs::write(first_go.path(), "").expect("the go file can be made");
+    first.wait_until("the first install's first move", || park_reached(&park).exists());
+    fs::write(second_go.path(), "").expect("the go file can be made");
+    second.wait_for_stderr(&worktree_waiting(&case));
+    fs::write(park.path(), "").expect("the go file can be made");
+    let (first, second) = (first.finish(), second.finish());
+
+    assert_eq!((first.code, second.code), (Some(0), Some(0)), "{first:?}\n{second:?}");
+    assert_in_order(&second.stderr, &["gate: installing outputs", &worktree_waiting(&case)]);
+    let record = gate_state::v1::outputs_installed_path(&case.root(), &base_key(&case));
+    let text = fs::read_to_string(&record).expect("the installed record is there");
+    let record: Value = serde_json::from_str(&text).expect("the installed record is JSON");
+    let paths: Vec<&String> = record["files"].as_object().expect("the record holds files").keys().collect();
+    assert_eq!(paths, [".tmp/a1.jsonl", ".tmp/a2.jsonl", ".tmp/b1.jsonl", ".tmp/b2.jsonl"], "{text}");
+}
+
+/// A run that brings `bin` back installs over the build another run is sending: the install waits until the send has read
+/// that build, so the builder gets the files the send's manifest names.
+#[test]
+fn an_install_waits_for_a_send_that_reads_this_pc_s_build() {
+    let case = sent_build_case("client-install-behind-send", None);
+    let go = Go(case.folder().join("ssh").join("go"));
+    let park = Go(case.folder().join("ssh").join("park"));
+    let parked = format!("send-packing:{}", shown(park.path()));
+    let install_steps = ssh_steps(&case, "install", &["ok", &format!("hold {}", shown(go.path())), "ok"]);
+    let send_steps = ssh_steps(&case, "send", &["ok"; 4]);
+    let install_tuned = Tuned {
+        extra: &[&PATIENT[..], &PC_SDKS_ANSWERING].concat(),
+        ..Tuned::default()
+    };
+    let send_tuned = Tuned {
+        extra: &[&PATIENT[..], &PC_SDKS_ANSWERING, &["--test-remote-park", &parked]].concat(),
+        ..Tuned::default()
+    };
+
+    // The run that brings outputs back keeps the worktree's own work folder, so it starts first and the send's takes the
+    // second.
+    let builds = [r".\tool.exe", "write", SENT_DLL, "the builder's build"];
+    let install = start(client_gate_tuned(&case, "install.log", &install_steps, &install_tuned, &builds));
+    install.wait_until("the installing run's run call", || calls(&install_steps).len() == 2);
+    let send = start(client_gate_tuned(&case, "send.log", &send_steps, &send_tuned, &SENT_TEST));
+    send.wait_until("the send's pack", || park_reached(&park).exists());
+    fs::write(go.path(), "").expect("the go file can be made");
+    install.wait_for_stderr(&worktree_waiting(&case));
+    assert_eq!(worktree_text(&case, SENT_DLL), "the PC's build", "the install moved nothing yet");
+    fs::write(park.path(), "").expect("the go file can be made");
+    let (install, send) = (install.finish(), send.finish());
+
+    assert_eq!((install.code, send.code), (Some(0), Some(0)), "{install:?}\n{send:?}");
+    assert_in_order(&install.stderr, &["gate: installing outputs", &worktree_waiting(&case)]);
+    assert!(!send.stderr.contains(DROPPED_NO_BUILD_LINE), "the send landed: {send:?}");
+    assert_eq!(calls(&send_steps), ["preflight", "inputs", "inputs", "run"], "{send:?}");
+    let sent = case
+        .folder()
+        .join("builder")
+        .join("work")
+        .join(format!("{}-2", base_key(&case)))
+        .join(SENT_DLL);
+    assert_eq!(
+        fs::read_to_string(&sent).ok().as_deref(),
+        Some("the PC's build"),
+        "the builder holds the build whose hashes the manifest names"
+    );
+    assert_eq!(
+        worktree_text(&case, SENT_DLL),
+        "the builder's build",
+        "the install went on once the send had read it"
+    );
+}
+
+/// A send holds the worktree for its reads alone, never while the builder answers its diff: another run's install goes on
+/// meanwhile, and the send, whose files it changed, then takes the drop.
+#[test]
+fn an_install_goes_on_while_a_send_waits_for_the_builder_s_diff() {
+    let case = sent_build_case("client-install-beside-diff", None);
+    let install_go = Go(case.folder().join("ssh").join("go-install"));
+    let diff_go = Go(case.folder().join("ssh").join("go-diff"));
+    let install_steps = ssh_steps(&case, "install", &["ok", &format!("hold {}", shown(install_go.path())), "ok"]);
+    let send_steps = ssh_steps(&case, "send", &["ok", &format!("hold {}", shown(diff_go.path())), "ok"]);
+    let tuned = Tuned {
+        extra: &[&PATIENT[..], &PC_SDKS_ANSWERING].concat(),
+        ..Tuned::default()
+    };
+
+    // The run that brings outputs back keeps the worktree's own work folder, so it starts first.
+    let builds = [r".\tool.exe", "write", SENT_DLL, "the builder's build"];
+    let install = start(client_gate_tuned(&case, "install.log", &install_steps, &tuned, &builds));
+    install.wait_until("the installing run's run call", || calls(&install_steps).len() == 2);
+    let send = start(client_gate_tuned(&case, "send.log", &send_steps, &tuned, &SENT_TEST));
+    send.wait_until("the send's diff call", || calls(&send_steps).len() == 2);
+    fs::write(install_go.path(), "").expect("the go file can be made");
+    let install = install.finish();
+    assert_eq!(calls(&send_steps), ["preflight", "inputs"], "the diff is still held");
+    fs::write(diff_go.path(), "").expect("the go file can be made");
+    let send = send.finish();
+
+    assert_eq!((install.code, send.code), (Some(0), Some(0)), "{install:?}\n{send:?}");
+    assert!(!install.stderr.contains("gate: remote waiting for the worktree"), "{install:?}");
+    assert_eq!(worktree_text(&case, SENT_DLL), "the builder's build", "the install went on");
+    assert!(send.stderr.contains(DROPPED_NO_BUILD_LINE), "the send's files changed: {send:?}");
+    assert_eq!(calls(&send_steps), ["preflight", "inputs", "run"], "nothing was put: {send:?}");
+    assert!(build_not_sent(&case, "send.log", "changed after it was hashed"), "{send:?}");
 }
 
 /// The record names the builder both runs go to, so the marker alone makes the second run ask for every output.

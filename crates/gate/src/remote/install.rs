@@ -4,7 +4,8 @@
 //! the PC's manifest (a file it held must still have its size and last write, one it lacked must still be missing, else
 //! the PC's file must already hold the member's bytes, which leaves it in place; a file that records a root is left in
 //! place whenever a PC writer changed or made it, and one a PC writer deleted counts as unchanged; every member failing
-//! this is named), and one that counts as tracked (its git index, a submodule or a nested repository holds it) unless a
+//! this is named; and one that records a root and reads as the install would rewrite the member is in place whatever the
+//! times say), and one that counts as tracked (its git index, a submodule or a nested repository holds it) unless a
 //! `--bring-tracked` glob matches it, or whose PC file is in use or read-only, or that records one of the run's box
 //! trees but is not text the install can rewrite, skipped and said; each of the run's trees on the box rewritten to its
 //! root on this PC in the files that record it (the work folder to the worktree for one repo; for a pair, the main's
@@ -41,9 +42,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
 };
 
+use super::RemoteCall;
 use super::client::{Attempt, End};
 use super::git::{Git, GitError};
 use super::outputs::{self, Archive, Bringing, Cause, Narrowed, Polled};
+use super::worktree_lock::Locked;
 use crate::outputs::archive::{Entry, PcFiles, UnpackError, below, check_folder, unpack};
 use crate::outputs::cache::{HashCache, file_time_now};
 use crate::outputs::glob::Globs;
@@ -78,6 +81,9 @@ pub(super) const MB: f64 = 1024.0 * 1024.0;
 /// The seam's name for the install, to `--test-remote-interrupt-at`: the interrupt is raised before the second file's
 /// move, never for an install of a single file.
 const INSTALL: &str = "install";
+/// How long an install waits for the worktree's lock another run holds: a hang guard, since the longest hold, a run
+/// pushing its snapshot, ends in minutes.
+const INSTALL_LOCK_WAIT: Duration = Duration::from_mins(30);
 /// The most members whose PC files changed during the run a refusal names, one line each; the rest are counted.
 const CHANGED_NAMED: usize = 10;
 /// The line ending a passing run's outputs install refused only because the PC changed its own copies: the install is
@@ -113,6 +119,8 @@ pub(super) struct Fetched<'f> {
     /// failure output globs, what the set holds and how the run ended: the install is held to them in place of
     /// `globs`, never clears the pending marker, and its lines name what the set holds and the run's end.
     pub(super) reports: Option<(&'f Globs, Narrowed, Cause)>,
+    /// Whether the box said it skipped outputs for names this PC cannot take.
+    pub(super) names_skipped: bool,
 }
 
 impl Fetched<'_> {
@@ -120,6 +128,12 @@ impl Fetched<'_> {
     fn bringing(&self) -> Bringing {
         self.reports
             .map_or(Bringing::Outputs, |(_, narrowed, cause)| Bringing::Reports(narrowed, cause))
+    }
+
+    /// Whether the run of `call` brought everything back, its install `complete` or not ([`outputs::brought_everything`]):
+    /// never a run that brings a narrowed set, which did not pass.
+    fn brought_back(&self, call: &RemoteCall<'_>, complete: bool) -> bool {
+        self.bringing() == Bringing::Outputs && outputs::brought_everything(call, complete, self.names_skipped)
     }
 }
 
@@ -212,6 +226,8 @@ enum Unmet {
     Interrupted { done: usize, total: usize },
     /// Why the outputs were not brought back.
     Refused(Refused),
+    /// Why the worktree's lock could not be had, before anything of the PC's was read.
+    Unlocked(String),
 }
 
 /// Why an install refused to bring the outputs back, each reason said on a line of its own, and whether a refetch of the
@@ -318,22 +334,34 @@ pub(super) fn pc_spelling(root: &str) -> io::Result<PathBuf> {
 ///
 /// A failed run's test reports ([`Bringing::Reports`]) are installed the same way, each line naming them, but no end
 /// clears the pending marker. Its time is the run's install phase, however it ends.
+///
+/// The install holds the worktree's lock ([`Attempt::main_held`]) from before its first check of a PC file until its
+/// records are written, the nothing-back record of a run that failed or did not bring everything back among them
+/// ([`let_go`]), so no other run's install, snapshot, send or sync-back of the worktree runs beside it; the unpack into
+/// the stage folder comes before. An install that cannot have the lock, as when another run held it for
+/// [`INSTALL_LOCK_WAIT`], brings nothing back, says why, and leaves the command's status and the pending marker.
 pub(super) fn installed(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>) -> (End, bool) {
     let started = Instant::now();
-    let ended = installing(attempt, fetched);
+    let ended = installing(attempt, fetched, INSTALL_LOCK_WAIT);
     attempt.split.install = Some(started.elapsed());
     ended
 }
 
-/// The install [`installed`] times: what writes the fetched files into the worktree and says how it ended.
-fn installing(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>) -> (End, bool) {
+/// The install [`installed`] times: what writes the fetched files into the worktree and says how it ended, the worktree's
+/// lock waited for up to `limit`.
+fn installing(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>, limit: Duration) -> (End, bool) {
     let staged = Cell::new(false);
     let bringing = fetched.bringing();
     attempt.say(match fetched.count {
         Some(count) => install_start_line(bringing, count),
         None => uncounted_start_line(bringing),
     });
-    let (end, lines, complete, clear) = match install(attempt, fetched, &staged) {
+    let mut locks = Vec::new();
+    let ended = staged_items(attempt, fetched, &staged).and_then(|unpacked| {
+        locks = attempt.main_held(limit).map_err(unlocked)?;
+        install(attempt, fetched, unpacked)
+    });
+    let (end, lines, complete, clear) = match ended {
         Ok((done, started)) => {
             cached(&hashes_path(attempt), &done, started);
             let lines = said(bringing, &done, fetched.started.elapsed().as_secs_f64(), fetched.pulled.as_secs_f64());
@@ -378,20 +406,43 @@ fn installing(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>) -> (End, boo
     {
         attempt.say(format!("gate: {why}"));
     }
+    let_go(attempt, locks, fetched.brought_back(attempt.call, complete));
     (end, complete)
+}
+
+/// Lets the worktree's `locks` go at the end of an install whose run `brought_back` everything or not. An install that
+/// held them, a passing run's or a failed one's, first leaves the worktree's nothing-back record as the run's end will
+/// ([`Attempt::leave_nothing_back`]), so a send of this PC's build that waited for the lock never reads files the install
+/// left mixed. One that never had the lock moved nothing and writes nothing here: the run's end writes its record.
+fn let_go(attempt: &mut Attempt<'_, '_>, locks: Vec<Locked>, brought_back: bool) {
+    if !locks.is_empty() {
+        attempt.leave_nothing_back(brought_back);
+    }
+    drop(locks);
+}
+
+/// The end of an install whose take of the worktree's lock ended as `end`: the interrupt, before any move, or why it could
+/// not be had.
+fn unlocked(end: End) -> Unmet {
+    match end {
+        End::Failed(why) => Unmet::Unlocked(why),
+        // The take ends no other way than on the interrupt.
+        _ => Unmet::Interrupted { done: 0, total: 0 },
+    }
 }
 
 /// The end of an install of what `bringing` names that did not complete as `unmet` says, and the lines it says: one for
 /// each reason of a refusal, and for a Ctrl+C one count of the files installed before it, `0 of {total}` when it moved
 /// none, so the install's start line always has an end. A refusal whose every reason is a PC file changed during the run
 /// ([`Kind::PcChanged`]) ends a passing run's outputs 0, its reasons followed by [`PC_CHANGES_KEPT`]; every other one
-/// ends the run 1.
+/// ends the run 1. An install that could not have the worktree's lock says why and ends 0, the command's status standing.
 fn ending(bringing: Bringing, unmet: Unmet) -> (End, Vec<String>) {
     match unmet {
         Unmet::Interrupted { done, total } => {
             let reason = format!("{done} of {total} files were installed before the interrupt");
             (End::Interrupted, vec![outputs::not_brought_back(bringing, &reason)])
         }
+        Unmet::Unlocked(reason) => (End::Status(0), vec![outputs::not_brought_back(bringing, &reason)]),
         Unmet::Refused(refused) => {
             let mut lines: Vec<String> = refused.reasons.iter().map(|reason| outputs::not_brought_back(bringing, reason)).collect();
             if refused.kind == Kind::PcChanged && bringing == Bringing::Outputs {
@@ -404,13 +455,18 @@ fn ending(bringing: Bringing, unmet: Unmet) -> (End, Vec<String>) {
     }
 }
 
-/// Installs the archive `fetched` holds into the attempt's worktree, as [`installed`] says, marking `staged` once the
-/// unpack ended having made the stage folder ([`stage_made`]); it drops from the hash cache the entry of every file it
-/// is about to move ([`forgotten`]), then moves them, and writes each it moved, whether or not the moves ended whole, to
-/// the worktree's installed record ([`remembered`]), which it read before to tell which PC files are newer
-/// ([`newer_here`]); and it returns what it installed and the file time its moves began, which the hash cache keeps their
-/// hashes against ([`cached`]).
-fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>) -> Result<(Installed, u64), Unmet> {
+/// An archive unpacked into the stage folder: its items, its own bytes, and the worktree's root as the install spells it
+/// ([`pc_spelling`]).
+struct Staged {
+    items: Vec<Item>,
+    compressed: u64,
+    root: PathBuf,
+}
+
+/// Unpacks the archive `fetched` holds into the stage folder, marking `staged` once the unpack ended having made the folder
+/// ([`stage_made`]); else why not. The one part of the install made without the worktree's lock: a PC file it copies from
+/// is checked against its hash as it is copied.
+fn staged_items(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>) -> Result<Staged, Unmet> {
     let path = fetched.archive.path();
     let name = path
         .file_name()
@@ -434,6 +490,17 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>
             unopened(&error)
         }
     })?;
+    Ok(Staged { items, compressed, root })
+}
+
+/// Installs the `unpacked` archive `fetched` holds into the attempt's worktree, whose lock the caller holds, as
+/// [`installed`] says; it drops from the hash cache the entry of every file it
+/// is about to move ([`forgotten`]), then moves them, and writes each it moved, whether or not the moves ended whole, to
+/// the worktree's installed record ([`remembered`]), which it read before to tell which PC files are newer
+/// ([`newer_here`]); and it returns what it installed and the file time its moves began, which the hash cache keeps their
+/// hashes against ([`cached`]).
+fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged) -> Result<(Installed, u64), Unmet> {
+    let Staged { items, compressed, root } = unpacked;
     let all;
     let globs = if let Some((reports, _, _)) = fetched.reports {
         reports
@@ -446,6 +513,8 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>
     let checks = checked(&root, &items, globs, fetched.manifest).map_err(Unmet::Refused)?;
     let in_place: HashSet<&str> = checks.in_place.iter().map(String::as_str).collect();
     let items: Vec<Item> = items.into_iter().filter(|item| !in_place.contains(item.entry.path.as_str())).collect();
+    let trees = trees_of(fetched, &root)?;
+    let items = not_yet_rewritten((&fetched.stage, &root), items, &trees);
     let record_path = v1::outputs_installed_path(attempt.call.state_dir, attempt.call.base_key());
     let record = InstalledRecord::load(&record_path);
     let items = newer_here((&fetched.stage, &root), items, fetched.manifest, record.as_ref(), &mut skipped)?;
@@ -455,14 +524,6 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>
         .into_iter()
         .filter(|item| !skipped_paths.contains(item.entry.path.as_str()))
         .collect();
-    let siblings = fetched.sibling_trees.iter().map(|(tree, pc_root)| {
-        pc_spelling(pc_root)
-            .map(|pc_root| (tree.clone(), pc_root.display().to_string()))
-            .map_err(|error| transient(in_context(Path::new(pc_root), &error).to_string()))
-    });
-    let trees = std::iter::once(Ok((fetched.main_tree.clone(), root.display().to_string())))
-        .chain(siblings)
-        .collect::<Result<Vec<_>, _>>()?;
     let unrewritable = rewritten(&fetched.stage, &items, &trees).map_err(Unmet::Refused)?;
     let unrewritten: HashSet<&str> = unrewritable.iter().map(|(path, _)| path.as_str()).collect();
     let items: Vec<Item> = items.into_iter().filter(|item| !unrewritten.contains(item.entry.path.as_str())).collect();
@@ -473,12 +534,17 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>
     // The file time the moves begin at, from which the racy rule keeps the hash of a file written long enough before.
     let started = file_time_now();
     let (moves, ended) = moved((&fetched.stage, &root), &items, fetched.manifest, fetched.snapshot, |done| {
+        // A park that hung stops the moves as an interrupt does, so its case fails.
+        #[cfg(feature = "test-seams")]
+        let parked = done != 1 || attempt.park_at("install-moved").is_ok();
+        #[cfg(not(feature = "test-seams"))]
+        let parked = true;
         if done == 1
             && let Some(interrupt) = raise
         {
             interrupt.raise();
         }
-        attempt.go_on().is_ok()
+        parked && attempt.go_on().is_ok()
     });
     let record = record.unwrap_or_else(|| InstalledRecord::new(started));
     remembered(&record_path, &root, record, &moves.moved);
@@ -502,6 +568,47 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>
         },
         started,
     ))
+}
+
+/// Each of the run's trees on the box with the PC root it stands for, the main's worktree at `root` first; else why a
+/// sibling's root cannot be spelled.
+fn trees_of(fetched: &Fetched<'_>, root: &Path) -> Result<Vec<(String, String)>, Unmet> {
+    let siblings = fetched.sibling_trees.iter().map(|(tree, pc_root)| {
+        pc_spelling(pc_root)
+            .map(|pc_root| (tree.clone(), pc_root.display().to_string()))
+            .map_err(|error| transient(in_context(Path::new(pc_root), &error).to_string()))
+    });
+    std::iter::once(Ok((fetched.main_tree.clone(), root.display().to_string())))
+        .chain(siblings)
+        .collect()
+}
+
+/// Those of `items` the install goes on with, in archive order: each that records a root ([`records_a_root`]) and whose
+/// staged file, rewritten as the install would write it, reads as the PC's file does is in place whatever the times say,
+/// and left out unsaid.
+fn not_yet_rewritten((stage, root): (&Path, &Path), items: Vec<Item>, trees: &[(String, String)]) -> Vec<Item> {
+    let trees = ended_plain(trees);
+    let in_place = |path: &str| records_a_root(path) && holds_the_rewritten((stage, root), path, &trees);
+    items.into_iter().filter(|item| !in_place(&item.entry.path)).collect()
+}
+
+/// Whether the PC's file at `path` below `root` holds the bytes the install would write for the staged one below `stage`
+/// ([`rewriting`]). One that cannot be read does not, nor does a staged file that cannot be read or rewritten: the install
+/// then judges, skips or refuses the member by its other rules.
+fn holds_the_rewritten((stage, root): (&Path, &Path), path: &str, trees: &[(String, String)]) -> bool {
+    let target = below(root, path);
+    rewriting(&below(stage, path), path, trees).is_ok_and(|new| {
+        fs::metadata(&target).is_ok_and(|held| usize::try_from(held.len()).is_ok_and(|length| length == new.bytes.len()))
+            && fs::read(&target).is_ok_and(|held| held == new.bytes)
+    })
+}
+
+/// `trees` with no path of a pair ending in `\`, as the rewrite matches and writes them.
+fn ended_plain(trees: &[(String, String)]) -> Vec<(String, String)> {
+    trees
+        .iter()
+        .map(|(tree, pc_root)| (tree.trim_end_matches('\\').to_owned(), pc_root.trim_end_matches('\\').to_owned()))
+        .collect()
 }
 
 /// `entries` split into those the install goes on with and those it skips as this run's own log ([`Skip::OwnLog`]): the
@@ -954,10 +1061,7 @@ fn writable(root: &Path, entry: &Entry) -> bool {
 /// install can rewrite, each with its [`Skip`], since one installed as it stands would keep the box's paths; else why
 /// one cannot be read or written.
 fn rewritten(stage: &Path, entries: &[impl Member], trees: &[(String, String)]) -> Result<Vec<(String, Skip)>, Refused> {
-    let trees: Vec<(String, String)> = trees
-        .iter()
-        .map(|(tree, pc_root)| (tree.trim_end_matches('\\').to_owned(), pc_root.trim_end_matches('\\').to_owned()))
-        .collect();
+    let trees = ended_plain(trees);
     let mut skipped = Vec::new();
     for entry in entries.iter().map(Member::entry).filter(|entry| records_a_root(&entry.path)) {
         match rewrite_file(&below(stage, &entry.path), &entry.path, &trees) {
@@ -989,7 +1093,35 @@ fn records_a_root(path: &str) -> bool {
 /// ([`CannotRewrite::Skipped`]): a file over [`REWRITE_LIMIT`] bytes, refused before it is read, or one whose body is
 /// not text in the encoding its mark names. A file that cannot be read or written is refused.
 fn rewrite_file(path: &Path, shown: &str, trees: &[(String, String)]) -> Result<(), CannotRewrite> {
-    let cannot = |error: io::Error| CannotRewrite::Failed(Refused::transient(format!("cannot rewrite {shown}: {error}")));
+    let new = rewriting(path, shown, trees)?;
+    if !new.changed {
+        return Ok(());
+    }
+    let cannot = |error: io::Error| cannot_rewrite(shown, &error);
+    fs::write(path, new.bytes).map_err(cannot)?;
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(new.modified))
+        .map_err(cannot)
+}
+
+/// What [`rewrite_file`] makes of a file: the bytes it holds once rewritten, whether they differ from those it holds, and
+/// its last write.
+struct Rewriting {
+    bytes: Vec<u8>,
+    changed: bool,
+    modified: SystemTime,
+}
+
+/// The refusal of a file shown as `shown` that cannot be read or written for its rewrite.
+fn cannot_rewrite(shown: &str, error: &io::Error) -> CannotRewrite {
+    CannotRewrite::Failed(Refused::transient(format!("cannot rewrite {shown}: {error}")))
+}
+
+/// What [`rewrite_file`] would write to the file at `path`, which this leaves as it is; else why it cannot be rewritten.
+fn rewriting(path: &Path, shown: &str, trees: &[(String, String)]) -> Result<Rewriting, CannotRewrite> {
+    let cannot = |error: io::Error| cannot_rewrite(shown, &error);
     let mut file = File::open(path).map_err(cannot)?;
     let metadata = file.metadata().map_err(cannot)?;
     if metadata.len() > REWRITE_LIMIT {
@@ -1011,15 +1143,12 @@ fn rewrite_file(path: &Path, shown: &str, trees: &[(String, String)]) -> Result<
         .collect();
     let escaped = replaced(&text, &escaped_trees);
     let new = replaced(&escaped, trees);
-    if new == text {
-        return Ok(());
-    }
-    fs::write(path, encoded(&new, encoding)).map_err(cannot)?;
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.set_modified(modified))
-        .map_err(cannot)
+    let changed = new != text;
+    Ok(Rewriting {
+        bytes: if changed { encoded(&new, encoding) } else { bytes },
+        changed,
+        modified,
+    })
 }
 
 /// Why a file the install rewrites was not: either its member is skipped, or the install is refused.
@@ -1480,7 +1609,7 @@ fn cached(path: &Path, installed: &Installed, started: u64) {
 /// Writes the installed record at `path`, `record` as the install read it, or a new one when there was none, for the
 /// files `moved` put in place below the worktree `root`: each one's entry added or replaced, or dropped when its stamp
 /// could not be read, the others left, and those of files no longer there dropped. Nothing is written when no file was
-/// moved.
+/// moved. The caller holds the worktree's lock from before it read `record`, so no other install's entries are lost.
 fn remembered(path: &Path, root: &Path, mut record: InstalledRecord, moved: &[Moved]) {
     if moved.is_empty() {
         return;
@@ -2694,23 +2823,31 @@ mod tests {
         use std::fs::{self, File};
         use std::path::{Path, PathBuf};
         use std::process::Command;
-        use std::sync::LazyLock;
+        use std::sync::{LazyLock, mpsc};
+        use std::thread;
         use std::time::{Duration, Instant, SystemTime};
 
+        use gate_router::SendPlan;
         use gate_state::StateRoot;
+        use gate_state::v1::NothingBackRecord;
 
-        use gate_win32::Interrupt;
+        use gate_win32::{Interrupt, NamedMutex};
 
-        use super::super::{Fetched, INSTALL, installed};
-        use super::{HashCache, an_hour_ago, file_time_now, files_below, put, scratch, sha256_of, stamp};
+        use super::super::{Fetched, INSTALL, installed, installing, let_go};
+        use super::{
+            BOX_WORK, BOX_WRITTEN, HashCache, InstalledRecord, Packer, UNIX_EPOCH, WINDOW_LOG_MAX, an_hour_ago, file_time_now, files_below,
+            manifest_hashed, put, scratch, set_written, sha256_of, stamp,
+        };
         use crate::outputs::archive::pack;
         use crate::outputs::glob::Globs;
         use crate::outputs::manifest::{Chosen, Held, HeldBy, Manifest, Wrote};
         use crate::outputs::walk::walk;
         use crate::remote::client::{Attempt, End};
+        use crate::remote::git::TEST_HANG_GUARD;
         use crate::remote::outputs::{Archive, Cause, Narrowed};
         use crate::remote::transport::Local;
-        use crate::remote::{RemoteCall, Warmth};
+        use crate::remote::worktree_lock::tests::{held_elsewhere, lock_name};
+        use crate::remote::{RemoteCall, Warmth, hold_records};
 
         /// A state root no run here reads: the call below names its own state folder for what it touches.
         static STATE: LazyLock<StateRoot> = LazyLock::new(|| StateRoot::new(r"C:\gate-install-tests", None));
@@ -2724,7 +2861,7 @@ mod tests {
                 lane: None,
                 session: "0123456789abcdef0123456789abcdef",
                 root,
-                root_id: gate_router::FolderId { volume: 0, file: [0; 16] },
+                root_id: crate::route::root_id(root).expect("the worktree's id is read"),
                 leaf: "app",
                 siblings: Vec::new(),
                 repo: "app",
@@ -2804,6 +2941,7 @@ mod tests {
                 snapshot: SystemTime::now() - Duration::from_hours(1),
                 pulled: Duration::ZERO,
                 reports: None,
+                names_skipped: false,
             };
 
             let (end, complete) = installed(&mut attempt, &fetched);
@@ -2816,6 +2954,479 @@ mod tests {
                 "builder",
                 "the run's builder is recorded"
             );
+        }
+
+        /// An install that cannot have the worktree's lock in time brings nothing back and says so; the command's status
+        /// stands, and the marker makes the next run ask for every output.
+        #[test]
+        fn an_install_that_cannot_have_the_worktree_in_time_keeps_the_status_and_the_marker() {
+            let folder = scratch("install-unlocked");
+            let root = folder.join("root");
+            fs::create_dir_all(&root).expect("the worktree can be made");
+            let source = folder.join("source");
+            put(&source, "bin/a.txt", b"box");
+            let archive = packed_archive(&folder, &source, "outputs.tar.zst");
+            let state = folder.join("state");
+            fs::create_dir_all(state.join("remote")).expect("the remote folder can be made");
+            let marker = gate_state::v1::outputs_pending_path(&state, "app-1a2b3c4d");
+            fs::write(&marker, "").expect("the marker can be written");
+            let globs = ["**/bin/**".to_owned()];
+            let root_text = root.to_string_lossy().into_owned();
+            let log = folder.join("out.log");
+            let call = call_in(&root_text, &state, &log);
+            let transport = nowhere();
+            let mut attempt = Attempt::for_tests(&call, &transport);
+            let held = Archive::new(&root, archive);
+            let manifest = Manifest::default();
+            let fetched = Fetched {
+                archive: &held,
+                stage: folder.join("stage"),
+                marker: Some(marker.as_path()),
+                manifest: &manifest,
+                globs: &globs,
+                count: Some(1),
+                main_tree: BOX_WORK.to_owned(),
+                sibling_trees: Vec::new(),
+                started: Instant::now(),
+                snapshot: an_hour_ago(),
+                pulled: Duration::ZERO,
+                reports: None,
+                names_skipped: false,
+            };
+            let (release, holder) = held_elsewhere(&lock_name(&STATE, &root_text));
+
+            let (end, complete) = installing(&mut attempt, &fetched, Duration::ZERO);
+
+            release.send(()).expect("the other run is still there");
+            holder.join().expect("the other run ends");
+            let log = fs::read_to_string(&log).expect("the log can be read");
+            assert!(matches!(end, End::Status(0)), "the command's status stands: {end:?}");
+            assert!(!complete, "nothing came back: {log}");
+            let waiting = "gate: remote waiting for the worktree app: another run holds it";
+            assert_eq!(log.matches(waiting).count(), 1, "{log}");
+            let unbrought = "gate: remote outputs not brought back: another run held the worktree app for more than 0 s";
+            assert!(log.contains(unbrought), "{log}");
+            assert_eq!(files_below(&root), Vec::<String>::new(), "no file moved: {log}");
+            assert!(marker.is_file(), "the marker stays, so the next run is full");
+            assert!(!folder.join("stage").exists(), "the stage folder goes: {log}");
+        }
+
+        /// The same take that fails, over a PC file that changed since the manifest: the end is the lock's reason, never the
+        /// refusal for the changed file, as nothing of the PC's is checked before the lock is had.
+        #[test]
+        fn an_install_that_cannot_have_the_worktree_in_time_checks_no_pc_file() {
+            let folder = scratch("install-unlocked-changed");
+            let root = folder.join("root");
+            let pc_file = put(&root, "bin/a.txt", b"pc");
+            let manifest = manifest_hashed(&root, &["bin/a.txt"]);
+            fs::write(&pc_file, "changed since").expect("the PC's file can be changed");
+            let source = folder.join("source");
+            put(&source, "bin/a.txt", b"box");
+            let archive = packed_archive(&folder, &source, "outputs.tar.zst");
+            let state = folder.join("state");
+            fs::create_dir_all(state.join("remote")).expect("the remote folder can be made");
+            let globs = ["**/bin/**".to_owned()];
+            let root_text = root.to_string_lossy().into_owned();
+            let log = folder.join("out.log");
+            let words = RELEASE_BUILD.map(str::to_owned);
+            let mut call = call_in(&root_text, &state, &log);
+            call.words = &words;
+            let transport = nowhere();
+            let mut attempt = Attempt::for_tests(&call, &transport);
+            let held = Archive::new(&root, archive);
+            let fetched = Fetched {
+                archive: &held,
+                stage: folder.join("stage"),
+                marker: None,
+                manifest: &manifest,
+                globs: &globs,
+                count: Some(1),
+                main_tree: BOX_WORK.to_owned(),
+                sibling_trees: Vec::new(),
+                started: Instant::now(),
+                snapshot: an_hour_ago(),
+                pulled: Duration::ZERO,
+                reports: None,
+                names_skipped: false,
+            };
+            let (release, holder) = held_elsewhere(&lock_name(&STATE, &root_text));
+
+            let (end, complete) = installing(&mut attempt, &fetched, Duration::ZERO);
+
+            release.send(()).expect("the other run is still there");
+            holder.join().expect("the other run ends");
+            let log = fs::read_to_string(&log).expect("the log can be read");
+            assert!(matches!(end, End::Status(0)), "the command's status stands: {end:?}");
+            assert!(!complete, "nothing came back: {log}");
+            let reasons: Vec<&str> = log.lines().filter(|line| line.contains("not brought back")).collect();
+            let unlocked = "gate: remote outputs not brought back: another run held the worktree app for more than 0 s";
+            assert!(reasons.len() == 1 && reasons[0].contains(unlocked), "the lock's reason alone: {log}");
+            assert_eq!(fs::read(&pc_file).expect("the PC's file"), b"changed since");
+            let record = gate_state::v1::nothing_back_path(&state, "app-1a2b3c4d");
+            assert!(!record.exists(), "the run's end writes the record of an install that never had the lock");
+        }
+
+        /// The outputs install of a routed run, as a nothing-back case varies it: one file under `bin`, which an earlier
+        /// run wrote on the box.
+        struct BuildInstalled {
+            words: Vec<String>,
+            /// Whether the PC's copy of the file is newer than the box's, so the install keeps it and ends incomplete.
+            newer_here: bool,
+            names_skipped: bool,
+            dropped_no_build: bool,
+            /// The send of the PC's build that landed, whose words the builder ran.
+            landed: Option<SendPlan>,
+            standing: Option<NothingBackRecord>,
+            /// How the run ended, for the install of a failed, killed or disconnected run's narrowed set.
+            failed: Option<Cause>,
+        }
+
+        impl BuildInstalled {
+            /// A complete install of the run of `words`, over no record.
+            fn of(words: &[&str]) -> BuildInstalled {
+                BuildInstalled {
+                    words: words.iter().map(|&word| word.to_owned()).collect(),
+                    newer_here: false,
+                    names_skipped: false,
+                    dropped_no_build: false,
+                    landed: None,
+                    standing: None,
+                    failed: None,
+                }
+            }
+
+            /// Whether the install was complete, and the worktree's nothing-back record as [`installing`] returns, in the
+            /// scratch folder `name`.
+            fn left(&self, name: &str) -> (bool, Option<NothingBackRecord>) {
+                let folder = scratch(name);
+                let root = folder.join("root");
+                let pc_file = put(&root, "bin/a.txt", b"pc");
+                let written = if self.newer_here { BOX_WRITTEN + 100 } else { BOX_WRITTEN - 100 };
+                set_written(&pc_file, UNIX_EPOCH + Duration::from_secs(written));
+                let manifest = manifest_hashed(&root, &["bin/a.txt"]);
+                let archive = folder.join("outputs.tar.zst");
+                let mut packer = Packer::new(File::create(&archive).expect("the archive can be made"), WINDOW_LOG_MAX).expect("a packer");
+                packer
+                    .add("bin/a.txt", 3, BOX_WRITTEN, &b"box"[..], Wrote::Earlier)
+                    .expect("the file packs");
+                packer.finish().expect("the archive ends");
+                let state = folder.join("state");
+                fs::create_dir_all(state.join("remote")).expect("the remote folder can be made");
+                let key = "app-1a2b3c4d";
+                // A record made before the PC's file was written, which lacks it: the file counts as written here since.
+                InstalledRecord::new(1).save(&gate_state::v1::outputs_installed_path(&state, key));
+                let path = gate_state::v1::nothing_back_path(&state, key);
+                if let Some(standing) = &self.standing {
+                    gate_state::v1::write_nothing_back(&path, standing).expect("the standing record can be written");
+                }
+                let globs = ["**/bin/**".to_owned()];
+                let root_text = root.to_string_lossy().into_owned();
+                let log = folder.join("out.log");
+                let mut call = call_in(&root_text, &state, &log);
+                call.words = &self.words;
+                call.dropped_no_build = self.dropped_no_build;
+                call.send = self.landed.as_ref();
+                let transport = nowhere();
+                let mut attempt = Attempt::for_tests(&call, &transport);
+                let held = Archive::new(&root, archive);
+                let narrowed = Globs::new(&globs).expect("the globs are well formed");
+                let fetched = Fetched {
+                    archive: &held,
+                    stage: folder.join("stage"),
+                    marker: None,
+                    manifest: &manifest,
+                    globs: &globs,
+                    count: Some(1),
+                    main_tree: BOX_WORK.to_owned(),
+                    sibling_trees: Vec::new(),
+                    started: Instant::now(),
+                    snapshot: an_hour_ago(),
+                    pulled: Duration::ZERO,
+                    reports: self.failed.map(|cause| (&narrowed, Narrowed::Outputs, cause)),
+                    names_skipped: self.names_skipped,
+                };
+
+                let (end, complete) = installing(&mut attempt, &fetched, Duration::from_mins(1));
+
+                assert!(matches!(end, End::Status(0)), "{name}: {end:?}");
+                let record = path
+                    .exists()
+                    .then(|| gate_state::v1::nothing_back_record(&fs::read(&path).expect("the record reads")).expect("a record"));
+                (complete, record)
+            }
+        }
+
+        /// The record of the builder `host` whose build set the configuration `Release`.
+        fn release_record(host: &str) -> NothingBackRecord {
+            NothingBackRecord {
+                host: host.to_owned(),
+                configuration: Some("Release".to_owned()),
+                ..NothingBackRecord::default()
+            }
+        }
+
+        /// The plan of a send of the PC's Release build, whose words keep `--no-build`.
+        fn landed_send() -> SendPlan {
+            SendPlan {
+                words: ["dotnet", "test", "-c", "Release", "--no-build"].map(str::to_owned).to_vec(),
+                bin: "bin/Release".to_owned(),
+                built_here: false,
+                project_key: String::new(),
+            }
+        }
+
+        const RELEASE_BUILD: [&str; 4] = ["dotnet", "build", "-c", "Release"];
+
+        #[test]
+        fn an_outputs_install_of_a_build_that_ends_short_has_left_the_nothing_back_record() {
+            let short = BuildInstalled {
+                newer_here: true,
+                ..BuildInstalled::of(&RELEASE_BUILD)
+            };
+            assert_eq!(
+                short.left("record-short"),
+                (false, Some(release_record("builder"))),
+                "a newer PC file was kept"
+            );
+
+            let whole = BuildInstalled::of(&RELEASE_BUILD);
+            assert_eq!(whole.left("record-whole"), (true, None), "everything came back");
+
+            let skipped = BuildInstalled {
+                names_skipped: true,
+                ..BuildInstalled::of(&RELEASE_BUILD)
+            };
+            assert_eq!(
+                skipped.left("record-names"),
+                (true, Some(release_record("builder"))),
+                "the box skipped names"
+            );
+        }
+
+        #[test]
+        fn an_outputs_install_of_a_dropped_no_build_leaves_a_record_only_where_none_stands() {
+            let dropped = |standing| BuildInstalled {
+                newer_here: true,
+                dropped_no_build: true,
+                standing,
+                ..BuildInstalled::of(&["dotnet", "test", "-c", "Release"])
+            };
+
+            let written = dropped(None).left("record-dropped");
+            assert_eq!(written, (false, Some(release_record("builder"))), "none stood");
+            let kept = dropped(Some(release_record("mac-1"))).left("record-dropped-standing");
+            assert_eq!(kept, (false, Some(release_record("mac-1"))), "a standing record is left as it is");
+        }
+
+        /// A run whose send of the PC's build landed ran `--no-build`, though its call's own words lack it.
+        #[test]
+        fn an_outputs_install_of_a_command_that_built_nothing_leaves_no_record() {
+            let other = BuildInstalled {
+                newer_here: true,
+                ..BuildInstalled::of(&["tool", "-c", "Release"])
+            };
+            assert_eq!(other.left("record-no-dotnet"), (false, None), "no dotnet command");
+
+            let landed = BuildInstalled {
+                newer_here: true,
+                landed: Some(landed_send()),
+                ..BuildInstalled::of(&["dotnet", "test", "-c", "Release"])
+            };
+            assert_eq!(landed.left("record-landed"), (false, None), "the builder kept --no-build");
+        }
+
+        /// A failed run's failure output globs may name a bin folder, so its install, complete or not, leaves the PC's build
+        /// mixed as a short one of a passing run does.
+        #[test]
+        fn an_install_of_a_failed_build_s_narrowed_set_has_left_the_nothing_back_record() {
+            for (at, cause) in [Cause::Failed, Cause::Killed, Cause::Disconnected].into_iter().enumerate() {
+                let failed = BuildInstalled {
+                    failed: Some(cause),
+                    ..BuildInstalled::of(&["dotnet", "test", "-c", "Release"])
+                };
+                assert_eq!(
+                    failed.left(&format!("record-failed-{at}")),
+                    (true, Some(release_record("builder"))),
+                    "{cause:?}"
+                );
+            }
+
+            let dropped = |standing| BuildInstalled {
+                failed: Some(Cause::Failed),
+                dropped_no_build: true,
+                standing,
+                ..BuildInstalled::of(&["dotnet", "test", "-c", "Release"])
+            };
+            let written = dropped(None).left("record-failed-dropped");
+            assert_eq!(written, (true, Some(release_record("builder"))), "none stood");
+            let kept = dropped(Some(release_record("mac-1"))).left("record-failed-dropped-standing");
+            assert_eq!(kept, (true, Some(release_record("mac-1"))), "a standing record is left as it is");
+        }
+
+        #[test]
+        fn an_install_of_a_failed_command_that_built_nothing_leaves_no_record() {
+            let other = BuildInstalled {
+                failed: Some(Cause::Failed),
+                ..BuildInstalled::of(&["tool", "-c", "Release"])
+            };
+            assert_eq!(other.left("record-failed-no-dotnet"), (true, None), "no dotnet command");
+
+            let landed = BuildInstalled {
+                failed: Some(Cause::Failed),
+                landed: Some(landed_send()),
+                ..BuildInstalled::of(&["dotnet", "test", "-c", "Release"])
+            };
+            assert_eq!(landed.left("record-failed-landed"), (true, None), "the builder kept --no-build");
+        }
+
+        /// The worktree is let go only after the record's write was made or given up. The other run holds the records lock
+        /// from before the install's end until it has the worktree, so no record can be written meanwhile: it gets the
+        /// worktree only once the install has given up its wait for the records lock and said so, where an install that let
+        /// the worktree go first would have said nothing yet. The wait given up is the records lock's own.
+        #[test]
+        fn an_install_lets_the_worktree_go_only_after_its_nothing_back_record() {
+            let folder = scratch("record-before-release");
+            let root = folder.join("root");
+            fs::create_dir_all(&root).expect("the worktree can be made");
+            let state_dir = folder.join("state");
+            fs::create_dir_all(state_dir.join("remote")).expect("the remote folder can be made");
+            // A state root of the case's own, as its records lock is held for seconds that other cases must not wait out.
+            let state = StateRoot::new(&state_dir.to_string_lossy(), None);
+            let root_text = root.to_string_lossy().into_owned();
+            let log = folder.join("out.log");
+            let words = RELEASE_BUILD.map(str::to_owned);
+            let mut call = call_in(&root_text, &state_dir, &log);
+            call.state = &state;
+            call.words = &words;
+            let transport = nowhere();
+            let mut attempt = Attempt::for_tests(&call, &transport);
+            let locks = attempt.main_held(Duration::ZERO).expect("the worktree is free");
+            let worktree = lock_name(&state, &root_text);
+            let (ready, is_ready) = mpsc::channel();
+
+            let said = thread::scope(|scope| {
+                let other = scope.spawn(|| {
+                    let records = hold_records(&state, "app-1a2b3c4d").expect("the records lock is free");
+                    ready.send(()).expect("the install waits for the hold");
+                    let mutex = NamedMutex::open(&worktree).expect("the worktree's lock can be opened");
+                    let had = mutex.acquire_owned(TEST_HANG_GUARD).expect("the install lets the worktree go");
+                    let said = fs::read_to_string(&log).unwrap_or_default();
+                    drop((had, records));
+                    said
+                });
+                is_ready.recv().expect("the other run holds the records lock");
+                let_go(&mut attempt, locks, false);
+                other.join().expect("the other run ends")
+            });
+
+            assert!(
+                said.contains("another run held the worktree's records lock"),
+                "the worktree was let go before the record was tried: {said:?}"
+            );
+        }
+
+        /// The file of content roots the root-recording cases install.
+        const ROOTS: &str = "bin/MvcTestingAppManifest.json";
+
+        /// What an install did with a [`ROOTS`] the run did not write, whose PC copy is newer than the box's.
+        struct RootsInstalled {
+            end: End,
+            complete: bool,
+            marked: bool,
+            log: String,
+            /// The PC's file after the install, and its last write.
+            text: String,
+            written: SystemTime,
+        }
+
+        /// The text of a file of content roots recording `root`, as the test host writes it.
+        fn roots_text(root: &str) -> String {
+            format!(r#"{{"App":"{}"}}"#, root.replace('\\', r"\\"))
+        }
+
+        /// The install, in the scratch folder `name`, of a [`ROOTS`] recording the box's work folder that an earlier run wrote
+        /// there, over the PC's, which records what `recorded` makes of the worktree's root and was last written later.
+        fn roots_installed(name: &str, recorded: impl Fn(&str) -> String) -> RootsInstalled {
+            let folder = scratch(name);
+            let root = folder.join("root");
+            fs::create_dir_all(&root).expect("the worktree can be made");
+            let root_text = root.to_string_lossy().into_owned();
+            let pc_file = put(&root, ROOTS, roots_text(&recorded(&root_text)).as_bytes());
+            let later = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN + 100);
+            set_written(&pc_file, later);
+            let manifest = manifest_hashed(&root, &[ROOTS]);
+            let archive = folder.join("outputs.tar.zst");
+            let box_text = roots_text(BOX_WORK);
+            let mut packer = Packer::new(File::create(&archive).expect("the archive can be made"), WINDOW_LOG_MAX).expect("a packer");
+            let size = u64::try_from(box_text.len()).expect("the size fits");
+            packer
+                .add(ROOTS, size, BOX_WRITTEN, box_text.as_bytes(), Wrote::Earlier)
+                .expect("the file packs");
+            packer.finish().expect("the archive ends");
+            let state = folder.join("state");
+            fs::create_dir_all(state.join("remote")).expect("the remote folder can be made");
+            let key = "app-1a2b3c4d";
+            // A record made before the PC's file was written, which lacks it: the file counts as written here since.
+            InstalledRecord::new(1).save(&gate_state::v1::outputs_installed_path(&state, key));
+            let marker = gate_state::v1::outputs_pending_path(&state, key);
+            fs::write(&marker, "").expect("the marker can be written");
+            let globs = ["**/bin/**".to_owned()];
+            let log = folder.join("out.log");
+            let call = call_in(&root_text, &state, &log);
+            let transport = nowhere();
+            let mut attempt = Attempt::for_tests(&call, &transport);
+            let held = Archive::new(&root, archive);
+            let fetched = Fetched {
+                archive: &held,
+                stage: folder.join("stage"),
+                marker: Some(marker.as_path()),
+                manifest: &manifest,
+                globs: &globs,
+                count: Some(1),
+                main_tree: BOX_WORK.to_owned(),
+                sibling_trees: Vec::new(),
+                started: Instant::now(),
+                snapshot: an_hour_ago(),
+                pulled: Duration::ZERO,
+                reports: None,
+                names_skipped: false,
+            };
+
+            let (end, complete) = installed(&mut attempt, &fetched);
+
+            RootsInstalled {
+                end,
+                complete,
+                marked: marker.exists(),
+                log: fs::read_to_string(&log).expect("the log can be read"),
+                text: fs::read_to_string(&pc_file).expect("the PC's file can be read"),
+                written: super::modified(&pc_file),
+            }
+        }
+
+        /// A PC file that records this PC's root and otherwise reads as the box's is what the install would write, so a
+        /// later last write of it neither keeps it as newer nor leaves the install short.
+        #[test]
+        fn a_root_recording_file_whose_rewritten_text_matches_is_in_place() {
+            let done = roots_installed("roots-match", str::to_owned);
+
+            assert!(matches!(done.end, End::Status(0)), "{:?}", done.end);
+            assert!(!done.log.contains("newer here"), "{}", done.log);
+            assert!(done.complete, "the file is in place: {}", done.log);
+            assert!(!done.marked, "a complete install clears the marker");
+            let later = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN + 100);
+            assert_eq!(done.written, later, "the file is not moved");
+        }
+
+        #[test]
+        fn a_newer_root_recording_file_whose_rewritten_text_differs_is_kept() {
+            let done = roots_installed("roots-differ", |root| format!(r"{root}\other"));
+
+            assert!(matches!(done.end, End::Status(0)), "{:?}", done.end);
+            let kept = format!("gate: outputs: kept {ROOTS}, newer here than the builder's copy");
+            assert!(done.log.contains(&kept), "{}", done.log);
+            assert!(!done.complete && done.marked, "a kept file leaves the install short: {}", done.log);
+            assert!(done.text.contains("other"), "the PC's file is kept: {}", done.text);
         }
 
         /// Runs `git` in `folder` with `words`: a test's own repository, made and added to itself.
@@ -2873,6 +3484,7 @@ mod tests {
                 snapshot: SystemTime::now() - Duration::from_hours(1),
                 pulled: Duration::ZERO,
                 reports: None,
+                names_skipped: false,
             };
 
             let (end, complete) = installed(&mut attempt, &fetched);
@@ -2964,6 +3576,7 @@ mod tests {
                 snapshot: SystemTime::now() - Duration::from_hours(1),
                 pulled: Duration::ZERO,
                 reports: None,
+                names_skipped: false,
             };
 
             let (end, complete) = installed(&mut attempt, &fetched);
@@ -3028,6 +3641,7 @@ mod tests {
                 snapshot: SystemTime::now() - Duration::from_hours(1),
                 pulled: Duration::ZERO,
                 reports: None,
+                names_skipped: false,
             };
 
             let (end, complete) = installed(&mut attempt, &fetched);
@@ -3083,6 +3697,7 @@ mod tests {
                 snapshot: SystemTime::now() - Duration::from_hours(1),
                 pulled: Duration::ZERO,
                 reports: Some((&narrowed, Narrowed::TestReports, Cause::Failed)),
+                names_skipped: false,
             };
 
             let (end, complete) = installed(&mut attempt, &fetched);
@@ -3138,6 +3753,7 @@ mod tests {
                 snapshot: SystemTime::now() - Duration::from_hours(1),
                 pulled: Duration::ZERO,
                 reports: None,
+                names_skipped: false,
             };
 
             let (end, complete) = installed(&mut attempt, &fetched);

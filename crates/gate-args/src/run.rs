@@ -133,6 +133,8 @@ pub(crate) enum ValueOption {
     #[cfg(feature = "test-seams")]
     RemoteTamper,
     #[cfg(feature = "test-seams")]
+    RemotePark,
+    #[cfg(feature = "test-seams")]
     TailscaleStatus,
     #[cfg(feature = "test-seams")]
     TailscaleDelayMs,
@@ -448,6 +450,7 @@ impl RunBuilder {
             | ValueOption::RemoteLfsBudgetBytes
             | ValueOption::RemoteLogCapBytes
             | ValueOption::RemoteTamper
+            | ValueOption::RemotePark
             | ValueOption::TailscaleStatus
             | ValueOption::TailscaleDelayMs
             | ValueOption::TailscaleWaitMs
@@ -519,6 +522,7 @@ impl RunBuilder {
             ValueOption::RemoteLfsBudgetBytes => seams.remote_lfs_budget_bytes = Some(values::above_zero(spelled, value)?),
             ValueOption::RemoteLogCapBytes => seams.remote_log_cap_bytes = Some(values::above_zero(spelled, value)?),
             ValueOption::RemoteTamper => seams.remote_tamper = Some(values::remote_call(spelled, value, values::TAMPERS)?),
+            ValueOption::RemotePark => seams.remote_park = Some(values::park(spelled, value)?),
             ValueOption::TailscaleStatus => seams.tailscale_status = Some(PathBuf::from(value)),
             ValueOption::TailscaleDelayMs => seams.tailscale_delay_ms = Some(values::above_zero(spelled, value)?),
             ValueOption::TailscaleWaitMs => seams.tailscale_wait_ms = Some(values::above_zero(spelled, value)?),
@@ -806,8 +810,8 @@ impl RunBuilder {
     /// `--test-local-sdks`,
     /// `--test-remote-fetch-cap-bytes`,
     /// `--test-remote-apply-cap-bytes`, `--test-remote-outputs-budget-bytes`, `--test-remote-inputs-budget-bytes`,
-    /// `--test-remote-lfs-budget-bytes`, `--test-remote-log-cap-bytes`, `--test-remote-tamper` and
-    /// `--test-remote-channel-fault`, `--test-remote-channel-send-buffer-bytes` without
+    /// `--test-remote-lfs-budget-bytes`, `--test-remote-log-cap-bytes`, `--test-remote-tamper`,
+    /// `--test-remote-park`, `--test-remote-channel-fault` and `--test-remote-channel-send-buffer-bytes` without
     /// `--test-remote-transport`,
     /// whose client alone reads them, `--test-remote-timeout-ms` with it unless `--test-remote-watch-call` names a call
     /// other than `run`, and `--test-remote-snapshot` with it, as each chooses the client.
@@ -840,6 +844,7 @@ impl RunBuilder {
             (self.test_seams.remote_lfs_budget_bytes.is_some(), "--test-remote-lfs-budget-bytes"),
             (self.test_seams.remote_log_cap_bytes.is_some(), "--test-remote-log-cap-bytes"),
             (self.test_seams.remote_tamper.is_some(), "--test-remote-tamper"),
+            (self.test_seams.remote_park.is_some(), "--test-remote-park"),
             (self.test_seams.remote_channel_fault.is_some(), "--test-remote-channel-fault"),
             (
                 self.test_seams.remote_channel_send_buffer_bytes.is_some(),

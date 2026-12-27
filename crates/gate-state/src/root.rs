@@ -118,14 +118,16 @@ pub enum KernelObject {
     /// The mutex a running gate holds for its log, by the log's [`log_hash`], so two gates never write one log.
     Log { hash: u64 },
     /// The mutex a routed run holds from before its preflight to its end, by its work-folder key's [`key_hash`], so a
-    /// second routed run of one worktree finds it taken and runs here.
+    /// second routed run of one worktree finds it taken, and waits for it or takes a later work folder.
     Routed { hash: u64 },
     /// The mutex a gate holds for the milliseconds it reads and rewrites a worktree's built-here or nothing-back record, by
     /// the worktree's own work-folder key's [`key_hash`], so two routed runs in two of its work folders and a run here
     /// never interleave their writes. No other lock is taken while it is held.
     Records { hash: u64 },
-    /// The mutex a routed run holds around what its sync-back writes in a worktree, the main one's or a sibling's, by
-    /// the worktree folder's id: its volume's serial number and its file id, so two spellings of one folder share it.
+    /// The mutex a routed run holds around each part that reads or writes a worktree, the main one's or a sibling's: its
+    /// snapshot, its hashing and its pack of this PC's build, what its sync-back writes, and its outputs install from its
+    /// checks to its records. By the worktree folder's id: its volume's serial number and its file id, so two spellings of
+    /// one folder share it.
     Worktree { volume: u64, file: [u8; 16] },
     /// The mutex a routed run of a locked desktop pattern holds from before its work-folder key until its remote attempt
     /// ends, so at most one locked desktop run of this PC holds a key or a remote slot at a time while the others wait

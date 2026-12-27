@@ -298,8 +298,9 @@ impl Sent<'_> {
 /// the PC's build lands, and no end to clear, whatever globs it has. A run the routing file declares to bring nothing
 /// back ([`RemoteCall::declared_no_outputs`]) records it as [`Sent::marker`] in the worktree's own work folder, to write
 /// whether or not that send lands and for no end to clear: its command may write files there that are then current on
-/// the builder while the PC keeps the old ones. In a later work folder, which no run that brings outputs back uses, it
-/// records none. A run with no output globs and no failure output globs carries none, and reads neither the
+/// the builder while the PC keeps the old ones. The marker stands for that folder alone, so in a later one it records
+/// none: the one run that brings outputs back from such a folder is one whose `--no-build` was dropped, for its globs
+/// that name no bin folder. A run with no output globs and no failure output globs carries none, and reads neither the
 /// pending marker nor the record of the work folder's last complete outputs pull. One with either reads both, asking for
 /// every output that differs from the PC's ([`Sent::full`]) when the marker is there or that record
 /// ([`v1::outputs_from_path`]) names another builder, builds the manifest over both lists ([`manifest_over`]), polling
@@ -320,7 +321,8 @@ pub(super) fn sent<'a>(attempt: &mut Attempt<'_, 'a>) -> Result<Sent<'a>, End> {
         sent.withheld = Some(v1::outputs_pending_path(call.state_dir, call.base_key()));
     }
     // Not `withheld`, which a landed send of the PC's build takes out: the command may still write under globs the run no
-    // longer has. A later work folder's run leaves none, as no run that brings outputs back uses that folder.
+    // longer has. The marker stands for the worktree's own work folder, so a run in a later one leaves none, though a run
+    // whose `--no-build` was dropped brings its other globs back from such a folder.
     if call.declared_no_outputs && call.key == call.base_key() {
         sent.marker = Some(v1::outputs_pending_path(call.state_dir, call.base_key()));
     }
@@ -406,9 +408,15 @@ pub(super) fn marked(sent: &Sent<'_>) -> Result<(), End> {
 /// brought back.
 pub(super) fn ended(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, ran: &Ran<'_>, synced: Synced, brought: Option<&Brought>) -> End {
     let (end, complete) = step_end(attempt, sent, ran, synced, brought);
-    let withheld = attempt.call.bins_withheld || attempt.call.outputs_withheld;
-    attempt.brought_back = Some(complete && !ran.names_skipped && !withheld);
+    attempt.brought_back = Some(brought_everything(attempt.call, complete, ran.names_skipped));
     end
+}
+
+/// Whether `call`'s passing run brought every output back, its install or its box's answer `complete`: not when the box
+/// skipped outputs for names this PC cannot take (`names_skipped`), nor when the route withheld the run's bin globs. Its
+/// install judges by it before it lets the worktree go, and its outputs step as it ends ([`ended`]).
+pub(super) fn brought_everything(call: &RemoteCall<'_>, complete: bool, names_skipped: bool) -> bool {
+    complete && !names_skipped && !(call.bins_withheld || call.outputs_withheld)
 }
 
 /// Why the outputs of a run whose command ended `status` were not brought back once its sync-back ended as `synced`:
@@ -903,6 +911,7 @@ fn fetched(attempt: &mut Attempt<'_, '_>, kept: &Kept<'_>, ran: &Ran<'_>, synced
                         snapshot,
                         pulled,
                         reports: kept.reports,
+                        names_skipped: ran.names_skipped,
                     };
                     install::installed(attempt, &fetched)
                 }

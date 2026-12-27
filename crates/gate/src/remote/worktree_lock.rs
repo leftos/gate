@@ -1,10 +1,14 @@
-//! The lock of a worktree a sync-back writes, the main one's or a pair's sibling's: a kernel mutex named for the
-//! worktree folder's id ([`KernelObject::Worktree`]), read by opening its root at lock time as the route read it,
-//! following links, and refused when it is not the id the route was decided for. The folder stays open, shared for
-//! reading and writing but not deletion, as long as its lock is held, so it cannot be renamed or swapped while the run
-//! writes it, and two runs that write one folder, under one spelling of its path or two, never write it at once. A run
-//! takes its worktrees' locks in the order of their ids, so two runs never each hold one the other waits for, and waits
-//! for one another run holds, saying so once, until the attempt's lock wait has passed.
+//! The lock of a worktree a run's snapshot, its send of the PC's build or its outputs install reads or its sync-back or
+//! that install writes, the main one's or a pair's sibling's: a kernel mutex named for the worktree folder's id
+//! ([`KernelObject::Worktree`]), read by opening its root at lock time as the route read it, following links, and
+//! refused when it is not the id the route was decided for. The folder stays open, shared for reading and writing but
+//! not deletion, as long as its lock is held, so it cannot be renamed or swapped while the run uses it, and two runs of
+//! one folder, under one spelling of its path or two, never write it at once, nor one write it while another reads it
+//! there. A run takes its worktrees' locks in the order of their ids, so two runs never each hold one the other waits
+//! for, and waits for one another run holds, saying so once, until its limit has passed. The mutex is recursive on the
+//! thread that holds it, so no part of a run takes it while another part still holds it, and none takes it under the
+//! records lock, which an outputs install takes under it. A send holds it twice, as it hashes the PC's build and as it
+//! packs it, and not while the builder answers its diff.
 
 use std::fs::File;
 use std::path::Path;

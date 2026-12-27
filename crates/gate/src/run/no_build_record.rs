@@ -15,7 +15,7 @@ use gate_win32::OwnedMutexGuard;
 use crate::console::{Console, Say};
 use crate::dotnet_projects;
 use crate::nesting::{Nesting, enclosing_of};
-use crate::no_build::{self, NothingBack, Unfound, Worktree};
+use crate::no_build::{self, NothingBack, NothingBackStep, RoutedCommand, Unfound, Worktree};
 use crate::remote::{RemoteOutcome, git, hold_records};
 use crate::worktree_record;
 
@@ -84,30 +84,29 @@ impl Run<'_> {
     /// ignoring letter case with one naming none differing from one naming a value: a record holds the last build's
     /// alone, so a build here of another configuration must not leave a standing record that a later `--no-build` run
     /// of the older configuration would keep its word by. One that cannot be written, or whose presence cannot be read,
-    /// is said. The command's
+    /// is said. A run whose install left the PC short wrote the same record before it let the worktree go
+    /// ([`RoutedCommand::leave_nothing_back`]), and writing it again changes nothing. The command's
     /// `words`, `None` when one is not valid Unicode ([`unicode_words`]), are the caller's, so one reading of them serves
     /// this record and the stale line.
     pub(super) fn leave_nothing_back(&self, remote: &RemoteRun, outcome: &RemoteOutcome, words: Option<&[String]>, console: &mut Console) {
         let Some(words) = words else {
             return;
         };
-        let step = nothing_back_step(outcome, words);
-        match step {
-            NothingBackStep::Leave => return,
-            NothingBackStep::Clear => return self.clear_nothing_back(HereWords::routed(remote, words.to_vec()), console),
-            NothingBackStep::Write | NothingBackStep::WriteUnlessStanding => {}
+        let step = no_build::nothing_back_step(outcome.dropped_no_build, brought_everything_back(outcome), words);
+        if step == NothingBackStep::Clear {
+            return self.clear_nothing_back(HereWords::routed(remote, words.to_vec()), console);
         }
-        // The worktree's record, whichever of its work folders the run ran in, read and written under its records lock.
-        let base = self.base_key(remote);
-        let _records = match hold_records(&self.root.root, base) {
-            Ok(held) => held,
-            Err(line) => return console.err(&line),
+        let command = RoutedCommand {
+            state: &self.root.root,
+            state_dir: &self.root.path,
+            // The worktree's record, whichever of its work folders the run ran in.
+            base: self.base_key(remote),
+            host: &remote.builder.alias,
+            words,
         };
-        let path = v1::nothing_back_path(&self.root.path, base);
-        if step == NothingBackStep::WriteUnlessStanding && record_stands(&path, console) {
-            return;
+        for line in command.leave_nothing_back(step) {
+            console.err(&line);
         }
-        write_nothing_back(&path, &remote.builder.alias, words, console);
     }
 
     /// The words of a run here from the start, its worktree when it is known, and why its `--no-build` was dropped
@@ -613,32 +612,6 @@ enum RecordChange {
     Add { path: PathBuf, folder: String, project: String },
 }
 
-/// What a routed run on the builder does to the worktree's nothing-back record ([`Run::leave_nothing_back`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NothingBackStep {
-    /// Nothing: a command that is no dotnet build and whose `--no-build` was kept.
-    Leave,
-    /// Clears it, as a passing build here of the words would: a dotnet build that brought its outputs back.
-    Clear,
-    /// Writes it: any other dotnet build.
-    Write,
-    /// Writes it when none stands: a dotnet command whose `--no-build` the builder dropped, which built there.
-    WriteUnlessStanding,
-}
-
-/// What a routed run whose client ended as `outcome`, its command's words `words`, does to the nothing-back record.
-fn nothing_back_step(outcome: &RemoteOutcome, words: &[String]) -> NothingBackStep {
-    if outcome.dropped_no_build {
-        NothingBackStep::WriteUnlessStanding
-    } else if !dotnet_builds(words) {
-        NothingBackStep::Leave
-    } else if brought_everything_back(outcome) {
-        NothingBackStep::Clear
-    } else {
-        NothingBackStep::Write
-    }
-}
-
 /// Removes the nothing-back record at `path` of the worktree whose own work-folder key is `folder`, under the state
 /// root `state`, when it still stands for a build under `settings`, read again under the worktree's records lock
 /// ([`hold_records`], [`remove_if_still_same`]): both nothing-back clears of a run here go through it. A lock that cannot
@@ -660,57 +633,6 @@ pub(super) fn remove_if_still_same(path: &Path, settings: &BuildSettings, consol
         }
         Ok(_) => {}
         Err(error) => console.err(&format!("gate: cannot read {}: {error}", path.display())),
-    }
-}
-
-/// Whether the nothing-back record at `path` stands, a presence that cannot be read said and counted as standing, so
-/// a dropped `--no-build` run never rewrites it.
-fn record_stands(path: &Path, console: &mut Console) -> bool {
-    match path.try_exists() {
-        Ok(stands) => stands,
-        Err(error) => {
-            console.err(&format!("gate: cannot read {}: {error}", path.display()));
-            true
-        }
-    }
-}
-
-/// Writes the nothing-back record at `path` of a routed run on the builder `host` whose dotnet command's `words` built
-/// there and brought nothing back ([`Run::leave_nothing_back`]), naming the configuration only when the record it
-/// replaces names the same one ([`kept_configuration`]). A record that cannot be read or written is said.
-fn write_nothing_back(path: &Path, host: &str, words: &[String], console: &mut Console) {
-    let settings = build_settings(words);
-    let standing = match no_build::read_record(path) {
-        Ok(standing) => standing,
-        Err(error) => {
-            console.err(&format!("gate: cannot read {}: {error}", path.display()));
-            None
-        }
-    };
-    let record = v1::NothingBackRecord {
-        host: host.to_owned(),
-        configuration: kept_configuration(standing.as_ref(), &settings),
-        framework: settings.framework,
-        runtime: settings.runtime,
-        built: Vec::new(),
-    };
-    if let Err(error) = v1::write_nothing_back(path, &record) {
-        console.err(&format!("gate: cannot write {}: {error}", path.display()));
-    }
-}
-
-/// The configuration a nothing-back record of a build under `settings` names over `standing`, the record it replaces:
-/// the build's, unless the standing one names another, compared ignoring letter case, one naming none differing from
-/// one naming a value; then none.
-fn kept_configuration(standing: Option<&NothingBack>, settings: &BuildSettings) -> Option<String> {
-    let differs = |old: &Option<String>| match (old, &settings.configuration) {
-        (Some(old), Some(new)) => old.to_lowercase() != new.to_lowercase(),
-        (None, None) => false,
-        _ => true,
-    };
-    match standing {
-        Some(record) if differs(&record.settings.configuration) => None,
-        _ => settings.configuration.clone(),
     }
 }
 

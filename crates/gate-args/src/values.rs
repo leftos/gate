@@ -111,6 +111,9 @@ pub(crate) const TAMPERS: &[&str] = &[
     "before-hold:replace-root",
     "after-first-snapshot:worktree",
 ];
+/// The points `--test-remote-park` may name.
+#[cfg(feature = "test-seams")]
+const PARK_POINTS: &[&str] = &["send-packing", "install-moved"];
 /// The faults `--test-remote-channel-fault` may name.
 #[cfg(feature = "test-seams")]
 pub(crate) const CHANNEL_FAULTS: &[&str] = &["box-proof", "truncate", "alter", "no-ack"];
@@ -157,6 +160,20 @@ pub(crate) fn remote_call(option: &str, value: &str, calls: &'static [&'static s
         value: value.to_owned(),
         calls,
     })
+}
+
+/// The point and the file `--test-remote-park`'s `<point>:<file>` names, split at its first `:`; else the problem naming
+/// the value as given: a point that is none of [`PARK_POINTS`], or no file.
+#[cfg(feature = "test-seams")]
+pub(crate) fn park(option: &str, value: &str) -> Result<(String, std::path::PathBuf), Problem> {
+    match value.split_once(':') {
+        Some((point, file)) if PARK_POINTS.contains(&point) && !file.is_empty() => Ok((point.to_owned(), std::path::PathBuf::from(file))),
+        _ => Err(Problem::BadSeamValue {
+            option: option.to_owned(),
+            value: value.to_owned(),
+            wanted: "send-packing:<file> or install-moved:<file>",
+        }),
+    }
 }
 
 /// The step and the whole milliseconds above 0 that `--test-box-git-limit`'s `<step>:<ms>` names, split at its last

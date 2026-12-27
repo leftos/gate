@@ -33,6 +33,7 @@ use super::git::{Call, Git, GitBounds, GitError, OUTPUT_CAP, git_failure};
 use super::outputs::{Archive, DELETE, GENERIC_WRITE, Unbuilt, sha256_for};
 use super::payload::{self, InputsStep, Location};
 use super::watchdog::{self, Cut};
+use super::worktree_lock::Locked;
 use crate::outputs::archive::{final_path, pack, pack_rooted};
 use crate::outputs::cache::{HashCache, file_time_now};
 use crate::outputs::glob::Globs;
@@ -1355,9 +1356,12 @@ const RESTORE_ENDS: [&str; 2] = [".nuget.g.props", ".nuget.g.targets"];
 /// file under the bin folder, a manifest past a cap, a refusal, a failure or a lost connection; the run then takes the
 /// drop. Never the route's `inputs` refusal: a Ctrl+C ends the run, the box's `install` refusal falls back as an
 /// inputs call's does, and the builder's drain refusal ends the attempt [`End::Draining`], as an inputs call's does.
-pub(super) fn sent_build(attempt: &mut Attempt<'_, '_>, location: &Location, bin: &str) -> Result<Option<String>, End> {
+///
+/// `locks` is the worktree's lock, let go once the PC's files are hashed, so the builder's diff never runs under it; the
+/// pack takes it again ([`pack_locks`]). An install that landed between the two changed files the pack then refuses.
+pub(super) fn sent_build(attempt: &mut Attempt<'_, '_>, location: &Location, bin: &str, locks: Vec<Locked>) -> Result<Option<String>, End> {
     let started = Instant::now();
-    let ended = build_sent(attempt, location, bin);
+    let ended = build_sent(attempt, location, bin, locks);
     attempt.split.sent_build = Some(started.elapsed());
     let why = match ended {
         Ok(digest) => return Ok(Some(digest)),
@@ -1373,13 +1377,14 @@ pub(super) fn sent_build(attempt: &mut Attempt<'_, '_>, location: &Location, bin
 }
 
 /// The manifest of the PC's build of the project of `bin` ([`build_built`]), sent under a nonce new to it; its digest,
-/// else why not or the end a call ended on.
-fn build_sent(attempt: &mut Attempt<'_, '_>, location: &Location, bin: &str) -> Result<String, Unsent> {
+/// else why not or the end a call ended on. `locks`, the worktree's lock, is let go once the manifest is built.
+fn build_sent(attempt: &mut Attempt<'_, '_>, location: &Location, bin: &str, locks: Vec<Locked>) -> Result<String, Unsent> {
     let built = match build_built(attempt, bin) {
         Ok(built) => built,
         Err(Unbuilt::Interrupted) => return Err(Unsent::Ended(End::Interrupted)),
         Err(Unbuilt::Failed(why)) => return Err(Unsent::Refused(why)),
     };
+    drop(locks);
     let nonce = payload::run_nonce();
     let request = Request {
         location,
@@ -1576,6 +1581,8 @@ struct Request<'r> {
 
 /// The diff, then the put of what it needs ([`send`]), the worktree's `.tmp` held from before the diff's answer is
 /// made until the put has ended. Says the put as it starts, with the files it sends, once the diff says there are any.
+/// A send of the PC's build holds the worktree's lock from there until the pack has read every file ([`pack_locks`]), and
+/// never during a call to the builder.
 fn sent_to(attempt: &mut Attempt<'_, '_>, request: &Request<'_>, built: &Built) -> Result<(), Unsent> {
     let (nonce, kind) = (request.nonce, request.kind);
     let root = Path::new(attempt.call.root);
@@ -1599,6 +1606,7 @@ fn sent_to(attempt: &mut Attempt<'_, '_>, request: &Request<'_>, built: &Built) 
             attempt.inputs_budget
         )));
     }
+    let locks = pack_locks(attempt, kind)?;
     // Said as the pack begins, once the diff says there is something to send: a run that sends nothing says nothing new.
     attempt.say(format!(
         "gate: sending {} to {}: {} file(s)",
@@ -1620,6 +1628,7 @@ fn sent_to(attempt: &mut Attempt<'_, '_>, request: &Request<'_>, built: &Built) 
     // The archive's SHA-256 is read back only for a put that asks for the builder's data channel, which declares it.
     let hashed = matches!(channel::planned(attempt.call.builder), Ok(Some(_)));
     let (compressed, sha256) = packed(&archive, &path, &packing, &|| attempt.go_on().is_ok(), hashed)?;
+    drop(locks);
     put(attempt, request, built, (&archive, (compressed, sha256.as_ref()), needed.len()))?;
     drop(archive);
     drop(held);
@@ -1766,6 +1775,22 @@ struct Pack<'p> {
     /// On a sibling pair's run, the trees the files' prefixed paths lie in: each file is packed from its own tree's
     /// root and forgotten from its own tree's cache, and `root` and `cache` are not used; empty for one repo.
     trees: &'p [Tree],
+}
+
+/// The worktree's lock for the pack of a send of the PC's build, waited for as its first take was
+/// ([`Attempt::lock_wait`]); none for the inputs, whose pack takes no lock. A lock that cannot be had is why the build is
+/// not sent; else the interrupt that ended the wait.
+pub(super) fn pack_locks(attempt: &mut Attempt<'_, '_>, kind: Kind<'_>) -> Result<Vec<Locked>, Unsent> {
+    let Kind::Build(_) = kind else {
+        return Ok(Vec::new());
+    };
+    let locks = attempt.main_held(attempt.lock_wait).map_err(|end| match end {
+        End::Failed(why) => Unsent::Refused(why),
+        end => Unsent::Ended(end),
+    })?;
+    #[cfg(feature = "test-seams")]
+    attempt.park_at("send-packing").map_err(Unsent::Refused)?;
+    Ok(locks)
 }
 
 /// Packs `packing`'s files into the open `archive`, shown as `shown`, `go_on` asked before the pack and before each

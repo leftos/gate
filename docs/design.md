@@ -1110,6 +1110,9 @@ The lines of a run that starts its command:
 - A passing local build that writes the built-here record, in the log: `gate: built-here record trimmed to <n> entries`, `gate: built-here record not written: entry over <cap> bytes`, `gate: built-here record not written: work folder <key> is held`, `gate: waiting for the work folder's key to remove <path>`, `gate: removed <path> without the work folder's key: <why>` and `gate: nothing-back record kept: <why>`, with `gate: cannot write <path>: <error>` on stderr when the record or the lock fails ([Routing](#routing)).
 - A routed run whose built-here record cannot be removed before an attempt or before a planned send's dropped words, on stderr and in the log: `gate: remote build not sent: cannot remove the built-here record: <why>`, then the `inputs` fallback line ([Routing](#routing)).
 - A routed run whose nothing-back record's `built` list cannot be emptied before an attempt or before a planned send's dropped words, on stderr and in the log: `gate: remote build not sent: cannot empty the nothing-back record's built list: <error>`, then the `inputs` fallback line ([Routing](#routing)).
+- A routed run that finds the worktree lock held by another run, before its snapshots, its send of the PC's build, its sync-back or its outputs install, says once per wait `gate: remote waiting for the worktree <name>: another run holds it`, so a send of the PC's build, which takes the lock twice, can say it a second time before its pack ([Routing](#routing), The worktree lock).
+- A send of the PC's build that cannot have the worktree lock within the lock wait says, in the log, `gate: remote build not sent: another run held the worktree <name> for more than <n> s`, then the dropped line.
+- An outputs install that cannot have the worktree lock in 30 minutes says `gate: remote outputs not brought back: another run held the worktree <name> for more than 1800 s` and keeps the command's status ([Routing](#routing), Outputs install).
 - A passing local build that would add a project to the nothing-back record and adds nothing, on stderr: `gate: cannot add to <path>: a routed run was in flight, so which build is newer is not known` when it took the work folder's key only after a wait.
 
   When it never took the key the reason is `held for <n> ms`, `interrupted` or the failure's text. The record is left as it was, and the line is said only when the record would have taken the project ([Routing](#routing)).
@@ -1534,11 +1537,13 @@ The records lock's `<k>` is the hash of the worktree's own (base) work-folder ke
 
 A gate waits for it up to 10 s: past that it says `gate: another run held the worktree's records lock <name> for more than 10 s` and skips that write (a routed run whose clear of the built-here record cannot take it falls back, reason `inputs`). A nothing-back clear removes the record only when it still stands, read again under that lock, for the clearing build's settings.
 
+A routed run's outputs install and its end both write the nothing-back record, so this line, or the record's `cannot read` or `cannot write` line, can be said twice.
+
 The desktop queue (`KernelObject::DesktopQueue`) is one mutex for the whole PC, with no claim file. A routed run of a locked desktop pattern takes it before the routed lock and holds it until its remote attempt ends, waiting for it as for the routed lock, up to its ceiling, with a mutex a killed gate left taken over ([Routing](#routing), The desktop queue).
 
 `<v>` and `<f>` are the worktree lock's folder id: the volume serial number as 16 lower-case hex digits and the 128-bit file id as 32, read from the worktree root opened following links, so two spellings of one folder share one lock.
 
-Every routed run takes it for its main root and each carried sibling before its snapshots and holds it until its last push is saved, and a sync-back takes it again for each worktree it has a back commit for, each waiting for another run's hold ([Routing](#routing), The worktree lock).
+Every routed run takes it for its main root and each carried sibling before its snapshots and holds it until its last push is saved, and a sync-back takes it again for each worktree it has a back commit for. A send of the PC's build takes it for the main root from its veto check until its files are hashed, and again while it packs them, and an outputs install from its checks to its records. Each take waits for another run's hold ([Routing](#routing), The worktree lock).
 
 The environment carries more names: `GATE_SLOT_HELD`, the slot marker, `GATE_COMMIT_SLOT`, a commit run's own marker, `GATE_LOCAL_PARENT`, a `--local` gate's reason, `GATE_STAGE_HEAD` and `GATE_STAGE_TREE`, a passed commit stage's checked `HEAD` and tree, and `GATE_CEILING_FILE`, the ceiling reading ([Critical drain and nesting](#critical-drain-and-nesting), [Command launching](#command-launching), Environment).
 
@@ -3038,9 +3043,15 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   No send is made while the last build's outputs are not back: when the worktree's `remote\<key>.nothing-back` record stands (one that cannot be read counts as standing) and names no configuration or the run's own `-c`, in any letter case, the PC's `bin` may be older than the builder's build, so the run takes the drop, its log saying `gate: remote build not sent: the last build's outputs are not back: <record> stands`. A record of another configuration does not stop the send.
 
+  The send holds the worktree lock ([Routing](#routing), The worktree lock) from that check until the PC's files are hashed, and again from after the builder's diff until its pack has read them, never while the builder answers the diff.
+
+  An outputs install or sync-back can so change them meanwhile: when the send still needs a changed file, its pack refuses it and the send takes the drop. A send that needs no file takes no second hold. A send that cannot have the lock at either take, within the lock wait, is not made and takes the drop.
+
   A send planned from the built-here record is exempt from that veto only while its entry still matches: the client reads the record again under the key lock, for the project key the route matched (`SendPlan`'s `project_key`, which is empty for a send planned because `sendBuild` lists the repo) and the settings of the send plan's words. Every routed build clears the record, so a standing entry says a build here came after the last routed one; an entry gone by then leaves the veto to apply.
 
-  A send that does not land takes the drop: a restore file missing on the PC, no file under the bin folder, a manifest past a cap, a refusal, a failure or a lost connection says `gate: remote build not sent: <why>` in the log, then the dropped line, and the builder runs the dropped words; for a send planned from the built-here record the dropped line is `gate: dropped --no-build: the PC's build could not be sent`.
+  A send that does not land takes the drop, whether for a restore file missing on the PC, no file under the bin folder, a manifest past a cap, a worktree another run held past the lock wait, a file changed after it was hashed or that cannot be packed, a refusal, a failure or a lost connection.
+
+  It says `gate: remote build not sent: <why>` in the log, then the dropped line, and the builder runs the dropped words; for a send planned from the built-here record the dropped line is `gate: dropped --no-build: the PC's build could not be sent`.
 
   Before the dropped line the nothing-back record's `built` list is emptied and the built-here record removed, under the key lock the run holds, since the builder builds (a nothing-back veto included). It never falls back here; a Ctrl+C ends the run, and the box's `install` refusal falls back `install` as an inputs call's does.
 
@@ -3080,6 +3091,7 @@ A command that names none of those, whose first positional word is a folder that
   The git calls of the drop and the clear run with `LC_ALL=C`. The clear prints nothing when git is missing or the folder is outside a repository.
 
   The nothing-back record ([State root](#files), [Glossary](GLOSSARY.md)) is written by every routed dotnet build (verb `build`, `test`, `publish`, `pack`, `run` or `msbuild`, with no `--no-build` of its own) that ends on the builder, a failed, killed or interrupted run included, unless the run's outcome says its outputs were all brought back.
+  An install that holds the worktree lock writes it before it lets the lock go, when its run failed or it did not bring everything back, so a send of the PC's build that waited for the lock finds it; the run's end writes it again, which changes nothing. A record to remove is left to the run's end.
   The Rust remote client says `yes` only when the outputs archive installed complete (skipping at most files it cannot rewrite), or when the box packed nothing for a PC whose sent manifest held files, and no name was skipped (the box's `gate: remote outputs: skipped ` line); every other end of the outputs step is `no`, and an end that never reaches the outputs step is `unknown`. No and unknown count alike: the record is written.
   A run whose bins the route withheld (a macOS builder's run of a repo its entry cross-builds that carries no cross build, `crossBuild` in [remote.json](#remotejson)) is always `no`, whatever it brought, so the record is written and the next `--no-build` run builds first. So is a dotnet `--no-build` run whose word the builder dropped, which brings back only the files of its globs that name no `bin` folder.
 
@@ -3543,7 +3555,9 @@ A command that names none of those, whose first positional word is a folder that
 
   A run that brings outputs back, a sibling pair's run, a desktop run, a `--lock` run, a `--godot` run, a commit's stage and a light run a critical request rerouted keep the one folder, and wait for its key as before (`run::take_key`, `key_at_once`, `take_locks`, `RemoteRun::for_lane`).
 
-  Every lane-eligible run, lane 1's included, waits for the worktree lock (the pre-run phases and the sync-back) up to its key bound, not the 60 s git limit, on every builder where its run does not keep the one work folder. A warm-up holding the worktree's own work folder keeps every run on that folder, waiting for it.
+  Every lane-eligible run, lane 1's included, waits for the worktree lock (the pre-run phases, the send of the PC's build and the sync-back) up to its key bound, not the 60 s git limit, on every builder where its run does not keep the one work folder. A warm-up holding the worktree's own work folder keeps every run on that folder, waiting for it.
+
+  Runs in separate lanes can each bring files back (a run whose bins the route withheld keeps its other globs); the worktree lock lets one install at a time ([Routing](#routing), The worktree lock).
 
   A run in `<key>-2` or `<key>-3` never goes to a later builder whose run there keeps the worktree's one work folder (it brings outputs back, or carries siblings, or is a desktop run), and says `gate: <alias> not tried: its run there keeps the worktree's one work folder, and this run holds a later work folder of the worktree` (`run::in_later_folder`), since a run in a later folder pulls no outputs.
 
@@ -4271,13 +4285,19 @@ A command that names none of those, whose first positional word is a folder that
     - A `fetch` that fails before the banner is not retried when its job wrote more than 1 MiB.
     - **The worktree lock.** A sync-back with a back commit takes the mutex of each worktree it will write ([Kernel object names](#kernel-object-names)), the main one's alone for a single repository, before its fetch and holds it until the sync-back ends, the quarantine and any patch removed, so two runs that write one folder, under one spelling of its path or two, never write it at once.
 
-      The client takes the same locks for every routed run, a single repository's and a pair's alike, for its main root and each carried sibling, before its snapshots (`Attempt::hold_run`), and holds them until its last push is saved, so no other run's sync-back writes a folder while it is snapshotted and pushed.
+      The client takes the same locks for every routed run, a single repository's and a pair's alike, for its main root and each carried sibling, before its snapshots (`Attempt::hold_run`), and holds them until its last push is saved, so no other run's sync-back or outputs install writes a folder while it is snapshotted and pushed.
 
-      A folder that is not the one the route was decided for, by its id, is not routed. One another run holds past the lock wait keeps the run here with `gate: not routed: <who> is busy with another routed run` (the routed-run lines, [Output lines](#output-lines)), where the sync-back's wait fails the run as below.
+      A send of the PC's build holds the main root's lock from its veto check until the PC's files are hashed, and again while it packs them, not during the builder's diff between the two, and an outputs install holds it from its first check of a PC file until its records are written, a nothing-back record among them. So two installs of one worktree never run at once, and none runs beside another run's snapshot or sync-back of it, or beside a send's reads of its files.
+
+      The mutex is recursive on its thread, so it keeps out other runs alone, and no take of it is made while the records lock is held.
+
+      A folder that is not the one the route was decided for, by its id, is not routed. One another run holds past the lock wait keeps the run here with `gate: not routed: <who> is busy with another routed run` (the routed-run lines, [Output lines](#output-lines)), where the sync-back's wait fails the run as below, the send's takes the drop and the install brings nothing back.
 
       The locks are taken in the order of the folders' ids, one per folder.
 
-      One another run holds is waited for, up to the attempt's lock wait, counted from the first lock asked for (a lane-eligible run's key bound, the 60 s git limit for any other), saying once `gate: remote waiting for the worktree <name>: another run holds it`; a wait past it fails the run with `another run held the worktree <name> for more than <n> s`, and a Ctrl+C ends the wait as an interrupt. A lock left by a holder that ended is taken.
+      One another run holds is waited for, up to the attempt's lock wait, counted from the first lock asked for in that take (a lane-eligible run's key bound, the 60 s git limit for any other), saying once `gate: remote waiting for the worktree <name>: another run holds it`; a sync-back's wait past it fails the run with `another run held the worktree <name> for more than <n> s`, and a Ctrl+C ends the wait as an interrupt. A lock left by a holder that ended is taken.
+
+      The outputs install alone waits by its own limit, 30 minutes (Outputs install).
     - **A pair's sync-back** (a run that carries siblings, built in `remote/syncback.rs` and the box) is all or nothing across its repos. It applies only the back commits of the box's last stderr line `gate: remote back commits: <name> <sha|none>, ...` (a standard output line never counts), which must name exactly the pair's repos, the main one first, in order.
 
       A pair says one `gate: syncing back from <builder>` before its first named repository's work (its lock wait included) and one `gate: sync-back from <builder> ended in <s.s> s` after the last, whatever happened, so every `gate: remote changes not applied: ...` line naming a repository falls between them. A back-commits line naming no repository says neither.
@@ -4417,6 +4437,10 @@ A command that names none of those, whose first positional word is a folder that
 
   - **Outputs install.** In `remote/install.rs`, after a whole fetch. The archive is unpacked through `outputs::archive::unpack` into a stage `<worktree>\.tmp\<key>-<nonce>` with the box's 50 GiB `OUTPUTS_BUDGET` (one shared constant) as the decompressed limit; a stage folder that was there before the install is not removed.
 
+    The unpack is made without the worktree lock. The install then takes it, for the main root, before its first check of a PC file and holds it until its records are written, the nothing-back record of a run that did not bring everything back among them ([Routing](#routing), The worktree lock).
+
+    It waits up to 30 minutes while another run holds it. Past that it moves nothing, says `gate: remote outputs not brought back: another run held the worktree <name> for more than 1800 s` (a failed run's reports install names what it brings), keeps the command's status and leaves the pending marker.
+
     The unpack also makes each copy the archive lists in the stage, from the first earlier member with that content, else from the first path of the run's manifest whose file still hashes to it (the stamp is not checked; a source whose final path lies outside the PC worktree root, through a junction for one, is passed over), so the stage holds every listed file and the checks and moves below treat a copy as any other member.
 
     The folders of all the copies are made first, in list order, and the copies are then made on up to `COPYING_THREADS` (8) threads and no more than the machine's parallelism, since a copy waits mostly on the disk and the virus scanner. A copy that fails stops new ones from starting while those already running finish, so the refusal is that of the first copy in list order that cannot be made, as one thread would give it.
@@ -4431,11 +4455,13 @@ A command that names none of those, whose first positional word is a folder that
 
     A member the install rewrites after unpacking (`MvcTestingAppManifest.json`, the coverage roots files) is in place whenever its PC file changed during the run or was made during it, by whichever writer (a local build, an IDE, a second gate): these files hold only the roots of the tree that built them, so such a file already records the PC's roots, which is what the rewrite aims at. It is kept as written and treated like any in-place file, at the last check just before the move too.
 
+    Such a file is also in place, whatever the times say, when the PC's file already holds the bytes the rewrite would make of the member: it is not moved, counted or said as kept, and the install stays complete.
+
     A member whose rename fails because something holds the PC's file open (a sharing violation, a lock violation or access denied, and the PC's file cannot be opened for deletion while sharing everything; when it can, the rename is tried once more) is skipped as in use, as the checks skip a file they cannot replace: the in-use line is said, the marker kept, and the install goes on with the rest.
 
     A failure with no PC file there, or with the PC's file free (the staged file was the one held), is a failure.
 
-    A PC file of that kind deleted during the run (a Clean or a Rebuild) counts as unchanged: the rewritten member is moved into its place. One the PC did not touch is rewritten and moved as before.
+    A PC file of that kind deleted during the run (a Clean or a Rebuild) counts as unchanged: the rewritten member is moved into its place. One the PC did not touch is rewritten and moved, unless it already holds the rewritten bytes.
 
     `MvcTestingAppManifest.json` and `.msCoverageSourceRootsMapping_*` are rewritten from the box's path of each tree of the run to that tree's root on the PC (a run of one repo: the work folder to the worktree; a pair: `{Work}\{leaf}` to the worktree and `{Work}\{name}` to that sibling's worktree), the JSON-escaped form first, then the raw one, case-insensitive, the longest path first.
 
@@ -4463,7 +4489,7 @@ A command that names none of those, whose first positional word is a folder that
 
     An archive whose list carries no such key installs every file as written by the run.
 
-    **A newer file here** is kept. A member the list marks `unwritten` is left out, and the PC's file kept, when the PC's file is newer: its age, below, falls in a strictly later whole second than the box's own last write of the member, so an older copy a builder still holds never replaces what another build made since.
+    **A newer file here** is kept. A member the list marks `unwritten`, unless it records a root and the PC's file holds its rewritten bytes (in place, above), is left out, and the PC's file kept, when the PC's file is newer: its age, below, falls in a strictly later whole second than the box's own last write of the member, so an older copy a builder still holds never replaces what another build made since.
 
     The install stamps a file its run wrote with the snapshot time, so the installed record ([State root](#state-root), Files) says how old the PC's file is. A file that still has the size and last write the record holds is as old as its builder wrote it, by the recorded builder time; one the record holds at another size or last write is as old as its own last write.
 
@@ -7267,6 +7293,12 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
   The first three are made before the client holds the run's folders, the last once the main repository's snapshot is taken (`remote/tamper.rs`).
 
   Refused without the transport with `gate: --test-remote-tamper needs --test-remote-transport`, and a value outside those four with `gate: --test-remote-tamper must be before-hold:case, before-hold:replace, before-hold:replace-root or after-first-snapshot:worktree, got '<v>'`. `--test-print-request` does not show it.
+
+  `--test-remote-park <point>:<file>` makes the client park at one point of its run: it writes `<file>.reached`, then goes on once `<file>` exists, so a case can hold another run against it. It exists only in a `test-seams` build and needs `--test-remote-transport`.
+
+  The points are `send-packing` (the send of the PC's build once it holds the worktree lock again for its pack, before the pack) and `install-moved` (an outputs install once its first file moved, before the second, which an install of a single file never reaches). A park whose file is never made gives up as hung.
+
+  A value naming neither point, or no file, is refused with `gate: --test-remote-park must be send-packing:<file> or install-moved:<file>, got '<v>'`, and the seam without the transport with `gate: --test-remote-park needs --test-remote-transport`. `--test-print-request` does not show it.
 
   `--test-remote-channel-fault <kind>` makes the PC's side of an outputs pull's [data channel](GLOSSARY.md) take one fault once it dialled the box. It exists only in a `test-seams` build and needs `--test-remote-transport`, else `gate: --test-remote-channel-fault needs --test-remote-transport`.
 

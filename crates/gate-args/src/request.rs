@@ -606,6 +606,11 @@ pub struct TestSeams {
     /// snapshot is taken (`after-first-snapshot`), `core.worktree` written into its first sibling's git config, naming
     /// the folder beside it whose name is the sibling's with `-canary` after it (`worktree`).
     pub remote_tamper: Option<String>,
+    /// The point the remote client parks at, and the file it waits for there, as `<point>:<file>`
+    /// (`--test-remote-park`): it writes `<file>.reached`, then goes on once `<file>` exists. Its points are the send of the
+    /// PC's build once it holds the worktree again for its pack, before the pack (`send-packing`), and an outputs install
+    /// once its first file moved, before the second (`install-moved`), which an install of a single file never reaches.
+    pub remote_park: Option<(String, PathBuf)>,
     /// The file a routed run reads Tailscale's status JSON from at its builder call, in place of running `tailscale
     /// status --json`; a file that does not exist stands for a PC without Tailscale (`--test-tailscale-status`).
     pub tailscale_status: Option<PathBuf>,

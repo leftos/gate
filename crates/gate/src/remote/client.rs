@@ -264,6 +264,9 @@ pub(crate) struct RustClient {
     /// `--test-remote-tamper`: the change the client makes to its own folders at one point of the run.
     #[cfg(feature = "test-seams")]
     tamper: Option<String>,
+    /// `--test-remote-park`: the point an attempt parks at, and the file it waits for there.
+    #[cfg(feature = "test-seams")]
+    park: Option<(String, PathBuf)>,
     /// What the drain polls and the drained attempts since the last attempt that was not drained learned of the work
     /// folder, which the next attempt's preflight then cannot ([`Carried`]).
     carried: Carried,
@@ -353,6 +356,8 @@ impl RustClient {
             outputs_progress: seams.outputs_progress_ms.map_or(OUTPUTS_PROGRESS, Duration::from_millis),
             #[cfg(feature = "test-seams")]
             tamper: seams.remote_tamper.clone(),
+            #[cfg(feature = "test-seams")]
+            park: seams.remote_park.clone(),
             carried: Carried::default(),
             polled: Arc::default(),
         }
@@ -411,6 +416,10 @@ pub(crate) fn hold_key_waiting(call: &RemoteCall<'_>, wait: Duration) -> Result<
     let name = call.state.object_name(KernelObject::Routed { hash: key_hash(call.key) });
     hold_mutex_waiting(&name, call.interrupt, wait)
 }
+
+/// How long a park of `--test-remote-park` waits for its file: a hang guard.
+#[cfg(feature = "test-seams")]
+const PARK_HANG_GUARD: Duration = Duration::from_secs(600);
 
 /// How long a take of a worktree's records lock ([`hold_records`]) waits for another holder, which holds it for the
 /// milliseconds of one record's read and write.
@@ -561,6 +570,8 @@ impl RustClient {
             hint_from_pull: self.hint_from_pull,
             #[cfg(feature = "test-seams")]
             tamper: self.tamper.as_deref(),
+            #[cfg(feature = "test-seams")]
+            park: self.park.as_ref(),
             brought_back: None,
             dropped_no_build: call.dropped_no_build,
             low_disk: None,
@@ -744,8 +755,8 @@ struct Repo {
 }
 
 /// What a run holds from before its snapshots until its last save: a pair's folders ([`Held`]), `None` for a run of one
-/// repository, and the worktree locks of its root and its siblings, so no other run's sync-back writes one of them
-/// while it is snapshotted and pushed.
+/// repository, and the worktree locks of its root and its siblings, so no other run's sync-back or outputs install
+/// writes one of them while it is snapshotted and pushed.
 struct RunHold {
     held: Option<Held>,
     _locks: Vec<Locked>,
@@ -1614,8 +1625,9 @@ pub(super) struct Attempt<'c, 'a> {
     /// The bounds of each git call of the attempt, its limit and its readers' drain; the drain also bounds the readers
     /// of this PC's `dotnet --list-sdks` read.
     pub(super) git: GitBounds,
-    /// How long the sync-back waits for a worktree's lock another run holds: the git limit, which the sync-back's tests
-    /// shorten without shortening its git calls.
+    /// How long the snapshot, the send of the PC's build and the sync-back each wait for a worktree's lock another run
+    /// holds: a lane-eligible run's own key-wait bound, else the git limit, which the sync-back's tests shorten without
+    /// shortening its git calls. The outputs install waits by a limit of its own.
     pub(super) lock_wait: Duration,
     pause: Duration,
     /// The pauses before the first and the second retry of a transfer after the command ([`Attempt::transfer_call`]).
@@ -1662,6 +1674,9 @@ pub(super) struct Attempt<'c, 'a> {
     /// `--test-remote-tamper`: the change made to the run's own folders at one point of it ([`tamper::at`]).
     #[cfg(feature = "test-seams")]
     tamper: Option<&'c str>,
+    /// `--test-remote-park`: the point the attempt parks at, and the file it waits for there ([`Attempt::park_at`]).
+    #[cfg(feature = "test-seams")]
+    park: Option<&'c (String, PathBuf)>,
     /// Whether the run's outputs were brought back, as its outputs step ended ([`outputs::ended`]); `None` for a run
     /// that never reached it.
     pub(super) brought_back: Option<bool>,
@@ -2105,17 +2120,24 @@ impl Attempt<'_, '_> {
     /// none is written, but a run declared to bring nothing back keeps its own ([`outputs::sent`]), and the run's outcome
     /// no longer counts `--no-build` dropped. `None` with no send planned, and for
     /// a send that did not land or was not made while the last build's outputs are not back ([`Attempt::outputs_not_back`]),
-    /// the dropped line then said; else the end a Ctrl+C or an `install` refusal ended it on.
+    /// or while another run held the worktree past the lock wait, the dropped line then said; else the end a Ctrl+C or an
+    /// `install` refusal ended it on. The worktree's lock is held from that check until the PC's files are hashed, and again
+    /// while the send packs them, never while the builder answers the diff between the two: the pack refuses a file an
+    /// install replaced meanwhile.
     fn sent_build(&mut self, location: &Location, sent: &mut outputs::Sent<'_>) -> Result<Option<Landed>, End> {
         let Some(plan) = self.call.send else {
             return Ok(None);
         };
+        let locks = match self.main_held(self.lock_wait) {
+            Ok(locks) => locks,
+            Err(End::Failed(why)) => return self.build_kept_here(plan, &why),
+            Err(end) => return Err(end),
+        };
         if let Some(why) = self.outputs_not_back(plan) {
-            self.logged_kept(inputs::build_not_sent(&why));
-            self.takes_the_drop(plan.dropped_line())?;
-            return Ok(None);
+            drop(locks);
+            return self.build_kept_here(plan, &why);
         }
-        let Some(digest) = inputs::sent_build(self, location, &plan.bin)? else {
+        let Some(digest) = inputs::sent_build(self, location, &plan.bin, locks)? else {
             self.takes_the_drop(plan.dropped_line())?;
             return Ok(None);
         };
@@ -2124,6 +2146,65 @@ impl Attempt<'_, '_> {
             digest,
             withheld: sent.take_withheld(),
         }))
+    }
+
+    /// The end of `plan`'s send that is not made for `why`: the reason kept for the log, and the drop taken and said.
+    fn build_kept_here(&mut self, plan: &SendPlan, why: &str) -> Result<Option<Landed>, End> {
+        self.logged_kept(inputs::build_not_sent(why));
+        self.takes_the_drop(plan.dropped_line())?;
+        Ok(None)
+    }
+
+    /// Leaves the worktree's nothing-back record as the run's end will ([`no_build::nothing_back_step`]), for an install
+    /// that holds the worktree's lock and knows whether its run `brought_back` everything, and says what could not be
+    /// done: a send that takes the lock next then finds the record. A run whose send of the PC's build landed is judged
+    /// by the words the builder ran, which keep `--no-build` ([`run_words`]). A record to clear is left to the run's end.
+    pub(super) fn leave_nothing_back(&mut self, brought_back: bool) {
+        let call = self.call;
+        let words = run_words(call, !self.dropped_no_build);
+        let command = no_build::RoutedCommand {
+            state: call.state,
+            state_dir: call.state_dir,
+            base: call.base_key(),
+            host: &call.builder.alias,
+            words,
+        };
+        for line in command.leave_nothing_back(no_build::nothing_back_step(self.dropped_no_build, brought_back, words)) {
+            self.say(line);
+        }
+    }
+
+    /// The lock of the run's main worktree, waited for up to `limit` while another run holds it, which is said once
+    /// ([`worktree_lock::held`]); else the interrupt, or the failure saying why it is not held. The mutex is recursive on
+    /// its thread, so it keeps out other runs alone, and it is never asked for while the records lock is held.
+    pub(super) fn main_held(&mut self, limit: Duration) -> Result<Vec<Locked>, End> {
+        let call = self.call;
+        let main = Folder {
+            name: call.leaf,
+            root: call.root,
+            id: call.root_id,
+        };
+        worktree_lock::held(call.state, &[main], limit, call.interrupt, |line| self.say(line))
+    }
+
+    /// Parks the attempt at `point` when `--test-remote-park` names it: writes the arrival file `<file>.reached`, then
+    /// waits until `<file>` exists. Else why the arrival cannot be written, or that the park hung.
+    #[cfg(feature = "test-seams")]
+    pub(super) fn park_at(&self, point: &str) -> Result<(), String> {
+        let Some((_, go)) = self.park.filter(|park| park.0 == point) else {
+            return Ok(());
+        };
+        let mut reached = go.as_os_str().to_owned();
+        reached.push(".reached");
+        std::fs::write(&reached, "").map_err(|error| format!("cannot write the seam's arrival at {point}: {error}"))?;
+        let parked = Instant::now();
+        while !go.exists() {
+            if parked.elapsed() >= PARK_HANG_GUARD {
+                return Err(format!("the seam's park at {point} hung: {} was never made", go.display()));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 
     /// Why `plan`'s send is not made while the last build's outputs are not back here: the worktree's nothing-back record
@@ -4676,6 +4757,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             own_start_fails: false,
             hint_from_pull: false,
             tamper: None,
+            park: None,
             brought_back: None,
             dropped_no_build: call.dropped_no_build,
             low_disk: None,
@@ -7210,6 +7292,7 @@ mod tests {
     use crate::remote::drain::Drain;
     use crate::remote::git::{self, DOTNET_LIMIT, GIT_BOUNDS, Git, GitBounds, GitError};
     use crate::remote::held::tests::{Pair, junction};
+    use crate::remote::inputs;
     use crate::remote::outputs;
     use crate::remote::payload;
     use crate::remote::payload::Location;
@@ -7224,7 +7307,7 @@ mod tests {
         status_line,
     };
     use crate::run::CONTROL_C_EXIT;
-    use gate_router::{BuilderOs, escaped};
+    use gate_router::{BuilderOs, DROPPED_NO_BUILD_LINE, SendPlan, escaped};
     use gate_state::v1::{self, WarmFailure};
     use gate_wire::slots::{BoxSlots, Claim, HoldClaim, Holder};
     use gate_wire::stamp::{self, Tag};
@@ -7395,6 +7478,7 @@ mod tests {
             own_start_fails: false,
             hint_from_pull: false,
             tamper: None,
+            park: None,
             inputs_budget: super::inputs::INPUTS_BUDGET,
             lfs_budget: gate_inputs::lfs::LFS_BUDGET,
             brought_back: None,
@@ -7698,6 +7782,128 @@ mod tests {
         drop(attempt);
         let busy = "gate: not routed: sibling lib is busy with another routed run";
         assert!(matches!(&ended, Err(End::NotRouted(line)) if line == busy), "{ended:?}");
+    }
+
+    /// The end of the send of the PC's Debug build of a run with `interrupt`, in a pair's folders named for `name`; the
+    /// lines it said, and whether it left a hash cache. When `behind`, another run holds the worktree past the lock wait
+    /// and the nothing-back record stands; else the lock is free and no record stands.
+    fn sent_build_of(name: &str, interrupt: Option<Interrupt>, behind: bool) -> (Result<bool, End>, Vec<String>, bool) {
+        let pair = Pair::new(name, &[]);
+        let run = pair.run(&pair.root, &[]);
+        for file in ["bin/Debug/App.dll", "obj/App.csproj.nuget.g.props", "obj/App.csproj.nuget.g.targets"] {
+            let file = pair.folder("app").join(file);
+            fs::create_dir_all(file.parent().expect("a file has a folder")).expect("the folder can be made");
+            fs::write(&file, "the PC's build").expect("the file can be written");
+            // The cache keeps no hash of a file written just before the build is hashed.
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now() - Duration::from_hours(1)))
+                .expect("the last write can be set");
+        }
+        let log = pair.top.join("out.log");
+        let state = pair.top.join("state");
+        fs::create_dir_all(state.join("remote")).expect("the state folder can be made");
+        if behind {
+            let record = v1::NothingBackRecord {
+                host: "builder".to_owned(),
+                ..v1::NothingBackRecord::default()
+            };
+            v1::write_nothing_back(&v1::nothing_back_path(&state, "app-1a2b3c4d"), &record).expect("the record can be written");
+        }
+        let plan = SendPlan {
+            words: ["dotnet", "test", "--no-build"].map(str::to_owned).to_vec(),
+            bin: "bin/Debug".to_owned(),
+            built_here: false,
+            project_key: String::new(),
+        };
+        let mut call = pair_call(&run, Vec::new(), &log);
+        call.interrupt = interrupt;
+        call.state_dir = &state;
+        call.send = Some(&plan);
+        call.dropped_no_build = true;
+        let held = behind.then(|| held_elsewhere(&lock_name(&STATE, &run.root)));
+        let transport = nowhere();
+        let mut attempt = Attempt::for_tests(&call, &transport);
+        attempt.lock_wait = Duration::ZERO;
+
+        let ended = attempt
+            .sent_build(&location(), &mut outputs::Sent::nothing())
+            .map(|landed| landed.is_some());
+
+        if let Some((release, holder)) = held {
+            release.send(()).expect("the other run is still there");
+            holder.join().expect("the other run ends");
+        }
+        let hashed = v1::sent_build_hashes_path(&state, call.builder.id.as_deref(), call.key).exists();
+        (ended, attempt.lines.clone(), hashed)
+    }
+
+    /// The lock is asked for before the veto check, so its reason stands though a nothing-back record does.
+    #[test]
+    fn a_send_whose_worktree_is_held_past_the_wait_takes_the_drop_for_that_reason() {
+        let (ended, lines, hashed) = sent_build_of("client-send-busy", None, true);
+
+        assert!(matches!(ended, Ok(false)), "the run takes the drop: {ended:?}");
+        let why = "gate: remote build not sent: another run held the worktree app for more than 0 s";
+        assert!(lines.iter().any(|line| line == why), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("outputs are not back")), "{lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some(DROPPED_NO_BUILD_LINE), "{lines:?}");
+        assert!(!hashed, "nothing was hashed");
+    }
+
+    /// The same build with the lock free is hashed, so the hash cache tells a send that read it from one that did not.
+    #[test]
+    fn a_send_whose_worktree_is_free_hashes_the_build_before_its_diff() {
+        let (ended, lines, hashed) = sent_build_of("client-send-free", None, false);
+
+        assert!(matches!(ended, Ok(false)), "the diff call cannot start: {ended:?}");
+        assert!(!lines.iter().any(|line| line.contains("another run held")), "{lines:?}");
+        assert!(hashed, "the build was hashed: {lines:?}");
+    }
+
+    /// Why the pack of a send of the PC's build of a run with `interrupt` cannot have the worktree another run holds past
+    /// the lock wait, in a pair's folders named for `name`; `None` when it has it.
+    fn pack_behind_a_holder(name: &str, interrupt: Option<Interrupt>) -> Option<inputs::Unsent> {
+        let pair = Pair::new(name, &[]);
+        let run = pair.run(&pair.root, &[]);
+        let log = pair.top.join("out.log");
+        let mut call = pair_call(&run, Vec::new(), &log);
+        call.interrupt = interrupt;
+        let (release, holder) = held_elsewhere(&lock_name(&STATE, &run.root));
+        let transport = nowhere();
+        let mut attempt = Attempt::for_tests(&call, &transport);
+        attempt.lock_wait = Duration::ZERO;
+
+        let unsent = inputs::pack_locks(&mut attempt, inputs::Kind::Build("bin/Debug")).err();
+
+        release.send(()).expect("the other run is still there");
+        holder.join().expect("the other run ends");
+        unsent
+    }
+
+    #[test]
+    fn a_pack_whose_worktree_is_held_past_the_wait_is_refused_for_that_reason() {
+        let unsent = pack_behind_a_holder("client-pack-busy", None);
+
+        let why = "another run held the worktree app for more than 0 s";
+        assert!(matches!(&unsent, Some(inputs::Unsent::Refused(said)) if said == why), "{unsent:?}");
+    }
+
+    #[test]
+    fn a_ctrl_c_while_a_pack_waits_for_the_worktree_ends_the_send_interrupted() {
+        let unsent = pack_behind_a_holder("client-pack-busy-interrupt", Some(raised()));
+
+        assert!(matches!(unsent, Some(inputs::Unsent::Ended(End::Interrupted))), "{unsent:?}");
+    }
+
+    #[test]
+    fn a_ctrl_c_while_a_send_waits_for_the_worktree_ends_the_run_interrupted() {
+        let (ended, lines, hashed) = sent_build_of("client-send-busy-interrupt", Some(raised()), true);
+
+        assert!(matches!(ended, Err(End::Interrupted)), "{ended:?}");
+        assert!(!lines.iter().any(|line| line == DROPPED_NO_BUILD_LINE), "no drop is taken: {lines:?}");
+        assert!(!hashed, "nothing was hashed");
     }
 
     /// Runs git in `folder` with `args`, which must pass; its standard output, trimmed.
