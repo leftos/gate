@@ -278,6 +278,32 @@ function Install-DotnetSdk([string]$Version, [string]$Sha512) {
     if ($got -ne $Sha512) { throw "$name SHA-512 is $got, expected $Sha512" }
     Invoke-Installer $f @('/install', '/quiet', '/norestart')
 }
+# Installs a PowerShell Gallery module for every user, under PowerShell\Modules, once: its package is checked against
+# $Sha256 before it is unpacked.
+function Install-GalleryModule([string]$Name, [string]$Version, [string]$Sha256) {
+    $module = Join-Path $env:ProgramFiles "PowerShell\Modules\$Name\$Version"
+    if (Test-Path (Join-Path $module "$Name.psd1")) { Write-InstallLog "${Name}: $Version already installed"; return }
+    # Expand-Archive takes only a file named .zip.
+    $f = Join-Path $dl "$($Name.ToLowerInvariant()).$Version.zip"
+    & curl.exe -sSfL -o $f "https://www.powershellgallery.com/api/v2/package/$Name/$Version"
+    if ($LASTEXITCODE) { throw "curl.exe exited $LASTEXITCODE downloading $Name $Version" }
+    $got = (Get-FileHash -Path $f -Algorithm SHA256).Hash
+    if ($got -ne $Sha256) { throw "$Name $Version SHA-256 is $got, expected $Sha256" }
+    $tmp = Join-Path $dl "$($Name.ToLowerInvariant())-extract"
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+    Expand-Archive -Path $f -DestinationPath $tmp -Force
+    # The package's own records, which no installed module holds.
+    foreach ($record in '_rels', 'package', '[Content_Types].xml', "$Name.nuspec") {
+        Remove-Item -LiteralPath (Join-Path $tmp $record) -Recurse -Force
+    }
+    # Copied beside its place and renamed once whole, so an interrupted copy is never taken for an installed module.
+    $partial = "$module.partial"
+    foreach ($old in $partial, $module) { if (Test-Path $old) { Remove-Item $old -Recurse -Force } }
+    New-Item -ItemType Directory -Force $partial | Out-Null
+    Copy-Item (Join-Path $tmp '*') -Destination $partial -Recurse -Force
+    Rename-Item $partial (Split-Path $module -Leaf)
+    Remove-Item $tmp -Recurse -Force
+}
 # The hash is from Microsoft's releases.json of the 10.0 channel.
 Invoke-Step '.NET SDK 10.0.405' {
     Install-DotnetSdk -Version '10.0.405' `
@@ -918,6 +944,17 @@ Invoke-Step 'zstd 1.5.7' {
     Copy-Item $exe.FullName -Destination $tools -Force
     Remove-Item $tmp -Recurse -Force
 }
+# Shell scripts and hooks of routed repos call jq in Git Bash. The file name carries the version, so a later pin never
+# meets this one's download; the hash is the digest GitHub publishes for the release asset.
+Invoke-Step 'jq 1.8.2' {
+    $sha = 'A6FC67FEDAF9128A3309A1E2EBB8B986AECCF70122EE46D2CB4849E423F0C627'
+    $f = Join-Path $dl 'jq-1.8.2-windows-amd64.exe'
+    & curl.exe -sSfL -o $f 'https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-windows-amd64.exe'
+    if ($LASTEXITCODE) { throw "curl.exe exited $LASTEXITCODE downloading jq-windows-amd64.exe 1.8.2" }
+    $got = (Get-FileHash -Path $f -Algorithm SHA256).Hash
+    if ($got -ne $sha) { throw "jq-windows-amd64.exe 1.8.2 SHA-256 is $got, expected $sha" }
+    Copy-Item $f -Destination (Join-Path $tools 'jq.exe') -Force
+}
 # rustling-tulip's rt.ps1 installer packages its release exes with makensis, which it looks for under the default
 # install folder before PATH. Upstream publishes no checksum; this one matches the winget manifest NSIS.NSIS 3.13.
 $makensis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
@@ -939,31 +976,14 @@ Invoke-Step 'pnpm 12.5.1' {
     if ($LASTEXITCODE) { throw "npm install -g pnpm exited $LASTEXITCODE" }
 }
 # The routed repos' PowerShell hooks run Invoke-ScriptAnalyzer in pwsh, which finds its modules for every user below
-# this folder. The hash is of the PowerShell Gallery's package, checked against the SHA-512 the gallery publishes.
+# PowerShell\Modules. The hash is of the PowerShell Gallery's package, checked against the SHA-512 the gallery publishes.
 Invoke-Step 'PSScriptAnalyzer 1.25.0' {
-    $module = Join-Path $env:ProgramFiles 'PowerShell\Modules\PSScriptAnalyzer\1.25.0'
-    if (Test-Path (Join-Path $module 'PSScriptAnalyzer.psd1')) { Write-InstallLog 'PSScriptAnalyzer: 1.25.0 already installed'; return }
-    $sha = '14E634C828EB98EFB9F40B2918BA90F139ED5ECCDF663A2A747736D996995D60'
-    # Expand-Archive takes only a file named .zip.
-    $f = Join-Path $dl 'psscriptanalyzer.1.25.0.zip'
-    & curl.exe -sSfL -o $f 'https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.25.0'
-    if ($LASTEXITCODE) { throw "curl.exe exited $LASTEXITCODE downloading PSScriptAnalyzer 1.25.0" }
-    $got = (Get-FileHash -Path $f -Algorithm SHA256).Hash
-    if ($got -ne $sha) { throw "PSScriptAnalyzer 1.25.0 SHA-256 is $got, expected $sha" }
-    $tmp = Join-Path $dl 'psscriptanalyzer-extract'
-    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
-    Expand-Archive -Path $f -DestinationPath $tmp -Force
-    # The package's own records, which no installed module holds.
-    foreach ($record in '_rels', 'package', '[Content_Types].xml', 'PSScriptAnalyzer.nuspec') {
-        Remove-Item -LiteralPath (Join-Path $tmp $record) -Recurse -Force
-    }
-    # Copied beside its place and renamed once whole, so an interrupted copy is never taken for an installed module.
-    $partial = "$module.partial"
-    foreach ($old in $partial, $module) { if (Test-Path $old) { Remove-Item $old -Recurse -Force } }
-    New-Item -ItemType Directory -Force $partial | Out-Null
-    Copy-Item (Join-Path $tmp '*') -Destination $partial -Recurse -Force
-    Rename-Item $partial (Split-Path $module -Leaf)
-    Remove-Item $tmp -Recurse -Force
+    Install-GalleryModule 'PSScriptAnalyzer' '1.25.0' '14E634C828EB98EFB9F40B2918BA90F139ED5ECCDF663A2A747736D996995D60'
+}
+# Routed repos' PowerShell tests run on Pester 5, and Windows itself ships only Pester 3.4.0, which cannot run them. The
+# hash is of the PowerShell Gallery's package, checked against the SHA-512 the gallery publishes.
+Invoke-Step 'Pester 5.9.2' {
+    Install-GalleryModule 'Pester' '5.9.2' '98EC757703D92D1A487DBE0F3F76FE3492F2AB3081C095448EA3F93DB3DBF1BB'
 }
 # A routed repo pins @playwright/test 1.63.0.
 Invoke-Step 'Playwright 1.63.0 browsers' { Install-PlaywrightBrowser @('npx.cmd', '-y', 'playwright@1.63.0') @('chromium', 'webkit') }
@@ -1639,7 +1659,8 @@ $checks = [ordered]@{
     'python' = @('--version'); 'python3' = @('--version'); 'rustup' = @('toolchain', 'list')
     'cargo' = @('--version'); 'cargo-nextest' = @('nextest', '--version'); 'just' = @('--version')
     $godotConsole472 = @('--version', '--headless'); $godotConsole480 = @('--version', '--headless')
-    'ffmpeg' = @('-version'); 'ffprobe' = @('-version'); 'zstd' = @('--version'); 'bun' = @('--revision'); 'sccache' = @('--version')
+    'ffmpeg' = @('-version'); 'ffprobe' = @('-version'); 'zstd' = @('--version'); 'jq' = @('--version'); 'bun' = @('--revision')
+    'sccache' = @('--version')
     $makensis = @('/VERSION'); 'C:\Program Files\Blender Foundation\Blender 5.3\blender.exe' = @('--version')
 }
 foreach ($exe in $checks.Keys) {

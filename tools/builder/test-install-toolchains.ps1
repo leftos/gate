@@ -12,7 +12,9 @@
 # The Godot export template cases run the installer's function under Windows PowerShell 5.1 on a small fake archive with
 # a scratch APPDATA. The ssh shell cases run Install-SshShell, Remove-SshShellOldFile, Test-SshShell and Set-SshDefaultShell under
 # Windows PowerShell 5.1 on scratch folders, a compiled C# stand-in and a scratch HKCU key, and run the step's block
-# against stubs. Prints ok/FAIL per case and exits with the failure count.
+# against stubs. The gallery module cases run Install-GalleryModule under Windows PowerShell 5.1 on a fake package with a
+# stubbed curl.exe, the jq step's block runs against one too, and both steps' places are read from the AST. Prints ok/FAIL
+# per case and exits with the failure count.
 #
 #   pwsh -NoProfile -File tools/builder/test-install-toolchains.ps1
 param()
@@ -401,6 +403,100 @@ function Invoke-DotnetSdkInstall {
     return [pscustomobject]@{ File = $file; Sha512 = $sha; Installs = @($installs); Error = $errorMessage }
 }
 
+# A package zip as the PowerShell Gallery publishes one: the module's manifest beside the records no installed module holds.
+function Get-FakeModuleZip {
+    $path = Join-Path $root "fake-module-$([guid]::NewGuid().ToString('N').Substring(0, 8)).zip"
+    $zip = [IO.Compression.ZipFile]::Open($path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($name in 'Fake.psd1', 'Fake.nuspec', '_rels/.rels', 'package/x.psmdcp', '[Content_Types].xml') {
+            $writer = [IO.StreamWriter]::new($zip.CreateEntry($name).Open())
+            $writer.Write("fake $name")
+            $writer.Dispose()
+        }
+    }
+    finally { $zip.Dispose() }
+    return $path
+}
+
+# Runs install-toolchains.ps1's Install-GalleryModule for Fake 1.0.0 $Runs times in a Windows PowerShell 5.1 child, with a
+# scratch ProgramFiles and download folder and a curl.exe function that copies a fake package to the -o path and records
+# the call. -WrongHash passes a hash that is not the package's. Returns the log, the thrown message, the curl.exe calls of
+# the last run, what Modules\Fake and Modules\Fake\1.0.0 hold, whether the extract folder is left, and the package's hash.
+function Invoke-GalleryModuleInstall {
+    param([int]$Runs = 1, [switch]$WrongHash)
+    $zip = Get-FakeModuleZip
+    $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    $sha = if ($WrongHash) { '0' * 64 } else { $got }
+    $body = @'
+$env:ProgramFiles = Join-Path $WorkDir 'pf'
+$dl = Join-Path $WorkDir 'downloads'
+New-Item -ItemType Directory -Force $dl | Out-Null
+$calls = Join-Path $WorkDir 'curl.log'
+function curl.exe {
+    Add-Content -LiteralPath $calls -Value ($args -join ' ')
+    Copy-Item -LiteralPath '__ZIP__' -Destination $args[[array]::IndexOf($args, '-o') + 1]
+    $global:LASTEXITCODE = 0
+}
+foreach ($run in 1..__RUNS__) {
+    if (Test-Path -LiteralPath $calls) { Remove-Item -LiteralPath $calls }
+    try { Install-GalleryModule 'Fake' '1.0.0' '__SHA__' } catch { "ERROR $($_.Exception.Message)" }
+}
+if (Test-Path -LiteralPath $calls) { foreach ($line in Get-Content -LiteralPath $calls) { "CALL $line" } }
+$fake = Join-Path $env:ProgramFiles 'PowerShell\Modules\Fake'
+if (Test-Path -LiteralPath $fake) { foreach ($entry in Get-ChildItem -LiteralPath $fake -Force) { "VERSION $($entry.Name)" } }
+$module = Join-Path $fake '1.0.0'
+if (Test-Path -LiteralPath $module) { foreach ($entry in Get-ChildItem -LiteralPath $module -Recurse -Force) { "FILE $($entry.Name)" } }
+if (Test-Path -LiteralPath (Join-Path $dl 'fake-extract')) { 'EXTRACT left' }
+'@
+    $body = $body.Replace('__ZIP__', $zip).Replace('__RUNS__', "$Runs").Replace('__SHA__', $sha)
+    $lines = Invoke-InstallerChild -Tag 'gallery' -Functions 'Install-GalleryModule' -Body $body
+    $pick = { param($prefix) @($lines | Where-Object { $_ -like "$prefix *" } | ForEach-Object { $_.Substring($prefix.Length + 1) }) }
+    return [pscustomobject]@{
+        Log      = @(& $pick 'LOG')
+        Error    = (@(& $pick 'ERROR') -join ' ')
+        Calls    = @(& $pick 'CALL')
+        Versions = @(& $pick 'VERSION')
+        Files    = @(& $pick 'FILE')
+        Extract  = @(& $pick 'EXTRACT').Count -gt 0
+        Hash     = $got
+    }
+}
+
+# Runs the jq step's block with a scratch download folder and tools folder and a curl.exe that writes other bytes than the
+# release's to the -o path. Returns the thrown message and whether jq.exe was left in the tools folder.
+function Invoke-JqStepWithOtherByte {
+    $block = Get-StepBlock 'jq 1.8.2'
+    if (-not $block) { throw 'install-toolchains.ps1 has no jq 1.8.2 step' }
+    $dir = Join-Path $root "jq-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $dl = Join-Path $dir 'downloads'
+    $tools = Join-Path $dir 'bin'
+    New-Item -ItemType Directory -Force $dl, $tools | Out-Null
+    function Write-InstallLog([string]$Message) { }
+    function curl.exe {
+        Set-Content -LiteralPath $args[[array]::IndexOf($args, '-o') + 1] -Value 'not jq'
+        $global:LASTEXITCODE = 0
+    }
+    $errorMessage = $null
+    try { $null = & ($block.ScriptBlock.GetScriptBlock()) }
+    catch { $errorMessage = $_.Exception.Message }
+    $downloaded = Join-Path $dl 'jq-1.8.2-windows-amd64.exe'
+    return [pscustomobject]@{
+        Error  = $errorMessage
+        Hash   = if (Test-Path -LiteralPath $downloaded) { (Get-FileHash -LiteralPath $downloaded -Algorithm SHA256).Hash }
+        JqLeft = (Test-Path -LiteralPath (Join-Path $tools 'jq.exe'))
+    }
+}
+
+# What is wrong with the step order: $Next is not the step directly after $Previous.
+function Get-StepOrderProblem([string]$Previous, [string]$Next) {
+    $names = @(Get-StepName $sourceScript)
+    $index = $names.IndexOf($Previous)
+    if ($index -lt 0) { return "the $Previous step is missing from: $($names -join ', ')" }
+    $after = @($names | Select-Object -Skip ($index + 1) -First 1)
+    if ("$after" -ne $Next) { return "the step after $Previous is '$after', expected '$Next'" }
+    return ''
+}
+
 # Runs the Smart App Control step's block against stubs: Get-Item answers a fake CI policy key whose GetValue returns
 # $State, or $null when -NoKey; Set-ItemProperty records its arguments and throws, so a branch that would change the
 # setting stops before CiTool runs; Write-InstallLog records. Returns the log, the recorded sets and the thrown message.
@@ -725,6 +821,8 @@ function Invoke-SshShellChild {
     $body = @'
 $log = Join-Path $WorkDir 'standin.log'
 $env:GATE_SSH_SHELL_STANDIN_LOG = $log
+# Process.Start opens a redirected stdin in this encoding, and a UTF-8 console's one writes a byte order mark into it.
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
 $message = ''
 try { Test-SshShell -Exe $Exe } catch { $message = $_.Exception.Message }
 if ($message) { "ERROR $message" }
@@ -2016,6 +2114,56 @@ try {
             return "it passed the installer: $($r.Installs[0].Arguments -join ' ')"
         }
         return ''
+    }
+
+    Test-Case 'Install-GalleryModule installs a package without its own records' {
+        $r = Invoke-GalleryModuleInstall
+        if ($r.Error) { return "it threw: $($r.Error)" }
+        if ($r.Calls.Count -ne 1) { return "curl.exe ran $($r.Calls.Count) time(s), expected 1" }
+        if (($r.Files -join ', ') -ne 'Fake.psd1') { return "Modules\Fake\1.0.0 holds '$($r.Files -join ', ')', expected Fake.psd1" }
+        if (($r.Versions -join ', ') -ne '1.0.0') { return "Modules\Fake holds '$($r.Versions -join ', ')', expected 1.0.0" }
+        if ($r.Extract) { return 'the extract folder is left' }
+        return ''
+    }
+
+    Test-Case 'Install-GalleryModule throws on a wrong SHA-256 and installs nothing' {
+        $r = Invoke-GalleryModuleInstall -WrongHash
+        $want = "Fake 1.0.0 SHA-256 is $($r.Hash), expected $('0' * 64)"
+        if ($r.Error -ne $want) { return "it threw '$($r.Error)', expected '$want'" }
+        if ($r.Versions.Count) { return "Modules\Fake holds '$($r.Versions -join ', ')', expected nothing" }
+        return ''
+    }
+
+    Test-Case 'Install-GalleryModule downloads nothing for an installed module' {
+        $r = Invoke-GalleryModuleInstall -Runs 2
+        if ($r.Error) { return "it threw: $($r.Error)" }
+        if ($r.Calls.Count) { return "the second run ran curl.exe $($r.Calls.Count) time(s), expected none" }
+        if ($r.Log -notcontains 'Fake: 1.0.0 already installed') { return "the log says: $($r.Log -join ' | ')" }
+        return ''
+    }
+
+    Test-Case 'the gallery module steps install the module and version their names have, Pester after PSScriptAnalyzer' {
+        foreach ($step in 'PSScriptAnalyzer 1.25.0', 'Pester 5.9.2') {
+            $block = Get-StepBlock $step
+            if (-not $block) { return "install-toolchains.ps1 has no $step step" }
+            $calls = Get-BlockCommand $block 'Install-GalleryModule'
+            if ($calls.Count -ne 1) { return "the $step step calls Install-GalleryModule $($calls.Count) time(s), expected 1" }
+            $passed = "$($calls[0].CommandElements[1].Value) $($calls[0].CommandElements[2].Value)"
+            if ($passed -ne $step) { return "the $step step installs '$passed'" }
+        }
+        Get-StepOrderProblem 'PSScriptAnalyzer 1.25.0' 'Pester 5.9.2'
+    }
+
+    Test-Case 'the jq step throws on a wrong SHA-256 and puts no jq.exe in the tools folder' {
+        $r = Invoke-JqStepWithOtherByte
+        $want = "jq-windows-amd64.exe 1.8.2 SHA-256 is $($r.Hash), expected A6FC67FEDAF9128A3309A1E2EBB8B986AECCF70122EE46D2CB4849E423F0C627"
+        if ($r.Error -ne $want) { return "it threw '$($r.Error)', expected '$want'" }
+        if ($r.JqLeft) { return 'jq.exe is in the tools folder' }
+        return ''
+    }
+
+    Test-Case 'the jq 1.8.2 step comes directly after the zstd 1.5.7 step' {
+        Get-StepOrderProblem 'zstd 1.5.7' 'jq 1.8.2'
     }
 
     Test-Case 'Install-SshShell copies a new source into a missing folder under its hash name and returns that path' {
