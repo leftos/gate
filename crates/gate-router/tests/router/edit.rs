@@ -238,25 +238,10 @@ fn removing_the_only_repo_of_a_routed_builder_is_refused() {
 }
 
 #[test]
-fn adding_a_builder_s_first_repos_pattern_warns_of_the_patterns_its_pins_stop_matching() {
+fn adding_a_builder_s_first_repos_pattern_adds_no_other_line() {
     let edited = edit(NEW_BUILDER_LIST, EditVerb::Add, "repos", Some("two@example"), "gate", &["y*"]).expect("the edit is made");
-    let warning = "remote: warning: builders[1].repos.gate is new, so a run pinned to this builder matches only its patterns, \
-                   no longer the 3 in repos.gate, builders[0].repos.gate; to keep them, put the new pattern in the top-level \
-                   repos and pin the command";
-    assert_eq!(edited.lines, ["remote: builders[1].repos.gate: + y*", warning]);
+    assert_eq!(edited.lines, ["remote: builders[1].repos.gate: + y*"]);
     assert_eq!(value(&edited.text)["builders"][1]["repos"]["gate"], serde_json::json!(["y*"]));
-}
-
-#[test]
-fn adding_to_a_builder_s_existing_repos_list_does_not_warn() {
-    let edited = edit(BUILDERS, EditVerb::Add, "repos", Some("one@example"), "gate", &["w*"]).expect("the edit is made");
-    assert_eq!(edited.lines, ["remote: builders[0].repos.gate: + w*"]);
-}
-
-#[test]
-fn adding_a_builder_s_first_outputs_glob_does_not_warn() {
-    let edited = edit(NEW_BUILDER_LIST, EditVerb::Add, "outputs", Some("two@example"), "gate", &["bin/**"]).expect("the edit is made");
-    assert_eq!(edited.lines, ["remote: builders[1].outputs.gate: + bin/**"]);
 }
 
 #[test]

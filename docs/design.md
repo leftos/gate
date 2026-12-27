@@ -892,7 +892,7 @@ A section's entries are the patterns of a command-matching list, the folder name
 
 With `--builder <host>` (a `builders` entry matched by host in ASCII case) the list is the entry's own, and only `repos`, `first`, `outputs` and `failureOutputs` exist there. The flat lists (`warmup`, `hooks`, `commits`, `sendBuild`) are not edited by it. A repo key and a section name match in any letter case, not ASCII's alone, as the router matches them, and keep their spelling; a missing repo or section is appended at the end.
 
-Removing the last pattern of a `repos` list, at the top level or in a builder entry, deletes the repo's key too, since an empty `repos` list still narrows the repo's pins to that builder to nothing. A remove from a `repos` list that is already empty deletes the key the same way, whatever pattern it names. In every other section it leaves `[]` and keeps the key, since an empty list there means something an absent one does not (an empty `outputs` list brings nothing back).
+Removing the last pattern of a `repos` list, at the top level or in a builder entry, deletes the repo's key too, since an empty `repos` list matches nothing and says nothing. A remove from a `repos` list that is already empty deletes the key the same way, whatever pattern it names. In every other section it leaves `[]` and keeps the key, since an empty list there means something an absent one does not (an empty `outputs` list brings nothing back).
 
 The file is rewritten as it stood: key order, indent (spaces or tabs), line ending, byte order mark and final newline are kept, and a file holding comments or trailing commas is refused, since a rewrite would drop them.
 
@@ -903,8 +903,6 @@ A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `noOutpu
 A write that changes the file first makes a backup beside it, `remote.json.bak-[<tag>-]<yyyyMMddTHHmmssZ>` (UTC; `-2` to `-99` is appended when the name is taken), created new before the replace. `--tag` names the backup (1 to 40 of `A-Za-z0-9_-`) and is for `add` only. A no-op or a `--dry-run` makes no backup and writes nothing.
 
 Output on stdout, one line per pattern: `remote: <section>.<repo>: + <pattern>`, `remote: <section>.<repo>: - <pattern>`, `remote: <section>.<repo>: unchanged (already has <pattern>)` or `remote: <section>.<repo>: absent (no <pattern>)`, with `builders[<n>].<section>.<repo>` for a builder's list. A remove that deletes a `repos` key adds `remote: <section>.<repo>: removed the empty list`.
-
-An add with `--builder` that makes a builder entry's own `repos` list for a repo, while the top-level `repos` or another entry's `repos` holds patterns for it, is made and adds `remote: warning: builders[<n>].repos.<repo> is new, so a run pinned to this builder matches only its patterns, no longer the <k> in <lists>; to keep them, put the new pattern in the top-level repos and pin the command`.
 
 Then `remote: backup <path>` and `remote: wrote <path>`, or `remote: dry run; nothing written`. Adding a present pattern or removing an absent one is not an error (exit 0).
 
@@ -2791,7 +2789,9 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   **Pinned run.** `gate run --builder <host>` routes a heavy or light run to the one builder `<host>` names, which must be `host`, a `hosts` name or a `builders` alias (routed or not), matched ignoring ASCII case as `gate check --builder` matches.
 
-  The pin needs the repo's consent and a command matching one of its patterns: the pinned builder's own listing when it names the repo (its `builders` entry's `repos`, routed or not; the top-level `repos` for `host`), else the first match across the repo's routes, any builder; a `hosts` entry has no listing of its own.
+  The pin needs the repo's consent and a command matching one of its patterns: the first match in the pinned builder's own list (its `builders` entry's `repos`, routed or not; the top-level `repos` for `host`), else, when that list has none, is empty or does not name the repo, the first match across the repo's routes: each routed `builders` entry in file order, then the top level.
+
+  A builder that is not routed borrows a pattern so but never lends one, and a `hosts` entry has no list of its own. Whichever list matched, the outputs, the failure outputs, the cross build and the steer-offs from a macOS builder are the pinned builder's.
 
   It replaces the builder pick and the next-builder list, and a pinned run never takes a slot a light parent lends, so it routes whatever a critical request is doing. The flag is never passed to nested gates.
 
@@ -2810,7 +2810,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
   No other builder is tried, nothing runs here and no `fallback` event is journaled: the journal holds `queue`, `take` and a `release` with status 1, and no `take` when the run ended before a slot.
 
   **OS pick.** `gate run --os windows|macos` (or `--os=<os>`, the value in any ASCII case) routes a heavy or light run to a builder of that OS, never to one of the other OS and never to this PC. It is for one run; a repo's `.gate/windows.toml` is what keeps every affected change off the Mac.
-  The candidates are the routed `builders` entries of that OS whose own `repos.<repo>` patterns match the command, and `host`, a Windows builder, when the top-level patterns match. A `hosts` entry and a not-routed builder are never candidates, and a pin's fall-back to the main patterns does not apply.
+  The candidates are the routed `builders` entries of that OS whose own `repos.<repo>` patterns match the command, and `host`, a Windows builder, when the top-level patterns match. A `hosts` entry and a not-routed builder are never candidates, and an `--os` run never borrows another builder's pattern as a pinned run does.
   Among them the pick is the ordinary one (**Which builder**, **First builder**, **Sparing the last slots**), with `gate: balanced to`, the several-pool wait and the other candidates of that OS as its later builders.
   It reads the worktree's `.gate/local.toml`, siblings and desktop files as any routed run does, and `--desktop hidden` with it needs the same pattern and consent, `--os macos` included. As a pinned run does, it never asks for a light run's proof of speed, a commit's stage or the built-here record, so a light run keeps its words, `--no-build` included.
   It is never lent a light parent's slot, a critical request never reroutes it, and the flag is never passed to nested gates.

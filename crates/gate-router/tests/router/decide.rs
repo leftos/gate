@@ -6644,10 +6644,11 @@ fn a_pin_to_a_not_routed_builder_uses_its_own_repos_patterns() {
         "dotnet build*",
         "its own pattern, not host's first match"
     );
+    let run = routed(decide(&pinned_to(&test, "mac-9"), &FakeFacts::with_config(beside_host)));
     assert_eq!(
-        refused(decide(&pinned_to(&test, "mac-9"), &FakeFacts::with_config(beside_host))).line(),
-        "gate: --builder mac-9: this command is not one the repo routes (none of its patterns matches the command)",
-        "host's pattern does not stand in for the trial builder's own"
+        (run.builder.alias.as_str(), run.pattern.as_str()),
+        ("mac-9", "dotnet *"),
+        "host's pattern stands in when none of its own matches"
     );
 }
 
@@ -6674,6 +6675,49 @@ fn a_pin_to_a_builder_whose_entry_lacks_the_repo_uses_the_first_routed_match() {
         refused(decide(&pinned_to(&build, "win-9"), &FakeFacts::with_config(unlisted))).line(),
         "gate: --builder win-9: this command is not one the repo routes (neither win-9 nor a routed builder lists repo yaat)"
     );
+}
+
+#[test]
+fn a_pin_borrows_another_routed_entry_s_pattern_and_never_a_not_routed_one_s() {
+    let npm = words(&["npm", "test"]);
+    let routed_lender = with_builders(
+        r#"{"other": ["*"]}"#,
+        r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": ["cargo *"]}},
+            {"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["npm *"]}}]"#,
+    );
+    let run = routed(decide(&pinned_to(&npm, "win-2"), &FakeFacts::with_config(routed_lender)));
+    assert_eq!((run.builder.alias.as_str(), run.pattern.as_str()), ("win-2", "npm *"));
+    let trial_lender = with_builders(
+        r#"{"other": ["*"]}"#,
+        r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": ["cargo *"]}},
+            {"host": "mac-9", "os": "macos", "root": "/m", "routed": false, "repos": {"yaat": ["npm *"]}}]"#,
+    );
+    assert_eq!(
+        refused(decide(&pinned_to(&npm, "win-2"), &FakeFacts::with_config(trial_lender))).line(),
+        "gate: --builder win-2: this command is not one the repo routes (none of its patterns matches the command)"
+    );
+}
+
+#[test]
+fn a_pin_that_borrows_a_pattern_keeps_the_pinned_builder_s_outputs() {
+    let windows = r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": ["cargo *"]}, "outputs": {"yaat": ["entry/**"]}}]"#;
+    let config = Config::parse(&format!(
+        r#"{{"host": "builder-1", "repos": {{"yaat": ["npm *"]}}, "outputs": {{"yaat": ["top/**"]}}, "builders": {windows}}}"#
+    ))
+    .expect("usable");
+    let run = routed(decide(&pinned_to(&words(&["npm", "test"]), "win-2"), &FakeFacts::with_config(config)));
+    assert_eq!((run.builder.alias.as_str(), run.pattern.as_str()), ("win-2", "npm *"));
+    assert_eq!(run.outputs, ["entry/**"]);
+}
+
+#[test]
+fn a_pin_with_an_empty_own_list_uses_the_repo_s_other_routes() {
+    let config = with_builders(
+        r#"{"yaat": ["dotnet *"]}"#,
+        r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": [], "other": ["*"]}}]"#,
+    );
+    let run = routed(decide(&pinned_to(&words(&["dotnet", "build"]), "win-2"), &FakeFacts::with_config(config)));
+    assert_eq!((run.builder.alias.as_str(), run.pattern.as_str()), ("win-2", "dotnet *"));
 }
 
 /// Two `builders` entries, `mac-1` and `mac-2`, both macOS, running every `yaat` command, under a `host` that does too.
@@ -7164,6 +7208,16 @@ fn a_macos_later_candidate_of_a_windows_only_test_is_skipped_silently() {
 #[test]
 fn a_pin_to_a_macos_builder_of_a_windows_only_test_is_refused() {
     let facts = windows_only_facts(r#"{"other": ["*"]}"#, MAC_THEN_WINDOWS_TEST, true);
+    assert_eq!(
+        refused(decide(&pinned_to(&words(&["dotnet", "test", "tests/X"]), "mac-1"), &facts)).line(),
+        "gate: --builder mac-1 cannot route this run: it may test a Windows-only project, which a macOS builder cannot run"
+    );
+}
+
+#[test]
+fn a_borrowed_pattern_is_still_steered_off_a_macos_builder() {
+    let mac = r#"[{"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["cargo *"]}}]"#;
+    let facts = windows_only_facts(r#"{"yaat": ["dotnet test*"]}"#, mac, true);
     assert_eq!(
         refused(decide(&pinned_to(&words(&["dotnet", "test", "tests/X"]), "mac-1"), &facts)).line(),
         "gate: --builder mac-1 cannot route this run: it may test a Windows-only project, which a macOS builder cannot run"

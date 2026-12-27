@@ -3302,10 +3302,11 @@ const PIN_HOOK: &str = "a gate started in a git hook routes only for a repo remo
 
 /// The routed run of a run pinned to the builder `host` ([`Inputs::pin`]): the decision's pipeline with that builder in
 /// place of the pick and no later candidates. The builder is found as [`Config::named_builder`] finds it, routed or
-/// not. When its own listing names the repo ([`Config::own_patterns`]), one of those patterns must match the command;
-/// else the repo must be listed for some builder and one of its patterns, of any builder in [`Config::routes`] order,
-/// must match. That pattern is the run's. The worktree's `.gate/local.toml`, siblings and desktop files are read as for
-/// any routed run ([`kept_run`]); the built-here record is never asked ([`Facts::built_here`]).
+/// not. The repo must be listed for the builder itself or for some routed one. The run's pattern is the first of the
+/// builder's own list ([`Config::own_patterns`]) that matches the command; else, when that list has no match or does not
+/// name the repo, the first match of any builder in [`Config::routes`] order; with neither, the pin is refused. The
+/// worktree's `.gate/local.toml`, siblings and desktop files are read as for any routed run ([`kept_run`]); the
+/// built-here record is never asked ([`Facts::built_here`]).
 ///
 /// # Errors
 ///
@@ -3322,10 +3323,10 @@ fn pinned(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<RemoteRu
         opened_and_sent(&config, inputs.git_hook, inputs.words, facts, listed).map_err(|unopened| pin_unopened(host, unopened))?;
     // The pin asks for this builder: a build that ran here neither keeps the run here nor sends the PC's build.
     opened.built_here = BuiltHere::default();
-    let pattern = match config.own_patterns(&builder, &opened.repo) {
-        Some(patterns) => first_match(patterns, &sent.words),
-        None => pick(&matching(&config, &opened.repo, &sent.words), |_| true).map(|(_, pattern)| pattern),
-    };
+    let pattern = config
+        .own_patterns(&builder, &opened.repo)
+        .and_then(|patterns| first_match(patterns, &sent.words))
+        .or_else(|| pick(&matching(&config, &opened.repo, &sent.words), |_| true).map(|(_, pattern)| pattern));
     let pattern = pattern.ok_or_else(|| PinRefusal::NotRouted {
         host: host.to_owned(),
         why: "none of its patterns matches the command".to_owned(),

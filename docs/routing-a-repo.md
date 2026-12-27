@@ -312,9 +312,11 @@ A new builder is trialled before it joins that list ([Trialling a new builder](#
 
 Add the builder as a `builders` entry with `"routed": false` (its `os`, `root` and `slots`; `repos` may stay empty or missing). No unpinned run picks or tries a not-routed builder, so the repos' ordinary runs are unaffected. Then run `gate push`, and `gate check --builder <alias>` from the repo.
 
-Route trial commands to it with `gate run --builder <alias> --slot heavy -- <command>`. The pin needs the repo listed in `remote.json` and a command matching its patterns there; list the repo under the not-routed entry itself to trial it on patterns of its own, without routing it anywhere else. The builder's own refusal or an unreachable builder fails the run (exit 1) instead of running here, and a pin the decision itself refuses exits 2, so a trial that passes ran on the new builder.
+Route trial commands to it with `gate run --builder <alias> --slot heavy -- <command>`. The pin needs the repo listed in `remote.json` and a command matching its patterns there, on any routed builder; list the repo under the not-routed entry itself to trial a command no other builder routes, without routing it anywhere else. The builder's own refusal or an unreachable builder fails the run (exit 1) instead of running here, and a pin the decision itself refuses exits 2, so a trial that passes ran on the new builder.
 
-A builder entry that lists a repo under its own `repos` also narrows that repo's pins to it: a `--builder` pin to that builder matches only the patterns listed there, even an empty list, and never the repo's main patterns. To route one command to a single builder in a repo whose other runs are already pinned there (a macOS-only script beside `cargo` runs pinned to the Mac), put its pattern in the repo's main list and pin the command, rather than listing it alone on the builder's entry. Listing it on the entry hides every other pattern from those pins, and `gate remote add repos <repo> <pattern> --builder <host>` warns when it starts such a list. Removing an entry's last pattern for a repo with `gate remote remove` deletes the list, so the pins see the repo's main patterns again. The builder's `outputs.<repo>` has no such effect. `gate remote match` names the list a matching pattern sits in.
+A `--builder` pin takes any command the repo routes: a pattern of the pinned builder's own list first, else one of any other routed list. So a command only one builder can run (a macOS-only script) goes in that builder's own `repos` list, where an unpinned run finds it too, and the repo's other commands can still be pinned there. `gate remote match` names the list a matching pattern sits in.
+
+A pinned run brings back what the pinned builder's own `outputs` list for the repo, even for a command another list matched.
 
 Once the trials are clean, set `routed` to `true` (or drop the key) and list the repos the builder runs ([design.md, remote.json](design.md#remotejson)).
 
@@ -382,7 +384,7 @@ To prove a command there before moving it, run `gate run --desktop hidden -- <co
 
 Prove it on a Windows builder: a macOS one runs the command with no hidden desktop (below). The log's hand-off line (`gate: the desktop helper pid=<h> started the command pid=<c> on the hidden desktop gate-<32 hex>`) shows it ran there; a locked or session run says `on the visible desktop`.
 
-A macOS builder takes a `--desktop hidden` run too, and runs its command as a plain one, when its own `repos` list names the command and the pattern and consent above are in place. Use it for a windowed program that also runs on a Mac, such as a render of the app: nobody sits at that machine, so its window covers nothing. `--os macos` or `--builder <host>` picks it.
+A macOS builder takes a `--desktop hidden` run too, and runs its command as a plain one, when the command matches a pattern and the desktop pattern and consent above are in place (`--os macos` needs the pattern in the Mac's own `repos` list). Use it for a windowed program that also runs on a Mac, such as a render of the app: nobody sits at that machine, so its window covers nothing. `--os macos` or `--builder <host>` picks it.
 
 Without the option a command matching a desktop pattern never goes to a Mac. A run the Mac refuses goes on to the next builder, and is refused, never run here, when none is left.
 
