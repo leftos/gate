@@ -119,14 +119,36 @@ impl Beat {
     }
 }
 
+/// What the live claims say of the run that holds a work folder.
+enum Holder {
+    /// No live claim names the folder's key: a run writes its claim when it takes its builder slot, so a holder still
+    /// queued for one has none.
+    Unclaimed,
+    /// The holder's claim: the builder it names, and what the holder has left of its usual run time, in seconds, below
+    /// zero once past it; `None` for a claim that carries no usual.
+    Claimed { host: Option<String>, left: Option<f64> },
+    /// No readable live claim names the folder's key, and the claims, or one of them, could not be read, so the holder may
+    /// have a claim all the same.
+    Unread,
+}
+
+impl Holder {
+    /// The builder the holder's claim names; `None` without a claim that names one.
+    fn host(self) -> Option<String> {
+        match self {
+            Holder::Claimed { host, .. } => host,
+            Holder::Unclaimed | Holder::Unread => None,
+        }
+    }
+}
+
 /// What a routed run's wait for its work folder reads of the key's holder once the wait is past its bound
 /// ([`Run::waited_key`]): it waits on while the holder ends soon by its usual run time ([`holder_ends_soon`]), up to the
-/// bound and the run's own ceiling, and falls back busy as before for a holder with no claim or no usual.
+/// bound and the run's own ceiling, or, for a run with an `unclaimed` limit, while no claim names the holder, up to that
+/// limit; it falls back busy for a holder whose claim carries no usual.
 struct PastBound<'p> {
     /// The work folder's key, whose holder's live claim the wait reads.
     key: &'p str,
-    /// The builder's alias, which the past-bound line names.
-    host: &'p str,
     /// Whether the wait may go past its bound at all: not for a run that never runs here (a desktop, --lock, --godot,
     /// --os or pinned run, [`Run::not_here`]), which ends rather than run here.
     allowed: bool,
@@ -134,12 +156,16 @@ struct PastBound<'p> {
     ceiling: Duration,
     /// How long the whole wait may last: its bound and the run's ceiling.
     cap: Duration,
-    /// What the holder had left of its usual run time when last read; `None` for no claim or no usual.
-    left: Option<f64>,
-    /// Whether `left` stands for this pass: it is read again at the first pass past the bound and each heartbeat after.
-    read: bool,
+    /// How long the whole wait may last while no claim names the holder; `None` for a run that keeps its bound then: one
+    /// that waits its ceiling, a commit's stage, or a gate in a commit's hooks.
+    unclaimed: Option<Duration>,
+    /// The holder as last read; `None` when it is to be read again, at the first pass past the bound and after each
+    /// heartbeat.
+    holder: Option<Holder>,
     /// Whether the past-bound line was said.
     said: bool,
+    /// Whether the line of a holder no claim names was said.
+    unclaimed_said: bool,
     /// The reader of the live claims, each problem in reading them said once a wait.
     survey: Survey,
 }
@@ -148,31 +174,65 @@ impl PastBound<'_> {
     /// Whether a wait of `waited`, past its bound, waits on for the key's holder under `state`, read when no read of it
     /// stands; the first time it does, the wait says so.
     fn waits_on(&mut self, waited: Duration, state: &Path, console: &mut Console) -> bool {
-        if !self.allowed || waited >= self.cap {
+        if !self.allowed {
             return false;
         }
-        if !self.read {
-            self.left = holder_usual_left(&mut self.survey, state, self.key, console);
-            self.read = true;
-        }
-        let left = self.left;
-        if !holder_ends_soon(left, self.ceiling) {
+        let holder = match self.holder.take() {
+            Some(read) => read,
+            None => holder_now(&mut self.survey, state, self.key, console),
+        };
+        let waits = match &holder {
+            Holder::Unclaimed => self.waits_unclaimed(waited, console),
+            Holder::Claimed { host, left } => self.waits_claimed(waited, (host.as_deref(), *left), console),
+            Holder::Unread => false,
+        };
+        self.holder = Some(holder);
+        waits
+    }
+
+    /// Whether a wait of `waited` waits on for a holder no live claim names, saying so the first time.
+    fn waits_unclaimed(&mut self, waited: Duration, console: &mut Console) -> bool {
+        if self.unclaimed.is_none_or(|limit| waited >= limit) {
             return false;
         }
-        say_once(console, &mut self.said, &past_bound_line(self.host, left));
+        say_once(console, &mut self.unclaimed_said, UNCLAIMED_LINE);
+        true
+    }
+
+    /// Whether a wait of `waited` waits on for a holder whose claim names the builder `host` and leaves `left` of its
+    /// usual run time, saying so the first time.
+    fn waits_claimed(&mut self, waited: Duration, (host, left): (Option<&str>, Option<f64>), console: &mut Console) -> bool {
+        if waited >= self.cap || !holder_ends_soon(left, self.ceiling) {
+            return false;
+        }
+        say_once(console, &mut self.said, &past_bound_line(host, left));
         true
     }
 
     /// Has the next pass past the bound read the holder again, as each heartbeat does.
     fn read_again(&mut self) {
-        self.read = false;
+        self.holder = None;
+    }
+
+    /// The builder the holder's live claim under `state` names now, for the still-waiting line; `None` for no claim.
+    fn host_now(&mut self, state: &Path, console: &mut Console) -> Option<String> {
+        holder_now(&mut self.survey, state, self.key, console).host()
     }
 }
 
-/// The line a wait for the work folder on the builder `host` says once it goes past its bound for a holder with `left`
+/// What a wait for the work folder says once it goes past its bound for a holder no live claim names.
+const UNCLAIMED_LINE: &str = "gate: waiting past the work folder wait: the run holding it has not started on a builder yet";
+
+/// How a line about a work folder names the builder its holder runs on, by the `host` of the holder's live claim:
+/// nothing when no claim names one.
+fn on_holder(host: Option<&str>) -> String {
+    host.map_or_else(String::new, |host| format!(" on {host}"))
+}
+
+/// The line a wait for the work folder says once it goes past its bound for a holder on the builder `host` with `left`
 /// of its usual run time: what is left, by the gate's figure rule ([`span_text`]), while some is.
-pub(super) fn past_bound_line(host: &str, left: Option<f64>) -> String {
-    let head = format!("gate: waiting past the work folder wait on {host}");
+pub(super) fn past_bound_line(host: Option<&str>, left: Option<f64>) -> String {
+    let head = format!("gate: waiting past the work folder wait{}", on_holder(host));
     match left.filter(|left| *left > 0.0) {
         Some(left) => format!("{head}: the run holding it usually ends in about {}", span_text(left)),
         None => format!("{head}: the run holding it is past its usual time"),
@@ -255,7 +315,7 @@ const KEY_HELD_OFF_LINE: &str =
 /// Says `line` unless `said` says it was, and marks it said.
 fn say_once(console: &mut Console, said: &mut bool, line: &str) {
     if !std::mem::replace(said, true) {
-        console.err(line);
+        console.wait(line);
     }
 }
 
@@ -317,8 +377,8 @@ impl Run<'_> {
         let (end, waited) = if let Some(end) = self.key_at_once(&call, remote, &mut plan, console) {
             (end, Duration::ZERO)
         } else {
-            let left = holder_time_left(&mut self.survey, &self.root.path, call.key, console);
-            console.err(&key_wait_line(&remote.builder.alias, left));
+            let line = key_waiting(&mut self.survey, &self.root.path, call.key, console);
+            console.wait(&line);
             // The seam raises the console interrupt once the gate has said it waits, the key wait's line among them.
             if self.request.test_seams.interrupt_queued
                 && let Some(interrupt) = self.host.interrupt
@@ -425,7 +485,7 @@ impl Run<'_> {
         console: &mut Console,
     ) -> (KeyEnd, Duration) {
         let mut beat = Beat::new(self.request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
-        let mut past = self.past_bound(call.key, remote, bound.limit);
+        let mut past = self.past_bound(call.key, remote, (bound.limit, plan.patient));
         loop {
             if let Some(end) = self.key_slice(call, plan.lanes) {
                 return (end, beat.waited());
@@ -447,9 +507,10 @@ impl Run<'_> {
                 }) {
                     return (KeyEnd::Busy, beat.waited());
                 }
-                console.err(&format!(
-                    "gate: still waiting for this worktree's work folder on {} ({} s)",
-                    remote.builder.alias,
+                let host = past.host_now(&self.root.path, console);
+                console.wait(&format!(
+                    "gate: still waiting for this worktree's work folder{} ({} s)",
+                    on_holder(host.as_deref()),
                     waited.as_secs()
                 ));
             }
@@ -464,18 +525,19 @@ impl Run<'_> {
     }
 
     /// What the wait for the work folder of `key` of the routed run `remote`, whose bound is `limit`, reads of the key's
-    /// holder once past that bound ([`PastBound`]): a run that never runs here never waits past it.
-    fn past_bound<'p>(&self, key: &'p str, remote: &'p RemoteRun, limit: Duration) -> PastBound<'p> {
+    /// holder once past that bound ([`PastBound`]): a run that never runs here never waits past it. A run that is not
+    /// `patient`, so keeps the short wait, and is not staged waits its remote budget in all for a holder no claim names.
+    fn past_bound<'p>(&self, key: &'p str, remote: &RemoteRun, (limit, patient): (Duration, bool)) -> PastBound<'p> {
         let ceiling = Duration::from_secs(self.request.timeout.floor());
         PastBound {
             key,
-            host: &remote.builder.alias,
             allowed: self.not_here(remote).is_none(),
             ceiling,
             cap: limit + ceiling,
-            left: None,
-            read: false,
+            unclaimed: (!patient && !self.staged()).then(|| wait::remote_budget(self.request, self.is_desktop(remote))),
+            holder: None,
             said: false,
+            unclaimed_said: false,
             survey: Survey::new(&self.gate),
         }
     }
@@ -541,7 +603,7 @@ impl Run<'_> {
         if self.host.interrupt.is_some_and(Interrupt::is_raised) {
             return Err(self.interrupted_queue_wait(Duration::ZERO, console));
         }
-        console.err(DESKTOP_QUEUE_WAITING_LINE);
+        console.wait(DESKTOP_QUEUE_WAITING_LINE);
         // The seam raises the console interrupt once the gate has said it waits, the queue's line among them.
         if self.request.test_seams.interrupt_queued
             && let Some(interrupt) = self.host.interrupt
@@ -583,7 +645,7 @@ impl Run<'_> {
                 return Err(self.fell_back(remote, FallbackReason::Desktop, &RemoteOutcome::default(), console));
             }
             if let Some(waited) = beat.due() {
-                console.err(&format!(
+                console.wait(&format!(
                     "gate: still waiting in this PC's desktop queue behind another locked desktop run ({} s)",
                     waited.as_secs()
                 ));
@@ -608,13 +670,14 @@ impl Run<'_> {
         )
     }
 
-    /// Ends a run whose wait for its work folder's key was interrupted after `waited`: says so with the builder, journals
-    /// the abandon with how long it waited and the run's remote tag, and ends the run as an interrupted wait does, with
-    /// no ticket and no claim to delete.
+    /// Ends a run whose wait for its work folder's key was interrupted after `waited`: says so with the builder the
+    /// holder's live claim names now, none without one, journals the abandon with how long it waited and the run's
+    /// remote tag, and ends the run as an interrupted wait does, with no ticket and no claim to delete.
     fn interrupted_key_wait(&mut self, remote: &RemoteRun, waited: Duration, console: &mut Console) -> Remotely {
+        let host = holder_now(&mut self.survey, &self.root.path, &remote.key, console).host();
         let line = format!(
-            "gate: interrupted while waiting for this worktree's work folder on {}",
-            remote.builder.alias
+            "gate: interrupted while waiting for this worktree's work folder{}",
+            on_holder(host.as_deref())
         );
         self.abandon_wait(&line, waited, console)
     }
@@ -716,10 +779,14 @@ impl Run<'_> {
     }
 }
 
-/// The line a routed run says as it starts waiting for its worktree's work folder on `host`, which another of its runs
-/// holds, with `left`, the holder's time left by its remote claim, when that claim carries a usual run time.
-pub(super) fn key_wait_line(host: &str, left: Option<String>) -> String {
-    let line = format!("gate: waiting for this worktree's work folder on {host}, which another of its runs holds");
+/// The line a routed run says as it starts waiting for its worktree's work folder, which another of its runs holds on
+/// the builder `host`, when its remote claim names it, with `left`, the holder's time left by that claim, when it carries
+/// a usual run time.
+pub(super) fn key_wait_line(host: Option<&str>, left: Option<String>) -> String {
+    let line = format!(
+        "gate: waiting for this worktree's work folder{}, which another of its runs holds",
+        on_holder(host)
+    );
     match left {
         Some(left) => format!("{line} (about {left} left)"),
         None => line,
@@ -757,12 +824,16 @@ fn pulls_outputs(remote: &RemoteRun) -> bool {
     (!remote.outputs.is_empty() || !remote.failure_outputs.is_empty()) && !remote.outputs_withheld
 }
 
-/// How long the holder of the work folder of `key` under `state` has left by its remote claim, by the gate's figure
-/// rule, for the key wait's first line: `None` when no live claim names `key`, when its claim carries no usual run time,
-/// or once that time is at or past.
-fn holder_time_left(survey: &mut Survey, state: &Path, key: &str, console: &mut Console) -> Option<String> {
-    let claims = survey.live_claims(state, console).ok()?;
-    key_wait_left(holder_claim(&claims, key)?, Timestamp::now())
+/// The key wait's first line ([`key_wait_line`]) for the holder of the work folder of `key` by its live claim under
+/// `state`: one naming no builder and no time left when no claim names `key`, or the claims cannot be read, which the
+/// survey said.
+fn key_waiting(survey: &mut Survey, state: &Path, key: &str, console: &mut Console) -> String {
+    let claims = survey.live_claims(state, console).unwrap_or_default();
+    let claim = holder_claim(&claims, key);
+    key_wait_line(
+        claim.and_then(|claim| claim.host.as_deref()),
+        claim.and_then(|claim| key_wait_left(claim, Timestamp::now())),
+    )
 }
 
 /// The live claim of the work folder of `key` among `claims` with the latest `started`, when one names it: a holder
@@ -781,11 +852,22 @@ pub(super) fn key_wait_left(claim: &v1::Claim, now: Timestamp) -> Option<String>
     (left > 0.0).then(|| span_text(left))
 }
 
-/// What the holder of the work folder of `key` under `state` has left of its usual run time by its live claim, in
-/// seconds, below zero once past it: `None` when no live claim names `key` or its claim carries no usual.
-fn holder_usual_left(survey: &mut Survey, state: &Path, key: &str, console: &mut Console) -> Option<f64> {
-    let claims = survey.live_claims(state, console).ok()?;
-    wait::usual(holder_claim(&claims, key)?, Timestamp::now()).map(|usual| usual.left)
+/// The holder of the work folder of `key` as the live claims under `state` have it now: its claim when a readable one
+/// names `key`, whatever else could not be read.
+fn holder_now(survey: &mut Survey, state: &Path, key: &str, console: &mut Console) -> Holder {
+    let Ok(folder) = survey.said_claims_folder(state, console) else {
+        return Holder::Unread;
+    };
+    let unread = folder.claim_unread || folder.entry_failed;
+    let claims: Vec<v1::Claim> = folder.claims.into_iter().map(|(_, claim)| claim).collect();
+    match holder_claim(&claims, key) {
+        Some(claim) => Holder::Claimed {
+            host: claim.host.clone(),
+            left: wait::usual(claim, Timestamp::now()).map(|usual| usual.left),
+        },
+        None if unread => Holder::Unread,
+        None => Holder::Unclaimed,
+    }
 }
 
 /// Whether a key wait at its bound keeps waiting for a holder with `usual_left` left of its usual run time, for a run

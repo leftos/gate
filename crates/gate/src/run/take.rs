@@ -311,9 +311,7 @@ impl Run<'_> {
         let figures = self.staging.map_or(figures, StageClock::left);
         let (mut taker, survey) = self.taker(parent_pid, expected.as_ref(), figures.ceiling);
         taker.took(taken, pool, waited, survey, console);
-        for line in took_line.into_iter().chain(short_lines) {
-            console.err(&line);
-        }
+        say_took(took_line.as_deref(), &short_lines, console);
         say_expected(estimate.as_ref(), resolved, console);
         (Taking::Took(took, figures), index)
     }
@@ -451,5 +449,15 @@ impl Run<'_> {
         if self.staging.is_none() {
             self.journal.write(&JournalEvent::Abandon { waited_seconds }, self.tag.as_ref(), console);
         }
+    }
+}
+
+/// Says the line of a slot taken after a wait, `took_line`, as a wait's own, then its `short_lines`.
+fn say_took(took_line: Option<&str>, short_lines: &[String], console: &mut Console) {
+    if let Some(line) = took_line {
+        console.wait(line);
+    }
+    for line in short_lines {
+        console.err(line);
     }
 }

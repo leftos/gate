@@ -35,7 +35,8 @@ pub(crate) const DRAIN_POLL: Duration = Duration::from_secs(5);
 /// The longest a waiter sleeps after a pass that found the beside mutex held by another gate: that gate wakes the
 /// waiters only once it took or lent something, so a pass that found no room for this reason alone looks again soon.
 const BUSY_RETRY: Duration = Duration::from_millis(100);
-/// How long a routed run waits for a remote slot before it falls back here: one budget its builders share.
+/// How long a routed run waits for a remote slot before it falls back here: one budget its builders share. Also how long
+/// in all a light run waits for its work folder while no claim names the run that holds it.
 pub(crate) const REMOTE_LIMIT: Duration = Duration::from_mins(5);
 /// How long a commit's stage, or a gate in a commit's hooks, waits for a remote slot before it runs here: shorter than
 /// any other routed run's [`REMOTE_LIMIT`], as the wait spends the commit's own ceiling.
@@ -672,7 +673,7 @@ impl<'a> Wait<'a> {
         let busy: usize = probes.iter().map(|probe| slots_where(probe, true)).sum();
         let figures = with_eta(format!("{busy} busy"), self.remote_eta(pools, probes, survey, console));
         self.said_waiting = true;
-        console.err(&format!("gate: waiting for a {} ({figures})", self.place));
+        console.wait(&format!("gate: waiting for a {} ({figures})", self.place));
         self.waiter.said_waiting();
     }
 
@@ -1120,7 +1121,7 @@ impl<'a> Wait<'a> {
                 self.heartbeat_figures(seconds, survey, console)
             ),
         };
-        console.err(&line);
+        console.wait(&line);
     }
 
     /// The figures of a still-waiting line, `seconds` waited first: a remote wait takes the figures over all its listed

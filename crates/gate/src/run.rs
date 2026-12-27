@@ -100,9 +100,10 @@ const END_PASSES: usize = 5;
 /// The wall time under which a passed run is too short to judge its slot by, so it gets no cores line.
 const HINT_MIN_WALL: Duration = Duration::from_secs(10);
 /// How long a routed run waits for its worktree's work folder while another of its runs holds it, before it falls back
-/// here as `busy` ([`Run::take_key`]), but a run that waits its ceiling ([`waits_its_ceiling`](remote_call::waits_its_ceiling), [`key_limit`](key_wait::key_limit)); also the
-/// bound of a finished local build's one waiting take of the key, which no drain marker holds off
-/// ([`KeyTake::Bounded`]).
+/// here as `busy` ([`Run::take_key`]), but a run that waits its ceiling
+/// ([`waits_its_ceiling`](remote_call::waits_its_ceiling), [`key_limit`](key_wait::key_limit)).
+/// A light run waits past it, up to its remote budget in all, while no claim names the holder. It is also the bound of
+/// a finished local build's one waiting take of the key, which no drain marker holds off ([`KeyTake::Bounded`]).
 const KEY_WAIT: Duration = Duration::from_secs(90);
 /// How long past its usual run time a work folder's holder may still be waited for at the key-wait bound ([`holder_ends_soon`](key_wait::holder_ends_soon)).
 const HOLDER_GRACE: Duration = Duration::from_secs(30);

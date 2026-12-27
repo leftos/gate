@@ -1183,13 +1183,25 @@ The lines of a run that starts its command:
 
   A Ctrl+C during the walk over the later builders (before one is built, while it is built or once it is built, before it is tried) ends the gate the same way after a refusal, and no further builder is tried: it says only `gate: remote <host> <reason>`, the fallback line without its `; trying ...` or `; running here` ending, then `gate: interrupted before the command started`. The refusing builder's slot was already let go, so the release carries `"heldSeconds":0.0`.
 
-  A routed run that finds its work folder's key held by another run on this PC says `gate: waiting for this worktree's work folder on <host>, which another of its runs holds`, with ` (about <figure> left)` after it when the key's latest claim (by `started`) has an expected time not yet reached, `<figure>` by the gate's figure rule (`<n> s` below 90 s, else whole `<n> min`, never below 1).
+  A routed run that finds its work folder's key held by another run on this PC says `gate: waiting for this worktree's work folder on <builder>, which another of its runs holds`, with ` (about <figure> left)` after it when the key's latest claim (by `started`) has an expected time not yet reached, `<figure>` by the gate's figure rule (`<n> s` below 90 s, else whole `<n> min`, never below 1).
 
-  Each heartbeat it says `gate: still waiting for this worktree's work folder on <host> (<s> s)`. A run that brings no outputs back waits so only after every one of its work folders was found held ([Routing](#routing), Work folder lanes).
+  `<builder>` is the one that claim names; with no readable live claim naming the key, the line leaves ` on <builder>` out, as the still-waiting and past-bound lines do. The key is the worktree's on every builder, so `<builder>` need not be the one the waiting run is bound for.
+
+  Each heartbeat it says `gate: still waiting for this worktree's work folder on <builder> (<s> s)`. A run that brings no outputs back waits so only after every one of its work folders was found held ([Routing](#routing), Work folder lanes).
 
   A heavy run, and a desktop, `--lock` or `--godot` run, wait up to their own ceiling, and wait out a warm-up holding the key: a heavy run here would take a heavy slot for its whole length and build again what the work folder already holds (`run::waits_its_ceiling`). Any other light run, a commit's stage and a gate in a commit's hooks wait 90 s, as does a heavy run with a shorter ceiling, and a warm-up sends the first three `busy` at once.
 
-  A routed run that reaches its key-wait bound (90 s, a heavy run's ceiling when longer, or `--test-key-wait-ms`) keeps waiting past it while the key's holder ends soon: its live claim carries an expected time, and the time left of that usual plus a 30 s grace is above zero and no more than the run's own ceiling (`holder_ends_soon`, `holder_usual_left`, `HOLDER_GRACE`). The wait then lasts at most the bound plus the run's ceiling, and reads the holder's claim again at each heartbeat; once the holder no longer fits, the run falls back `busy` as before. The first time it goes past the bound it says `gate: waiting past the work folder wait on <host>: the run holding it usually ends in about <figure>`, `<figure>` by the gate's figure rule, or `gate: waiting past the work folder wait on <host>: the run holding it is past its usual time` while the holder is past its usual end but inside the grace. A desktop run, a `--lock` run, a `--godot` run and a pinned run never wait past the bound (`Run::not_here`), nor does a run whose holder has no live claim or no expected time. A live drain marker's hold-off works as before.
+  A routed run that reaches its key-wait bound (90 s, a heavy run's ceiling when longer, or `--test-key-wait-ms`) keeps waiting past it while the key's holder ends soon: its live claim carries an expected time, and the time left of that usual plus a 30 s grace is above zero and no more than the run's own ceiling (`holder_ends_soon`, `holder_now`, `HOLDER_GRACE`).
+
+  The wait then lasts at most the bound plus the run's ceiling, and reads the holder's claim again at each heartbeat; once the holder no longer fits, the run falls back `busy` as before.
+
+  The first time it goes past the bound it says `gate: waiting past the work folder wait on <builder>: the run holding it usually ends in about <figure>`, `<figure>` by the gate's figure rule, or `gate: waiting past the work folder wait on <builder>: the run holding it is past its usual time` while the holder is past its usual end but inside the grace.
+
+  A desktop run, a `--lock` run, a `--godot` run and a pinned run never wait past the bound (`Run::not_here`), nor does a run whose holder's claim carries no expected time. A live drain marker's hold-off works as before.
+
+  A run writes its claim when it takes its builder slot, so a holder still queued for one has none. A light run waits past its bound for such a holder, up to 5 min in all (`--test-remote-wait-ms`), and says once `gate: waiting past the work folder wait: the run holding it has not started on a builder yet`. When no readable claim names the holder and a claim or a claims folder entry cannot be read, the holder may have one, so the run keeps its bound.
+
+  A heavy run, a pinned run, a run that never runs here, a commit's stage and a gate in a commit's hooks keep their bounds.
 
   A routed run that cannot write its worktree record ([State root](#state-root), Files) says `gate: cannot write <path>: <error>` on stderr, at most once per routed run however many builders it tries, before the first builder is called; the run's status, verdict and journal are as they would be.
 
@@ -1197,7 +1209,7 @@ The lines of a run that starts its command:
 
   `gate warm` writes the record only when it can take the key's mutex at once: when another gate holds it, warm writes nothing and says nothing, and when the mutex cannot be opened or taken it says `gate: cannot take the mutex <name>: <error>` and warms up without writing the record.
 
-  A warm-up lock that cannot be probed says `gate: cannot probe the warm-up lock <path>: <error>` once (path and error escaped) and the wait goes on. A Ctrl+C during that wait, or raised at the key take, says `gate: interrupted while waiting for this worktree's work folder on <host>` and ends the gate with 0xC000013A, never a `busy` fallback.
+  A warm-up lock that cannot be probed says `gate: cannot probe the warm-up lock <path>: <error>` once (path and error escaped) and the wait goes on. A Ctrl+C during that wait, or raised at the key take, says `gate: interrupted while waiting for this worktree's work folder on <builder>`, `<builder>` named by the holder's live claim as above (without one, the line ends at `work folder`), and ends the gate with 0xC000013A, never a `busy` fallback.
 
   A routed run that passed says `gate: passed in <w> s on <host> (load-adjusted <a> s, ceiling <n> s; command <c> s, push <p> s[, snapshot <h> s][, preflight <f> s][, inputs <i> s][, lfs <l> s][, sent build <b> s][, back check <k> s][, sync-back <s> s][, outputs <o> s][, install <t> s]). Full output: <log>`, with `past its ceiling of <n> s` in place of `ceiling <n> s` as the local line has it.
 
@@ -1514,7 +1526,7 @@ The box command's job name comes from the payload's `Job` (`<key>` is the payloa
 
 `<l>` is the log hash: 16 lower-case hex digits, the first 8 bytes of the SHA-256 of the lower-cased, normalised absolute log path. Each run takes its log's mutex without waiting, before it readies the log, and holds it until after the slot release and the final append to the log, so two gates never write one log; a second gate fails at once ([Output lines](#output-lines)).
 
-`<k>` is the key hash: 16 lower-case hex digits, the first 8 bytes of the SHA-256 of the lower-cased work-folder key. The Rust remote client takes the routed lock before the remote slot, first at once, then by the run's wait while another run holds it, up to 90 s, or its ceiling for a heavy or desktop run, and holds it for the whole remote attempt ([Routing](#routing)).
+`<k>` is the key hash: 16 lower-case hex digits, the first 8 bytes of the SHA-256 of the lower-cased work-folder key. The Rust remote client takes the routed lock before the remote slot, first at once, then by the run's key wait while another run holds it ([Routing](#routing)), and holds it for the whole remote attempt ([Routing](#routing)).
 
 The routed lock of a run in a later work folder is named by that lane's key (`<key>-2`, `<key>-3`), so the lanes of one worktree hold three locks ([Routing](#routing), Work folder lanes).
 
@@ -2707,6 +2719,10 @@ A period with no beat due flushes instead, and the box's flush probes stderr for
   A routed run's log takes its stamps from the builder's clock, except on the PC's own lines and on a line that came with no stamp, which carry this machine's ([Routing](#routing), the run call); the PC's two checkout lines carry the builder's. So its stamps can step back where the two clocks meet.
 - The gate's own lines are the run's notes, each stamped when it is said and written to the log live. The exception is the two checkout lines a routed run kept, which the log of its fallback here holds under the box's stamp. A note said before the log is open is held, then written, with its own stamp, behind the log's first line. A hard-killed gate's lines are only on stderr.
 
+  A routed run's waits before its command (the builder drain, a pending gate push, a slot on a full builder, a remote slot, the desktop queue, the work folder), and those of a commit's pre-commit stage, do not hold their lines back. Each is in the run's log as it is said, after the notes said before it, and only once.
+
+  An attempt given up has its log removed, and the next log gets those lines again. A log that cannot be appended to fails no wait: its lines stay held.
+
   The verdict lines are written after the tail is printed, so the log ends with them and the printed tail does not hold them. Notes stand in the order said among the command's lines: the expected-time line comes before the command's first line.
 - Process lines are `gat` lines about the command's job. The first line of the log is the root line, the gate itself: `gate pid=<pid> ppid=<ppid>`. Each process that joins the job has `spawn pid=<pid> ppid=<ppid> <image>` (`?` for a parent or an image that could not be read; an image of more than 260 characters is cut and ends `…`).
 
@@ -3515,7 +3531,7 @@ A command that names none of those, whose first positional word is a folder that
 
   A share or device path at any path start is outside: two separators, or a drive right after `\\?\`, `\\.\`, `//?/` or `//./`. Relative text that climbs out of the worktree (or past the drive-root floor above) is outside at every path start, not only at the word's.
 - **The work folder** on the builder is named `<repo name>-<key>`, the worktree root's last segment cut to letters, digits, `-` and `_` and 8 hex digits of the SHA-256 of the lower-cased root ([Glossary](GLOSSARY.md), work-folder key).
-- **The routed run's life** is kept (T5) and built in `remote/mod.rs`, `run/remote_call.rs` and `run/key_wait.rs`: its ticket is heavy with `remote: true` and queues apart from the local waiters, which never count it ahead of them, nor it them; before that it waits for its work folder's key while another run holds it, up to 90 s, or its ceiling for a heavy run that is no commit's stage or hook (`--test-key-wait-ms` in a test build), holding no PC slot and journaling only its remote-tagged `queue` line, and falls back `busy` only past that bound or, for a run on the 90 s wait, when a warm-up of the folder holds or takes the key; it then waits up to 5 min in all for a remote slot, across every builder it tries, or 60 s for a commit's stage and a gate in a commit's hooks (`--test-remote-wait-ms` in a test build).
+- **The routed run's life** is kept (T5) and built in `remote/mod.rs`, `run/remote_call.rs` and `run/key_wait.rs`: its ticket is heavy with `remote: true` and queues apart from the local waiters, which never count it ahead of them, nor it them; before that it waits for its work folder's key while another run holds it, up to 90 s, or its ceiling for a heavy run that is no commit's stage or hook (`--test-key-wait-ms` in a test build), holding no PC slot and journaling only its remote-tagged `queue` line, and falls back `busy` only past that bound (which a holder about to end, or for a light run a holder no claim names, lengthens: [Output lines](#output-lines)) or, for a run on the 90 s wait, when a warm-up of the folder holds or takes the key; it then waits up to 5 min in all for a remote slot, across every builder it tries, or 60 s for a commit's stage and a gate in a commit's hooks (`--test-remote-wait-ms` in a test build).
 
   A run that brings no outputs back may take a later work folder instead of waiting (Work folder lanes, below). In a test build `--test-lanes <n>`, a whole number from 1 to 3, sets how many folders it may use, else `gate: --test-lanes must be a whole number from 1 to 3, got '<v>'`.
 
@@ -4022,9 +4038,13 @@ A command that names none of those, whose first positional word is a folder that
 
     It then polls every 5 s (`--test-drain-poll-ms` in a test build) with a preflight alone that sends its `Session`, `NoTicket` false and no needs, built by the word of a full attempt's preflight, and says `gate: still waiting behind the builder drain ({s} s; place {n})` every 30 s (`--test-heartbeat-ms`; `({s} s)` with no place). A poll the drain still refuses updates the barrier and place it last saw.
 
+    A wait's polls log each distinct line of their own once, told apart by its text without the stamp; the next full attempt logs all of its lines again. The waits for a pending gate push and for a slot on a full builder log their polls the same way.
+
     Any poll it does not refuse starts a fresh attempt with fresh limits, and one whose preflight passed first says `gate: the builder drain lifted; starting the routed run`, or `gate: the builder drain lapsed at {hh:mm} UTC without a lift; starting the routed run` when the last barrier seen had lapsed by then. An attempt the drain refuses again says the waiting line again.
 
-    An unreachable or `wedged` poll, or one the client killed, counts as waiting while the last barrier seen has not lapsed, said in the log only (`gate: the builder is unreachable while its drain stands (it lapses at {hh:mm} UTC); still waiting`, or `the builder is wedged` for a `wedged` poll); once it has, or when the drain had no barrier, the run falls back `unreachable` or `wedged` as for any builder. Ctrl+C during the wait ends the run `interrupted_before_start`, the key and slot given back as for any run.
+    An unreachable or `wedged` poll, or one the client killed, counts as waiting while the last barrier seen has not lapsed, said in the log only (`gate: the builder is unreachable while its drain stands (it lapses at {hh:mm} UTC); still waiting`, or `the builder is wedged` for a `wedged` poll), each distinct text once in the whole wait; once it has, or when the drain had no barrier, the run falls back `unreachable` or `wedged` as for any builder.
+
+    Ctrl+C during the wait ends the run `interrupted_before_start`, the key and slot given back as for any run.
 
     While it waits the run holds a drain marker, `remote\drain\<builder>\<pid>-<session>` ([Files](#files)), open sharing nothing for the whole wait. While a live marker stands, other waits on this PC end in no fallback: the remote-slot wait for that builder's pool goes on past its budget, and a routed run's wait for its work folder's key goes on past 90 s for a marker of any builder, since the key is the worktree's on every builder.
 

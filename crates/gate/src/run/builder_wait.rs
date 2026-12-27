@@ -1,5 +1,6 @@
 //! The waits on a builder before or between calls: its drain, a pending push, a full pool.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -43,12 +44,16 @@ pub(super) fn behind_drain(
             admitted: None,
         });
     };
-    let poll = request.test_seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis);
-    let mut beat = Beat::new(request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
+    let mut wait = DrainWait {
+        poll: request.test_seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis),
+        beat: Beat::new(request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis)),
+        stage,
+        noted: HashSet::new(),
+    };
     loop {
-        console.err(&drain_waiting_line(drain));
+        console.wait(&drain_waiting_line(drain));
         let marker = held_marker(call, console);
-        let waited = waited_out(client, call, drain, (poll, &mut beat, stage), console);
+        let waited = waited_out(client, call, drain, &mut wait, console);
         end_marker(marker, console);
         let passed = match waited? {
             WaitEnd::Polled { last, passed } => {
@@ -66,7 +71,7 @@ pub(super) fn behind_drain(
             return None;
         }
         if passed {
-            console.err(&drain_admitted_line(drain, Timestamp::now().as_second()));
+            console.wait(&drain_admitted_line(drain, Timestamp::now().as_second()));
         }
         let admitted = Instant::now();
         let ran = call_again(client, call, stage);
@@ -264,7 +269,7 @@ pub(super) fn behind_push(
 ) -> Option<PushEnd> {
     let alias = &call.builder.alias;
     let own = build_version();
-    console.err(&format!(
+    console.wait(&format!(
         "gate: waiting for the pending gate push to bring the builder {alias} to gate {own}"
     ));
     let marker = held_marker(call, console);
@@ -289,13 +294,13 @@ fn pushed_out(
             return None;
         }
         if let Some(waited) = beat.due() {
-            console.err(&format!(
+            console.wait(&format!(
                 "gate: still waiting for the pending gate push to bring the builder {alias} to gate {own} ({} s)",
                 waited.as_secs()
             ));
         }
         if let Pending::NotMine(why) = watch.judged(console) {
-            console.err(&format!("gate: stopped waiting for the builder {alias}: {}", why.why()));
+            console.wait(&format!("gate: stopped waiting for the builder {alias}: {}", why.why()));
             return Some(PushEnd::Recall);
         }
         let polled = client.poll_drain(call);
@@ -433,7 +438,7 @@ pub(super) fn behind_full(
     console: &mut Console,
 ) -> Option<SlotEnd> {
     let alias = &call.builder.alias;
-    console.err(&format!("gate: waiting for a slot on the builder {alias} (its slots are all held)"));
+    console.wait(&format!("gate: waiting for a slot on the builder {alias} (its slots are all held)"));
     let poll = request.test_seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis);
     let mut beat = Beat::new(request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
     let begun = Instant::now();
@@ -446,7 +451,7 @@ pub(super) fn behind_full(
             return None;
         }
         if let Some(waited) = beat.due() {
-            console.err(&format!("gate: still waiting for a slot on the builder {alias} ({} s)", waited.as_secs()));
+            console.wait(&format!("gate: still waiting for a slot on the builder {alias} ({} s)", waited.as_secs()));
         }
         let polled = client.poll_drain(call);
         if call.interrupt.is_some_and(Interrupt::is_raised) {
@@ -474,6 +479,17 @@ pub(super) struct Behind {
     pub(super) admitted: Option<Instant>,
 }
 
+/// What a whole wait behind the builder drain goes by, every stretch of it ([`behind_drain`]).
+struct DrainWait {
+    /// How long each poll of the builder is after the last.
+    poll: Duration,
+    beat: Beat,
+    /// The clock of a commit's stage, `None` for any other run.
+    stage: Option<StageClock>,
+    /// The notes of a builder out of reach the log has already ([`poll_answer`]).
+    noted: HashSet<String>,
+}
+
 /// How one stretch of a wait behind the builder drain ended, when no Ctrl+C ended it.
 enum WaitEnd {
     /// A poll the drain did not refuse ended the wait, the last drain seen being `last`: the builder admitted the run
@@ -484,28 +500,28 @@ enum WaitEnd {
 }
 
 /// Waits behind the builder drain from `drain`, the last one seen, until a poll admits the run of `call` or ends its
-/// wait: polls the builder every `poll` and says the still-waiting line whenever `beat` says it is due; `None` once a
-/// Ctrl+C ends the wait. A commit's `stage` whose clock lets it wait no longer is refused `full`.
+/// wait: polls the builder every poll of `wait` and says the still-waiting line whenever its beat says it is due; `None`
+/// once a Ctrl+C ends the wait. A commit's stage whose clock lets it wait no longer is refused `full`.
 fn waited_out(
     client: &mut dyn RemoteClient,
     call: &RemoteCall<'_>,
     mut drain: Drain,
-    (poll, beat, stage): (Duration, &mut Beat, Option<StageClock>),
+    wait: &mut DrainWait,
     console: &mut Console,
 ) -> Option<WaitEnd> {
     loop {
-        let nap = stage.map_or(poll, |stage| stage.wait(Some(poll)));
+        let nap = wait.stage.map_or(wait.poll, |stage| stage.wait(Some(wait.poll)));
         if !slept(nap, call.interrupt) {
             return None;
         }
-        if stage.is_some() && nap.is_zero() {
+        if wait.stage.is_some() && nap.is_zero() {
             let why = "the builder's drain outlasted the stage's wait".to_owned();
             return Some(WaitEnd::Ended(Box::new(RemoteOutcome::refused(FallbackReason::Full, why))));
         }
-        if let Some(waited) = beat.due() {
-            console.err(&drain_still_waiting_line(waited, drain.place));
+        if let Some(waited) = wait.beat.due() {
+            console.wait(&drain_still_waiting_line(waited, drain.place));
         }
-        match poll_answer(client.poll_drain(call), drain, console) {
+        match poll_answer(client.poll_drain(call), drain, &mut wait.noted, console) {
             Answer::Waiting(standing) => drain = standing,
             Answer::Ended(outcome) => return Some(WaitEnd::Ended(outcome)),
             Answer::Polled { passed } => return Some(WaitEnd::Polled { last: drain, passed }),
@@ -520,7 +536,7 @@ fn held_marker(call: &RemoteCall<'_>, console: &mut Console) -> Option<drain::Ma
         Ok(marker) => Some(marker),
         Err(error) => {
             let folder = v1::drain_marker_dir(call.state_dir, call.builder.id.as_deref());
-            console.err(&format!(
+            console.wait(&format!(
                 "gate: cannot hold a drain marker in {}: {}; the run waits without one",
                 gate_router::escaped(&folder.to_string_lossy()),
                 gate_router::escaped(&error.to_string())
@@ -537,7 +553,7 @@ fn end_marker(marker: Option<drain::Marker>, console: &mut Console) {
     };
     let path = marker.path().to_owned();
     if let Err(error) = marker.end() {
-        console.err(&format!(
+        console.wait(&format!(
             "gate: cannot remove the drain marker {}: {}",
             gate_router::escaped(&path.to_string_lossy()),
             gate_router::escaped(&error.to_string())
@@ -556,8 +572,9 @@ pub(super) enum Answer {
 }
 
 /// What the poll that ended `polled` answered a run whose last drain seen is `drain`: an unreachable or wedged
-/// builder, or a poll the client killed, is still waiting while that drain's barrier stands, noted in the log alone.
-pub(super) fn poll_answer(polled: RemoteOutcome, drain: Drain, console: &mut Console) -> Answer {
+/// builder, or a poll the client killed, is still waiting while that drain's barrier stands, noted in the log alone, each
+/// text the first time the wait notes it, by the texts it has `noted`.
+pub(super) fn poll_answer(polled: RemoteOutcome, drain: Drain, noted: &mut HashSet<String>, console: &mut Console) -> Answer {
     if let Some(standing) = polled.draining {
         return Answer::Waiting(standing);
     }
@@ -572,10 +589,14 @@ pub(super) fn poll_answer(polled: RemoteOutcome, drain: Drain, console: &mut Con
         }
     };
     if Timestamp::now().as_second() < drain.lapses {
-        console.note(&format!(
+        let note = format!(
             "gate: the builder is {why} while its drain stands (it lapses at {} UTC); still waiting",
             utc_clock(drain.lapses)
-        ));
+        );
+        if !noted.contains(&note) {
+            console.wait_note(&note);
+            noted.insert(note);
+        }
         return Answer::Waiting(drain);
     }
     Answer::Ended(Box::new(polled))

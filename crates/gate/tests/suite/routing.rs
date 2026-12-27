@@ -5366,6 +5366,32 @@ fn a_full_remote_pool_falls_back_with_reason_full() {
     assert_eq!(holder.finish().code, Some(0));
 }
 
+#[test]
+fn a_run_waiting_for_a_remote_slot_has_its_waiting_line_in_the_log_while_it_waits() {
+    let case = routed_case("routing-slot-logged");
+    let go = case.folder().join("go");
+    let holder = remote_holder(&case, "holder.log", &go);
+    let steps = shown(&stub(&case, &["out ran there", "status 0"]));
+    let seams = ["--test-remote-wait-ms", "3600000", "--test-heartbeat-ms", "50", "--test-poll-ms", "50"];
+    let waiter = case.start(&routed_words("waiter.log", &steps, &seams, &[r".\tool.exe", "out", "ran here"]));
+    let log = case.folder().join("waiter.log");
+    let still = "gate: still waiting for a remote slot on builder (";
+
+    waiter.wait_until("the wait's lines in the log", || {
+        let text = log_texts(&log);
+        has_line_once(&text, REMOTE_WAITING) && text.contains(still)
+    });
+    let_go(&go);
+    assert_eq!(holder.finish().code, Some(0));
+    let outcome = waiter.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let text = log_texts(&log);
+    assert!(has_line_once(&text, REMOTE_WAITING), "{text}");
+    assert_eq!(text.matches(still).count(), outcome.stderr.matches(still).count(), "each once: {text}");
+    assert_in_order(&text, &[REMOTE_WAITING, "ran there"]);
+}
+
 /// A run the full pool sent back counts its local take's wait from its own queue line: the wait was the remote pool's,
 /// and the local take follows the fallback at once.
 #[test]
@@ -6784,6 +6810,51 @@ fn a_held_work_folder_key_runs_here_without_trying_the_next_builder() {
     assert_eq!(first.finish().code, Some(0));
 }
 
+/// The folder is held by a run on [`HOST`], and the run waiting for it is bound for another builder: its lines name the
+/// holder's.
+#[test]
+fn a_wait_for_the_work_folder_names_the_holders_builder_not_the_waiters() {
+    let case = client_case("routing-key-holder-named");
+    copy_tool(&case, "win.exe");
+    let routing = json!({
+        "host": HOST,
+        "repos": { repo(&case): ["*tool*", "*win.exe*"] },
+        "outputs": { repo(&case): [] },
+        "builders": [{ "host": "win-2", "os": "windows", "repos": { repo(&case): ["*win.exe*"] } }],
+    });
+    write_remote_json(&case, &routing.to_string());
+    let go = Go(case.folder().join("ssh").join("go"));
+    let first_steps = ssh_steps(&case, "first", &["ok", &format!("hold {}", shown(go.path()))]);
+    let first = start(client_gate(&case, "first.log", &first_steps, &[r".\tool.exe", "out", "ran there"]));
+    first.wait_until("the first run's run call", || calls(&first_steps).len() == 2);
+    let second_steps = ssh_steps(&case, "second", &["ok"; 4]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "600000", "--test-heartbeat-ms", "50", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+    let second = start(client_gate_tuned(
+        &case,
+        "second.log",
+        &second_steps,
+        &tuned,
+        &[r".\win.exe", "out", "ran there"],
+    ));
+
+    second.wait_for_stderr("gate: still waiting for this worktree's work folder");
+    fs::write(go.path(), "").expect("the go file can be made");
+    assert_eq!(first.finish().code, Some(0));
+    let outcome = second.finish();
+
+    assert_in_order(
+        &outcome.stderr,
+        &[
+            "gate: waiting for this worktree's work folder on builder, which another of its runs holds",
+            "gate: still waiting for this worktree's work folder on builder (",
+        ],
+    );
+    assert!(!outcome.stderr.contains("work folder on win-2"), "{outcome:?}");
+}
+
 /// A `.\tool.exe out <word>` of the case `name`, run in the second work folder of its worktree, the first held, and refused
 /// busy by its first builder `win-2`, whose run there brings nothing back. The next builder's run brings `**/bin/**` back,
 /// unless `no_outputs`, the case's patterns in `noOutputs`, lists the command. The case, how the run ended, and the
@@ -7762,6 +7833,38 @@ fn a_routed_run_refused_full_by_its_builder_waits_for_a_builder_slot_then_runs_t
     }
     assert!(!outcome.stderr.contains(FULL_LINE), "{outcome:?}");
     assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "it ran on the builder");
+}
+
+/// The run's lines are in its log while it waits, and its polls log what the builder says of itself once.
+#[test]
+fn a_run_waiting_for_a_builder_slot_logs_its_wait_live_and_its_polls_lines_once() {
+    let case = client_case("routing-builder-slot-logged");
+    let hold = held_builder_slot(&case, &case.folder().join("builder"));
+    let go = case.folder().join("go");
+    let steps: Vec<String> = polled_until(&go);
+    let steps = ssh_steps(&case, "ssh", &steps.iter().map(String::as_str).collect::<Vec<_>>());
+    let running = start(builder_slot_run(&case, &steps, "3600000", &[], &[r".\tool.exe", "out", "ran there"]));
+    let logged = |start: &str| {
+        log_texts(&case.folder().join("out.log"))
+            .lines()
+            .filter(|line| line.starts_with(start))
+            .count()
+    };
+
+    // The refused call, three whole polls and the start of the held one.
+    running.wait_until("the held poll", || calls(&steps).len() >= 5);
+    running.wait_until("the wait's lines in the log", || {
+        logged(BUILDER_SLOT_WAITING) == 1 && logged(BUILDER_SLOT_STILL_WAITING) > 0
+    });
+    let (versions, refusals) = (logged("gate: remote version "), logged("gate: remote builder is full"));
+    hold.kill();
+    let_go(&go);
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!((1..=2).contains(&versions), "the call's and one of the polls', not {versions}");
+    assert!((1..=2).contains(&refusals), "the call's and one of the polls', not {refusals}");
+    assert_eq!(logged(BUILDER_SLOT_WAITING), 1, "{outcome:?}");
 }
 
 /// The builder slot's held time counts from the builder's admission, so it covers the command's whole run there.

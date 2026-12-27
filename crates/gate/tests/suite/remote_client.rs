@@ -2259,7 +2259,7 @@ fn a_routed_run_past_3x_its_usual_p90_is_hinted_once() {
 
 /// The first line of a routed run waiting for its worktree's work folder: the slot wait's line for the key mutex.
 const KEY_WAITING: &str = "gate: waiting for this worktree's work folder on builder, which another of its runs holds";
-/// The line a routed run says when a Ctrl+C ends its wait for the work folder.
+/// The whole line a routed run says when a Ctrl+C ends its wait for the work folder of a holder whose claim names the builder.
 const KEY_INTERRUPTED: &str = "gate: interrupted while waiting for this worktree's work folder on builder";
 
 #[test]
@@ -2550,6 +2550,220 @@ fn a_second_routed_run_of_one_worktree_says_it_still_waits() {
     assert_eq!(fallbacks(&own(&case, pid)), Vec::<&str>::new());
 }
 
+/// The first line of a routed run waiting for a work folder whose holder no live claim names.
+const KEY_WAITING_UNCLAIMED: &str = "gate: waiting for this worktree's work folder, which another of its runs holds";
+/// The line a light run says once when its wait for the work folder goes past its bound for a holder with no claim.
+const HOLDER_QUEUED: &str = "gate: waiting past the work folder wait: the run holding it has not started on a builder yet";
+
+/// How many lines of the case's log `log` start with `start`.
+fn logged_lines(case: &Case, log: &str, start: &str) -> usize {
+    log_texts(&case.folder().join(log)).lines().filter(|line| line.starts_with(start)).count()
+}
+
+/// A routed run of the case on `slot` logging to `second.log` with the key-wait bound `bound_ms` and the remote budget
+/// `remote_ms`, a still-waiting line every 50 ms, which keeps to the worktree's own work folder.
+fn key_waiter(case: &Case, steps: &Path, slot: &str, [bound_ms, remote_ms]: [&str; 2]) -> Command {
+    let tuned = Tuned {
+        slot,
+        extra: &[
+            "--test-key-wait-ms",
+            bound_ms,
+            "--test-remote-wait-ms",
+            remote_ms,
+            "--test-heartbeat-ms",
+            "50",
+            "--test-lanes",
+            "1",
+        ],
+        ..Tuned::default()
+    };
+    client_gate_tuned(case, "second.log", steps, &tuned, &[r".\tool.exe", "out", "ran"])
+}
+
+#[test]
+fn a_run_behind_a_held_work_folder_has_its_waiting_line_in_the_log_while_it_waits() {
+    let case = client_case_of("client-key-logged", 1);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let running = start(key_waiter(&case, &steps, "heavy", ["600000", "3600000"]));
+    let waiting = "gate: waiting for this worktree's work folder";
+    let still = "gate: still waiting for this worktree's work folder";
+
+    running.wait_until("the wait's lines in the log", || {
+        logged_lines(&case, "second.log", waiting) == 1 && logged_lines(&case, "second.log", still) > 0
+    });
+    drop(held);
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(logged_lines(&case, "second.log", waiting), 1, "{outcome:?}");
+    assert_eq!(
+        logged_lines(&case, "second.log", still),
+        outcome.stderr.lines().filter(|line| line.starts_with(still)).count(),
+        "each still-waiting line said stands in the log once: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_wait_for_a_work_folder_no_claim_names_the_holder_of_names_no_builder() {
+    let case = client_case_of("client-key-unclaimed", 1);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let running = start(key_waiter(&case, &steps, "heavy", ["600000", "3600000"]));
+
+    running.wait_for_stderr("gate: still waiting for this worktree's work folder");
+    drop(held);
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(outcome.stderr.lines().any(|line| line == KEY_WAITING_UNCLAIMED), "{outcome:?}");
+    assert!(
+        outcome.stderr.contains("gate: still waiting for this worktree's work folder ("),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_light_run_outlasts_its_bound_behind_a_holder_with_no_claim_and_routes_once_it_lets_go() {
+    let case = client_case_of("client-key-queued-holder", 1);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let running = start(key_waiter(&case, &steps, "light", ["100", "3600000"]));
+
+    running.wait_for_stderr(HOLDER_QUEUED);
+    drop(held);
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stderr.matches(HOLDER_QUEUED).count(), 1, "said once: {outcome:?}");
+    assert!(!outcome.stderr.contains(BUSY_LINE), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "it routed: {outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
+}
+
+#[test]
+fn a_light_run_behind_a_holder_with_no_claim_falls_back_busy_once_the_remote_wait_is_spent() {
+    let case = client_case_of("client-key-queued-spent", 1);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+
+    let outcome = finish(key_waiter(&case, &steps, "light", ["1", "1000"]));
+    drop(held);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(&outcome.stderr, &[KEY_WAITING_UNCLAIMED, BUSY_LINE]);
+    assert_eq!(calls(&steps), Vec::<String>::new(), "it made no ssh call: {outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), ["busy"]);
+}
+
+#[test]
+fn a_light_run_falls_back_busy_at_its_bound_behind_a_claimed_holder_with_a_long_usual() {
+    let (case, first, _, go, command) = holder_with_usual("client-key-light-outlasts");
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let tuned = Tuned {
+        slot: "light",
+        timeout: "60",
+        extra: &["--test-key-wait-ms", "100", "--test-remote-wait-ms", "3600000", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+
+    let (pid, second) = finish_with_pid(client_gate_tuned(&case, "second.log", &steps, &tuned, &command));
+
+    assert_eq!(second.code, Some(0), "{second:?}");
+    assert_in_order(&second.stderr, &[KEY_WAITING, BUSY_LINE]);
+    assert!(!second.stderr.contains(HOLDER_QUEUED), "its claim names the holder: {second:?}");
+    assert_eq!(fallbacks(&own(&case, pid)), ["busy"]);
+    drop(go);
+    assert_eq!(first.finish().code, Some(0));
+}
+
+/// A claim that cannot be read may be the holder's, so a light run keeps its bound rather than wait for a holder with
+/// no claim.
+#[test]
+fn a_light_run_keeps_its_bound_behind_a_held_work_folder_while_a_claim_cannot_be_read() {
+    let case = client_case_of("client-key-unread-claim", 1);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let claim = gate_state::v1::claim_path(&case.root(), KernelObject::HeavySlot(5)).expect("a slot has a claim");
+    fs::create_dir_all(claim.parent().expect("the claim has a folder")).expect("the claims folder can be made");
+    fs::write(&claim, "not a claim").expect("the claim can be written");
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let running = start(key_waiter(&case, &steps, "light", ["100", "3600000"]));
+
+    let said = running.wait_for_stderr_where("the busy fallback or the wait past the bound", |stderr| {
+        stderr.contains(BUSY_LINE) || stderr.contains(HOLDER_QUEUED)
+    });
+    assert!(!said.contains(HOLDER_QUEUED), "the unread claim may name the holder: {said}");
+    let outcome = running.finish();
+    drop(held);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(!outcome.stderr.contains(HOLDER_QUEUED), "{outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), ["busy"]);
+}
+
+/// Writes a claim of a remote slot on the builder `win-2` that names the work folder of `key`, carries no usual run time
+/// and is held by this process, so it is live.
+fn claim_folder_on_win_2(case: &Case, key: &str) {
+    let start = gate_win32::process_start_of(std::process::id())
+        .expect("this process's start can be read")
+        .expect("this process runs");
+    let claim = gate_state::v1::Claim {
+        kind: gate_state::v1::ClaimKind::Heavy,
+        index: 5,
+        pid: std::process::id(),
+        process_start: start,
+        started: start,
+        cwd: shown(&case.folder()),
+        command: "cargo build".to_owned(),
+        log: shown(&case.folder().join("claimed.log")),
+        timeout_seconds: 60.0,
+        remote: Some(true),
+        host: Some("win-2".to_owned()),
+        key: Some(key.to_owned()),
+        reason: None,
+        expected: None,
+    };
+    let path = gate_state::v1::claim_path(&case.root(), KernelObject::RemoteSlot(5)).expect("a slot has a claim");
+    gate_state::v1::write_claim(&path, &claim).expect("the claim can be written");
+}
+
+#[test]
+fn a_light_run_past_its_bound_falls_back_busy_once_a_claim_with_no_usual_names_the_holder() {
+    let case = client_case_of("client-key-claimed-later", 1);
+    let key = base_key(&case);
+    let held = hold_folder_mutex(&case, &key);
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let running = start(key_waiter(&case, &steps, "light", ["100", "3600000"]));
+    running.wait_for_stderr(HOLDER_QUEUED);
+
+    claim_folder_on_win_2(&case, &key);
+    let outcome = running.finish();
+    drop(held);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(&outcome.stderr, &[KEY_WAITING_UNCLAIMED, HOLDER_QUEUED, BUSY_LINE]);
+    assert_eq!(calls(&steps), Vec::<String>::new(), "it made no ssh call: {outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), ["busy"]);
+}
+
+#[test]
+fn a_still_waiting_line_names_the_builder_of_a_claim_written_during_the_wait() {
+    let case = client_case_of("client-key-claimed-while-waiting", 1);
+    let key = base_key(&case);
+    let held = hold_folder_mutex(&case, &key);
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let running = start(key_waiter(&case, &steps, "heavy", ["600000", "3600000"]));
+    running.wait_for_stderr("gate: still waiting for this worktree's work folder (");
+
+    claim_folder_on_win_2(&case, &key);
+    running.wait_for_stderr("gate: still waiting for this worktree's work folder on win-2 (");
+    drop(held);
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{outcome:?}");
+}
+
 /// The words of a routed run that waits for a work folder and a remote slot as long as any holder runs.
 const PATIENT: [&str; 4] = ["--test-key-wait-ms", "600000", "--test-remote-wait-ms", "3600000"];
 
@@ -2689,7 +2903,7 @@ fn a_routed_run_that_brings_outputs_back_keeps_its_one_work_folder_and_falls_bac
 
     drop(held);
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert_in_order(&outcome.stderr, &[KEY_WAITING, BUSY_LINE]);
+    assert_in_order(&outcome.stderr, &[KEY_WAITING_UNCLAIMED, BUSY_LINE]);
     assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
     assert_eq!(calls(&steps), Vec::<String>::new(), "the run made no ssh call");
     assert_eq!(fallbacks(&own(&case, pid)), ["busy"]);
@@ -2779,7 +2993,7 @@ fn a_command_not_declared_in_a_repo_that_declares_others_still_falls_back_busy()
 
     drop(held);
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert_in_order(&outcome.stderr, &[KEY_WAITING, BUSY_LINE]);
+    assert_in_order(&outcome.stderr, &[KEY_WAITING_UNCLAIMED, BUSY_LINE]);
     assert_eq!(calls(&steps), Vec::<String>::new(), "the run made no ssh call");
     assert_eq!(fallbacks(&own(&case, pid)), ["busy"]);
 }
@@ -2812,7 +3026,7 @@ fn a_patient_run_behind_a_warm_up_keeps_to_the_worktree_s_own_work_folder() {
     drop(warm);
     drop(held);
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert_in_order(&outcome.stderr, &[KEY_WAITING, BUSY_LINE]);
+    assert_in_order(&outcome.stderr, &[KEY_WAITING_UNCLAIMED, BUSY_LINE]);
     assert_eq!(calls(&steps), Vec::<String>::new(), "the run made no ssh call");
     assert_eq!(fallbacks(&own(&case, pid)), ["busy"]);
     let later = case.folder().join("builder").join("work").join(format!("{key}-2"));
@@ -2864,7 +3078,7 @@ fn a_ctrl_c_while_waiting_for_the_work_folder_abandons_the_wait() {
     let outcome = second.finish();
 
     assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
-    assert_in_order(&outcome.stderr, &[KEY_WAITING, KEY_INTERRUPTED]);
+    assert_in_order(&outcome.stderr, &[KEY_WAITING, &format!("{KEY_INTERRUPTED}\n")]);
     let own = own(&case, pid);
     let names: Vec<&str> = own.iter().map(|event| event["event"].as_str().expect("an event has a name")).collect();
     assert_eq!(names, ["queue", "abandon"], "{own:#?}");
@@ -2873,6 +3087,24 @@ fn a_ctrl_c_while_waiting_for_the_work_folder_abandons_the_wait() {
     assert_eq!(calls(&second_steps), Vec::<String>::new(), "the second run made no ssh call");
     fs::write(go.path(), "").expect("the go file can be made");
     assert_eq!(first.finish().code, Some(0));
+}
+
+#[test]
+fn a_ctrl_c_while_waiting_for_a_work_folder_whose_holder_has_no_claim_names_no_builder() {
+    let case = client_case_of("client-key-ctrl-c-unclaimed", 1);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "3600000", "--test-interrupt-queued", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+
+    let outcome = finish(client_gate_tuned(&case, "second.log", &steps, &tuned, &[r".\tool.exe", "out", "ran"]));
+    drop(held);
+
+    assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
+    let interrupted = "gate: interrupted while waiting for this worktree's work folder";
+    assert!(outcome.stderr.lines().any(|line| line == interrupted), "{outcome:?}");
 }
 
 #[test]
@@ -2900,7 +3132,7 @@ fn a_ctrl_c_already_raised_at_the_key_take_abandons_before_busy() {
     let outcome = second.finish();
 
     assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
-    assert!(outcome.stderr.contains(KEY_INTERRUPTED), "{outcome:?}");
+    assert!(outcome.stderr.lines().any(|line| line == KEY_INTERRUPTED), "{outcome:?}");
     assert!(!outcome.stderr.contains(KEY_WAITING), "it never waited: {outcome:?}");
     assert!(!outcome.stderr.contains(BUSY_LINE), "an interrupt is not a busy fallback: {outcome:?}");
     let own = own(&case, pid);
@@ -4207,7 +4439,11 @@ fn a_run_stops_waiting_once_gate_push_clears_the_marker_and_falls_back_version()
     let steps = ssh_steps(&case, "ssh", &OTHER_BUILD_POLLS);
     let running = start(push_wait_gate(&case, &steps, "ran here"));
 
-    running.wait_until("the call and a poll of the wait", || calls(&steps).len() >= 2);
+    // The refused call, three whole polls and the start of a fourth.
+    running.wait_until("the call and three polls of the wait", || calls(&steps).len() >= 5);
+    assert_eq!(logged_lines(&case, "out.log", &push_waiting_line(&case)), 1, "logged as it is said");
+    let refusals = logged_lines(&case, "out.log", "gate: not routed: builder runs gate");
+    assert!((1..=2).contains(&refusals), "the call's and one of the polls', not {refusals}");
     fs::remove_file(&marker).expect("the marker can be removed, as gate push clears it");
     let outcome = running.finish();
 
@@ -14654,6 +14890,68 @@ fn a_drain_poll_that_lays_out_the_work_folder_leaves_the_admitted_attempt_its_ra
     );
 }
 
+#[test]
+fn a_run_behind_the_drain_has_its_waiting_line_in_the_log_while_it_waits() {
+    let case = client_case("client-drain-logged");
+    builder_drain(&case, "raise");
+    let steps = ssh_steps(&case, "ssh", &POLLS);
+    let running = start(drain_gate(&case, "out.log", &steps));
+
+    running.wait_until("the waiting line in the log", || logged_lines(&case, "out.log", DRAIN_WAITING) == 1);
+    let while_waiting = log_texts(&case.folder().join("out.log"));
+    builder_drain(&case, "lift");
+    let outcome = running.finish();
+
+    assert_in_order(&while_waiting, &["gate: preflighting builder", DRAIN_WAITING]);
+    assert_waited_then_ran(&case, &outcome, &steps);
+    let log = log_texts(&case.folder().join("out.log"));
+    assert_in_order(&log, &[DRAIN_WAITING, DRAIN_LIFTED, "ran there"]);
+    for line in [DRAIN_WAITING, DRAIN_LIFTED] {
+        assert_eq!(logged_lines(&case, "out.log", line), 1, "{line}: {log}");
+    }
+}
+
+/// The wait's lines, already in the log the fallback removes, come back once, in order, in the log of the run here.
+#[test]
+fn a_run_refused_after_its_wait_has_each_wait_line_once_in_the_log_of_the_run_here() {
+    let case = client_case("client-drain-logged-fallback");
+    builder_drain(&case, "raise");
+    let mut answers = vec!["ok"];
+    answers.extend(std::iter::repeat_n("version 0.0.0-other", 2000));
+    let steps = ssh_steps(&case, "ssh", &answers);
+    let running = start(drain_gate(&case, "out.log", &steps));
+
+    running.wait_for_stderr(DRAIN_WAITING);
+    builder_drain(&case, "lift");
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let log = log_texts(&case.folder().join("out.log"));
+    let refused = "gate: not routed: builder runs gate 0.0.0-other";
+    let here = "gate: remote builder version; running here";
+    assert_in_order(&log, &[DRAIN_WAITING, refused, here, "ran there"]);
+    for line in [DRAIN_WAITING, here] {
+        assert_eq!(logged_lines(&case, "out.log", line), 1, "{line}: {log}");
+    }
+}
+
+#[test]
+fn the_polls_of_a_standing_drain_log_the_version_line_once() {
+    let case = client_case("client-drain-poll-lines");
+    builder_drain(&case, "raise");
+    let steps = ssh_steps(&case, "ssh", &POLLS);
+    let running = start(drain_gate(&case, "out.log", &steps));
+
+    // The refused attempt's preflight, three whole polls and the start of a fourth.
+    running.wait_until("three drain polls", || calls(&steps).len() >= 5);
+    let versions = logged_lines(&case, "out.log", "gate: remote version ");
+    builder_drain(&case, "lift");
+    let outcome = running.finish();
+
+    assert!((1..=2).contains(&versions), "the first preflight's and one of the polls', not {versions}");
+    assert_waited_then_ran(&case, &outcome, &steps);
+}
+
 /// A drain poll that cannot reach the builder while its barrier stands is still waiting: the client's unreachable line
 /// goes to the log alone, and the console holds the drain's lines only.
 #[test]
@@ -14678,6 +14976,7 @@ fn an_unreachable_drain_poll_under_a_standing_barrier_says_its_line_in_the_log_a
             .any(|line| line.starts_with("gate: remote ") && line.contains(" unreachable: ssh: connect to host builder port 22")),
         "the log keeps the poll's line: {log}"
     );
+    assert_eq!(log.matches(" unreachable: ssh: connect").count(), 1, "logged once: {log}");
 }
 
 /// The send of the PC's build is refused by the drain, the run's session past its lease: the run waits behind the drain
@@ -15784,6 +16083,64 @@ fn a_commit_stage_the_box_refuses_at_the_run_call_falls_back_to_the_local_hooks(
     assert_eq!(calls(&steps), ["preflight", "run"]);
 }
 
+/// A commit's stage behind a holder no claim names falls back at its own bound, however long the remote wait is.
+#[test]
+fn a_commit_stage_behind_a_holder_with_no_claim_keeps_its_bound() {
+    let case = stage_case("client-stage-key-bound", &["write", "a.txt", "fixed"]);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "100", "--test-remote-wait-ms", "3600000"],
+        ..Tuned::default()
+    };
+
+    let outcome = finish(stage_gate_tuned(&case, &steps, &tuned));
+    drop(held);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(&outcome.stderr, &[STAGE_START, BUSY_LINE]);
+    assert!(!outcome.stderr.contains(HOLDER_QUEUED), "{outcome:?}");
+    assert_eq!(calls(&steps), Vec::<String>::new(), "the stage made no ssh call: {outcome:?}");
+}
+
+/// A commit's stage says its waits in the commit's log as it says them. The waiting line is said before the first
+/// still-waiting one, so it must be in the log once that one is on stderr.
+#[test]
+fn a_commit_stage_behind_a_held_work_folder_has_its_waiting_line_in_its_log_while_it_waits() {
+    let case = stage_case("client-stage-key-logged", &["write", "a.txt", "fixed"]);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &[
+            "--test-key-wait-ms",
+            "600000",
+            "--test-remote-wait-ms",
+            "3600000",
+            "--test-heartbeat-ms",
+            "50",
+        ],
+        ..Tuned::default()
+    };
+    let running = start(stage_gate_tuned(&case, &steps, &tuned));
+
+    running.wait_for_stderr("gate: still waiting for this worktree's work folder");
+    assert_eq!(
+        logged_lines(&case, "out.log", KEY_WAITING_UNCLAIMED),
+        1,
+        "the log has the line while the stage waits"
+    );
+    drop(held);
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "the stage went to the builder: {outcome:?}");
+    assert_eq!(
+        logged_lines(&case, "out.log", KEY_WAITING_UNCLAIMED),
+        1,
+        "the finished log has it once: {outcome:?}"
+    );
+}
+
 /// A Ctrl+C while the stage waits for the worktree's work folder, which a routed run holds, ends the commit before it
 /// starts: its own slot is released, with its release line, and no claim is left.
 #[test]
@@ -15804,7 +16161,7 @@ fn a_ctrl_c_during_a_commit_stage_s_wait_releases_the_commit_s_slot() {
     let outcome = commit.finish();
 
     assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
-    assert_in_order(&outcome.stderr, &[STAGE_START, KEY_INTERRUPTED]);
+    assert_in_order(&outcome.stderr, &[STAGE_START, &format!("{KEY_INTERRUPTED}\n")]);
     let own = own(&case, pid);
     let names: Vec<&str> = own.iter().map(|event| event["event"].as_str().expect("an event has a name")).collect();
     assert_eq!(names.last(), Some(&"release"), "the commit's slot is released: {own:#?}");
@@ -16140,6 +16497,7 @@ fn a_second_locked_desktop_run_waits_on_this_pc_and_takes_no_remote_slot() {
     });
 
     assert!(said.contains(DESKTOP_QUEUED), "{said}");
+    second.wait_until("the queue's line in the log", || logged_lines(&case, "second.log", DESKTOP_QUEUED) == 1);
     let queued = own(&case, pid);
     assert!(named(&queued, "take").is_empty(), "a queued run takes no remote slot: {queued:#?}");
     assert!(!holds_a_claim(&case, pid), "a queued run holds no claim");

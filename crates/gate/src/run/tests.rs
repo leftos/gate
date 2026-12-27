@@ -1,6 +1,7 @@
 //! Tests of the run's lines, bounds and decisions, and of the stop of its command.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::process::Command;
@@ -99,7 +100,7 @@ fn poll_answer_waits_out_a_wedged_builder_as_it_does_an_unreachable_one() {
     };
     for (reason, why) in [(FallbackReason::Wedged, "wedged"), (FallbackReason::Unreachable, "unreachable")] {
         let mut console = Console::new();
-        let answer = super::poll_answer(refused(reason), standing, &mut console);
+        let answer = super::poll_answer(refused(reason), standing, &mut HashSet::new(), &mut console);
         assert!(matches!(answer, super::Answer::Waiting(_)), "{reason:?} while its drain stands");
         assert_eq!(
             console.take_notes(),
@@ -110,13 +111,55 @@ fn poll_answer_waits_out_a_wedged_builder_as_it_does_an_unreachable_one() {
         );
 
         let mut console = Console::new();
-        let ended = super::poll_answer(refused(reason), lapsed, &mut console);
+        let ended = super::poll_answer(refused(reason), lapsed, &mut HashSet::new(), &mut console);
         assert!(
             matches!(ended, super::Answer::Ended(outcome) if outcome.fallback() == Some(reason)),
             "{reason:?} falls back past the lapse"
         );
         assert!(console.take_notes().is_empty(), "no note past the lapse");
     }
+}
+
+#[test]
+fn poll_answer_notes_each_text_once_a_wait() {
+    use gate_state::FallbackReason::{Unreachable, Wedged};
+    let now = Timestamp::now().as_second();
+    let first = Drain {
+        place: Some(1),
+        raised: now - 60,
+        lapses: now + 3600,
+    };
+    let later = Drain { lapses: now + 7200, ..first };
+    let mut console = Console::new();
+    let mut noted = HashSet::new();
+
+    for (reason, drain) in [
+        (Unreachable, first),
+        (Unreachable, first),
+        (Unreachable, first),
+        (Wedged, first),
+        (Unreachable, first),
+        (Unreachable, later),
+    ] {
+        let polled = RemoteOutcome {
+            status: crate::remote::REFUSED,
+            reason: Some(reason),
+            ..RemoteOutcome::default()
+        };
+        let answer = super::poll_answer(polled, drain, &mut noted, &mut console);
+        assert!(matches!(answer, super::Answer::Waiting(_)), "{reason:?} while its drain stands");
+    }
+
+    let note = |why: &str, drain: Drain| {
+        format!(
+            "gate: the builder is {why} while its drain stands (it lapses at {} UTC); still waiting",
+            utc_clock(drain.lapses)
+        )
+    };
+    assert_eq!(
+        console.take_notes(),
+        [note("unreachable", first), note("wedged", first), note("unreachable", later)]
+    );
 }
 
 #[test]
@@ -605,21 +648,29 @@ fn the_past_bound_line_says_the_time_left_only_while_some_is() {
     let past = "gate: waiting past the work folder wait on builder: the run holding it is past its usual time";
 
     assert_eq!(
-        past_bound_line("builder", Some(10.0)),
+        past_bound_line(Some("builder"), Some(10.0)),
         "gate: waiting past the work folder wait on builder: the run holding it usually ends in about 10 s",
         "10 s left is said by the figure rule"
     );
-    assert_eq!(past_bound_line("builder", Some(0.0)), past, "none left at the usual's end");
-    assert_eq!(past_bound_line("builder", Some(-5.0)), past, "past the usual");
-    assert_eq!(past_bound_line("builder", None), past, "no usual read");
+    assert_eq!(past_bound_line(Some("builder"), Some(0.0)), past, "none left at the usual's end");
+    assert_eq!(past_bound_line(Some("builder"), Some(-5.0)), past, "past the usual");
+    assert_eq!(past_bound_line(Some("builder"), None), past, "no usual read");
 }
 
 #[test]
 fn the_key_wait_line_says_the_time_left_only_when_there_is_one() {
     let line = "gate: waiting for this worktree's work folder on builder, which another of its runs holds";
 
-    assert_eq!(key_wait_line("builder", None), line);
-    assert_eq!(key_wait_line("builder", Some("10 min".to_owned())), format!("{line} (about 10 min left)"));
+    assert_eq!(key_wait_line(Some("builder"), None), line);
+    assert_eq!(
+        key_wait_line(None, None),
+        "gate: waiting for this worktree's work folder, which another of its runs holds",
+        "a holder no claim names has no builder to name"
+    );
+    assert_eq!(
+        key_wait_line(Some("builder"), Some("10 min".to_owned())),
+        format!("{line} (about 10 min left)")
+    );
 }
 
 #[test]

@@ -1,32 +1,43 @@
 //! Where the gate says its lines: each one written to stdout or stderr and flushed as it is said, so a waiting gate
 //! can speak and a killed gate's lines survive. The gate's own lines are also notes for its log, each stamped when it
 //! is said: written to the log as it is said while a [`LogWriter`] is attached, else held, in order, until one is
-//! attached or a run appends them to the end of its log.
+//! attached, a wait's line writes them ([`Console::wait`]) or a run appends them to the end of its log.
 
 use std::io::{self, Write};
 use std::sync::Arc;
 
 use gate_wire::stamp::{self, Tag};
 
+use crate::log::Log;
 use crate::log_writer::LogWriter;
 
-/// A note: the gate's own line as the log writes it, stamped and tagged as the gate's.
-pub(crate) struct Note(String);
+/// A note: the gate's own line as the log writes it, stamped and tagged as the gate's, and whether the log holds it.
+pub(crate) struct Note {
+    line: String,
+    written: bool,
+}
 
 impl Note {
+    /// A note the log does not hold yet.
+    fn new(line: String) -> Note {
+        Note { line, written: false }
+    }
+
     /// The note as the log writes it: stamped when it was said, or by the box that said it, and tagged as the gate's.
     pub(crate) fn line(&self) -> String {
-        self.0.clone()
+        self.line.clone()
     }
 }
 
-/// The gate's two output streams, the notes held since a run last took them, and the log they are written to as they
-/// are said, when one is attached.
+/// The gate's two output streams, the notes held since a run last took them, those a wait's line wrote to the log
+/// among them, the log they are written to as they are said, when one is attached, and the log of a routed run whose
+/// waits write theirs.
 pub(crate) struct Console {
     stdout: io::Stdout,
     stderr: io::Stderr,
     notes: Vec<Note>,
     writer: Option<Arc<LogWriter>>,
+    waits: Option<Log>,
 }
 
 impl Console {
@@ -36,6 +47,59 @@ impl Console {
             stderr: io::stderr(),
             notes: Vec::new(),
             writer: None,
+            waits: None,
+        }
+    }
+
+    /// Has every later line of a wait ([`Console::wait`]) written to `log` as it is said, until
+    /// [`Console::end_live_waits`].
+    pub(crate) fn live_waits(&mut self, log: &Log) {
+        self.waits = Some(Log::new(log.path()));
+    }
+
+    /// Holds a later wait's lines like any other note, as before [`Console::live_waits`].
+    pub(crate) fn end_live_waits(&mut self) {
+        self.waits = None;
+    }
+
+    /// Says `line`, one of a wait's, on stderr as [`Console::err`] does, then writes the log up to it
+    /// ([`Console::write_waits`]).
+    pub(crate) fn wait(&mut self, line: &str) {
+        self.err(line);
+        self.write_waits();
+    }
+
+    /// Gathers `line`, one of a wait's, as [`Console::note`] does, then writes the log up to it
+    /// ([`Console::write_waits`]).
+    pub(crate) fn wait_note(&mut self, line: &str) {
+        self.note(line);
+        self.write_waits();
+    }
+
+    /// Writes the held notes to the log of [`Console::live_waits`], when there is one. A log that cannot be appended to
+    /// never fails a wait: its notes stay held for the next line or the run's end, which says why.
+    fn write_waits(&mut self) {
+        if let Some(log) = self.waits.take() {
+            let _ = self.flush(&log);
+            self.waits = Some(log);
+        }
+    }
+
+    /// Appends to `log`, in one write and in the order they were said, the held notes it does not hold yet. They stay
+    /// held, as written, so a log discarded later gets them again ([`Console::log_discarded`]).
+    fn flush(&mut self, log: &Log) -> io::Result<()> {
+        let unwritten: Vec<String> = self.notes.iter().filter(|note| !note.written).map(Note::line).collect();
+        log.append(&unwritten)?;
+        for note in &mut self.notes {
+            note.written = true;
+        }
+        Ok(())
+    }
+
+    /// Has the next log get every held note, those written to the log just removed among them.
+    pub(crate) fn log_discarded(&mut self) {
+        for note in &mut self.notes {
+            note.written = false;
         }
     }
 
@@ -74,7 +138,7 @@ impl Console {
         {
             return;
         }
-        self.notes.push(Note(line.to_owned()));
+        self.notes.push(Note::new(line.to_owned()));
     }
 
     /// Gathers `lines` as notes for the log, without saying them, written in one hold of the attached log so they
@@ -93,14 +157,16 @@ impl Console {
             return;
         }
         let at = stamp::now();
-        self.notes.extend(lines.iter().map(|text| Note(stamp::stamped(&at, Tag::Gat, text))));
+        self.notes.extend(lines.iter().map(|text| Note::new(stamp::stamped(&at, Tag::Gat, text))));
     }
 
-    /// Writes the held notes to `writer` in order, each with the stamp of when it was said, then writes every later
-    /// note to it as it is said, until [`Console::detach`]. Notes the writer does not take stay held.
+    /// Writes the held notes the log does not hold yet to `writer` in order, each with the stamp of when it was said,
+    /// then writes every later note to it as it is said, until [`Console::detach`]. Notes the writer does not take stay
+    /// held.
     pub(crate) fn attach(&mut self, writer: &Arc<LogWriter>) {
-        if writer.gate(&self.notes.iter().map(Note::line).collect::<Vec<_>>()) {
-            self.notes.clear();
+        let notes = self.take_held();
+        if !writer.gate(&notes.iter().map(Note::line).collect::<Vec<_>>()) {
+            self.put_back_notes(notes);
         }
         self.writer = Some(Arc::clone(writer));
     }
@@ -114,12 +180,15 @@ impl Console {
     #[cfg(test)]
     pub(crate) fn take_notes(&mut self) -> Vec<String> {
         let notes = std::mem::take(&mut self.notes);
-        notes.iter().map(|note| stamp::unstamped(&note.0).text.to_owned()).collect()
+        notes.iter().map(|note| stamp::unstamped(&note.line).text.to_owned()).collect()
     }
 
-    /// The notes held since the last take, in the order they were said.
+    /// The notes held since the last take that the log does not hold yet, in the order they were said; the written ones
+    /// are held no more.
     pub(crate) fn take_held(&mut self) -> Vec<Note> {
-        std::mem::take(&mut self.notes)
+        let mut notes = std::mem::take(&mut self.notes);
+        notes.retain(|note| !note.written);
+        notes
     }
 
     /// Puts back `notes` a run took but could not write, before any gathered since, so the next take has them.
@@ -161,7 +230,84 @@ mod tests {
     use gate_wire::stamp::{Tag, unstamped};
 
     use super::Console;
+    use crate::log::Log;
     use crate::log_writer::LogWriter;
+
+    /// The texts of the log at `log`, a line each.
+    fn texts(log: &Log) -> Vec<String> {
+        let text = fs::read_to_string(log.path()).expect("the log reads");
+        text.lines().map(|line| unstamped(line).text.to_owned()).collect()
+    }
+
+    /// An empty folder of the test `name`'s own.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let folder = crate::test_support::temp_dir().join(format!("gate-console-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).expect("the test folder can be made");
+        folder
+    }
+
+    #[test]
+    fn a_waits_line_is_in_the_log_as_it_is_said_after_the_notes_before_it_and_not_again_at_the_end() {
+        let folder = folder("waits");
+        let log = Log::new(&folder.join("out.log"));
+        let mut console = Console::new();
+        console.live_waits(&log);
+        console.err("gate: before");
+        assert!(!log.path().exists(), "a line of no wait is held");
+
+        console.wait("gate: waiting");
+        assert_eq!(texts(&log), ["gate: before", "gate: waiting"]);
+        console.wait_note("gate: noted");
+        assert_eq!(texts(&log), ["gate: before", "gate: waiting", "gate: noted"]);
+        console.err("gate: after");
+        log.finish(&mut console).expect("the log completes");
+
+        assert_eq!(texts(&log), ["gate: before", "gate: waiting", "gate: noted", "gate: after"]);
+        fs::remove_dir_all(&folder).expect("the test folder can be removed");
+    }
+
+    #[test]
+    fn a_discarded_log_gets_the_written_notes_back_once() {
+        let folder = folder("discard");
+        let log = Log::new(&folder.join("out.log"));
+        let mut console = Console::new();
+        console.live_waits(&log);
+        console.err("gate: before");
+        console.wait("gate: waiting");
+
+        log.discard().expect("the log can be removed");
+        console.log_discarded();
+        console.wait("gate: waiting again");
+        log.finish(&mut console).expect("the log completes");
+
+        assert_eq!(texts(&log), ["gate: before", "gate: waiting", "gate: waiting again"]);
+        fs::remove_dir_all(&folder).expect("the test folder can be removed");
+    }
+
+    #[test]
+    fn a_waits_lines_stay_held_while_the_log_cannot_be_appended_to() {
+        let folder = folder("unwritable");
+        // A folder where the log should be: no append can open it.
+        let log = Log::new(&folder.join("out.log"));
+        fs::create_dir(log.path()).expect("the folder can be made");
+        let mut console = Console::new();
+        console.live_waits(&log);
+        console.wait("gate: waiting");
+        fs::remove_dir(log.path()).expect("the folder can be removed");
+
+        log.finish(&mut console).expect("the log completes");
+
+        assert_eq!(texts(&log), ["gate: waiting"]);
+        fs::remove_dir_all(&folder).expect("the test folder can be removed");
+    }
+
+    #[test]
+    fn a_waits_line_outside_a_routed_run_is_held() {
+        let mut console = Console::new();
+        console.wait("gate: waiting");
+        assert_eq!(console.take_notes(), ["gate: waiting"]);
+    }
 
     #[test]
     fn a_note_is_gathered_in_order_with_the_lines_said() {

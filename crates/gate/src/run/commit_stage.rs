@@ -139,7 +139,7 @@ fn unstarted_status(staged: Staged) -> i64 {
 impl Run<'_> {
     /// Runs the commit's pre-commit hooks on the builder of its `stage` before the commit starts here, the commit's own
     /// slot held throughout: says so, then tries the stage's builders as a routed run tries its own
-    /// ([`Run::try_builders`]), under the commit's `figures`. Its remote slot is taken into a hold of its own, whose take
+    /// ([`Run::try_builders_logged`]), under the commit's `figures`. Its remote slot is taken into a hold of its own, whose take
     /// and release are not journalled; the run names the stage's builder as its remote tag only while the stage runs,
     /// and its log is closed while the client writes to it. The release's `stage` is set for a stage that fell back or
     /// whose command started ([`Run::journal_stage`]). The commit starts under what is left of its ceiling once a stage
@@ -160,7 +160,7 @@ impl Run<'_> {
             critical_pid: None,
         });
         let mut hold = Hold::nothing();
-        let (remotely, _) = self.try_builders(remote, &mut hold, console);
+        let (remotely, _) = self.try_builders_logged(remote, &mut hold, console);
         let clock = self.staging.take().unwrap_or(clock);
         // A fallback took the tag; the stage then names the builder it was decided for.
         let host = self.tag.take().map_or_else(|| remote.builder.alias.clone(), |tag| tag.host);

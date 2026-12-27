@@ -427,7 +427,8 @@ impl Survey {
     /// The claims folder under `root` as one listing reads it ([`ClaimsFolder`]): the other gates' live claims, only
     /// the files a claim is named as ([`is_claim_file`]), this gate's own claims and a claim that cannot be read left
     /// out, and the live lend markers, judged by their names alone, a dead gate's deleted ([`Survey::judge_lend_marker`]).
-    /// An entry of the folder that cannot be read is said once and noted. Else why the claims folder cannot be listed;
+    /// An entry of the folder that cannot be read is said once and noted, and a claim that cannot be read is noted.
+    /// Else why the claims folder cannot be listed;
     /// a missing one holds none.
     pub(crate) fn claims_folder(&mut self, root: &Path, console: &mut impl Say) -> io::Result<ClaimsFolder> {
         let dir = v1::slots_dir(root);
@@ -445,7 +446,7 @@ impl Survey {
             if is_lend_marker(&name) {
                 self.judge_lend_marker(entry.path(), &name, &mut folder.lent, console);
             } else if is_claim_file(&name)
-                && let Some(claim) = self.live_other_claim(&entry.path(), console)
+                && let Some(claim) = self.live_other_claim(&entry.path(), &mut folder, console)
             {
                 folder.claims.push((name, claim));
             }
@@ -468,9 +469,23 @@ impl Survey {
         }
     }
 
-    /// The claim at `path` when it can be read and names another gate that still runs; else `None`.
-    fn live_other_claim(&mut self, path: &Path, console: &mut impl Say) -> Option<Claim> {
-        let claim = v1::read_claim(path).ok()?;
+    /// The claim at `path` when it can be read and names another gate that still runs; else `None`, one that cannot be
+    /// read noted in `folder` unsaid. A claim that is gone is not noted, as its slot was let go: one missing since the
+    /// folder was listed, or one refused as access denied because its delete is pending ([`gate_win32::delete_pending`]).
+    fn live_other_claim(&mut self, path: &Path, folder: &mut ClaimsFolder, console: &mut impl Say) -> Option<Claim> {
+        let claim = match v1::read_claim(path) {
+            Ok(claim) => claim,
+            Err(FormatError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(FormatError::Io(error))
+                if error.kind() == io::ErrorKind::PermissionDenied && matches!(gate_win32::delete_pending(path), Ok(true)) =>
+            {
+                return None;
+            }
+            Err(_) => {
+                folder.claim_unread = true;
+                return None;
+            }
+        };
         let start_ms = epoch_ms(claim.process_start);
         ((claim.pid, start_ms) != self.own && self.is_live(path, claim.pid, start_ms, console)).then_some(claim)
     }
@@ -500,8 +515,13 @@ impl Survey {
     /// The other gates' live claims under `root`, as [`Survey::other_claims`] reads them; else why the claims folder
     /// cannot be listed, said once.
     pub(crate) fn live_claims(&mut self, root: &Path, console: &mut Console) -> io::Result<Vec<Claim>> {
-        self.other_claims(root, console)
-            .map(|claims| claims.into_iter().map(|(_, claim)| claim).collect())
+        self.said_claims_folder(root, console)
+            .map(|folder| folder.claims.into_iter().map(|(_, claim)| claim).collect())
+    }
+
+    /// The claims folder under `root`, as [`Survey::claims_folder`] reads it; else why it cannot be listed, said once.
+    pub(crate) fn said_claims_folder(&mut self, root: &Path, console: &mut Console) -> io::Result<ClaimsFolder> {
+        self.claims_folder(root, console)
             .inspect_err(|error| self.say_once("cannot read the claims in", &v1::slots_dir(root).display().to_string(), error, console))
     }
 
@@ -521,9 +541,7 @@ impl Survey {
     /// judged by their names as [`Survey::claims_folder`] judges them. Else why the claims folder cannot be listed, or
     /// that an entry of it cannot be read, either said once.
     pub(crate) fn lent_children(&mut self, root: &Path, console: &mut Console) -> io::Result<usize> {
-        let folder = self.claims_folder(root, console).inspect_err(|error| {
-            self.say_once("cannot read the claims in", &v1::slots_dir(root).display().to_string(), error, console);
-        })?;
+        let folder = self.said_claims_folder(root, console)?;
         if folder.entry_failed {
             return Err(io::Error::other("an entry of the claims folder cannot be read"));
         }
@@ -660,6 +678,8 @@ pub(crate) struct ClaimsFolder {
     pub lent: Vec<PathBuf>,
     /// Whether an entry of the folder could not be read, said once.
     pub entry_failed: bool,
+    /// Whether a claim file was there and could not be read as a claim, which no reader says.
+    pub claim_unread: bool,
 }
 
 /// The marker a gate lent its light parent's slot keeps while a critical request drains, from before its command
@@ -993,6 +1013,63 @@ mod tests {
         assert_eq!(normalize_command(&gate.command), "cargo test -- --exact \"a b\" \"a\u{a0}b\" \u{2026}");
     }
 
+    /// The survey of a gate of this process.
+    #[cfg(windows)]
+    fn survey() -> super::Survey {
+        let request = crate::wait::scratch::request(gate_args::Slot::Light);
+        super::Survey::new(&ThisGate::read(&request).expect("this gate's start reads"))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_claim_file_that_is_no_claim_is_noted_unsaid() {
+        let root = scratch("claim-unread");
+        let slots = gate_state::v1::slots_dir(&root);
+        std::fs::create_dir_all(&slots).expect("the claims folder can be made");
+        let mut said = Vec::new();
+        let empty = survey().claims_folder(&root, &mut said).expect("the folder lists");
+        assert!(!empty.claim_unread, "no claim file is there");
+        std::fs::write(slots.join("gate-slot-0.json"), "not a claim").expect("the file can be written");
+
+        let folder = survey().claims_folder(&root, &mut said).expect("the folder lists");
+
+        assert!(folder.claim_unread, "a claim file could not be read");
+        assert!(folder.claims.is_empty() && !folder.entry_failed);
+        assert!(said.is_empty(), "{said:?}");
+        std::fs::remove_dir_all(&root).expect("the scratch folder can be removed");
+    }
+
+    /// A claim another gate is deleting refuses to open with access denied: its slot is being let go.
+    #[cfg(windows)]
+    #[test]
+    fn a_claim_whose_delete_is_pending_is_not_noted() {
+        let root = scratch("claim-delete-pending");
+        let slots = gate_state::v1::slots_dir(&root);
+        std::fs::create_dir_all(&slots).expect("the claims folder can be made");
+        let path = slots.join("gate-slot-0.json");
+        std::fs::write(&path, "a claim going away").expect("the file can be written");
+        let staged = stage_delete_pending(&path);
+
+        let folder = survey().claims_folder(&root, &mut Vec::new()).expect("the folder lists");
+
+        assert!(!folder.claim_unread, "its slot is being let go");
+        assert!(folder.claims.is_empty() && !folder.entry_failed);
+        drop(staged);
+        std::fs::remove_dir_all(&root).expect("the scratch folder can be removed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_claim_gone_before_its_read_is_not_noted() {
+        let root = scratch("claim-gone");
+        let mut folder = super::ClaimsFolder::default();
+
+        let claim = survey().live_other_claim(&root.join("gate-slot-0.json"), &mut folder, &mut Vec::new());
+
+        assert!(claim.is_none() && !folder.claim_unread, "its slot was let go");
+        std::fs::remove_dir_all(&root).expect("the scratch folder can be removed");
+    }
+
     #[test]
     fn a_gate_reads_its_start_the_second_way_when_the_first_read_fails() {
         let start = Timestamp::from_millisecond(1_759_439_760_571).expect("a time after the epoch");
@@ -1045,41 +1122,35 @@ mod tests {
         folder
     }
 
-    /// A dead gate's ticket whose delete another gate has already started: this gate's own delete comes back access
-    /// denied, which is refused rather than counted, so no waiter is woken for it.
+    /// The handle of a staged delete-pending, closed however the test ends.
     #[cfg(windows)]
-    #[test]
-    fn a_dead_file_whose_delete_is_pending_is_refused() {
+    struct DeletePending(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(windows)]
+    impl Drop for DeletePending {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is the handle `stage_delete_pending` opened, which nothing else closes.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+
+    /// Marks the file at `path` for deletion through a handle it returns, so its delete is pending until that is dropped.
+    /// The classic mark-for-deletion-on-close, not the POSIX delete `fs::remove_file` takes on this Windows: it leaves the
+    /// file's name in the folder and makes a later open of it fail with access denied, which is what a gate that reads or
+    /// deletes a file another gate is deleting runs into.
+    #[cfg(windows)]
+    fn stage_delete_pending(path: &std::path::Path) -> DeletePending {
         use std::ffi::c_void;
         use std::fs;
-        use std::io;
         use std::os::windows::ffi::OsStrExt as _;
         use std::ptr;
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{
             CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             FileDispositionInfo, OPEN_EXISTING, SetFileInformationByHandle,
         };
 
-        /// The handle of a staged delete-pending, closed however the test ends.
-        struct Held(HANDLE);
-
-        impl Drop for Held {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` is the handle this test opened and has not closed until here.
-                unsafe { CloseHandle(self.0) };
-            }
-        }
-
-        use super::{Swept, delete, delete_dead};
-
-        let folder = scratch("delete-pending");
-        let path = folder.join("32232-1791776169671.json");
-        fs::write(&path, "a dead gate's ticket").expect("the ticket can be written");
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // The classic mark-for-deletion-on-close, not the POSIX delete `fs::remove_file` takes on this Windows: it
-        // leaves the ticket's name in the folder and makes a later open of it fail with access denied, which is what a
-        // second gate deleting the same dead ticket as this one sweeps it runs into.
         // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call, the security attributes and template
         // handle are null, and the access and share modes are the constants CreateFileW takes.
         let held = unsafe {
@@ -1093,16 +1164,32 @@ mod tests {
                 ptr::null_mut(),
             )
         };
-        assert_ne!(held, INVALID_HANDLE_VALUE, "the ticket can be opened for its delete");
-        let staged = Held(held);
+        assert_ne!(held, INVALID_HANDLE_VALUE, "the file can be opened for its delete");
+        let staged = DeletePending(held);
         let info = FILE_DISPOSITION_INFO { DeleteFile: true };
         let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).expect("the info fits in a u32");
         // SAFETY: `held` is the handle just opened with DELETE access, `info` is a FILE_DISPOSITION_INFO that outlives
         // the call, and `size` is its size in bytes.
         let set = unsafe { SetFileInformationByHandle(held, FileDispositionInfo, ptr::from_ref(&info).cast::<c_void>(), size) };
-        assert_ne!(set, 0, "the ticket's delete can be set: {}", io::Error::last_os_error());
-        let error = fs::read(&path).expect_err("a ticket whose delete is pending cannot be read");
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "the staging this test needs: {error}");
+        assert_ne!(set, 0, "the file's delete can be set: {}", io::Error::last_os_error());
+        let error = fs::read(path).expect_err("a file whose delete is pending cannot be read");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "the staging the test needs: {error}");
+        staged
+    }
+
+    /// A dead gate's ticket whose delete another gate has already started: this gate's own delete comes back access
+    /// denied, which is refused rather than counted, so no waiter is woken for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_dead_file_whose_delete_is_pending_is_refused() {
+        use std::fs;
+
+        use super::{Swept, delete, delete_dead};
+
+        let folder = scratch("delete-pending");
+        let path = folder.join("32232-1791776169671.json");
+        fs::write(&path, "a dead gate's ticket").expect("the ticket can be written");
+        let staged = stage_delete_pending(&path);
 
         assert_eq!(
             delete_dead(&path).map_err(|error| error.kind()),

@@ -18,6 +18,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::Ipv4Addr;
@@ -266,6 +267,8 @@ pub(crate) struct RustClient {
     /// What the drain polls and the drained attempts since the last attempt that was not drained learned of the work
     /// folder, which the next attempt's preflight then cannot ([`Carried`]).
     carried: Carried,
+    /// What the drain polls since the last attempt logged, so each of their lines is in the log once.
+    polled: Arc<PolledLines>,
 }
 
 /// What a drain poll, or an attempt the builder's drain refused, learned of the work folder of one builder that the
@@ -351,6 +354,7 @@ impl RustClient {
             #[cfg(feature = "test-seams")]
             tamper: seams.remote_tamper.clone(),
             carried: Carried::default(),
+            polled: Arc::default(),
         }
     }
 }
@@ -596,7 +600,7 @@ impl RustClient {
                 Phases::All => std::mem::take(&mut self.carried).taken_for(call.host()),
                 Phases::DrainPoll => Carried::default(),
             },
-            log_only: phases == Phases::DrainPoll,
+            polled: polled_for(&mut self.polled, phases),
         };
         if phases == Phases::DrainPoll {
             let (end, polled) = attempt.drain_polled();
@@ -618,6 +622,19 @@ impl RustClient {
             self.carried = std::mem::take(&mut attempt.carried);
         }
         attempt.outcome(end)
+    }
+}
+
+/// What an attempt making `phases` logs its lines past, by `polled`, what the polls since the last whole attempt logged:
+/// that for a drain poll, and nothing for a whole attempt, which logs all of its own and ends the wait those polls were
+/// of.
+fn polled_for(polled: &mut Arc<PolledLines>, phases: Phases) -> Option<Arc<PolledLines>> {
+    match phases {
+        Phases::All => {
+            *polled = Arc::default();
+            None
+        }
+        Phases::DrainPoll => Some(Arc::clone(polled)),
     }
 }
 
@@ -1741,9 +1758,10 @@ pub(super) struct Attempt<'c, 'a> {
     /// What the drain polls and drained attempts before this attempt learned of the work folder, with what this
     /// attempt's own preflight found taken in ([`Carried`]).
     carried: Carried,
-    /// Whether the attempt is a drain poll, whose own lines go to the log alone ([`Attempt::say`]): the console of a
-    /// run waiting behind the drain gets only the drain's lines.
-    log_only: bool,
+    /// For a drain poll alone, what the polls of its wait logged. A poll's own lines go to the log alone
+    /// ([`Attempt::say`]), as the console of a run waiting behind the drain gets only the drain's lines, and a line an
+    /// earlier poll logged is not logged again.
+    polled: Option<Arc<PolledLines>>,
 }
 
 /// A send of the PC's build that landed ([`Attempt::sent_build`]): the digest of its manifest line, the run call's
@@ -2710,7 +2728,7 @@ impl Attempt<'_, '_> {
     /// refusal alone, and no end line. A log-only call, the drain's and the slot wait's poll, says neither line.
     fn preflight(&mut self, location: &Location, needs: &[(String, String)], user_tools: &[String]) -> Result<Prepared, End> {
         self.go_on()?;
-        let said = !self.log_only;
+        let said = self.polled.is_none();
         if said {
             self.say(format!("gate: preflighting {}", self.call.host()));
         }
@@ -4317,11 +4335,11 @@ impl Attempt<'_, '_> {
         let raw = out_relayed(
             stdout,
             (starts.sink, starts.channel, starts.put),
-            Reader::new(false, reading.clone(), out_log),
+            Reader::new(false, reading.clone(), out_log).past(self.polled.clone()),
             (&shared, &feeding),
             &done,
         );
-        relayed(stderr, Reader::new(true, reading, err_log), &shared, done);
+        relayed(stderr, Reader::new(true, reading, err_log).past(self.polled.clone()), &shared, done);
         let watched = Watched {
             running: &running,
             job: &job,
@@ -4499,7 +4517,7 @@ impl Attempt<'_, '_> {
     /// Appends the gate's own `line` to the log and says it on stderr, or to the log alone for a drain poll; the first
     /// failure to is kept.
     pub(super) fn say(&mut self, line: String) {
-        if self.log_only {
+        if self.polled.is_some() {
             self.logged(&line);
         } else if let Err(why) = super::say(self.call.log, &[&line], io::stderr().lock()) {
             self.problem.get_or_insert(why);
@@ -4532,8 +4550,12 @@ impl Attempt<'_, '_> {
         }
     }
 
-    /// Appends the gate's own `line` to the log alone; the first failure to is kept.
+    /// Appends the gate's own `line` to the log alone, but one an earlier poll of a drain poll's wait logged; the first
+    /// failure to is kept.
     pub(super) fn logged(&mut self, line: &str) {
+        if !first_logged(self.polled.as_deref(), line) {
+            return;
+        }
         if let Err(why) = super::say(self.call.log, &[line], io::sink()) {
             self.problem.get_or_insert(why);
         }
@@ -4690,7 +4712,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             cut_wait: crate::remote::client::CUT_WAIT,
             cut_from_line: None,
             carried: Carried::default(),
-            log_only: false,
+            polled: None,
         }
     }
 }
@@ -5842,13 +5864,42 @@ impl Reading {
     }
 }
 
+/// The texts, without their stamps, of the lines the drain polls of one wait logged.
+#[derive(Default)]
+struct PolledLines(Mutex<HashSet<String>>);
+
+/// Whether the log is to get the line `text`, stamped or not: always when `polled` is `None`, a call of no drain poll,
+/// else only the first time a poll of that wait says it.
+fn first_logged(polled: Option<&PolledLines>, text: &str) -> bool {
+    polled.is_none_or(|polled| {
+        let mut logged = polled.0.lock().unwrap_or_else(PoisonError::into_inner);
+        logged.insert(stamp::unstamped(text.trim_end_matches('\n')).text.to_owned())
+    })
+}
+
+/// A reader's own handle to the log, and, for a drain poll, what the polls of its wait logged.
+struct CallLog {
+    file: File,
+    polled: Option<Arc<PolledLines>>,
+}
+
+impl CallLog {
+    /// Writes `text`, a line with its line end or a piece of one, but a line an earlier poll of the wait logged.
+    fn write(&mut self, text: &str) -> io::Result<()> {
+        if !first_logged(self.polled.as_deref(), text) {
+            return Ok(());
+        }
+        self.file.write_all(text.as_bytes())
+    }
+}
+
 /// One stream's reader: standard error when `error`; how it takes the lines; its own handle to the log, `None` when
 /// the lines stay out of it; the line read so far; and, while a line past the cap is passed on in pieces, that line's
 /// first 64 KiB as text.
 struct Reader {
     error: bool,
     reading: Reading,
-    log: Option<File>,
+    log: Option<CallLog>,
     /// At most [`LINE_CAP`] bytes and a carriage return; while a long line is passed on, only the start of a
     /// character the last piece cut.
     pending: Vec<u8>,
@@ -5863,11 +5914,19 @@ impl Reader {
         Reader {
             error,
             reading,
-            log,
+            log: log.map(|file| CallLog { file, polled: None }),
             pending: Vec::new(),
             head: None,
             log_open: false,
         }
+    }
+
+    /// The reader, for a drain poll leaving out of the log each line in `polled`, what the polls of its wait logged.
+    fn past(mut self, polled: Option<Arc<PolledLines>>) -> Reader {
+        if let Some(log) = &mut self.log {
+            log.polled = polled;
+        }
+        self
     }
 
     /// Takes `part`, the stream's next bytes up to its next line end and without it, which ends the line when `ended`.
@@ -6049,12 +6108,12 @@ impl Reader {
             let written = match shared.charged(said.len(), self.reading.log_cap) {
                 Logged::Write => {
                     self.log_open = !end;
-                    log.write_all(said.as_bytes())
+                    log.write(&said)
                 }
                 Logged::Cut => {
                     let line = log_cut_line(self.reading.log_cap);
                     let line = if self.log_open { format!("\n{line}") } else { line };
-                    log.write_all(line.as_bytes())
+                    log.write(&line)
                 }
                 Logged::Drop => Ok(()),
             };
@@ -7374,7 +7433,7 @@ mod tests {
             cut_wait: crate::remote::client::CUT_WAIT,
             cut_from_line: None,
             carried: Carried::default(),
-            log_only: false,
+            polled: None,
         }
     }
 

@@ -318,13 +318,22 @@ impl<'r> Run<'r> {
     /// queue line only when that fallback was the full remote pool; one a Ctrl+C or the client ended ends as it did,
     /// and an `--os`, desktop, `--lock` or `--godot` run whose walk found no builder left ends failed.
     pub(super) fn routed(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> Remotely {
-        let (remotely, last) = self.try_builders(remote, hold, console);
+        let (remotely, last) = self.try_builders_logged(remote, hold, console);
         // Only a run whose last fallback is the full remote pool counts its local take from its own queue line; the
         // local take of every other fallback counts from the take itself, as a run that never fell back does.
         if last != Some(FallbackReason::Full) {
             self.queued_at = None;
         }
         remotely
+    }
+
+    /// [`Run::try_builders`] with the lines of its waits written to the run's log as they are said
+    /// ([`Console::live_waits`]).
+    pub(super) fn try_builders_logged(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> (Remotely, Option<FallbackReason>) {
+        console.live_waits(&self.log);
+        let tried = self.try_builders(remote, hold, console);
+        console.end_live_waits();
+        tried
     }
 
     /// The locks of the routed run `remote`'s remote attempt, taken in order, and the walk its attempts start from: a
@@ -356,7 +365,7 @@ impl<'r> Run<'r> {
     /// cannot be removed, or a nothing-back record's `built` list that cannot be emptied, before an attempt
     /// ([`Run::clear_built_here`]); `None` when the run fell back before any attempt for
     /// another reason, its locks not taken ([`Run::take_locks`]), or an attempt ended it.
-    pub(super) fn try_builders(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> (Remotely, Option<FallbackReason>) {
+    fn try_builders(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> (Remotely, Option<FallbackReason>) {
         // Nothing is held until an attempt takes a remote slot: a pinned run that ends before then counts no time held,
         // and a run that falls back here sets it again at its local take.
         hold.took = None;
@@ -1025,12 +1034,14 @@ impl<'r> Run<'r> {
     /// and gathers the attempt's `outcome` lines into the log's notes unsaid, all but the cold note of an attempt whose
     /// ceiling was raised ([`Run::give_up`]).
     fn note_attempt(&mut self, outcome: &RemoteOutcome, console: &mut Console) {
-        // A run here starts from a log holding none of what the client wrote: the notes below say its lines again.
-        if let Err(error) = self.log.discard() {
-            console.err(&format!(
+        // A run here starts from a log holding none of what the client wrote: the notes below say its lines again, and
+        // the console writes again what the waits had written.
+        match self.log.discard() {
+            Ok(()) => console.log_discarded(),
+            Err(error) => console.err(&format!(
                 "gate: cannot remove the log {} of the attempt: {error}",
                 self.log.path().display()
-            ));
+            )),
         }
         let raised = outcome.raised.is_some();
         for line in &outcome.lines {
