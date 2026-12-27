@@ -6156,7 +6156,7 @@ The console: `gate box run` gives the command a UTF-8 console through a donor co
 
 To create the command the box starts a console keeper `cmd.exe` on its own console, so that console stays alive, then takes the output lock, waiting at most 10 s. It leaves its console, attaches to the donor's and sets the input and output code pages to 65001.
 
-It creates the command suspended in the job, without `CREATE_NO_WINDOW`, so the command inherits the donor's console, then checks the stop event and resumes it. It then returns to its own console, the console keeper's (`AttachConsole(ATTACH_PARENT_PROCESS)` as the last resort), ends the console keeper, and puts back its standard handles that were not console handles.
+It creates the command suspended in the job, without `CREATE_NO_WINDOW`, so the command inherits the donor's console, then checks the stop event and resumes it. It then returns to its own console, the console keeper's, tried again for up to 10 s while the keeper lives, since a console's server may refuse for a moment (`AttachConsole(ATTACH_PARENT_PROCESS)` as the last resort), ends the console keeper, and puts back its standard handles that were not console handles.
 
 Before the command starts, a donor that cannot start, an attach or code page that fails, or an output lock not had in 10 s (reason `the box's output is blocked`) does not fail the run: the command runs on the plain hidden console and the box says `gate: remote could not give the command a UTF-8 console (<reason>); running it on the box's default code page`. The line comes after the launch, and only when the launch was not stopped.
 

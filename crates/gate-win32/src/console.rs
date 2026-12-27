@@ -245,8 +245,9 @@ fn restore_std_handles(saved: &[Saved; 3]) -> Result<(), String> {
     Ok(())
 }
 
-/// Leaves the donor's console when `attached` to it, then returns to this process's own: through `home` unless it has
-/// exited or cannot be waited on, else its parent's; none when it had none.
+/// Leaves the donor's console when `attached` to it, then returns to this process's own: through `home`
+/// ([`attached_home`]) unless it exits, cannot be waited on or refuses for [`CONSOLE_WAIT`], else its parent's; none when
+/// it had none.
 fn return_home(home: Option<&Home>, attached: bool) -> Result<(), String> {
     // SAFETY: the call takes no pointers.
     if attached && unsafe { FreeConsole() } == 0 {
@@ -255,16 +256,15 @@ fn return_home(home: Option<&Home>, attached: bool) -> Result<(), String> {
     let Some(home) = home else {
         return Ok(());
     };
-    let first = match home.exited() {
-        Ok(true) => format!("its process {} has exited", home.pid),
-        Err(error) => format!("cannot wait for its process {}: {error}", home.pid),
-        Ok(false) => {
-            // SAFETY: the call takes no pointers; the held handle keeps `home.pid` naming the home process.
-            if unsafe { AttachConsole(home.pid) } != 0 {
-                return Ok(());
-            }
-            io::Error::last_os_error().to_string()
+    let attach = || {
+        // SAFETY: the call takes no pointers; the held handle keeps `home.pid` naming the home process.
+        if unsafe { AttachConsole(home.pid) } == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
+    };
+    let Err(first) = attached_home(home.pid, attach, || home.exited(), CONSOLE_WAIT) else {
+        return Ok(());
     };
     // SAFETY: the call takes no pointers.
     if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0 {
@@ -274,6 +274,32 @@ fn return_home(home: Option<&Home>, attached: bool) -> Result<(), String> {
         "could not return to its own console: {first}; through its parent: {}",
         io::Error::last_os_error()
     ))
+}
+
+/// Tries `attach`, which attaches to the console of the home process `pid`, every [`STEP`] until it does, as a console's
+/// server may refuse for a moment; else why it could not: the home process had `exited` or could not be waited on, or the
+/// last refusal once `limit` has passed.
+fn attached_home(
+    pid: u32,
+    mut attach: impl FnMut() -> io::Result<()>,
+    mut exited: impl FnMut() -> io::Result<bool>,
+    limit: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        match exited() {
+            Ok(true) => return Err(format!("its process {pid} has exited")),
+            Err(error) => return Err(format!("cannot wait for its process {pid}: {error}")),
+            Ok(false) => {}
+        }
+        let Err(refusal) = attach() else {
+            return Ok(());
+        };
+        if started.elapsed() >= limit {
+            return Err(refusal.to_string());
+        }
+        thread::sleep(STEP);
+    }
 }
 
 /// The processes on this process's console; none when it has no console, where the call fails.
@@ -468,7 +494,7 @@ mod tests {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    use super::{Home, await_listed, restores, signalled};
+    use super::{Home, attached_home, await_listed, restores, signalled};
     use crate::own_handle;
 
     /// Long enough that no case below reaches it.
@@ -507,6 +533,34 @@ mod tests {
     fn console_await_that_cannot_wait_says_why() {
         let found = await_listed(42, || vec![7], || Err(io::Error::other("no access")), "the console keeper", NEVER);
         assert_eq!(found, Err("cannot wait for the console keeper: no access".to_owned()));
+    }
+
+    #[test]
+    fn console_return_tries_again_after_a_refusal() {
+        let mut answers = [Err(io::Error::other("refused")), Err(io::Error::other("refused")), Ok(())].into_iter();
+        let home = attached_home(42, || answers.next().expect("no try after a success"), || Ok(false), NEVER);
+        assert_eq!(home, Ok(()));
+        assert!(answers.next().is_none(), "it tried three times");
+    }
+
+    #[test]
+    fn console_return_ends_once_its_process_exits() {
+        let mut looks = [false, true].into_iter();
+        let exited = || Ok(looks.next().expect("no look after the exit"));
+        let home = attached_home(42, || Err(io::Error::other("refused")), exited, NEVER);
+        assert_eq!(home, Err("its process 42 has exited".to_owned()));
+    }
+
+    #[test]
+    fn console_return_refused_to_the_end_says_the_refusal() {
+        let home = attached_home(42, || Err(io::Error::other("refused")), || Ok(false), Duration::ZERO);
+        assert_eq!(home, Err("refused".to_owned()));
+    }
+
+    #[test]
+    fn console_return_through_a_process_it_cannot_wait_on_says_why() {
+        let home = attached_home(42, || Ok(()), || Err(io::Error::other("no access")), NEVER);
+        assert_eq!(home, Err("cannot wait for its process 42: no access".to_owned()));
     }
 
     #[test]
