@@ -11,11 +11,12 @@ use gate_args::Slot;
 use gate_watchdog::{Cores, Hint};
 
 use super::builder_wait::drain_waiting_line;
+use super::commit_stage::{StageClock, stage_wait, tries_next};
 use super::ending::{Ends, Stopper, earlier, interrupted, kill, records_after, stop};
-use super::key_wait::{holder_claim, holder_ends_soon, key_wait_left, key_wait_line, past_bound_line};
+use super::key_wait::{Figures, holder_claim, holder_ends_soon, key_wait_left, key_wait_line, past_bound_line, slot_wait_left};
 use super::no_build_record::brought_everything_back;
 use super::program::log_in_state_root;
-use super::remote_call::routed_env;
+use super::remote_call::{left_after, routed_env};
 use super::report::{Judged, cores_hint_for, cores_line, dropped_line, passed_line, phases};
 use super::restore_hints::judging_globs;
 use super::{Pass, Timing, run_facts, takes_own_slot};
@@ -125,8 +126,8 @@ fn an_os_run_waits_a_pinned_run_s_time_and_readies_its_log_once_accepted() {
     request.os = Some("macos");
     assert_eq!(
         crate::wait::remote_budget(&request, false),
-        crate::wait::REMOTE_LIMIT,
-        "60 s for a full pool, not its ceiling"
+        Duration::from_mins(5),
+        "5 min for a full pool, not its ceiling"
     );
     assert!(!super::waits_its_ceiling(&request, false, true), "nor for its work folder's key");
     assert!(super::never_lent(&request), "a parent's slot here cannot run it");
@@ -187,7 +188,7 @@ fn a_lock_run_waits_its_ceiling_for_a_full_builder() {
     assert_eq!(
         crate::wait::remote_budget(&request, false),
         ceiling,
-        "a --lock run waits for a full builder up to its ceiling, not 60 s"
+        "a --lock run waits for a full builder up to its ceiling, not 5 min"
     );
     assert_eq!(
         super::remote_left(&request, false, false, Duration::from_secs(100)),
@@ -204,8 +205,8 @@ fn a_lock_run_waits_its_ceiling_for_a_full_builder() {
     request.lock = None;
     assert_eq!(
         crate::wait::remote_budget(&request, false),
-        crate::wait::REMOTE_LIMIT,
-        "a run without one waits 60 s"
+        Duration::from_mins(5),
+        "a run without one waits 5 min"
     );
     assert!(!super::wait::never_runs_here(&request, false), "and may run here");
 }
@@ -274,8 +275,8 @@ fn a_non_desktop_runs_key_wait_leaves_its_remote_budget_whole() {
     let walk = super::Walk::after_key(Duration::ZERO, Duration::from_secs(100), false);
     assert_eq!(
         super::remote_left(&request, false, false, walk.waited),
-        crate::wait::REMOTE_LIMIT,
-        "any other run gets its whole 60 s after the key wait"
+        Duration::from_mins(5),
+        "any other run gets its whole 5 min after the key wait"
     );
 }
 
@@ -332,6 +333,86 @@ fn a_heavy_run_waits_its_ceiling() {
 fn a_light_run_keeps_the_short_wait() {
     let request = crate::wait::scratch::request(Slot::Light);
     assert!(!super::waits_its_ceiling(&request, false, false), "a light run keeps the short wait");
+}
+
+#[test]
+fn a_commit_stage_tries_the_next_builder_only_while_half_its_ceiling_would_stay() {
+    let seconds = Duration::from_secs;
+    // The ceiling, the stage's time so far, the refused attempt's time, and whether another builder is tried.
+    let cases = [
+        (600, 0, 0, true, "refused at once"),
+        (600, 2, 2, true, "refused early"),
+        (600, 4, 2, true, "refused early a second time"),
+        (600, 100, 100, true, "a next attempt as long leaves more than half"),
+        (600, 150, 150, true, "it leaves exactly half"),
+        (600, 151, 150, false, "it leaves less than half"),
+        (600, 400, 400, false, "less than half is left already"),
+        (600, 299, 2, false, "an early refusal after a long wait"),
+        (1, 0, 0, true, "a ceiling of a second"),
+        (1, 1, 1, false, "a ceiling of a second, spent"),
+        (600, 600, 0, false, "nothing is left"),
+        (600, 900, 900, false, "more than the ceiling is spent"),
+    ];
+    for (total, elapsed, took, tried, case) in cases {
+        assert_eq!(tries_next(seconds(total), seconds(elapsed), seconds(took)), tried, "{case}");
+    }
+}
+
+#[test]
+fn a_commit_stage_s_wait_ends_at_its_own_bound_or_at_half_the_ceiling() {
+    let seconds = Duration::from_secs;
+    // The ceiling, the stage's time so far, the wait's own bound, and how long it may last.
+    let cases = [
+        (600, 0, Some(60), 60, "the slot wait's own bound is the smaller"),
+        (600, 0, Some(90), 90, "so is the key wait's"),
+        (600, 0, None, 300, "a wait with no bound ends at half the ceiling"),
+        (600, 250, Some(60), 50, "less is left above the hooks' half"),
+        (600, 250, Some(90), 50, "for the key wait too"),
+        (600, 250, None, 50, "and for a wait with no bound"),
+        (100, 0, Some(60), 50, "half a short ceiling is less than the bound"),
+        (600, 300, Some(60), 0, "the hooks' half begins"),
+        (600, 900, None, 0, "more than the ceiling is spent"),
+        (0, 0, Some(60), 0, "no ceiling is left"),
+    ];
+    for (total, elapsed, own, wait, case) in cases {
+        assert_eq!(stage_wait(seconds(total), seconds(elapsed), own.map(seconds)), seconds(wait), "{case}");
+    }
+}
+
+#[test]
+fn a_commit_s_hooks_here_have_at_least_a_second_after_its_stage() {
+    let left = |ceiling, spent| left_after(Figures { ceiling, usual: None }, Duration::from_secs(spent)).ceiling;
+    assert_eq!(left(600, 100), 500, "what the stage left");
+    assert_eq!(left(1, 0), 1, "a ceiling of a second");
+    assert_eq!(left(1, 1), 1, "nothing left is a second");
+    assert_eq!(left(600, 900), 1, "and so is an overrun");
+}
+
+#[test]
+fn a_commit_stage_waits_60_s_for_a_full_builder() {
+    let mut request = crate::wait::scratch::request(Slot::Heavy);
+    assert_eq!(crate::wait::stage_budget(&request), Duration::from_secs(60), "not a routed run's 5 min");
+    request.test_seams.remote_wait_ms = Some(250);
+    assert_eq!(crate::wait::stage_budget(&request), Duration::from_millis(250), "the seam wins");
+}
+
+#[test]
+fn a_gate_in_a_commit_s_hooks_waits_60_s_for_a_full_builder_with_no_stage_clock() {
+    let seconds = Duration::from_secs;
+    let mut request = crate::wait::scratch::request(Slot::Heavy);
+    let left = |request: &gate_args::RunRequest, staged, stage| slot_wait_left(request, (false, false), (staged, stage), seconds(10));
+    assert_eq!(
+        left(&request, true, None),
+        seconds(50),
+        "a gate in a commit's hooks has 60 s, no clock cutting it"
+    );
+    assert_eq!(left(&request, false, None), seconds(290), "a plain run has 300 s");
+    let mut stage = StageClock::start(Figures { ceiling: 600, usual: None });
+    stage.claim(seconds(280));
+    assert!(left(&request, true, Some(stage)) <= seconds(20), "a commit's stage is cut by its clock");
+    request.timeout = gate_args::Ceiling::Given(900);
+    request.lock = Some("mac-signing".to_owned());
+    assert_eq!(left(&request, true, None), seconds(890), "one that never runs here keeps its ceiling");
 }
 
 #[test]

@@ -36,7 +36,10 @@ pub(crate) const DRAIN_POLL: Duration = Duration::from_secs(5);
 /// waiters only once it took or lent something, so a pass that found no room for this reason alone looks again soon.
 const BUSY_RETRY: Duration = Duration::from_millis(100);
 /// How long a routed run waits for a remote slot before it falls back here: one budget its builders share.
-pub(crate) const REMOTE_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const REMOTE_LIMIT: Duration = Duration::from_mins(5);
+/// How long a commit's stage, or a gate in a commit's hooks, waits for a remote slot before it runs here: shorter than
+/// any other routed run's [`REMOTE_LIMIT`], as the wait spends the commit's own ceiling.
+pub(crate) const STAGE_REMOTE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The whole time a routed run of `request` waits for remote slots, across every builder it tries:
 /// `--test-remote-wait-ms`, else the run's own ceiling for a `desktop`, `--lock` or `--godot` run, which never runs here and
@@ -48,6 +51,12 @@ pub(crate) fn remote_budget(request: &RunRequest, desktop: bool) -> Duration {
         REMOTE_LIMIT
     };
     request.test_seams.remote_wait_ms.map_or(unseamed, Duration::from_millis)
+}
+
+/// How long a commit's stage, or a gate in a commit's hooks, waits for remote slots across every builder it tries: `--test-remote-wait-ms`, else
+/// [`STAGE_REMOTE_LIMIT`].
+pub(crate) fn stage_budget(request: &RunRequest) -> Duration {
+    request.test_seams.remote_wait_ms.map_or(STAGE_REMOTE_LIMIT, Duration::from_millis)
 }
 
 /// Whether a routed run of `request` never runs here once its builders did not run it: a `desktop` run, or one
@@ -234,6 +243,8 @@ pub(crate) struct Wait<'a> {
     processors: usize,
     /// How long the gate waits before it gives up, `None` for as long as it takes: a remote slot's wait has a limit.
     limit: Option<Duration>,
+    /// When the wait gives up whatever holds its limit off ([`Wait::stop_at`]); `None` for any but a commit's stage.
+    stop: Option<Duration>,
     /// What the wait lines say the gate waits for: `heavy slot`, `remote slot on <host>`, or `remote slot on <a> or <b>`
     /// when a remote wait lists several pools.
     place: String,
@@ -338,7 +349,7 @@ pub(crate) enum Waited {
 impl<'a> Wait<'a> {
     /// Queues the arriving gate for a slot of `pool` ([`Wait::queue_listed`]), whose wait lists `pool` alone when the
     /// pool is remote ([`Wait::listed`]). A raised interrupt of `host` ends the wait; so does the limit of a remote
-    /// pool's wait, `--test-remote-wait-ms` else 60 s.
+    /// pool's wait ([`remote_budget`]).
     pub(crate) fn queue(root: &'a ResolvedRoot, pool: Pool, arrival: Arrival<'_>, host: Host, console: &mut Console) -> Wait<'a> {
         Wait::queue_listed(root, (pool, &[]), arrival, host, console)
     }
@@ -407,6 +418,7 @@ impl<'a> Wait<'a> {
             processors: host.processors,
             // A routed run limits its remote wait to what is left of its own budget ([`Wait::limit_to`]).
             limit: pool.is_remote().then(|| remote_budget(request, false)),
+            stop: None,
             place,
             under,
             barrier: None,
@@ -447,6 +459,11 @@ impl<'a> Wait<'a> {
         }
     }
 
+    /// Ends the wait `stop` after it queued though a live drain marker holds its limit off.
+    pub(crate) fn stop_at(&mut self, stop: Duration) {
+        self.stop = Some(stop);
+    }
+
     /// Passes until the gate takes a slot: each pass is as [`Wait::pass`] says, after which the wait sleeps on the wake
     /// event until the poll or the next still-waiting line. Interrupted once the console is, read again before the
     /// limit, which ends the wait at once; timed out when a pass fails at or after the wait's limit.
@@ -455,7 +472,7 @@ impl<'a> Wait<'a> {
             if let Some(waited) = self.pass(survey, console) {
                 return waited;
             }
-            self.waiter.sleep(self.limit.filter(|_| !self.held_off), console);
+            self.waiter.sleep(self.limit.filter(|_| !self.held_off).or(self.stop), console);
             if self.waiter.interrupted() {
                 return Waited::Interrupted;
             }
@@ -737,12 +754,16 @@ impl<'a> Wait<'a> {
     /// limit above zero that finds a live drain marker of the builder of any listed pool
     /// ([`drain::marker_stands`]), ends nothing: a run waiting behind that builder's drain, or for a pending gate push
     /// to reach it, holds a slot, and this wait goes on without its limit while the marker stands. A wait whose limit
-    /// is zero never waits, marker or not.
+    /// is zero never waits, marker or not, and one with a stop ([`Wait::stop_at`]) ends there, marker or not.
     fn pass_ended(&mut self, console: &mut Console) -> Option<Waited> {
         if self.waiter.interrupted() {
             return Some(Waited::Interrupted);
         }
-        let limit = self.limit.filter(|limit| self.waiter.queued.elapsed() >= *limit)?;
+        let waited = self.waiter.queued.elapsed();
+        if self.stop.is_some_and(|stop| waited >= stop) {
+            return Some(Waited::TimedOut);
+        }
+        let limit = self.limit.filter(|limit| waited >= *limit)?;
         let builders: Vec<Option<String>> = self.listed.iter().map(|(listed, _)| listed.id.map(|id| id.to_string())).collect();
         self.held_off = !limit.is_zero()
             && builders
@@ -1864,7 +1885,7 @@ mod tests {
     use crate::slots::{self, BuilderPool, Pool, Survey, ThisGate};
 
     #[test]
-    fn a_desktop_runs_remote_budget_is_its_ceiling_and_any_other_runs_is_60_s() {
+    fn a_desktop_runs_remote_budget_is_its_ceiling_and_any_other_runs_is_5_min() {
         let mut request = request(Slot::Heavy);
         request.timeout = gate_args::Ceiling::Given(900);
         assert_eq!(
@@ -1872,7 +1893,7 @@ mod tests {
             Duration::from_mins(15),
             "a desktop run waits up to its ceiling"
         );
-        assert_eq!(super::remote_budget(&request, false), super::REMOTE_LIMIT, "any other run waits 60 s");
+        assert_eq!(super::remote_budget(&request, false), Duration::from_mins(5), "any other run waits 5 min");
         request.timeout = gate_args::Ceiling::Auto(1200);
         assert_eq!(
             super::remote_budget(&request, true),

@@ -29,7 +29,7 @@ use crate::worktree_record;
 
 use super::builder_wait::{Behind, SlotWait, after_waits, may_wait_for_push};
 use super::commit_stage::HandOver;
-use super::key_wait::{Figures, KeyTaken, Lane, Locks, desktop_run, locked_desktop_run, remote_left};
+use super::key_wait::{Figures, KeyTaken, Lane, Locks, desktop_run, locked_desktop_run, slot_wait_left};
 use super::no_build_record::HereWords;
 use super::program::Plan;
 use super::restore_hints::{HintCheck, command_failed, restore_candidate, stale_lines};
@@ -230,6 +230,8 @@ pub(super) struct Walk {
     /// The figures of the remote slot the latest attempt took, which a `replaced` refusal's retry calls the builder
     /// under again, its slot kept; `None` before any attempt took one.
     figures: Option<Figures>,
+    /// How long the latest refused attempt took, its waits included ([`Run::attempt_took`]); zero before any.
+    took: Duration,
 }
 
 /// The walk of a routed run of `request`, a `desktop` run or not, once it waited `queued` in this PC's desktop queue and
@@ -253,6 +255,7 @@ impl Walk {
             current: None,
             replaced: HashSet::new(),
             figures: None,
+            took: Duration::ZERO,
         }
     }
 
@@ -380,10 +383,12 @@ impl<'r> Run<'r> {
                 let reason = FallbackReason::Inputs;
                 return (self.fell_back(goes, reason, &RemoteOutcome::refused(reason, line), console), Some(reason));
             }
+            let begun = Instant::now();
             let refusal = match self.attempt_once_more(remote, &mut walk, hold, console) {
                 Attempt::Done(remotely) => return (remotely, None),
                 Attempt::Refused(refusal) => refusal,
             };
+            walk.took = self.attempt_took(begun);
             // A stale gate whose own preflight refused a builder of the installed gate's build gives the attempt up as
             // any version fallback does and hands the run to that gate; returning lets the key lock go.
             if let Some(handover) = self.hands_over(&refusal.outcome) {
@@ -425,6 +430,8 @@ impl<'r> Run<'r> {
     /// an interrupt before the command started, saying only why the builder did not run it. An `--os`, desktop, `--lock` or
     /// `--godot` run never runs here ([`Run::never_here`]): its next builder is looked for before the attempt is given up, and a walk
     /// with none left ends the run on `current` ([`Run::pin_ended`]), its slot kept in `hold` for the release to let go.
+    /// A commit's stage whose ceiling has too little left for another builder runs here, its fallback line naming the
+    /// builder it did not try ([`Run::keeps_time_here`]).
     fn after_refusal(
         &mut self,
         first: &RemoteRun,
@@ -465,12 +472,13 @@ impl<'r> Run<'r> {
             Next::Here => None,
             Next::Builder(next) => Some(next),
         };
-        let goes = next.as_ref().map(|next| next.builder.alias.as_str());
+        let keeps_time = self.keeps_time_here(walk.took);
+        let goes = Goes::after(next.as_deref(), keeps_time);
         console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), goes));
         if let Some(line) = &said {
             console.err(line);
         }
-        let next = next.ok_or(Remotely::Here)?;
+        let next = next.filter(|_| !keeps_time).ok_or(Remotely::Here)?;
         next.lines().iter().for_each(|line| console.err(line));
         self.tag = Some(RemoteTag {
             host: next.builder.alias.clone(),
@@ -525,7 +533,7 @@ impl<'r> Run<'r> {
         self.note_attempt(&outcome, console);
         let host = self.tag.as_ref().map_or_else(String::new, |tag| tag.host.clone());
         let again = format!("{} again", current.builder.alias);
-        console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), Some(&again)));
+        console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), Goes::To(&again)));
     }
 
     /// Where the routed run `first` goes after a fallback for `reason`: the first builder in score order the `walk` has
@@ -663,8 +671,7 @@ impl<'r> Run<'r> {
         if self.host.interrupt.is_some_and(Interrupt::is_raised) {
             return Attempt::Done(Remotely::Ended(self.interrupted_before_start(console)));
         }
-        // A commit's stage runs within the commit's own ceiling, not one of the builder's, and is never tried again.
-        let figures = self.staging.unwrap_or(figures);
+        // A commit's stage is never tried again on the same builder.
         walk.figures = self.staging.is_none().then_some(figures);
         self.call_builder(run, hold, (figures, &walk.session, &mut walk.waited), console)
     }
@@ -762,9 +769,10 @@ impl<'r> Run<'r> {
 
     /// What is left of the run's remote budget ([`wait::remote_budget`]), a `desktop`, `--lock` or `--godot` run's
     /// its ceiling, after `waited`, the time its remote waits took so far: none for a light run a critical request sent here, which
-    /// never waits for the remote.
+    /// never waits for the remote. A commit's stage and a gate in a commit's hooks have a shorter one ([`slot_wait_left`]).
     fn remote_left(&self, desktop: bool, waited: Duration) -> Duration {
-        remote_left(self.request, desktop, self.rerouted_for.is_some(), waited)
+        let runs = (desktop, self.rerouted_for.is_some());
+        slot_wait_left(self.request, runs, (self.staged(), self.staging), waited)
     }
 
     /// Whether the routed run `run` is a desktop run, which never runs here ([`desktop_run`]).
@@ -825,6 +833,7 @@ impl<'r> Run<'r> {
             request: self.request,
             left: self.remote_left(self.is_desktop(remote), *waited),
             waited,
+            stage: self.staging,
             run_called: &mut run_called,
             // A commit's stage holds the commit's slot, and a rerouted held-back run goes back to its local wait: neither
             // waits for a push.
@@ -935,7 +944,7 @@ impl<'r> Run<'r> {
             return self.pin_ended(reason, outcome, None, not_here, console);
         }
         let host = self.give_up(reason, outcome, None, console);
-        console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), None));
+        console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), Goes::Here));
         Remotely::Here
     }
 
@@ -1068,10 +1077,37 @@ impl<'r> Run<'r> {
     }
 }
 
-/// The line a routed run says as it falls back for `reason` from the builder `host`: to the `next` builder it tries,
-/// `trying <next>`, else here, `running here`; a client that could not start says why, `detail`.
-fn fallback_line(host: &str, reason: FallbackReason, detail: Option<&str>, next: Option<&str>) -> String {
-    let goes = next.map_or_else(|| "running here".to_owned(), |next| format!("trying {next}"));
+/// Where a routed run's fallback line says it goes.
+#[derive(Clone, Copy)]
+enum Goes<'a> {
+    /// To this builder.
+    To(&'a str),
+    Here,
+    /// Here, a commit's stage whose ceiling has too little left to try this builder.
+    HereNotTo(&'a str),
+}
+
+impl<'a> Goes<'a> {
+    /// Where a run whose `next` builder was found goes: to it, unless the run `keeps_time` for the hooks here; here with
+    /// none.
+    fn after(next: Option<&'a RemoteRun>, keeps_time: bool) -> Goes<'a> {
+        match next.map(|next| next.builder.alias.as_str()) {
+            None => Goes::Here,
+            Some(next) if keeps_time => Goes::HereNotTo(next),
+            Some(next) => Goes::To(next),
+        }
+    }
+}
+
+/// The line a routed run says as it falls back for `reason` from the builder `host`, saying where it `goes`: `trying
+/// <next>`, `running here`, or, for a commit's stage that keeps the time left for the hooks here, that and the builder it
+/// did not try; a client that could not start says why, `detail`.
+fn fallback_line(host: &str, reason: FallbackReason, detail: Option<&str>, goes: Goes<'_>) -> String {
+    let goes = match goes {
+        Goes::To(next) => format!("trying {next}"),
+        Goes::Here => "running here".to_owned(),
+        Goes::HereNotTo(next) => format!("running here, {next} not tried: the hooks here need the time left"),
+    };
     format!("{}; {goes}", fallback_head(host, reason, detail))
 }
 

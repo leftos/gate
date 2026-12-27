@@ -16,6 +16,7 @@ use crate::remote::drain::{self, Drain, utc_clock};
 use crate::remote::{RemoteCall, RemoteClient, RemoteOutcome};
 use crate::wait;
 
+use super::commit_stage::StageClock;
 use super::key_wait::{Beat, slept};
 
 /// The outcome a routed run of `request` goes on with once `first`, the outcome of its `call`, ended: `first` itself,
@@ -27,12 +28,12 @@ use super::key_wait::{Beat, slept};
 /// from the poll; a poll whose preflight passed is the builder's admission, and says the run's admitted line first.
 /// While it waits it holds its drain marker ([`drain::Marker`]), let go once the wait ends. `run_called` is set once
 /// `first` or any attempt of the wait began its run call, a wait a Ctrl+C ends included. `None` for a Ctrl+C during
-/// the wait.
+/// the wait. A commit's `stage` waits no longer than its clock lets it, and is then refused `full`.
 pub(super) fn behind_drain(
     client: &mut dyn RemoteClient,
     call: &RemoteCall<'_>,
     first: RemoteOutcome,
-    (request, run_called): (&RunRequest, &mut bool),
+    (request, run_called, stage): (&RunRequest, &mut bool, Option<StageClock>),
     console: &mut Console,
 ) -> Option<Behind> {
     *run_called |= first.run_called;
@@ -47,7 +48,7 @@ pub(super) fn behind_drain(
     loop {
         console.err(&drain_waiting_line(drain));
         let marker = held_marker(call, console);
-        let waited = waited_out(client, call, drain, (poll, &mut beat), console);
+        let waited = waited_out(client, call, drain, (poll, &mut beat, stage), console);
         end_marker(marker, console);
         let passed = match waited? {
             WaitEnd::Polled { last, passed } => {
@@ -68,7 +69,7 @@ pub(super) fn behind_drain(
             console.err(&drain_admitted_line(drain, Timestamp::now().as_second()));
         }
         let admitted = Instant::now();
-        let ran = client.run(call);
+        let ran = call_again(client, call, stage);
         *run_called |= ran.run_called;
         match ran.draining {
             Some(again) => drain = again,
@@ -82,6 +83,18 @@ pub(super) fn behind_drain(
     }
 }
 
+/// Calls the builder once more after a wait: a commit's `stage` with what is left of the commit's ceiling now, any other
+/// run as it called it first.
+fn call_again(client: &mut dyn RemoteClient, call: &RemoteCall<'_>, stage: Option<StageClock>) -> RemoteOutcome {
+    let Some(stage) = stage else {
+        return client.run(call);
+    };
+    client.run(&RemoteCall {
+        timeout: stage.left().ceiling,
+        ..call.clone()
+    })
+}
+
 /// What a routed run's waits after its call may use: the run's request, whose seams set each wait's poll
 /// (`--test-drain-poll-ms`) and heartbeat (`--test-heartbeat-ms`), what is left of the run's remote budget for its waits
 /// for a builder slot, the time the run's slot waits have taken, which those waits add to (a wait for a push adds
@@ -90,6 +103,8 @@ pub(super) struct SlotWait<'w> {
     pub(super) request: &'w RunRequest,
     pub(super) left: Duration,
     pub(super) waited: &'w mut Duration,
+    /// The clock of a commit's stage, which bounds its slot and drain waits; `None` for any other run.
+    pub(super) stage: Option<StageClock>,
     /// Set once any call of the attempt began its run call, however the waits end, a Ctrl+C included.
     pub(super) run_called: &'w mut bool,
     /// The push-pending marker ([`installed::push_pending_path`]) a run that the builder refused `version` waits on
@@ -326,7 +341,7 @@ fn after_push(
 
 /// The outcome a routed run of `call` goes on with once `first`, the outcome of its call, ended. Each call of the
 /// attempt is judged in turn: one the builder's drain refused waits behind the drain ([`behind_drain`]), unbounded by
-/// the remote budget; one the builder refused `full` while some of the budget is `left` waits for a slot there
+/// the remote budget but for a commit's stage; one the builder refused `full` while some of the budget is `left` waits for a slot there
 /// ([`behind_full`]), whose own time alone counts into the `waited` of `wait`; one the builder refused `version` while
 /// the push-pending marker of `wait` is fresh and names this gate's build waits for the push ([`behind_push`]), its time
 /// counted into no budget; any other is the outcome. A slot or push wait a poll ends, or a push wait whose marker stops
@@ -343,13 +358,14 @@ pub(super) fn after_waits(
         request,
         left,
         waited,
+        stage,
         run_called,
         pending,
     } = wait;
     let mut watch = pending.map(PushWatch::new);
     let (mut outcome, mut admitted, mut spent) = (first, None, Duration::ZERO);
     loop {
-        let behind = behind_drain(client, call, outcome, (request, &mut *run_called), console)?;
+        let behind = behind_drain(client, call, outcome, (request, &mut *run_called, stage), console)?;
         admitted = behind.admitted.or(admitted);
         outcome = behind.outcome;
         if let Some(watch) = watch.as_mut()
@@ -361,6 +377,7 @@ pub(super) fn after_waits(
             continue;
         }
         let rest = left.saturating_sub(spent);
+        let rest = stage.map_or(rest, |stage| stage.wait(Some(rest)));
         if !waits_for_slot(&outcome, rest, call) {
             return Some(Behind { outcome, admitted });
         }
@@ -380,7 +397,7 @@ pub(super) fn after_waits(
             SlotEnd::Drained(polled) => outcome = polled,
             SlotEnd::Polled => {
                 admitted = Some(Instant::now());
-                outcome = client.run(call);
+                outcome = call_again(client, call, stage);
                 *run_called |= outcome.run_called;
             }
         }
@@ -468,17 +485,22 @@ enum WaitEnd {
 
 /// Waits behind the builder drain from `drain`, the last one seen, until a poll admits the run of `call` or ends its
 /// wait: polls the builder every `poll` and says the still-waiting line whenever `beat` says it is due; `None` once a
-/// Ctrl+C ends the wait.
+/// Ctrl+C ends the wait. A commit's `stage` whose clock lets it wait no longer is refused `full`.
 fn waited_out(
     client: &mut dyn RemoteClient,
     call: &RemoteCall<'_>,
     mut drain: Drain,
-    (poll, beat): (Duration, &mut Beat),
+    (poll, beat, stage): (Duration, &mut Beat, Option<StageClock>),
     console: &mut Console,
 ) -> Option<WaitEnd> {
     loop {
-        if !slept(poll, call.interrupt) {
+        let nap = stage.map_or(poll, |stage| stage.wait(Some(poll)));
+        if !slept(nap, call.interrupt) {
             return None;
+        }
+        if stage.is_some() && nap.is_zero() {
+            let why = "the builder's drain outlasted the stage's wait".to_owned();
+            return Some(WaitEnd::Ended(Box::new(RemoteOutcome::refused(FallbackReason::Full, why))));
         }
         if let Some(waited) = beat.due() {
             console.err(&drain_still_waiting_line(waited, drain.place));

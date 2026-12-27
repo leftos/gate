@@ -1,7 +1,7 @@
 //! A commit's pre-commit stage, routed and applied.
 
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gate_router::RemoteRun;
 use gate_state::{RemoteTag, StageFacts, StageOutcome};
@@ -42,6 +42,78 @@ enum Staging {
     Ended(Ended),
 }
 
+/// The clock of a commit's stage: the commit's one ceiling, which the stage's attempts, their waits and the hooks run
+/// here after a fallback all share.
+#[derive(Clone, Copy)]
+pub(super) struct StageClock {
+    /// The commit's own figures, whose ceiling the stage started with.
+    figures: Figures,
+    started: Instant,
+    /// The time the stage's client claimed beside the time that passed ([`RemoteClient::take_claimed`](crate::remote::RemoteClient::take_claimed)).
+    claimed: Duration,
+}
+
+impl StageClock {
+    /// The clock of a stage that starts now under the commit's `figures`.
+    pub(super) fn start(figures: Figures) -> StageClock {
+        StageClock {
+            figures,
+            started: Instant::now(),
+            claimed: Duration::ZERO,
+        }
+    }
+
+    /// Counts `time` the stage's client claimed as the stage's own.
+    pub(super) fn claim(&mut self, time: Duration) {
+        self.claimed += time;
+    }
+
+    fn total(self) -> Duration {
+        Duration::from_secs(self.figures.ceiling)
+    }
+
+    fn elapsed(self) -> Duration {
+        self.started.elapsed() + self.claimed
+    }
+
+    /// The commit's figures with what is left of its ceiling now, which an attempt that starts now is sent and the
+    /// commit starts under.
+    pub(super) fn left(self) -> Figures {
+        left_after(self.figures, self.elapsed())
+    }
+
+    /// How long a wait of the stage that starts now, whose own bound is `own`, may last ([`stage_wait`]).
+    pub(super) fn wait(self, own: Option<Duration>) -> Duration {
+        stage_wait(self.total(), self.elapsed(), own)
+    }
+
+    /// Whether the stage tries another builder now, after an attempt that took `took` ([`tries_next`]).
+    fn tries_next(self, took: Duration) -> bool {
+        tries_next(self.total(), self.elapsed(), took)
+    }
+}
+
+/// The part of a commit's ceiling `total` its stage keeps for the hooks run here: half of it, a floor, as nothing
+/// measures how long the hooks take here.
+fn kept_here(total: Duration) -> Duration {
+    total / 2
+}
+
+/// How long a wait of a commit's stage may last before the stage's command starts, once `elapsed` of the commit's
+/// ceiling `total` passed: its `own` bound, `None` for a wait with none, cut to what is left above the time kept for the
+/// hooks here ([`kept_here`]).
+pub(super) fn stage_wait(total: Duration, elapsed: Duration, own: Option<Duration>) -> Duration {
+    let room = total.saturating_sub(elapsed).saturating_sub(kept_here(total));
+    own.map_or(room, |own| own.min(room))
+}
+
+/// Whether a commit's stage tries another builder once `elapsed` of the commit's ceiling `total` passed, its refused
+/// attempt having taken `took`: only when a next attempt as long still leaves the time kept for the hooks here
+/// ([`kept_here`]).
+pub(super) fn tries_next(total: Duration, elapsed: Duration, took: Duration) -> bool {
+    total.saturating_sub(elapsed) >= took + kept_here(total)
+}
+
 /// prek's status as the release's `stage` journals it, and how the stage ended, from the client's `outcome` of a stage
 /// whose command started: no status when its result never came back, which refuses the commit.
 fn stage_outcome(outcome: &RemoteOutcome) -> (Option<i64>, StageOutcome) {
@@ -73,11 +145,15 @@ impl Run<'_> {
     /// whose command started ([`Run::journal_stage`]). The commit starts under what is left of its ceiling once a stage
     /// fell back before its command ran, or once its hooks passed ([`Run::after_stage`]); a Ctrl+C before its command
     /// started ends it as one before a command started does, its log reopened, so its slot is released as any run's.
+    ///
+    /// The stage's builders, their waits and the hooks here share that one ceiling ([`StageClock`]): each attempt is sent
+    /// what is left of it as it starts, and the waits before the command and the builders after the first are given
+    /// only the time above what is kept for the hooks here ([`stage_wait`], [`tries_next`]).
     fn stage(&mut self, remote: &RemoteRun, figures: Figures, console: &mut Console) -> Staging {
         console.err(&format!("gate: running the commit's pre-commit hooks on {}", remote.builder.alias));
-        let started = Instant::now();
+        let clock = StageClock::start(figures);
         self.close_log(console);
-        self.staging = Some(figures);
+        self.staging = Some(clock);
         self.tag = Some(RemoteTag {
             host: remote.builder.alias.clone(),
             key: remote.key.clone(),
@@ -85,7 +161,7 @@ impl Run<'_> {
         });
         let mut hold = Hold::nothing();
         let (remotely, _) = self.try_builders(remote, &mut hold, console);
-        self.staging = None;
+        let clock = self.staging.take().unwrap_or(clock);
         // A fallback took the tag; the stage then names the builder it was decided for.
         let host = self.tag.take().map_or_else(|| remote.builder.alias.clone(), |tag| tag.host);
         if let Some(taken) = hold.taken.take() {
@@ -93,8 +169,8 @@ impl Run<'_> {
             drop(taken);
             slots::wake_waiters(self.root, &mut self.survey, console);
         }
-        self.journal_stage(&remotely, &host, &remote.key, started);
-        let figures = left_after(figures, started.elapsed());
+        self.journal_stage(&remotely, &host, &remote.key, clock.started);
+        let figures = clock.left();
         match remotely {
             Remotely::Interrupted => {
                 self.open_log(console);
@@ -111,6 +187,22 @@ impl Run<'_> {
             }
             Remotely::HandOver(_) => unreachable!("a commit's stage never hands over"),
         }
+    }
+
+    /// How long the attempt that began at `begun` took, its waits and the time its client claims beside it included,
+    /// which a commit's stage counts as its own.
+    pub(super) fn attempt_took(&mut self, begun: Instant) -> Duration {
+        let claimed = self.client.take_claimed();
+        if let Some(stage) = self.staging.as_mut() {
+            stage.claim(claimed);
+        }
+        begun.elapsed() + claimed
+    }
+
+    /// Whether the run is a commit's stage whose refused attempt, having taken `took`, leaves too little of the commit's
+    /// ceiling to try another builder ([`tries_next`]).
+    pub(super) fn keeps_time_here(&self, took: Duration) -> bool {
+        self.staging.is_some_and(|stage| !stage.tries_next(took))
     }
 
     /// How the commit goes on once its stage's command ran on `host`, as the client's `outcome` says: it starts under

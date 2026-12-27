@@ -21,6 +21,7 @@ use crate::wait;
 use crate::warm;
 use crate::worktree_record;
 
+use super::commit_stage::StageClock;
 use super::remote_call::{CallParts, Remotely, call_of, routed_env, waits_its_ceiling, warmth_of};
 use super::{BRIEF_KEY_WAIT, HOLDER_GRACE, KEY_WAIT, KeyTake, Run, Untaken};
 
@@ -413,7 +414,7 @@ impl Run<'_> {
 
     /// The wait of the routed run `remote` for a work folder once it said it waits: slice by slice ([`Run::key_slice`])
     /// until one is held, a Ctrl+C, or `bound` is spent, which a live drain marker holds off and a holder about to end
-    /// lengthens ([`PastBound`]), saying the still-waiting line each heartbeat; a warm-up that took the worktree's own
+    /// lengthens ([`PastBound`]), though neither past what a commit's stage may wait ([`Run::key_wait_over`]), saying the still-waiting line each heartbeat; a warm-up that took the worktree's own
     /// folder meanwhile ends it for a run that keeps the short wait. How it ended, and how long it waited.
     fn waited_key<'k>(
         &self,
@@ -435,7 +436,7 @@ impl Run<'_> {
             }
             // A run of the worktree waiting behind a builder's drain may hold the key, which is the worktree's on every
             // builder: a live marker of any of them holds the bound off.
-            if bound.spent(beat.waited(), &self.root.path, console) && !past.waits_on(beat.waited(), &self.root.path, console) {
+            if self.key_wait_over(beat.waited(), (&mut bound, &mut past), console) {
                 return (KeyEnd::Busy, beat.waited());
             }
             if let Some(waited) = beat.due() {
@@ -453,6 +454,13 @@ impl Run<'_> {
                 ));
             }
         }
+    }
+
+    /// Whether a wait of `waited` for the work folder ends busy: past its `bound` with nothing holding it off or lengthening
+    /// it (`past`), or, for a commit's stage, once its clock lets it wait no longer, whatever does.
+    fn key_wait_over(&self, waited: Duration, (bound, past): (&mut Bound, &mut PastBound<'_>), console: &mut Console) -> bool {
+        self.staging.is_some_and(|stage| stage.wait(None).is_zero())
+            || (bound.spent(waited, &self.root.path, console) && !past.waits_on(waited, &self.root.path, console))
     }
 
     /// What the wait for the work folder of `key` of the routed run `remote`, whose bound is `limit`, reads of the key's
@@ -509,8 +517,8 @@ impl Run<'_> {
             || self.rerouted_for.is_some()
     }
 
-    /// Whether the run is a commit's stage, or runs in a hook a commit's stage started.
-    fn staged(&self) -> bool {
+    /// Whether the run is a commit's stage, or runs in the hooks of a commit run.
+    pub(super) fn staged(&self) -> bool {
         self.staging.is_some() || self.nesting.hook_of_commit()
     }
 
@@ -867,4 +875,23 @@ pub(super) fn remote_left(request: &RunRequest, desktop: bool, rerouted: bool, w
     } else {
         wait::remote_budget(request, desktop).saturating_sub(waited)
     }
+}
+
+/// How long a routed run of `request` may still wait for a builder slot after `waited`: what is left of its remote budget
+/// ([`remote_left`]), or, for a run `staged` on a commit's ceiling that may run here, a commit's stage and a gate in a
+/// commit's hooks alike, of the short one ([`wait::stage_budget`]). The clock of a commit's `stage` cuts it further
+/// ([`StageClock::wait`]); a gate in a commit's hooks has none.
+pub(super) fn slot_wait_left(
+    request: &RunRequest,
+    (desktop, rerouted): (bool, bool),
+    (staged, stage): (bool, Option<StageClock>),
+    waited: Duration,
+) -> Duration {
+    let short = staged && !rerouted && !wait::never_runs_here(request, desktop);
+    let left = if short {
+        wait::stage_budget(request).saturating_sub(waited)
+    } else {
+        remote_left(request, desktop, rerouted, waited)
+    };
+    stage.map_or(left, |stage| stage.wait(Some(left)))
 }

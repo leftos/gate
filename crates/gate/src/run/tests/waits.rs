@@ -16,6 +16,8 @@ use crate::installed;
 use crate::remote::drain::Drain;
 use crate::remote::{REFUSED, RemoteCall, RemoteClient, RemoteOutcome};
 use crate::run::builder_wait::{Behind, NotMine, Pending, PushWatch, SlotWait, after_waits, may_wait_for_push, nap};
+use crate::run::commit_stage::StageClock;
+use crate::run::key_wait::Figures;
 use crate::wait::scratch::{Scratch, request};
 
 /// A client each of whose calls began its run call and ended as `ended` makes it, and whose drain or slot poll
@@ -123,6 +125,7 @@ fn a_ctrl_c_ending_a_full_or_drain_wait_after_the_run_call_began_still_lists_the
             request: &request,
             left: Duration::from_secs(3600),
             waited: &mut waited,
+            stage: None,
             run_called: &mut run_called,
             pending: None,
         };
@@ -199,6 +202,7 @@ fn waited(test: &str, first: RemoteOutcome, runs: Vec<(RemoteOutcome, bool)>, po
         request: &request,
         left: Duration::from_secs(3600),
         waited: &mut waited,
+        stage: None,
         run_called: &mut run_called,
         pending: None,
     };
@@ -235,6 +239,37 @@ fn a_ctrl_c_ending_a_drain_wait_after_a_later_call_began_its_run_call_still_list
 
     assert!(interrupted, "the Ctrl+C ends the wait");
     assert!(run_called, "a later call began its run call, so the builder is listed");
+}
+
+#[test]
+fn a_commit_stage_s_drain_wait_past_its_bound_is_refused_full() {
+    let scratch = Scratch::new("stage-drain-wait-over");
+    let log = scratch.path().join("out.log");
+    let interrupt = Interrupt::install().expect("the console handler is installed");
+    let request = request(Slot::Heavy);
+    let call = waiting_call(&scratch, &log, interrupt);
+    // No call and no poll is planned: the client fails the test when the wait makes one.
+    let mut client = Scripted {
+        runs: VecDeque::new(),
+        polls: VecDeque::new(),
+        interrupt,
+    };
+    let mut stage = StageClock::start(Figures { ceiling: 7200, usual: None });
+    stage.claim(Duration::from_secs(3600));
+    let (mut waited, mut run_called) = (Duration::ZERO, false);
+    let wait = SlotWait {
+        request: &request,
+        left: Duration::from_secs(3600),
+        waited: &mut waited,
+        stage: Some(stage),
+        run_called: &mut run_called,
+        pending: None,
+    };
+
+    let behind = after_waits(&mut client, &call, drained(false), wait, &mut Console::new()).expect("no Ctrl+C ended the wait");
+
+    assert_eq!(behind.outcome.fallback(), Some(FallbackReason::Full), "{:?}", behind.outcome);
+    assert!(behind.admitted.is_none(), "the builder never admitted it");
 }
 
 /// What a push-wait case's client does once it answered a poll, before the wait's next pass.
@@ -384,6 +419,7 @@ fn pushed(test: &str, start: Start, (runs, polls): (Vec<RemoteOutcome>, Vec<(Rem
         request: &request,
         left: Duration::from_secs(3600),
         waited: &mut waited,
+        stage: None,
         run_called: &mut run_called,
         pending: start.waits.then(|| marker.clone()),
     };

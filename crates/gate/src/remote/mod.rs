@@ -185,6 +185,12 @@ pub(crate) trait RemoteClient {
     /// holds the run back, an `unreachable` fallback for a builder the poll could not reach or a poll the client
     /// killed, and any other end once the builder admits the run, which then starts a full attempt ([`RemoteClient::run`]).
     fn poll_drain(&mut self, call: &RemoteCall<'_>) -> RemoteOutcome;
+
+    /// The time the client's runs claim they took, beside the time they did, since it was last asked: none but for the
+    /// scripted client's `spent` steps.
+    fn take_claimed(&mut self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// How a client's wait for the work-folder key's lock ended.
@@ -785,7 +791,8 @@ mod snapshot_only {
 /// for every builder without a block of its own, and an alias has one block at most. `lost-after-start` marks the
 /// outcome as a connection lost after the command started, for a `refuse unreachable` or `refuse rebooted` beside it.
 /// `run-called` marks the run call as begun, so a `refuse` beside it is the box's own, and `detail <text>` sets the
-/// outcome's detail, as a failed push's partial-clone hint does.
+/// outcome's detail, as a failed push's partial-clone hint does. `spent <seconds>` claims the attempt took those seconds
+/// more than it did, which a commit's stage counts as its own time.
 #[cfg(feature = "test-seams")]
 mod scripted {
     use std::fs;
@@ -865,12 +872,16 @@ mod scripted {
         RunCalled,
         /// Sets the outcome's detail, as a failed push's partial-clone hint does.
         Detail(String),
+        /// Claims the attempt took this much longer than it did.
+        Spent(Duration),
     }
 
     pub(crate) struct ScriptedClient {
         steps: Vec<Step>,
         /// The calls made so far, runs and drain polls together.
         calls: usize,
+        /// The time the `spent` steps of its runs claim, until it is read.
+        claimed: Duration,
     }
 
     impl ScriptedClient {
@@ -878,7 +889,13 @@ mod scripted {
         pub(crate) fn load(path: &Path) -> Result<ScriptedClient, String> {
             let cannot = |why: String| format!("gate: cannot use the remote client's steps {}: {why}", path.display());
             let text = fs::read_to_string(path).map_err(|error| cannot(error.to_string()))?;
-            parse(&text).map(|steps| ScriptedClient { steps, calls: 0 }).map_err(cannot)
+            parse(&text)
+                .map(|steps| ScriptedClient {
+                    steps,
+                    calls: 0,
+                    claimed: Duration::ZERO,
+                })
+                .map_err(cannot)
         }
 
         /// Counts a call of `call`, performs the `wait-at` and `interrupt-at` steps of its number, and ends it as the builder's drain
@@ -982,6 +999,9 @@ mod scripted {
                 outcome.lines.push(plan.dropped_line().to_owned());
             }
             for step in steps_for(&self.steps, call.host()) {
+                if let Step::Spent(time) = step {
+                    self.claimed += *time;
+                }
                 match perform(step, call, &mut outcome) {
                     Ok(true) => {}
                     Ok(false) => break,
@@ -989,6 +1009,10 @@ mod scripted {
                 }
             }
             outcome
+        }
+
+        fn take_claimed(&mut self) -> Duration {
+            std::mem::take(&mut self.claimed)
         }
     }
 
@@ -1082,6 +1106,10 @@ mod scripted {
                 .map(Step::InterruptAt)
                 .map_err(|_| format!("interrupt-at takes a call's number, got '{operand}'")),
             "refuse-at" => refuse_at(operand),
+            "spent" => operand
+                .parse()
+                .map(|seconds| Step::Spent(Duration::from_secs(seconds)))
+                .map_err(|_| format!("spent takes whole seconds, got '{operand}'")),
             "on" if !operand.is_empty() && !operand.contains(' ') => Ok(Step::On(operand.to_owned())),
             "on" => Err(format!("on takes one builder's alias, got '{operand}'")),
             other => Err(format!("unknown step '{other}'")),
@@ -1187,7 +1215,8 @@ mod scripted {
             | Step::DrainingAt(..)
             | Step::WaitAt(..)
             | Step::InterruptAt(_)
-            | Step::RefuseAt(..) => {}
+            | Step::RefuseAt(..)
+            | Step::Spent(_) => {}
         }
         true
     }

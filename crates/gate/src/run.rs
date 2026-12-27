@@ -53,7 +53,7 @@ mod take;
 
 #[cfg(test)]
 use builder_wait::{Answer, poll_answer};
-use commit_stage::{Forwarded, HandOver};
+use commit_stage::{Forwarded, HandOver, StageClock};
 pub(crate) use ending::end_leftovers;
 use ending::{Started, stop};
 use key_wait::{Figures, Lane};
@@ -364,9 +364,9 @@ struct Run<'a> {
     /// decision again as a heavy gate would ([`route::route_as_heavy`]). `None` for a run whose light parent lent it its
     /// slot, which never asked.
     would: Option<route::Decision>,
-    /// The commit's own figures while its pre-commit stage runs on a builder ([`Run::stage`]), which the stage's call
-    /// runs under in place of its remote take's; `None` at any other time.
-    staging: Option<Figures>,
+    /// The clock of the commit's one ceiling while its pre-commit stage runs on a builder ([`Run::stage`]), whose figures
+    /// the stage's take and call run under in place of the builder's; `None` at any other time.
+    staging: Option<StageClock>,
     /// A commit run's forwarder hooks folder and what its stage checked, from the folder's write before the child
     /// starts until the child's commit is checked ([`Run::check_commit`]); `None` for every other run.
     forwarded: Option<Forwarded>,

@@ -29,6 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS
 
 use crate::durations::{seed, seed_warm};
 use crate::remote_inputs::inputs_case;
+use crate::routing::routed_words;
 use crate::support::{
     ANSWERING, Case, FAKE_GATE, FAKE_SSH, FAKE_TOOL, GATE, GATE_VARIABLE, GIT_REDIRECTS, Go, HANG_GUARD, Junction, LOCAL_REASON, NetfxKey, Outcome,
     PREFLIGHT_SEAMS_VARIABLE, Running, STEPS_VARIABLE, allow_breakaway, assert_in_order, beside, build_version, calls, copy_tool, events, finish,
@@ -15122,7 +15123,11 @@ fn stage_gate_tuned(case: &Case, steps: &Path, tuned: &Tuned<'_>) -> Command {
 
 /// [`stage_gate_tuned`] running the commit `words`.
 fn stage_gate_words(case: &Case, steps: &Path, tuned: &Tuned<'_>, words: &[&str]) -> Command {
-    let mut gate = client_gate_tuned(case, "out.log", steps, tuned, words);
+    with_prek(case, client_gate_tuned(case, "out.log", steps, tuned, words))
+}
+
+/// `gate` with the case's prek folder first on its `PATH` and a committer of the suite's own.
+fn with_prek(case: &Case, mut gate: Command) -> Command {
     let path = gate
         .get_envs()
         .find(|(name, _)| *name == "PATH")
@@ -15404,6 +15409,87 @@ fn a_commit_stage_that_falls_back_before_its_command_runs_the_local_hooks() {
     assert_eq!(release["stage"]["outcome"], "fellBack", "{release}");
     let log = log_texts(&case.folder().join("out.log"));
     assert!(log.contains(STAGE_START), "the commit's log keeps its lines from before the stage: {log}");
+}
+
+/// The first builder of a two-builder stage case.
+const STAGE_FIRST: &str = "win-2";
+/// The ceiling, in seconds, of a two-builder stage case's commit.
+const TWO_BUILDER_CEILING: u64 = 7200;
+
+/// Runs the commit of a [`stage_case`] whose stage goes to `win-2`, then to `builder`, through the scripted client: the
+/// first performs `first` and refuses `version`, the second records its call and refuses too, so the commit runs its
+/// hooks here. Asserts the commit was made with them; its outcome, and the ceiling the second builder was sent, `None`
+/// when it was never called.
+fn two_builder_stage(name: &str, first: &[&str]) -> (Outcome, Option<u64>) {
+    let case = stage_case(name, &["write", "a.txt", "fixed"]);
+    let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let routing = json!({
+        "host": HOST,
+        "repos": { &repo: ["*tool*"] },
+        "commits": [&repo],
+        "builders": [{ "host": STAGE_FIRST, "os": "windows", "repos": { &repo: ["*tool*"] } }],
+    });
+    write_remote_json(&case, &routing.to_string());
+    let call = case.folder().join("ssh").join("call.json");
+    let record = format!("record {}", shown(&call));
+    let mut script = vec!["on win-2"];
+    script.extend(first);
+    script.extend(["refuse version", "on builder", record.as_str(), "refuse version"]);
+    let steps = case.folder().join("ssh").join("scripted.txt");
+    fs::write(&steps, script.join("\n")).expect("the step file can be written");
+    let steps = shown(&steps);
+    let ceiling = TWO_BUILDER_CEILING.to_string();
+    let mut words = routed_words("out.log", &steps, &[], &STAGE_COMMIT);
+    assert_eq!(words[3], "--timeout", "the ceiling's value follows it");
+    words[4] = &ceiling;
+    let base = git_out(&case, &[], &["rev-parse", "HEAD"]);
+
+    let outcome = finish(with_prek(&case, case.gate(&words)));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(local_hooks_ran(&case), "the commit ran its hooks here: {outcome:?}");
+    assert_eq!(git_out(&case, &[], &["rev-parse", "HEAD~1"]), base, "the commit was made: {outcome:?}");
+    let sent = call.exists().then(|| {
+        let text = fs::read_to_string(&call).expect("the record can be read");
+        let call: Value = serde_json::from_str(&text).expect("the record is JSON");
+        call["timeout"].as_u64().expect("the call has a ceiling")
+    });
+    (outcome, sent)
+}
+
+#[test]
+fn a_commit_stage_refused_early_tries_the_next_builder() {
+    let (outcome, sent) = two_builder_stage("client-stage-refused-early", &[]);
+
+    assert_in_order(
+        &outcome.stderr,
+        &["gate: remote win-2 version; trying builder", "gate: remote builder version; running here"],
+    );
+    let sent = sent.expect("the second builder is called");
+    assert!(sent <= TWO_BUILDER_CEILING, "it is sent no more than the commit's ceiling: {sent}");
+}
+
+#[test]
+fn a_commit_stage_refused_late_keeps_the_time_left_for_the_hooks_here() {
+    let (outcome, sent) = two_builder_stage("client-stage-refused-late", &["spent 4000"]);
+
+    let line = "gate: remote win-2 version; running here, builder not tried: the hooks here need the time left";
+    said_once(&outcome, &[line]);
+    assert_eq!(sent, None, "the second builder is never called: {outcome:?}");
+}
+
+#[test]
+fn a_commit_stage_sends_the_next_builder_the_ceiling_that_is_left() {
+    let (outcome, sent) = two_builder_stage("client-stage-ceiling-left", &["spent 600"]);
+
+    assert!(outcome.stderr.contains("gate: remote win-2 version; trying builder"), "{outcome:?}");
+    let sent = sent.expect("the second builder is called");
+    // The commit's own time so far comes off too, so the ceiling is bounded and not exact; more than half of it was left
+    // when the stage went on.
+    assert!(
+        sent <= TWO_BUILDER_CEILING - 600 && sent > TWO_BUILDER_CEILING / 2,
+        "it is sent the ceiling less the time spent: {sent}"
+    );
 }
 
 /// The box refuses the stage `tools` after its checkout, the repo's stage preparation failed, before the command starts:

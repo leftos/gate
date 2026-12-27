@@ -26,6 +26,7 @@ use crate::resolve::ResolvedRoot;
 use crate::slots::{self, BuilderPool, ClaimOf, Pool, Survey, Taken, ThisGate};
 use crate::wait::{Arrival, UnderParent, Wait, Waited};
 
+use super::commit_stage::StageClock;
 use super::key_wait::Figures;
 use super::remote_call::{Hold, Refusal, Remotely, take_event};
 use super::{Run, say_ceiling, say_expected};
@@ -245,9 +246,7 @@ impl Run<'_> {
             .map(|run| (BuilderPool::of(&run.builder), run.builder.alias.as_str()))
             .collect();
         let mut wait = Wait::queue_listed(self.root, (pool, &others), arrival, self.host, console);
-        if let Some(left) = left {
-            wait.limit_to(left);
-        }
+        self.limit_wait(&mut wait, left);
         // Only a light run its start decision kept here may be sent to a builder by a critical request; one that routed
         // and fell back here is never rerouted ([`Run::may_reroute`]).
         if matches!(pool, Pool::Local(gate_state::SlotKind::Light)) && self.would.is_some() && self.may_reroute && !self.request.names_builders() {
@@ -308,6 +307,8 @@ impl Run<'_> {
         let parent_pid = self.nesting.uncovering().map(|parent| parent.pid);
         self.routing.parent_pid = parent_pid;
         let (figures, resolved) = Figures::resolved(self.request.timeout, estimate.as_ref());
+        // A commit's stage runs under what is left of the commit's own ceiling, not one of the builder's.
+        let figures = self.staging.map_or(figures, StageClock::left);
         let (mut taker, survey) = self.taker(parent_pid, expected.as_ref(), figures.ceiling);
         taker.took(taken, pool, waited, survey, console);
         for line in took_line.into_iter().chain(short_lines) {
@@ -315,6 +316,17 @@ impl Run<'_> {
         }
         say_expected(estimate.as_ref(), resolved, console);
         (Taking::Took(took, figures), index)
+    }
+
+    /// Limits `wait` to `left`, when given ([`Wait::limit_to`]), and a commit's stage's also to what its clock lets it
+    /// wait, which no drain marker holds off ([`Wait::stop_at`]).
+    fn limit_wait(&self, wait: &mut Wait<'_>, left: Option<Duration>) {
+        if let Some(left) = left {
+            wait.limit_to(left);
+        }
+        if let Some(stage) = self.staging {
+            wait.stop_at(stage.wait(None));
+        }
     }
 
     /// The figures of a run its light parent lent its slot as it waited, the lend decided holding the beside mutex
