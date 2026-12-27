@@ -2395,7 +2395,7 @@ pub(crate) fn declare_desktop(case: &Case, allowed: &[&str]) {
 }
 
 /// Writes `text` as the case's `.gate/local.toml`.
-fn declare_local(case: &Case, text: &str) {
+pub(crate) fn declare_local(case: &Case, text: &str) {
     let folder = case.folder().join(".gate");
     fs::create_dir_all(&folder).expect("the .gate folder can be made");
     fs::write(folder.join("local.toml"), text).expect("the declaration can be written");

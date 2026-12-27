@@ -5,20 +5,22 @@
 //! file or the new one. No line names a `host` the file holds.
 //!
 //! `gate remote match` reads the file as routing does and prints the pattern a command would match and the list that
-//! holds it ([`gate_router::pattern_and_list_for`]), so nothing outside the gate needs a matcher of its own.
+//! holds it ([`gate_router::pattern_and_list_for`]), so nothing outside the gate needs a matcher of its own. Asked inside a
+//! worktree of that repo whose `.gate/local.toml` keeps the command here, it says so on a line after those two
+//! ([`gate_router::kept_here`]).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use gate_args::{RemoteMatchRequest, RemoteRequest, RemoteVerb};
-use gate_router::{Edit, EditRefusal, EditVerb, Edited, edit_remote_json, pattern_and_list_for};
+use gate_args::{RemoteMatchRequest, RemoteRequest, RemoteVerb, TestSeams};
+use gate_router::{Config, Edit, EditRefusal, EditVerb, Edited, Facts, LocalReason, edit_remote_json, escaped, kept_here, pattern_and_list_for};
 use jiff::Timestamp;
 
 use crate::answer::FAILED_STATUS;
 use crate::console::Console;
 use crate::resolve::Environment;
-use crate::route;
+use crate::route::{self, Machine};
 
 /// The last number a backup's name takes when the names before it are taken.
 const LAST_BACKUP_NUMBER: u32 = 99;
@@ -49,7 +51,8 @@ pub(crate) fn remote(request: &RemoteRequest, environment: &Environment, console
 
 /// Runs `gate remote match` and returns its exit status: 0 with the first pattern of the repo that matches the text on
 /// stdout and the list holding it on the line after, 1 with nothing on it when none matches, or
-/// [`CANNOT_ANSWER_STATUS`] saying why on stderr when `remote.json` cannot be read.
+/// [`CANNOT_ANSWER_STATUS`] saying why on stderr when `remote.json` cannot be read. The status answers for the routing
+/// pattern alone: what the worktree's `.gate/local.toml` says of a match ([`say_kept_here`]) leaves it 0.
 pub(crate) fn remote_match(request: &RemoteMatchRequest, environment: &Environment, console: &mut Console) -> u32 {
     let Some(path) = route::remote_json_path(environment.local_app_data.as_deref()) else {
         console.err("remote: no remote.json: LOCALAPPDATA is not an absolute folder");
@@ -70,9 +73,33 @@ pub(crate) fn remote_match(request: &RemoteMatchRequest, environment: &Environme
         Some((pattern, list)) => {
             console.out(&pattern);
             console.out(&format!("in {list}"));
+            say_kept_here(request, &config, environment, console);
             0
         }
         None => u32::from(FAILED_STATUS),
+    }
+}
+
+/// Says on stdout that the `.gate/local.toml` of the worktree the gate is run in keeps the matched command here, or has
+/// a problem that keeps every command here, when that worktree is one of the repo asked about; nothing otherwise, or
+/// outside a git worktree. Says on stderr why it cannot tell, when git cannot give the worktree.
+fn say_kept_here(request: &RemoteMatchRequest, config: &Config, environment: &Environment, console: &mut Console) {
+    let machine = Machine::new(environment, &TestSeams::default());
+    machine.hold_config(config);
+    let place = match machine.place() {
+        Ok(Some(place)) => place,
+        Ok(None) => return,
+        Err(why) => {
+            console.err(&format!("remote: cannot tell whether .gate/local.toml keeps it here: {}", escaped(&why)));
+            return;
+        }
+    };
+    match kept_here(&request.repo, &place, &request.text, &machine) {
+        Some(reason @ LocalReason::LocalFile { .. }) => {
+            console.out(&format!("{}; every command stays here until it reads", reason.reason()));
+        }
+        Some(reason) => console.out(&reason.reason()),
+        None => {}
     }
 }
 

@@ -293,7 +293,7 @@ Always add `checkout` to any change that touches a suite file or adds a seam.
 | warm.rs (gate), suite module `warm` (tests/suite/warm.rs) | `-E '(binary(suite) and test(/^(warm\|check)::/)) or (binary(gate) and test(/^warm::/))'`; add `checkout` for a suite edit, and the `remote_client` and `routing` filtersets for a change to what the suite imports from them |
 | gate-router watch.rs, env.rs | `-E 'package(gate-router) or (binary(suite) and test(/^routing::/))'` |
 | gate-router spare.rs | `-E 'package(gate-router) or package(gate-wire) or package(gate-win32) or package(gate-box-unix) or (binary(suite) and test(/^(routing\|warm\|boxside)::/)) or (U and test(/^(route\|remote::payload\|boxside::run)::/))'` |
-| gate-router local.rs | `-E 'package(gate-router) or (binary(suite) and test(/^(routing\|cores)::/)) or (U and test(/^route::/))'` |
+| gate-router local.rs | `-E 'package(gate-router) or (binary(suite) and test(/^(routing\|cores\|remote_cmd)::/)) or (U and test(/^route::/))'` |
 | gate-router list.rs | `-E 'package(gate-router) or (binary(suite) and test(/^routing::/)) or (U and test(/^(route\|remote::payload)::/))'` |
 | gate-router edit.rs | `-E 'package(gate-router) or (binary(suite) and test(/^(remote_cmd\|routing)::/))'` |
 | gate-router windows.rs | `-E 'package(gate-router) or (binary(suite) and test(/^routing::/)) or (U and test(/^route::/))'` |

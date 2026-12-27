@@ -1500,7 +1500,7 @@ fn commit_stage(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Opti
 /// Why the builder is skipped, `None` when it is skipped without a word: the routing file no longer routes the gate,
 /// or no longer lists the builder as a Windows builder for the repo, or the worktree can no longer be found or opened.
 pub fn later_stage_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandidate) -> Result<RemoteRun, Option<String>> {
-    let config = configured(inputs, facts).map_err(|here| Some(kept_here(here)))?;
+    let config = configured(inputs, facts).map_err(|here| Some(why_skipped(here)))?;
     let place = facts
         .place()
         .map_err(Some)?
@@ -1532,8 +1532,8 @@ fn windows_builders(config: &Config, repo: &str) -> Vec<(Builder, String)> {
 /// A commit stage's run of the worktree at `place` on `builder`, its target settled as any run's ([`settle`]), with no
 /// later candidates; else why the worktree cannot be opened or settled, and the commit runs as it would with no stage.
 fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts) -> Result<RemoteRun, String> {
-    let opened = open(config, place, facts, |repo| config.is_routed(repo)).map_err(kept_here)?;
-    let target = settle(config, opened, builder, facts).map_err(kept_here)?;
+    let opened = open(config, place, facts, |repo| config.is_routed(repo)).map_err(why_skipped)?;
+    let target = settle(config, opened, builder, facts).map_err(why_skipped)?;
     Ok(RemoteRun {
         builder: target.builder,
         key: target.key,
@@ -3177,7 +3177,7 @@ fn opened_and_sent(
 /// keep here; a run given `--os` ([`Inputs::os`]) says why too for a candidate a steer-off rule moves off, and for one
 /// the routing file no longer gives that OS. The caller goes on to the next.
 pub fn later_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandidate) -> Result<RemoteRun, Option<String>> {
-    let config = eligible(inputs, facts).map_err(|here| Some(kept_here(here)))?;
+    let config = eligible(inputs, facts).map_err(|here| Some(why_skipped(here)))?;
     let (opened, drives, sent) = opened_again(&config, inputs, facts)?;
     let (builder, patterns) = still_listed(&config, inputs.os, &opened.repo, &candidate.alias)?;
     let builder = builder.clone();
@@ -3185,14 +3185,14 @@ pub fn later_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandid
     let mut proven = None;
     if inputs.desktop_hidden {
         // Read again, as the first pick read it: a hidden run that no longer matches never goes on without the desktop.
-        proven = desktop_pattern(&opened.place, &sent.words, facts).map_err(|here| Some(kept_here(here)))?;
+        proven = desktop_pattern(&opened.place, &sent.words, facts).map_err(|here| Some(why_skipped(here)))?;
         if let Some(refusal) = hidden_refusal(&config, &opened.repo, proven.as_ref()) {
             let line = refusal.line();
             return Err(Some(line.strip_prefix("gate: ").unwrap_or(&line).to_owned()));
         }
     }
     kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| match unkept {
-        Unkept::Here(here) => Some(kept_here(here)),
+        Unkept::Here(here) => Some(why_skipped(here)),
         steered_off => inputs.os.map(|_| unkept_why(steered_off)),
     })
 }
@@ -3202,10 +3202,10 @@ pub fn later_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandid
 ///
 /// # Errors
 ///
-/// Why the decision would now run it here ([`kept_here`]).
+/// Why the decision would now run it here ([`why_skipped`]).
 fn opened_again(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<OpenedAndSent, Option<String>> {
     let (mut opened, drives, sent) = opened_and_sent(config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
-        .map_err(|unopened| Some(kept_here(unopened.here(inputs.git_hook))))?;
+        .map_err(|unopened| Some(why_skipped(unopened.here(inputs.git_hook))))?;
     if inputs.os.is_some() {
         opened.built_here = BuiltHere::default();
     }
@@ -3520,7 +3520,7 @@ fn unopened_why(unopened: Unopened) -> Result<String, String> {
 
 /// Why a later candidate is not tried when the decision would now keep the run here: its reason
 /// ([`LocalReason::reason`]), or that it would stay here silently.
-fn kept_here(here: Here) -> String {
+fn why_skipped(here: Here) -> String {
     here.map_or_else(|| "the routing decision would now run it here".to_owned(), |reason| reason.reason())
 }
 
@@ -4249,6 +4249,19 @@ pub fn pattern_and_list_for(config: &Config, repo: &str, text: &str) -> Option<(
         .routes_with_lists(repo)
         .into_iter()
         .find_map(|(_, patterns, list)| first_match_text(patterns, text).map(|pattern| (pattern, list)))
+}
+
+/// Why the worktree's `.gate/local.toml` at `place` keeps a command of `repo` whose words, joined by single spaces, are
+/// `text` here: [`LocalReason::DeclaredLocal`] when one of its patterns matches `text` as it stands, the words not
+/// rewritten, or [`LocalReason::LocalFile`] when the file has a problem. `None` when it matches none, or when the
+/// worktree is not one of `repo`: its main checkout's [`repo_name`] is compared with `repo` in any letter case.
+#[must_use]
+pub fn kept_here(repo: &str, place: &Place, text: &str, facts: &dyn Facts) -> Option<LocalReason> {
+    if !eq_ignoring_case(&repo_name(&place.checkout), repo) {
+        return None;
+    }
+    let text = [text.to_owned()];
+    check_local(place, &[&text], facts).err().flatten()
 }
 
 /// The pattern a command of `repo` whose words, joined by single spaces, are `text` would match first: the pattern of

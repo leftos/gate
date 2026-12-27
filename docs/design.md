@@ -880,6 +880,10 @@ Test-seams builds accept hidden options on `prune` and no `--test-print-request`
 
 `gate remote match <repo> <text>` edits nothing: it reads `remote.json` as routing does and prints, on stdout, the first pattern of the repo's lists that matches `<text>`, the text taken as the command's words joined by single spaces (a journal line's `sentWords`), then `in <list>`, the list that holds it (`repos.<repo>` or `builders[<n>].repos.<repo>`), and exits 0. When no pattern matches, or the repo is not listed, it prints nothing and exits 1. A `remote.json` it cannot read says one `remote:` line on stderr and exits 2.
 
+Run inside a worktree of that repo, a match whose text the worktree's `.gate/local.toml` lists gets one more stdout line, `.gate/local.toml keeps it here (<pattern>)`: a run of the command stays on this PC. A file with a problem gives `.gate/local.toml: <problem>; every command stays here until it reads`. When git cannot give the worktree, stderr says `remote: cannot tell whether .gate/local.toml keeps it here: <why>`.
+
+The text is taken as it stands, without the path rewrite a run's words get. The exit status answers for the routing pattern alone, so it stays 0.
+
 A missing or unusable `remote.json` prints one `remote: ` line on stderr (the refusal texts below for the file) and exits 1. It takes no `--builder`, `--tag` or `--dry-run`. The local-run watcher asks it in place of a matcher of its own.
 
 `<section>` is one of `repos`, `first`, `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `desktop`, `desktopSession`, `siblings` or `carriedFolders`, and `<repo>` a key of that section.

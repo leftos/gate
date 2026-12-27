@@ -11,8 +11,8 @@ use gate_router::{
     BuildSettings, BuildTarget, Builder, BuilderOs, CARRIED_INPUT, Config, ConfigProblem, CrossBlocked, CrossTarget, DECLARED_NO_OUTPUTS_LINE,
     DROPPED_NO_BUILD_LINE, DotnetTarget, ElsewhereRead, Facts, FolderSends, GitignoredInput, Inputs, InstalledLayout, LocalReason, NO_OUTPUTS_LINE,
     Nested, PROJECT_EXTENSIONS, Pattern, PinRefusal, Place, RemoteRun, Route, SiblingFolder, Slot, Target, UsedTool, UserToolKind, build_settings,
-    builder_words, decide, dotnet_builds, dotnet_target, is_cargo, is_dotnet, is_prek_naming_files, is_usable_host, later_run, named_tree_paths,
-    pattern_for, pre_restore_words, sdk_build_target, target, without_no_build, without_no_restore, work_folder_key,
+    builder_words, decide, dotnet_builds, dotnet_target, is_cargo, is_dotnet, is_prek_naming_files, is_usable_host, kept_here, later_run,
+    named_tree_paths, pattern_for, pre_restore_words, sdk_build_target, target, without_no_build, without_no_restore, work_folder_key,
 };
 
 use crate::support::{FakeFacts, HEAD, ROOT, carried, fake_id, heavy, light, place_at, sibling_root, words};
@@ -9704,4 +9704,42 @@ fn a_project_input_outside_any_carried_folder_keeps_its_exact_entry_and_caps() {
         "{:?}",
         local_line(&route)
     );
+}
+
+/// What [`kept_here`] answers for `text`, asked of `repo` by a gate at the root of a worktree of `yaat` whose local file
+/// declares `cargo test*`.
+fn kept_for(repo: &str, text: &str) -> Option<LocalReason> {
+    let facts = FakeFacts {
+        local: Ok(patterns(&["cargo test*"])),
+        ..FakeFacts::at_root()
+    };
+    kept_here(repo, &place_at(""), text, &facts)
+}
+
+/// The answer of a local file that keeps a command matching `cargo test*` here.
+fn kept_by_cargo_test() -> LocalReason {
+    LocalReason::DeclaredLocal {
+        file: ".gate/local.toml".to_owned(),
+        pattern: "cargo test*".to_owned(),
+    }
+}
+
+#[test]
+fn a_text_the_local_file_s_pattern_matches_is_kept_here() {
+    assert_eq!(kept_for("yaat", "cargo test --workspace"), Some(kept_by_cargo_test()));
+}
+
+#[test]
+fn a_text_the_local_file_does_not_match_is_not_kept_here() {
+    assert_eq!(kept_for("yaat", "cargo build --workspace"), None);
+}
+
+#[test]
+fn a_repo_named_in_another_letter_case_is_the_worktree_s_own() {
+    assert_eq!(kept_for("YaAt", "cargo test --workspace"), Some(kept_by_cargo_test()));
+}
+
+#[test]
+fn another_repo_is_not_kept_here_by_this_worktree_s_local_file() {
+    assert_eq!(kept_for("other", "cargo test --workspace"), None);
 }

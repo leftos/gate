@@ -4,7 +4,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::support::{Case, Outcome, write_remote_json};
+use serde_json::json;
+
+use crate::routing::{declare_local, repo};
+use crate::support::{Case, Outcome, git_init, write_remote_json};
 
 /// A routing file as the rewrite lays it out.
 const ROUTING: &str =
@@ -237,4 +240,87 @@ fn remote_cmd_a_tag_names_the_backup() {
             _ => ch.is_ascii_digit(),
         });
     assert!(shape, "a yyyyMMddTHHmmssZ stamp: {name}");
+}
+
+/// A case with a git repo of its own whose `remote.json` lists `listed`, the repo's name when `None`, with the pattern
+/// `cargo test*`, and whose `.gate/local.toml` holds `local`.
+fn local_case(name: &str, listed: Option<&str>, local: &str) -> Case {
+    let case = Case::new(name);
+    git_init(&case);
+    let listed = listed.map_or_else(|| repo(&case), str::to_owned);
+    let routing = json!({ "host": "builder@example", "repos": { listed: ["cargo test*"] } });
+    write_remote_json(&case, &routing.to_string());
+    declare_local(&case, local);
+    case
+}
+
+#[test]
+fn a_match_the_worktree_s_local_file_keeps_here_says_so() {
+    let case = local_case("remote_match_kept", None, "patterns = ['cargo test*']\n");
+    let repo = repo(&case);
+
+    let outcome = case.run(&["remote", "match", &repo, "cargo test --workspace"]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(
+        lines(&outcome.stdout),
+        ["cargo test*", &format!("in repos.{repo}"), ".gate/local.toml keeps it here (cargo test*)"],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+}
+
+#[test]
+fn a_match_the_local_file_does_not_list_prints_two_lines() {
+    let case = local_case("remote_match_unlisted", None, "patterns = ['cargo build*']\n");
+    let repo = repo(&case);
+
+    let outcome = case.run(&["remote", "match", &repo, "cargo test --workspace"]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(lines(&outcome.stdout), ["cargo test*", &format!("in repos.{repo}")], "{outcome:?}");
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+}
+
+#[test]
+fn a_match_asked_of_another_repo_says_nothing_of_this_worktree_s_local_file() {
+    let case = local_case("remote_match_other_repo", Some("other"), "patterns = ['cargo test*']\n");
+
+    let outcome = case.run(&["remote", "match", "other", "cargo test --workspace"]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(lines(&outcome.stdout), ["cargo test*", "in repos.other"], "{outcome:?}");
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+}
+
+#[test]
+fn a_match_beside_a_local_file_with_a_problem_says_the_problem() {
+    let case = local_case("remote_match_local_problem", None, "patterns = 'a*'\n");
+    let repo = repo(&case);
+
+    let outcome = case.run(&["remote", "match", &repo, "cargo test --workspace"]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(
+        lines(&outcome.stdout),
+        [
+            "cargo test*",
+            &format!("in repos.{repo}"),
+            ".gate/local.toml: patterns is not an array (TOML string); every command stays here until it reads"
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+}
+
+#[test]
+fn no_match_of_a_text_the_local_file_lists_prints_nothing_and_ends_one() {
+    let case = local_case("remote_match_none_kept", None, "patterns = ['cargo build*']\n");
+    let repo = repo(&case);
+
+    let outcome = case.run(&["remote", "match", &repo, "cargo build --workspace"]);
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_eq!(outcome.stdout, "", "{outcome:?}");
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
 }
