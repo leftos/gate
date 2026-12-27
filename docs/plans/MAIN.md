@@ -11,14 +11,13 @@
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
 - [!] GATE-439 Trial routing all of delve-the-dungeon's work, Godot imports and test-all.ps1 included — High · Remote
 - [!] GATE-449 Trial routed commit hooks in delve-the-dungeon and ship the slim pass-through launcher — High · Remote
+- [/] GATE-568 Keep this PC's newer build output when a builder sends its older one — High · Remote
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
 - [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
 - [ ] GATE-1361 Keep the runs on the Windows builder from using all its memory — High · Remote
 - [/] GATE-1363 Offer the Mac mini every test, format and check it can run — High · Remote
-- [ ] GATE-1380 Install Pester 5 on the Windows builder and route game-dev-tools' PowerShell tests — High · Remote
-- [ ] GATE-1381 Install jq on the Windows builder for claude-config's routed tests — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
@@ -171,7 +170,6 @@
 - [ ] GATE-555 Check whether a local kill mid-build leaves half-written outputs in a worktree
 - [ ] GATE-565 Make gate push and the builder installer respect a standing builder drain
 - [ ] GATE-566 Gate the builder's git push and fetch by drain session
-- [ ] GATE-568 Check whether an OutputsFull pack puts an older builder build over a newer local one
 - [ ] GATE-569 Finish the interrupted-command clear: pid fallback, undeletable files, warm line
 - [ ] GATE-572 Refuse routing when the builder's work drive is under a free-space floor
 - [ ] GATE-575 Close the narrow windows in the interrupted-command clear
@@ -248,7 +246,6 @@
 - [ ] GATE-832 Keep a routed run's output tree consistent when a local process holds an installed file
 - [ ] GATE-845 Refresh a drain barrier only while it still stands, so a re-raise never undoes a lift
 - [ ] GATE-846 Leave the box call's ancestors out of the Windows box's drain count, as the Unix box does
-- [ ] GATE-848 Name the builder on a routed run's FAILED line, as the passed line does
 - [ ] GATE-850 Let the Unix box take the failure-cap test seam and test its caps
 - [ ] GATE-851 Measure and cut the failure globs' manifest cost on passing runs
 - [ ] GATE-852 Count only carried bytes toward the failure outputs' 1 GiB total
@@ -264,7 +261,6 @@
 - [ ] GATE-896 Name only the withheld bin folders stale after a Mac run whose bins were withheld
 - [ ] GATE-897 Make both boxes' slots look agree on links at slots and on read errors, and share its helpers
 - [ ] GATE-899 Report a job member that reuses a pid an assignment marked, after a lost join message
-- [ ] GATE-902 Say when a routed run's command changed no file, instead of printing no sync-back line
 - [ ] GATE-904 Read more MSBuild file-writing switches and binlog forms for a routed run's outputs
 - [ ] GATE-905 Measure and polish the refusal of a routed run whose log is in another worktree
 - [ ] GATE-906 Check an ssh put's length and SHA-256 on the box, as the data channel put does
@@ -311,7 +307,6 @@
 - [ ] GATE-1023 Check the commit against the routed hooks' tree on the watch-error path too
 - [ ] GATE-1024 Refuse a single-repo back ref the box said it never made
 - [ ] GATE-1029 Polish the console output of a routed commit stage
-  - [ ] GATE-1030 Do not repeat a commit stage's lines in the run's closing tail
   - [ ] GATE-1031 Say the global.json sdk-pin note once per run
 - [ ] GATE-1055 Guard the launcher's CLI value options against gate-args drift
 - [ ] GATE-1063 Close the stage prep's two edge cases: ceiling share and repeats across builders
@@ -354,7 +349,8 @@
 - [ ] GATE-1340 Say in a run's log that it waits behind a builder's drain, instead of repeating the version line
 - [ ] GATE-1351 Keep a drain record another run is removing from failing a routed run's slot step
 - [ ] GATE-1374 Let no write to a stalled client delay the Windows box's kill of a command past its ceiling
-- [ ] GATE-1379 Say in gate remote match when .gate/local.toml keeps the command here
+- [ ] GATE-1383 Settle how long a light run waits for a work folder whose holder is itself queued for a slot
+- [ ] GATE-1384 Keep the installed record true when a gate is killed in the middle of installing outputs
 
 ## Cutover sweep
 
@@ -429,9 +425,7 @@
 - [ ] GATE-454 Give a first install's failed build a log to point at
 - [ ] GATE-457 Close the slim launcher's leftover edge cases
 - [ ] GATE-458 Make gate cutover's flag lines true now that the launcher ignores the flag
-- [ ] GATE-1231 route-local-runs: take row 6 when a routable build only feeds local engine runs
 - [ ] GATE-483 Trust the MSYS keeper's usr\bin by check_installed_file, not owner alone
-- [ ] GATE-1232 route-local-runs: arm the watch from a REPL-only session under the 2 h shell cap
 - [ ] GATE-485 Measure whether a routed command can steer the elevated box's tool lookup through HKCU PATH
 - [ ] GATE-487 Start the box's npm install as node.exe with npm-cli.js, not through the npm.cmd shim
 - [ ] GATE-490 Let a repo whose npm packages need install scripts keep them on the box
@@ -520,8 +514,6 @@
 - [ ] GATE-1312 Let the suite's pc-cut cases wait past the box's 120 s cut wait
 - [ ] GATE-1314 Start gate.exe without loading user32 through ole32
 - [ ] GATE-1316 Keep a stop marker that another job's stop would overwrite on the Unix box
-- [ ] GATE-1359 Decide whether a routed run waits longer than 60 s for a slot when this PC is busy too
-- [ ] GATE-1371 Give a commit's hooks here the time they need when builders refuse its stage
 - [ ] GATE-1372 Fall back here when a partial clone cannot give git write-tree an object
 
 ## Design files
