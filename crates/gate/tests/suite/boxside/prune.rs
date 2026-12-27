@@ -1264,7 +1264,7 @@ fn prune_at(case: &Case, root: &Path, now: u64) -> Outcome {
 
 /// The bare repository at `bare`, made with real git, with `gc.auto` 1 and the two loose objects of [`LOOSE_IN_17`],
 /// each reachable from a tag, so `git gc --auto` packs them.
-fn bare_due_gc(case: &Case, bare: &Path) {
+pub(super) fn bare_due_gc(case: &Case, bare: &Path) {
     let shown_bare = shown(bare);
     git(case, &["init", "--bare", "--quiet", &shown_bare]);
     let git_dir = format!("--git-dir={shown_bare}");

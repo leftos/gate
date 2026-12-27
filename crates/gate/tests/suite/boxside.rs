@@ -1288,6 +1288,87 @@ fn a_second_preflight_with_no_run_between_still_says_new_work_tree() {
     }
 }
 
+/// The `receive.autogc` the bare repository `bare` itself holds; the case fails when it holds none.
+fn own_auto_gc(bare: &str) -> String {
+    git(&[&format!("--git-dir={bare}"), "config", "--local", "--get-all", "receive.autogc"])
+}
+
+#[test]
+fn preflight_turns_auto_gc_off_in_a_new_bare() {
+    let case = Case::new("preflight_autogc_new");
+    let folders = Folders::new(&case);
+
+    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+
+    assert_eq!(own_auto_gc(&folders.bare), "false");
+}
+
+#[test]
+fn preflight_turns_auto_gc_off_in_an_existing_bare() {
+    let case = Case::new("preflight_autogc_existing");
+    let folders = Folders::new(&case);
+    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+    let git_dir = format!("--git-dir={}", folders.bare);
+    for before in ["unset", "true", "no number or word git reads"] {
+        if before == "unset" {
+            git(&[&git_dir, "config", "--unset-all", "receive.autogc"]);
+        } else {
+            git(&[&git_dir, "config", "receive.autogc", before]);
+        }
+
+        let outcome = gate_box(&case, "preflight", &folders.payload(), None);
+
+        let printed = passed(&outcome);
+        assert!(
+            printed[0].starts_with("gate: remote version "),
+            "{before}: nothing is created: {outcome:?}"
+        );
+        assert_eq!(own_auto_gc(&folders.bare), "false", "{before}: {outcome:?}");
+    }
+}
+
+#[test]
+fn a_second_preflight_leaves_the_bare_s_config_unwritten() {
+    let case = Case::new("preflight_autogc_unwritten");
+    let folders = Folders::new(&case);
+    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+    assert_eq!(own_auto_gc(&folders.bare), "false", "the first preflight set it");
+    let config = Path::new(&folders.bare).join("config");
+    let read = || {
+        let written = fs::metadata(&config).and_then(|metadata| metadata.modified());
+        (
+            fs::read(&config).expect("the bare's config can be read"),
+            written.expect("the config's last write can be read"),
+        )
+    };
+    let before = read();
+
+    passed(&gate_box(&case, "preflight", &folders.payload(), None));
+
+    assert_eq!(read(), before);
+}
+
+/// A `config.lock` an ended git left in a whole bare repository keeps its config from being written: the preflight says
+/// so on one line and passes, and the lock stays.
+#[test]
+fn a_preflight_beside_a_config_lock_in_the_bare_says_one_line_and_passes() {
+    let case = Case::new("preflight_autogc_locked");
+    let folders = Folders::new(&case);
+    git(&["init", "--bare", "-q", &folders.bare]);
+    let lock = Path::new(&folders.bare).join("config.lock");
+    fs::write(&lock, "").expect("a git's lock can be left");
+
+    let outcome = gate_box(&case, "preflight", &folders.payload(), None);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let said: Vec<&str> = outcome.stderr.lines().filter(|line| line.starts_with("gate: ")).collect();
+    assert_eq!(said.len(), 1, "one line: {outcome:?}");
+    let why = said[0].strip_prefix("gate: remote bare k: cannot turn off git's own clean-up: ");
+    assert!(why.is_some_and(|why| why.contains("could not lock config file")), "{outcome:?}");
+    assert!(outcome.stdout.contains("gate: remote version "), "the preflight goes on: {outcome:?}");
+    assert!(lock.is_file(), "the lock is left: {outcome:?}");
+}
+
 /// The folder `remote\work` of `folders`, where the key's lock `k.lock` lies, made.
 fn made_work_root(folders: &Folders) -> PathBuf {
     let work_root = Path::new(&folders.work).parent().expect("a work folder has a folder").to_path_buf();
@@ -4355,6 +4436,37 @@ fn box_run_runs_the_command_in_its_subfolder() {
     );
     let bare = format!("--git-dir={}", field(&payload, "Bare"));
     assert_eq!(git(&[&bare, "show", "refs/gate-back/k:sub/made.txt"]), "y");
+}
+
+/// The box's push of its back commit, after the run's preflight, starts no gc in the shared bare repository, one due for
+/// a gc that would end before the push does: its loose objects stay loose. The bare starts with `receive.autogc` and
+/// `maintenance.auto` true, git's own defaults, which the suite's git config turns off, and with the maintenance strategy
+/// that goes by `gc.auto`.
+#[test]
+fn box_run_s_back_push_starts_no_gc_in_a_bare_due_for_one() {
+    let case = Case::new("box_run_back_push_no_gc");
+    let mut payload = box_payload(&case, "k", &[r".\x.cmd"]);
+    snapshot(&case, &mut payload, &[("x.cmd", "@echo y>made.txt\r\n")]);
+    let bare = PathBuf::from(field(&payload, "Bare"));
+    prune::bare_due_gc(&case, &bare);
+    let settings = [
+        ("gc.autoDetach", "false"),
+        ("maintenance.auto", "true"),
+        ("maintenance.strategy", "gc"),
+        ("receive.autogc", "true"),
+    ];
+    for (setting, value) in settings {
+        git(&[&format!("--git-dir={}", shown(&bare)), "config", setting, value]);
+    }
+    passed(&gate_box(&case, "preflight", &self::payload(&payload), None));
+    let loose_in_17 = || fs::read_dir(bare.join(r"objects\17")).map_or(0, Iterator::count);
+    assert_eq!(loose_in_17(), 2, "the bare is due for a gc");
+
+    let outcome = run_box(&case, &payload);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(has_ref(&payload, "refs/gate-back/k"), "the run pushed its back commit: {outcome:?}");
+    assert_eq!(loose_in_17(), 2, "no gc packed them: {outcome:?}");
 }
 
 #[test]

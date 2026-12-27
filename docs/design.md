@@ -3836,7 +3836,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The head and base refs ([Routing](#routing), the snapshot) go in the same `git push`, flat and forced, for the main repo and for each sibling into its own bare repository. Because git sends one pack for the push, a repository's first push carries the PC's reachable history, and the `pushed snapshot` size reports it.
 
-    A Windows builder's `--receive-pack` is `pwsh -NoProfile -NonInteractive -Command $env:GIT_CONFIG_COUNT='1'; $env:GIT_CONFIG_KEY_0='receive.autogc'; $env:GIT_CONFIG_VALUE_0='false'; git-receive-pack '<path>'`, so a push never starts a gc on the builder.
+    A Windows builder's `--receive-pack` is `pwsh -NoProfile -NonInteractive -Command git-receive-pack '<path>'`. The push starts no gc on the builder, since the preflight before it turned `receive.autogc` off in the bare ([The box side](#the-box-side), `preflight`).
 
     Before the push call, once and outside its retry, the run says `gate: pushing snapshot <8 hex> to <builder>` (a pair: `gate: pushing snapshots to <builder>` once, before both pushes). Success says `gate: pushed snapshot <8 hex> in <s> s (<size>|up to date)` and moves the builder's local snapshot ref (`refs/gate-remote/<key>` for `host`, `refs/gate-remote/<id>/<key>` for a builder with an id).
 
@@ -4918,7 +4918,7 @@ Built verbs:
 
   A look that fails says `gate: remote cannot look for the event <name>: <error>` on stderr and the preflight goes on.
 
-  It then judges and holds the builder's work root (Work root, above), then creates the bare repo at `Bare` when it is missing or not whole, and the folder above `Work`. It writes nothing in the work folder or in the records beside it, runs no git there and takes no work-folder lock: it reads the key's records and says its lines, and the run, `inputs` and `lfs` lay the tree out under the lock (`run`, below).
+  It then judges and holds the builder's work root (Work root, above), then creates the folder above `Work` and the bare repo at `Bare` when it is missing or not whole, with git's own clean-up off in it (below). It writes nothing in the work folder or in the records beside it, runs no git there and takes no work-folder lock: it reads the key's records and says its lines, and the run, `inputs` and `lfs` lay the tree out under the lock (`run`, below).
 
   Right after its drain admission and before anything else it does for the run, a preflight with a `Session` on a root that has a `slots.json` takes a builder-side slot for its session ([Builder-side slots](#slots)): a session that already holds one keeps it, else it takes the lowest free one with a session claim.
 
@@ -4969,7 +4969,7 @@ Built verbs:
 
   The same `failed: <message>` form covers a config read or write the box made itself: `gate: remote git remote add failed: cannot write <config>: <why>`, `gate: remote git remote add failed: cannot open|read <path>: <why>` and `gate: remote git remote add failed: cannot write <config>: config.lock could not be removed: <why>`.
 
-  The steps are `git init --bare`, `git init`, `git config` (the read of `origin`), `git remote add`, `git remote set-url`, `git config core.autocrlf` and `git config core.eol`. The preflight runs only the first; the others ready a tree, in a run, `inputs` or `lfs` call.
+  The steps are `git init --bare`, `git init`, `git config` (the read of `origin`), `git remote add`, `git remote set-url`, `git config core.autocrlf` and `git config core.eol`. The preflight runs only the first of these, and `git config receive.autogc` (git's own clean-up, below); the others ready a tree, in a run, `inputs` or `lfs` call.
 
   On a pair run a step's line names its repo after the step: `gate: remote git init --bare failed for <leaf|sibling>` (status `n` and message forms as above), `gate: remote git init failed for <name>`, `gate: remote git remote add failed for <name>`, `gate: remote git config core.autocrlf failed for <name> (status <n>)`; a run of one repo says them as above.
 
@@ -4981,7 +4981,7 @@ Built verbs:
 
   While a git step waits, the box probes stderr, so a client that is gone ends it: the run exits 255, a `git clean` after a failed checkout included. A `git clean` that exits 255 by itself is the clean's failure (`gate: remote clean failed (status 255)`), not a gone client.
 
-  A step that writes the shared bare repository (`update-ref -d` in the bare, `push`, `git init --bare`) is the exception: it runs on a hidden console to its end or its bound, and still starts after the client is gone, so a killed git leaves no `packed-refs.lock` the box never removes; every other step is not started once the client is gone.
+  A step that writes the shared bare repository (`update-ref -d` in the bare, `push`, `git init --bare`, the write of `receive.autogc`) is the exception: it runs on a hidden console to its end or its bound, and still starts after the client is gone, so a killed git leaves no `packed-refs.lock` the box never removes; every other step is not started once the client is gone.
 
   `gate box stop` during a git step that is not such a write ends that step and its process tree at once: `gate: remote <step> failed: the job <job> was stopped` and status 1. After a stop no git step that a stop ends is started (nothing is synced back, no `add -A`, and no `gate: remote sync-back failed` line before the cut pack). A git that exits by itself is never reported stopped. A stop signal that cannot be read says `gate: remote cannot read the stop signal of job <job>: <error>`, at most once per run.
 
@@ -4995,7 +4995,13 @@ Built verbs:
 
   That repair runs under the bare's own lock `{root}\{repo}.git.lock`, a file beside the bare that the preflight opens with no sharing and never deletes, since every key of the repo shares the bare and the work-folder lock is the key's. The bare is checked whole before the lock, and again once it is taken (a preflight that held the lock may have made it), then the lock removal and `git init --bare` follow.
 
-  A lock another preflight holds is opened again every 100 ms up to the short git bound plus 30 s (330 s), then the preflight fails `gate: remote <bare> is being made by another preflight and was not whole within 330 s`. A whole bare takes no lock.
+  A lock another preflight holds is opened again every 100 ms up to the short git bound plus 30 s (330 s), then the preflight looks once more: a whole bare goes on, else it fails `gate: remote <bare> is being made by another preflight and was not whole within 330 s`. A whole bare takes no lock unless its `receive.autogc` has to be written (below).
+
+  **Git's own clean-up.** The preflight sets `receive.autogc` to false in the config of each bare repo it readies, a new one and one already there, so no push there, the PC's or a run's back push, starts a gc that could outlive the push. It leaves `gc.auto` as it is, which the age prune's `gc --auto` goes by (`prune`, below).
+
+  A bare already whole is read first (`git config --type=bool --get`) and written only when the value is not false, under the bare's lock, read again once that is taken; a new bare is written under the lock its `init` holds. The step is named `git config receive.autogc`.
+
+  A value that cannot be set (a `config.lock` an ended git left, or a lock another preflight still holds, said as `another preflight holds its lock`) says `gate: remote bare <repo>: cannot turn off git's own clean-up: <why>` on stderr, `<repo>` the bare's name without `.git`, and the preflight goes on: a push there may then start a gc. A client that is gone still ends the preflight.
 
   A folder or file that cannot be made prints `gate: remote could not create the folder <path>: <error>` or `gate: remote could not write <path>: <error>` and exits 1. An SDK list that cannot be read prints `gate: remote could not read the SDK list: <message>`, omits the sdks line and still exits 0; the client then skips the parity check.
 
@@ -5923,7 +5929,7 @@ Built verbs:
 
   Each run is in a kill-on-close job with a 30-minute bound, and the barrier is read before each bare: a standing one ends the loop with `gate: remote prune gc stopped: the builder is drained`.
 
-  A bare whose gc fails says `gate: remote prune gc failed: {bare}: {why}` on stdout and the exit does not change; a gone client ends the loop. The step is named `gc` for `--test-box-git-limit`. This is the cleanup a push no longer starts: a push to a Windows builder runs `git-receive-pack` with `receive.autogc` off (Push, in the remote client's section).
+  A bare whose gc fails says `gate: remote prune gc failed: {bare}: {why}` on stdout and the exit does not change; a gone client ends the loop. The step is named `gc` for `--test-box-git-limit`. This is the cleanup no push starts, since the preflight turns `receive.autogc` off in each bare (`preflight`, above).
 
   **The keyed form** takes 1 to 50 key words, each `[A-Za-z0-9_-]+` and not starting with `-`; any other shape is the box usage (status 2), and a repeated key, in any letter case, is pruned once under its first spelling. A word that is no key, past the parse, prints `gate: box prune --keys holds a word that is not a key: "<word>"` and exits 2 before anything is opened.
 
@@ -6391,13 +6397,15 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A key the age pass could not prune is not tried again. Neither the cap pass nor the floor pass deletes a ref.
 
-  **The prune lock.** The age prune takes an exclusive `flock` on `<root>/prune.lock` after the drain barrier and holds it for its whole sweep, without waiting, whether the scheduled job or a preflight's out-of-schedule start runs it. When another age prune holds it, it says `gate: remote prune skipped: another prune is running` on stdout and exits 0, removing nothing.
+  **The prune lock.** The age prune takes an exclusive `flock` on `<root>/prune.lock` after the drain barrier, without waiting, and holds it for its sweep, up to the summary line, whether the scheduled job or a preflight's out-of-schedule start runs it. When another age prune holds it, it says `gate: remote prune skipped: another prune is running` on stdout and exits 0, removing nothing.
+
+  The gc pass after the summary line holds `<root>/prune-gc.lock` instead, taken the same way, so a prune that a full volume starts meanwhile still sweeps. An age prune that finds that lock held skips its own gc and says nothing; one that cannot open it says `gate: remote prune gc failed: <root>: cannot take prune-gc.lock: <error>`.
 
   A lock file it cannot make or take for any other reason than another holder says `gate: remote prune takes no lock: <error>` on stderr, and the sweep goes on without the lock. A root that is missing takes no lock. The keyed prune does not take it.
 
   **Out of schedule.** A preflight that finds the root's volume under the low mark spawns `<its own exe> box prune --root <root>` detached (a process group of its own, stdio null) and does not wait for it, rate-limited by the stamp `<root>/prune-started` (the preflight's free-space lines, [The box side](#the-box-side)); the lock above keeps it from sweeping beside a scheduled one.
 
-  **The `/tmp` sweep.** Last, the age prune removes the run temp folders a hard-killed run left in `/tmp` (not the caller's `TMPDIR`): `/tmp/gate.` and eight letters or digits, a folder (never a link) owned by the box user whose newest write, and that of each entry directly in it, is over 24 hours old. It prints `gate: remote removed the leftover run folder <path>: idle <h> h`, or `gate: remote could not remove the leftover run folder <path>: <error>` on stderr.
+  **The `/tmp` sweep.** After its floor pass, the age prune removes the run temp folders a hard-killed run left in `/tmp` (not the caller's `TMPDIR`): `/tmp/gate.` and eight letters or digits, a folder (never a link) owned by the box user whose newest write, and that of each entry directly in it, is over 24 hours old. It prints `gate: remote removed the leftover run folder <path>: idle <h> h`, or `gate: remote could not remove the leftover run folder <path>: <error>` on stderr.
 
   **The keyed prune** removes exactly the keys given, in the order given, whatever their last use, makes a missing `work`, and prints `gate: remote pruned <key> (worktree gone)`, `gate: remote kept <key>: in use` (a held lock or a live group record) or `gate: remote could not prune <key>: <why>` on stderr, one line per key and no summary. It exits 1 when any key got a could-not line, else 0.
 
@@ -6415,7 +6423,13 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A barrier that cannot be read is `gate: remote prune failed: <why>` on stderr and exit 1. A lapsed barrier does not stop the prune. The read takes no drain lock, and a `drain` that is not the box user's 0700 folder (a link, a file, or a folder of another owner or mode) reads as no barrier.
 
-  The Mac's bares are made with `receive.autogc false` and `gc.auto 0`, so no gc runs there and the prune holds none behind the barrier. `gate-box box prune` takes the hidden box seams (`--test-box-now` and the drain lease and lapse seams) before the verb.
+  **The gc.** The age prune's last step, after its summary line, runs `git gc --auto` in each whole bare under the root, in name order, one at a time, never detached (`gc.autoDetach=false`), with a 30-minute bound, since the preflight turns `receive.autogc` off in each bare and no push starts one.
+
+  It runs as the keyed prune's git does (no hooks, `core.fsmonitor=false`) and takes no work lock. The barrier is read again before each bare: a standing one ends the loop with `gate: remote prune gc stopped: the builder is drained`, and an unreadable one is `gate: remote prune failed: <why>` on stderr and exit 1.
+
+  A gc that fails says `gate: remote prune gc failed: <bare>: <why>` on stdout, the next bare goes on and the exit does not change. A bare another user owns, or others may write in, gets that line and no gc; a root that cannot be listed says it with the root in place of `<bare>`.
+
+  `gate-box box prune` takes the hidden box seams (`--test-box-now` and the drain lease and lapse seams) before the verb.
 
   **The scheduled job.** The launchd job `dev.gate.prune-work` (`/Library/LaunchDaemons/dev.gate.prune-work.plist`, root:wheel 0644) runs `<root>/bin/gate-box box prune --root <root>` as the builder user at load and every 2 hours (`StartInterval` 7200), with low-priority I/O, background process type, the root as working directory and `HOME` set to the builder's home.
 
@@ -6556,13 +6570,17 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A run writes `<Work>.ran` from `run_with`'s started hook, once the command has started and only when no plain file is there; a failed write says `gate: remote could not write <Work>.ran: <error>` and the command runs on.
 
-  A bare is whole when it holds a plain file `HEAD` and folders `objects` and `refs`, none reached through a link; one that is not is made again under its own lock `<root>/<repo>.git.lock` (`<Bare>.lock`), a `flock`ed file beside it that is never deleted, for the reason and with the second look the Windows box has ([The box side](#the-box-side)). A whole bare takes no lock.
+  A bare is whole when it holds a plain file `HEAD` and folders `objects` and `refs`, none reached through a link; one that is not is made again under its own lock `<root>/<repo>.git.lock` (`<Bare>.lock`), a `flock`ed file beside it that is never deleted, for the reason and with the second look the Windows box has ([The box side](#the-box-side)). A whole bare takes no lock unless its `receive.autogc` has to be written.
 
   Once the lock is held and the bare is still not whole, the box removes a plain `HEAD.lock` and `config.lock` in the bare's root (a link or folder at either is left for git to report), runs `git init --bare`, and says `gate: remote created <Bare>` once it has passed.
 
-  A lock another preflight holds is tried again every 100 ms for up to a preflight git step's 120 s bound plus 30 s, then the preflight fails `gate: remote <bare> is being made by another preflight and was not whole within 150 s`.
+  A lock another preflight holds is tried again every 100 ms for up to a preflight git step's 120 s bound plus 30 s, then the preflight looks once more: a whole bare goes on, else it fails `gate: remote <bare> is being made by another preflight and was not whole within 150 s`.
 
   A lock file that cannot be opened fails it `gate: remote could not open the bare lock <lock>: <error>`, and a lock file in the bare's root that cannot be removed `gate: remote git init --bare failed: could not remove <path>: <error>` (`failed for <name>` on a pair run). Each of these exits 1.
+
+  Git's own clean-up is then turned off in each bare as on the Windows box ([The box side](#the-box-side), `preflight`): `receive.autogc` false in each bare's own config, `gc.auto` left as it is, read first and written only when it differs, under the bare's lock.
+
+  A value that cannot be set says `gate: remote bare <repo>: cannot turn off git's own clean-up: <why>` on stderr and the preflight goes on; the lock wait that ends this way is 150 s here.
 - **Laying a tree out.** `inputs`, `lfs` and `run` lay the work folder out under the work lock. An earlier run's live group refuses `busy` first; then, before the first git step, they remove the lock files a git step the box ended can leave.
 
   Those are `<Work>.index.lock`; each tree's `.git/index.lock`, `.git/HEAD.lock` and `.git/config.lock`; and in each repo's bare repository the key's `refs/gate-back/<key>.lock`. A folder on the way that is a link, not a folder or missing has none of its locks looked at; a link, a folder or anything but a file at a lock's name refuses `layout`.

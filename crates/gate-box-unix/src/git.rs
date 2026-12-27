@@ -24,7 +24,7 @@ pub(crate) const GIT_LIMIT: Duration = Duration::from_secs(120);
 /// The bound of a run's [`GitClass::Short`] step, as the Windows box's.
 const GIT_SHORT_LIMIT: Duration = Duration::from_mins(5);
 /// The bound of a run's [`GitClass::Long`] step, as the Windows box's.
-const GIT_LONG_LIMIT: Duration = Duration::from_mins(30);
+pub(crate) const GIT_LONG_LIMIT: Duration = Duration::from_mins(30);
 /// The line said when a process a git step left, out of its group's reach, still holds git's output open, as the
 /// Windows box says it.
 pub const GIT_LEFTOVER: &str = "gate: remote git's output is still held open by a leftover process; stopped reading";
@@ -143,16 +143,49 @@ impl<'a> Git<'a> {
     /// The failure of a git that could not start, ran past the limit, wrote more than the cap or whose exit could not
     /// be read.
     pub fn run(&self, step: &str, args: &[&str]) -> Result<Ran, Failed> {
-        run_bounded(self.command(args), GIT_OUTPUT_CAP, Instant::now() + GIT_LIMIT).map_err(|not| {
-            let why = match not {
-                NotRan::Start(error) => error.to_string(),
-                NotRan::TimedOut { .. } => format!("git did not answer in {} s", GIT_LIMIT.as_secs()),
-                NotRan::OverCap => format!("git wrote more than {} MiB", GIT_OUTPUT_CAP / 1024 / 1024),
-                NotRan::Setup(why) | NotRan::Failed(why) => why,
-                NotRan::Stopped { job } => format!("the job {job} was stopped"),
-            };
+        self.bounded(args, GIT_LIMIT).map_err(|not| {
+            let why = unran_why(not, format!("git did not answer in {} s", GIT_LIMIT.as_secs()));
             Failed::line(step_unran(step, &why))
         })
+    }
+
+    /// Runs git with `args` to its exit within `limit`, its standard error kept; else why it could not run, a bound
+    /// that ended it as the Windows box says it ([`late_git_line`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Git::run`]'s.
+    pub(crate) fn run_within(&self, args: &[&str], limit: Duration) -> Result<Ran, String> {
+        self.bounded(args, limit).map_err(|not| unran_why(not, late_git_line(limit)))
+    }
+
+    /// Runs git with `args` to its exit within `limit`, its standard error kept.
+    fn bounded(&self, args: &[&str], limit: Duration) -> Result<Ran, NotRan> {
+        run_bounded(self.command(args), GIT_OUTPUT_CAP, Instant::now() + limit)
+    }
+}
+
+/// Why a git step did not run to its exit, `late` for one its bound ended.
+fn unran_why(not: NotRan, late: String) -> String {
+    match not {
+        NotRan::Start(error) => error.to_string(),
+        NotRan::TimedOut { .. } => late,
+        NotRan::OverCap => format!("git wrote more than {} MiB", GIT_OUTPUT_CAP / 1024 / 1024),
+        NotRan::Setup(why) | NotRan::Failed(why) => why,
+        NotRan::Stopped { job } => format!("the job {job} was stopped"),
+    }
+}
+
+/// Why the git that `ran` to a non-zero exit failed: its last line on standard error, which names its failure, or how it
+/// ended when it said none.
+pub(crate) fn said_why(ran: &Ran) -> String {
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    if let Some(said) = stderr.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+        return said.to_owned();
+    }
+    match ran.status.code() {
+        Some(code) => format!("git exited with status {code}"),
+        None => format!("git ended with {}", status_text(ran.status)),
     }
 }
 

@@ -1419,7 +1419,7 @@ struct SyncBackStarts {
 
 /// Those of a pair whose two repositories each changed one file.
 const PAIR_SYNC_BACK_STARTS: SyncBackStarts = SyncBackStarts {
-    total: 119,
+    total: 121,
     verbs: [
         ("rev-parse", 15),
         ("add", 6),
@@ -1432,7 +1432,7 @@ const PAIR_SYNC_BACK_STARTS: SyncBackStarts = SyncBackStarts {
 
 /// Those of a single repository that changed one file.
 const SINGLE_SYNC_BACK_STARTS: SyncBackStarts = SyncBackStarts {
-    total: 57,
+    total: 58,
     verbs: [
         ("rev-parse", 7),
         ("add", 3),

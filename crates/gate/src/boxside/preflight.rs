@@ -588,15 +588,15 @@ struct Readied {
 }
 
 /// The folder above `work`; the bare repository `bare`, or each of the pair `pair`'s ([`ready_bares`]), said as
-/// created; then the key's records read beside the work folder, which the preflight never writes in or changes. The
-/// work folder's tree is new when it is a run of one repo's and has no plain file at `.git\HEAD`; a pair's trees are
-/// always the run's to lay out. The key's work-folder lock `Lock` is not taken here: the run, inputs and LFS verbs
-/// take it for their own work under it.
+/// created and with git's own clean-up off ([`ready_bare`]); then the key's records read beside the work folder, which
+/// the preflight never writes in or changes. The work folder's tree is new when it is a run of one repo's and has no
+/// plain file at `.git\HEAD`; a pair's trees are always the run's to lay out. The key's
+/// work-folder lock `Lock` is not taken here: the run, inputs and LFS verbs take it for their own work under it.
 fn ready(bare: &str, work: &str, pair: Option<&Pair>, console: &mut Console) -> Result<Readied, Failed> {
     let git = Git::find();
     create_parent(work)?;
     match pair {
-        None => create_bare(&git, bare, None, console)?,
+        None => ready_bare(&git, bare, None, console)?,
         Some(pair) => ready_bares(&git, bare, pair, console)?,
     }
     // Read once, for both the warm look and the layout check.
@@ -622,11 +622,11 @@ fn ready(bare: &str, work: &str, pair: Option<&Pair>, console: &mut Console) -> 
 }
 
 /// For a run of the sibling pair `pair`: the bare repository of the main checkout, `bare`, and of each sibling, each
-/// said as created, a failure naming its repo. Nothing inside the work folder, which only a run changes.
+/// readied ([`ready_bare`]), a failure naming its repo. Nothing inside the work folder, which only a run changes.
 fn ready_bares(git: &Git, bare: &str, pair: &Pair, console: &mut Console) -> Result<(), Failed> {
-    create_bare(git, bare, Some(pair.leaf()), console)?;
+    ready_bare(git, bare, Some(pair.leaf()), console)?;
     for sibling in pair.siblings() {
-        create_bare(git, sibling.bare(), Some(sibling.name()), console)?;
+        ready_bare(git, sibling.bare(), Some(sibling.name()), console)?;
     }
     Ok(())
 }
@@ -645,32 +645,187 @@ fn create_folder(folder: &Path) -> Result<(), Failed> {
         .map_err(|error| Failed::without_status(format!("gate: remote could not create the folder {}: {error}", folder.display())))
 }
 
+/// The git step that turns off git's own clean-up in a bare repository ([`turn_off_auto_gc`]).
+const AUTO_GC_STEP: &str = "git config receive.autogc";
+
+/// What [`create_bare`] found or did of a bare repository.
+enum Readying {
+    /// It made it, with git's own clean-up off.
+    Made,
+    /// It was whole, or whole once its lock was taken.
+    Whole,
+    /// It was whole once the wait for its lock ran out, another process still holding it.
+    StillLocked,
+}
+
+/// Readies the bare repository `bare`: made when it is missing or half-made, with `receive.autogc` false
+/// ([`create_bare`]), or that set in one already there ([`turn_off_auto_gc`]). A setting that cannot be made is said on
+/// one line and fails nothing: a push there may then start a gc of its own. A gone client fails it.
+fn ready_bare(git: &Git, bare: &str, name: Option<&str>, console: &mut Console) -> Result<(), Failed> {
+    ready_bare_within(git, bare, name, BARE_LOCK_WAIT, console)
+}
+
+/// [`ready_bare`], waiting at most `wait` for the bare repository's lock: a wait that ran out as it was made is not
+/// waited again for the setting.
+fn ready_bare_within(git: &Git, bare: &str, name: Option<&str>, wait: Duration, console: &mut Console) -> Result<(), Failed> {
+    let left = match create_bare(git, bare, name, wait, console)? {
+        Readying::Made => return Ok(()),
+        Readying::Whole => wait,
+        Readying::StillLocked => Duration::ZERO,
+    };
+    let set = turn_off_auto_gc(git, bare, left, console);
+    auto_gc_said(set, bare, name, console)
+}
+
+/// How turning git's own clean-up off in the bare repository `bare` ended, `set`, as the preflight takes it: a failure
+/// said on one line ([`auto_gc_stays_line`]) and passed over, a gone client the preflight's own failure.
+fn auto_gc_said(set: Result<(), GitFailure>, bare: &str, name: Option<&str>, console: &mut Console) -> Result<(), Failed> {
+    match set {
+        Ok(()) => Ok(()),
+        Err(GitFailure::ClientGone) => Err(run::client_gone(&for_repo(AUTO_GC_STEP, name))),
+        Err(GitFailure::NotStarted(why) | GitFailure::Failed(why)) => {
+            stamping::err(console, &auto_gc_stays_line(bare, &why));
+            Ok(())
+        }
+    }
+}
+
+/// The line saying the bare repository `bare` keeps git's own clean-up, for `why`: the repo as routing names it, the stem
+/// of `{name}.git` ([`bare_stem`]), or the bare repository's whole file name when it is not of that form.
+fn auto_gc_stays_line(bare: &str, why: &str) -> String {
+    let (folder, file) = bare.rsplit_once(['\\', '/']).unwrap_or(("", bare));
+    let repo = bare_stem(bare, folder, PathForm::Windows).unwrap_or(file);
+    format!(
+        "gate: remote bare {}: cannot turn off git's own clean-up: {}",
+        escaped(repo),
+        escaped(why)
+    )
+}
+
+/// Sets `receive.autogc` to false in the bare repository `bare`'s own config, so no push there, the PC's or a run's
+/// back push, starts a gc, which could outlive the push; the age prune collects the bare repositories instead, by a
+/// `gc --auto` that goes by `gc.auto`, which stays as it is. A bare that holds it already is only read; else it is
+/// written under the bare's lock ([`bare_lock`]), read again once that is taken or the wait for it ran out. Else why it
+/// could not be set.
+fn turn_off_auto_gc(git: &Git, bare: &str, wait: Duration, console: &mut Console) -> Result<(), GitFailure> {
+    if auto_gc_is_off(git, bare, console)? {
+        return Ok(());
+    }
+    let waited = bare_lock(bare, wait, console).map_err(|line| GitFailure::Failed(line.strip_prefix("gate: remote ").unwrap_or(&line).to_owned()))?;
+    // The preflight that held the lock, or still holds it, may have set it.
+    if auto_gc_is_off(git, bare, console)? {
+        return Ok(());
+    }
+    let Waited::Held(_held) = waited else {
+        return Err(GitFailure::Failed("another preflight holds its lock".to_owned()));
+    };
+    write_auto_gc_off(git, bare, console)
+}
+
+/// Writes `receive.autogc` false into the bare repository `bare`'s own config, its lock ([`bare_lock`]) held by the
+/// caller; else why git could not.
+fn write_auto_gc_off(git: &Git, bare: &str, console: &mut Console) -> Result<(), GitFailure> {
+    let git_dir = format!("--git-dir={bare}");
+    let args = [git_dir.as_str(), "config", "--local", "--replace-all", "receive.autogc", "false"];
+    let step = GitStep {
+        name: AUTO_GC_STEP,
+        class: GitClass::ShortBare,
+    };
+    let streams = Streams {
+        stdout: Pipe::Discard,
+        stderr: Pipe::Read,
+        feed: None,
+    };
+    let ran = git.alone(&args, step, &streams, console)?;
+    if ran.code == 0 {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    let said = stderr.lines().map(str::trim).rfind(|line| !line.is_empty());
+    Err(GitFailure::Failed(
+        said.map_or_else(|| format!("git exited with status {}", ran.code), str::to_owned),
+    ))
+}
+
+/// Whether the bare repository `bare`'s own config has `receive.autogc` false; a value git cannot read as a truth value
+/// is not. Else why git did not run to its end.
+fn auto_gc_is_off(git: &Git, bare: &str, console: &mut Console) -> Result<bool, GitFailure> {
+    let git_dir = format!("--git-dir={bare}");
+    let args = [git_dir.as_str(), "config", "--local", "--type=bool", "--get", "receive.autogc"];
+    let step = GitStep {
+        name: AUTO_GC_STEP,
+        class: GitClass::Short,
+    };
+    let streams = Streams {
+        stdout: Pipe::Read,
+        stderr: Pipe::Discard,
+        feed: None,
+    };
+    let ran = git.alone(&args, step, &streams, console)?;
+    Ok(ran.code == 0 && ran.stdout.trim_ascii() == b"false")
+}
+
+/// Takes the bare repository `bare`'s own lock, `{bare}.lock` ([`run::take_lock`], never deleted): one another
+/// preflight holds is waited for, opened again every [`BARE_LOCK_POLL`] for at most `wait`. Else the line saying why it
+/// could not be opened.
+fn bare_lock(bare: &str, wait: Duration, console: &mut Console) -> Result<Waited<run::HeldWorkLock, Infallible>, String> {
+    let lock = format!("{bare}.lock");
+    lock_waited(
+        || {
+            let taken = run::take_lock(&lock, "bare lock", Stamp::NoUse, console)?;
+            if taken.is_none() {
+                bare_lock_busy_seen();
+            }
+            Ok(Turn::<_, Infallible>::of(taken))
+        },
+        wait,
+        BARE_LOCK_POLL,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A hook a test sets on its thread to be called once when a preflight finds a bare repository's lock held
+    /// ([`bare_lock`]), so the test can make the bare whole meanwhile.
+    static BARE_LOCK_BUSY: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+/// Calls the hook a test set on this thread when a bare repository's lock is found held, once.
+#[cfg(test)]
+fn bare_lock_busy_seen() {
+    if let Some(hook) = BARE_LOCK_BUSY.take() {
+        hook();
+    }
+}
+
+/// Nothing in a box build: only a test sets the hook.
+#[cfg(not(test))]
+fn bare_lock_busy_seen() {}
+
 /// Creates the bare repository `bare` when it is missing or lacks what `git init --bare` makes ([`is_whole_bare`]), as
 /// one an `init` cut short leaves, said as created; a failure's line names the repo `name` on a pair run
 /// ([`failed_for`]). A write of the shared bare repository, which a gone client does not cut short
-/// ([`GitClass::ShortBare`]). The repair runs under the bare's own lock, `{bare}.lock` ([`run::take_lock`], never
-/// deleted), since every key of the repo shares the bare: one another preflight holds is waited for, opened again every
-/// [`BARE_LOCK_POLL`] up to [`BARE_LOCK_WAIT`], and the bare is looked at again once it is taken.
-fn create_bare(git: &Git, bare: &str, name: Option<&str>, console: &mut Console) -> Result<(), Failed> {
+/// ([`GitClass::ShortBare`]). The repair runs under the bare's own lock ([`bare_lock`]), since every key of the repo
+/// shares the bare, and the bare is looked at again once it is taken; under it, one made has git's own clean-up turned
+/// off ([`write_auto_gc_off`]). When the wait for the lock runs out, a bare whole by then is gone on with, and one still not
+/// whole is a failure. Else what it found or did.
+fn create_bare(git: &Git, bare: &str, name: Option<&str>, wait: Duration, console: &mut Console) -> Result<Readying, Failed> {
     if is_whole_bare(Path::new(bare)) {
-        return Ok(());
+        return Ok(Readying::Whole);
     }
-    let lock = format!("{bare}.lock");
-    let waited = lock_waited(
-        || run::take_lock(&lock, "bare lock", Stamp::NoUse, console).map(Turn::<_, Infallible>::of),
-        BARE_LOCK_WAIT,
-        BARE_LOCK_POLL,
-    )
-    .map_err(Failed::without_status)?;
+    let waited = bare_lock(bare, wait, console).map_err(Failed::without_status)?;
     let Waited::Held(_held) = waited else {
+        if is_whole_bare(Path::new(bare)) {
+            return Ok(Readying::StillLocked);
+        }
         return Err(Failed::without_status(format!(
             "gate: remote {bare} is being made by another preflight and was not whole within {} s",
-            BARE_LOCK_WAIT.as_secs()
+            wait.as_secs()
         )));
     };
     // The preflight that held the lock may have made it.
     if is_whole_bare(Path::new(bare)) {
-        return Ok(());
+        return Ok(Readying::Whole);
     }
     let step = "git init --bare";
     unlock_half_made_bare(Path::new(bare))
@@ -678,13 +833,16 @@ fn create_bare(git: &Git, bare: &str, name: Option<&str>, console: &mut Console)
     git.step(&for_repo(step, name), &["init", "--bare", "-q", "--", bare], GitClass::ShortBare, console)
         .map_err(|failed| failed_for(failed, step, name))?;
     stamping::out(console, &created_line(bare));
-    Ok(())
+    // Git's own init sets nothing of it, so it is written without a read, under the lock already held.
+    let set = write_auto_gc_off(git, bare, console);
+    auto_gc_said(set, bare, name, console)?;
+    Ok(Readying::Made)
 }
 
-/// How often a preflight opens a bare repository's lock again while another preflight holds it ([`create_bare`]).
+/// How often a preflight opens a bare repository's lock again while another preflight holds it ([`bare_lock`]).
 const BARE_LOCK_POLL: Duration = Duration::from_millis(100);
 
-/// How long a preflight waits for a bare repository's lock another preflight holds ([`create_bare`]): the holder's
+/// How long a preflight waits for a bare repository's lock another preflight holds ([`bare_lock`]): the holder's
 /// `git init --bare` bound, [`GIT_SHORT_LIMIT`], and a margin, so a holder whose init takes nearly its whole bound
 /// still lets the waiter find the bare whole.
 const BARE_LOCK_WAIT: Duration = GIT_SHORT_LIMIT.saturating_add(Duration::from_secs(30));
@@ -2211,9 +2369,9 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
     use super::{
-        Bound, DRAIN_GUARD, Git, GitClass, GitFailure, GitStep, NAMED_AT_BOUND, Shared, Streams, TreeAt, Turn, Waited, config_value, could_not_list,
-        fresh_config, fresh_config_written, git_failed, git_is_settled, git_launch, git_ran, lock_waited, readers, ready_tree, refused_folders,
-        replace_config, still_ran_lines, waited, write_alternates,
+        BARE_LOCK_BUSY, Bound, DRAIN_GUARD, Git, GitClass, GitFailure, GitStep, NAMED_AT_BOUND, Shared, Streams, TreeAt, Turn, Waited, config_value,
+        could_not_list, fresh_config, fresh_config_written, git_failed, git_is_settled, git_launch, git_ran, lock_waited, readers, ready_bare_within,
+        ready_tree, refused_folders, replace_config, still_ran_lines, waited, write_alternates,
     };
     use crate::boxside::forward::{ClientGone, OutputLock};
     use crate::boxside::helper_trusted;
@@ -2368,6 +2526,74 @@ mod tests {
         let taken = lock_waited(|| Ok(Turn::<(), ()>::Busy), Duration::ZERO, Duration::ZERO);
 
         assert_eq!(taken, Ok(Waited::RanOut));
+    }
+
+    /// An empty folder for a bare repository `repo.git`, in the unit tests' temp folder for the test `name`, and its lock
+    /// held as another preflight holds it: the folder above both, the bare and the lock.
+    #[expect(clippy::expect_used, reason = "a test that cannot make its bare must fail loudly")]
+    fn held_bare(name: &str) -> (PathBuf, PathBuf, fs::File) {
+        let above = crate::test_support::temp_dir().join(format!("gate-preflight-{name}-{}", std::process::id()));
+        if above.exists() {
+            fs::remove_dir_all(&above).expect("an earlier run's folder can be removed");
+        }
+        let bare = above.join("repo.git");
+        fs::create_dir_all(&bare).expect("the bare's folder can be made");
+        let held = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(above.join("repo.git.lock"))
+            .expect("the bare's lock can be held");
+        (above, bare, held)
+    }
+
+    /// The bare becomes whole while its holder keeps the lock past the wait: the preflight goes on with it, saying
+    /// nothing when it is set already, and one line, with no second wait, when it is not.
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test whose bare cannot be made whole must fail loudly")]
+    fn a_bare_lock_held_past_the_bound_passes_once_the_bare_is_whole() {
+        for (name, config, said) in [
+            ("held-whole-set", "[receive]\n\tautogc = false\n", 0),
+            ("held-whole-unset", "[core]\n\tbare = true\n", 1),
+        ] {
+            let (above, bare, held) = held_bare(name);
+            let made = bare.clone();
+            BARE_LOCK_BUSY.set(Some(Box::new(move || {
+                fs::write(made.join("config"), config).expect("the bare's config can be written");
+                fs::create_dir(made.join("objects")).expect("the bare's objects can be made");
+                fs::create_dir(made.join("refs")).expect("the bare's refs can be made");
+                fs::write(made.join("HEAD"), "ref: refs/heads/main\n").expect("the bare's HEAD can be written");
+            })));
+            let mut console = Console::new();
+
+            let readied = ready_bare_within(&Git::find(), &bare.to_string_lossy(), None, Duration::ZERO, &mut console);
+
+            assert_eq!(readied.map_err(|failed| failed.line), Ok(()), "{name}");
+            let notes = console.take_notes();
+            assert_eq!(notes.len(), said, "{name}: {notes:?}");
+            assert!(
+                notes
+                    .iter()
+                    .all(|line| line.contains("gate: remote bare repo: cannot turn off git's own clean-up: ")),
+                "{name}: {notes:?}"
+            );
+            drop(held);
+            fs::remove_dir_all(&above).expect("the folder can be removed");
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test whose folder cannot be removed must fail loudly")]
+    fn a_bare_lock_held_past_the_bound_fails_while_the_bare_is_not_whole() {
+        let (above, bare, held) = held_bare("held-not-whole");
+        let bare = bare.to_string_lossy().into_owned();
+
+        let readied = ready_bare_within(&Git::find(), &bare, None, Duration::ZERO, &mut Console::new());
+
+        let line = format!("gate: remote {bare} is being made by another preflight and was not whole within 0 s");
+        assert_eq!(readied.map_err(|failed| failed.line), Err(line));
+        drop(held);
+        fs::remove_dir_all(&above).expect("the folder can be removed");
     }
 
     #[test]

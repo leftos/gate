@@ -18,7 +18,11 @@
 //! space is at the high mark. Before that floor pass, its cap pass removes each work folder the age pass kept whose
 //! files total over [`FOLDER_CAP`] and that no run holds, whatever its last use, as the age pass removes one: a folder
 //! in daily use is never idle, and its build outputs grow without end. A folder the age pass found held is not
-//! measured. Then it removes the temp folders runs ended hard left in `/tmp`, idle for over a day.
+//! measured. Then it removes the temp folders runs ended hard left in `/tmp`, idle for over a day. Last, it runs
+//! `git gc --auto` in each bare repository, one at a time in name order, since the preflight has turned off the gc a push
+//! to one would start; each only while the drain barrier, read again before it, does not stand. A gc that fails is said
+//! and the next goes on. The gc pass runs once the sweep's lock is let go, under a lock of its own, so a prune started
+//! meanwhile sweeps.
 //! The sweep works only in a root private to the box user: the box's own folder, writable by no one but the builder, as
 //! [`records_folder`] checks it before anything beneath it is looked at, so only that user can swap what the sweep
 //! looks at between its look and its act. A root the check refuses is left whole: the age prune ends there, and the
@@ -45,7 +49,7 @@ use crate::beneath::Folder;
 use crate::console::Console;
 use crate::drain::barrier_stands;
 use crate::files::{self, HeldLock, Locked};
-use crate::git::Git;
+use crate::git::{GIT_LONG_LIMIT, Git, said_why};
 use crate::lines::{FAILED_STATUS, OwnerFlaw, Recorded, USAGE_STATUS, WRITABLE_BY_OTHERS, owner_flaw, recorded_group, signal_guard};
 use crate::stop::{Record, own_group, record_current, records_folder, unusable_refusal};
 
@@ -242,9 +246,13 @@ struct Seams<'a> {
 const SKIPPED_DRAINED: &str = "gate: remote prune skipped: the builder is drained";
 /// What the age prune says, before it removes anything, when another age prune holds the root's prune lock.
 const SKIPPED_RUNNING: &str = "gate: remote prune skipped: another prune is running";
-/// The lock in the root every age prune holds for its whole sweep, the scheduled job's and one a preflight started
-/// alike, so at most one sweeps the root at a time; the keyed prune does not take it.
+/// The lock in the root every age prune holds for its sweep, up to its summary line and not for the gc pass after it,
+/// the scheduled job's and one a preflight started alike, so at most one sweeps the root at a time; the keyed prune does
+/// not take it.
 pub(crate) const PRUNE_LOCK: &str = "prune.lock";
+/// The lock in the root an age prune holds for its gc pass alone ([`bares_collected`]), so at most one collects the bare
+/// repositories at a time, and one that does keeps no other prune from sweeping.
+const GC_LOCK: &str = "prune-gc.lock";
 
 /// Whether a drain barrier stands on the root `root` at the clock `clock` ([`barrier_stands`]); else the line saying
 /// the prune failed for why it could not be read.
@@ -363,8 +371,8 @@ fn pruned_with(root: &Path, keys: &[String], now: SystemTime, seams: &Seams<'_>,
 
 /// The age prune of the root `root`, given without a trailing separator: removes the work folders idle at `now`, and
 /// the records of a key whose folder is gone; says each folder removed and how many, with a line on stderr for each
-/// key kept for a failure, and gives 0. Else the line saying why the sweep ended. A root or work folder that is not
-/// there holds nothing to remove.
+/// key kept for a failure; then collects each bare repository ([`bares_collected`]), and gives 0. Else the line saying
+/// why the sweep ended. A root or work folder that is not there holds nothing to remove.
 fn aged(root: &str, now: SystemTime, seams: &Seams<'_>, console: &mut Console) -> Result<u8, String> {
     // Before anything is opened, so a drained builder has nothing of its root removed: no work folder, no floor pass
     // and no leftover run folder.
@@ -372,8 +380,8 @@ fn aged(root: &str, now: SystemTime, seams: &Seams<'_>, console: &mut Console) -
         console.out(SKIPPED_DRAINED);
         return Ok(0);
     }
-    // Held for the whole sweep, without waiting: another age prune holding it is sweeping the root already.
-    let _sweeping = match files::take_lock(&Path::new(root).join(PRUNE_LOCK)) {
+    // Held for the sweep up to its summary line, without waiting: another age prune holding it is sweeping the root already.
+    let sweeping = match files::take_lock(&Path::new(root).join(PRUNE_LOCK)) {
         Ok(Locked::Held(held)) => Some(held),
         Ok(Locked::Busy) => {
             console.out(SKIPPED_RUNNING);
@@ -411,6 +419,9 @@ fn aged(root: &str, now: SystemTime, seams: &Seams<'_>, console: &mut Console) -
     };
     leftover_run_folders_removed(seams.tmp, now, console);
     console.out(&format!("gate: remote prune removed {removed} of {folders} work folders"));
+    // A gc may run for long, and a prune a full volume starts meanwhile must sweep.
+    drop(sweeping);
+    bares_collected(root, seams.clock, console)?;
     Ok(0)
 }
 
@@ -819,7 +830,7 @@ impl<'a> Sweep<'a> {
         }
     }
 
-    /// Deletes the key's refs of [`REF_KINDS`] in each bare repository of the root ([`whole_bare`]), every one tried
+    /// Deletes the key's refs of [`REF_KINDS`] in each bare repository of the root ([`own_bare`]), every one tried
     /// whatever one before it did, with the key's lock file at `lock`; else why the first could not be. Git runs as a
     /// run's git does: its hooks read from `<lock>/hooks`, which cannot exist as the lock is a file, and no file-system
     /// monitor, so nothing in a bare repository runs.
@@ -827,39 +838,16 @@ impl<'a> Sweep<'a> {
         let hooks = format!("core.hooksPath={}/hooks", lock.display());
         let safety = ["-c", hooks.as_str(), "-c", "core.fsmonitor=false"];
         let root = Path::new(&self.root);
-        let mut names = Vec::new();
-        for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-            let name = entry.map_err(|error| error.to_string())?.file_name();
-            if let Some(name) = name.to_str().filter(|name| is_bare_name(name)) {
-                names.push(name.to_owned());
-            }
-        }
-        names.sort();
+        let names = bare_names(root).map_err(|error| error.to_string())?;
         let git = Git::of(&self.root, &self.work);
         let mut first = None;
         for name in names {
             let bare = root.join(&name);
-            match whole_bare(&bare) {
+            match own_bare(&bare) {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(error) => {
-                    first.get_or_insert(error.to_string());
-                    continue;
-                }
-            }
-            // A bare another account may write in is left whole, its refs and all, and named.
-            let flaw = files::facts(&bare).map(|facts| {
-                let shown = bare.display().to_string();
-                bare_flaw(&shown, facts.owner, facts.mode, facts.euid, &files::user_name(facts.euid))
-            });
-            match flaw {
-                Ok(None) => {}
-                Ok(Some(why)) => {
+                Err(why) => {
                     first.get_or_insert(why);
-                    continue;
-                }
-                Err(error) => {
-                    first.get_or_insert(error.to_string());
                     continue;
                 }
             }
@@ -1107,6 +1095,108 @@ fn ref_deleted(git: &Git<'_>, safety: &[&str], git_dir: &str, reference: &str) -
     })
 }
 
+/// Runs `git gc --auto` in each bare repository of the root `root` ([`bare_collected`]), one at a time in name order and
+/// each only while the drain barrier does not stand at `clock`: the preflight has turned off the gc a push to one would
+/// start. A gc that fails, a bare another account may write in and a root that cannot be listed are each a line on
+/// stdout, and the next bare goes on; a standing barrier is a line that ends the gc. A root that is not there has none.
+/// The pass holds the root's gc lock ([`GC_LOCK`]), taken without waiting: while another pass holds it, this one collects
+/// nothing and says nothing, and a lock that cannot be taken is a line on stdout and no gc. Else the line saying the
+/// barrier could not be read.
+fn bares_collected(root: &str, clock: Clock, console: &mut Console) -> Result<(), String> {
+    let names = match bare_names(Path::new(root)) {
+        Ok(names) if names.is_empty() => return Ok(()),
+        Ok(names) => names,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            console.out(&gc_failed(root, &error.to_string()));
+            return Ok(());
+        }
+    };
+    let _collecting = match files::take_lock(&Path::new(root).join(GC_LOCK)) {
+        Ok(Locked::Held(held)) => held,
+        Ok(Locked::Busy) => return Ok(()),
+        Err(error) => {
+            console.out(&gc_failed(root, &format!("cannot take {GC_LOCK}: {error}")));
+            return Ok(());
+        }
+    };
+    each_collected(root, &names, clock, console)
+}
+
+/// Collects each bare repository of `names` in the root `root`, in order ([`bare_collected`]), as [`bares_collected`]
+/// does under the gc lock its caller holds.
+fn each_collected(root: &str, names: &[String], clock: Clock, console: &mut Console) -> Result<(), String> {
+    for name in names {
+        if drained(root, clock)? {
+            console.out("gate: remote prune gc stopped: the builder is drained");
+            return Ok(());
+        }
+        if let Err(why) = bare_collected(root, name) {
+            console.out(&gc_failed(name, &why));
+        }
+    }
+    Ok(())
+}
+
+/// Runs `git gc --auto` in the bare repository `<root>/<name>` when it is one the box user alone may write in
+/// ([`own_bare`]), never detached, bounded by [`GIT_LONG_LIMIT`] as the Windows box bounds it: its hooks read from
+/// `<root>/prune-gc.lock/hooks`, which cannot exist as the lock the pass holds is a file, and no file-system monitor. Else git's last line
+/// on stderr, or why it did not run to its end.
+fn bare_collected(root: &str, name: &str) -> Result<(), String> {
+    let folder = Path::new(root);
+    let bare = folder.join(name);
+    if !own_bare(&bare)? {
+        return Ok(());
+    }
+    let hooks = format!("core.hooksPath={}/hooks", folder.join(GC_LOCK).display());
+    let git_dir = format!("--git-dir={}", bare.display());
+    let args = [
+        "-c",
+        hooks.as_str(),
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "gc.autoDetach=false",
+        git_dir.as_str(),
+        "gc",
+        "--auto",
+    ];
+    let ran = Git::of(root, folder).run_within(&args, GIT_LONG_LIMIT)?;
+    if ran.status.success() { Ok(()) } else { Err(said_why(&ran)) }
+}
+
+/// The line saying the gc of `name`, a bare repository of the root or the root itself, failed for `why`.
+fn gc_failed(name: &str, why: &str) -> String {
+    format!("gate: remote prune gc failed: {}: {}", escaped(name), escaped(why))
+}
+
+/// The names in the root `root` that name a bare repository ([`is_bare_name`]), in name order; else why the root cannot be
+/// listed.
+fn bare_names(root: &Path) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root)? {
+        if let Some(name) = entry?.file_name().to_str().filter(|name| is_bare_name(name)) {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Whether `bare` is a whole bare repository ([`whole_bare`]) git may run in; else why it could not be looked at, or
+/// what lets another account write in it ([`bare_flaw`]), which leaves it as it is.
+fn own_bare(bare: &Path) -> Result<bool, String> {
+    if !whole_bare(bare).map_err(|error| error.to_string())? {
+        return Ok(false);
+    }
+    let facts = files::facts(bare).map_err(|error| error.to_string())?;
+    let shown = bare.display().to_string();
+    match bare_flaw(&shown, facts.owner, facts.mode, facts.euid, &files::user_name(facts.euid)) {
+        None => Ok(true),
+        Some(why) => Err(why),
+    }
+}
+
 /// Whether `path` is a whole bare repository, looked at as itself: a folder of its own, not a link, holding `HEAD`,
 /// `objects` and `refs`. `false` when it is not there.
 fn whole_bare(path: &Path) -> io::Result<bool> {
@@ -1116,9 +1206,9 @@ fn whole_bare(path: &Path) -> io::Result<bool> {
     Ok(["HEAD", "objects", "refs"].iter().all(|part| files::exists(&path.join(part))))
 }
 
-/// Why the keyed prune leaves the whole bare repository `bare`, owned by `owner` with mode `mode`, as it is, the box's
+/// Why a prune leaves the whole bare repository `bare`, owned by `owner` with mode `mode`, as it is, the box's
 /// effective user `euid` named `user`: `<bare> is not owned by <user>` or `<bare> is writable by others`
-/// ([`owner_flaw`]); `None` when its refs may be removed.
+/// ([`owner_flaw`]); `None` when git may run in it.
 fn bare_flaw(bare: &str, owner: u32, mode: u32, euid: u32, user: &str) -> Option<String> {
     match owner_flaw(owner, mode, euid, WRITABLE_BY_OTHERS)? {
         OwnerFlaw::Owner => Some(format!("{bare} is not owned by {user}")),
@@ -2152,6 +2242,218 @@ mod tests {
         assert_eq!(status, 0, "{:?}", console.err);
         assert_eq!(console.out, [format!("gate: remote pruned {KEY}: idle 48 h"), summary(1, 1)]);
         assert_eq!(refs(&bare), all_refs());
+    }
+
+    /// Two blob contents whose ids start with `17`: `git gc --auto` counts the loose objects in `objects/17` alone.
+    const LOOSE_IN_17: [&str; 2] = ["loose 134", "loose 331"];
+
+    /// The bare repository at `path`, with `gc.auto` 1 and the two loose objects of [`LOOSE_IN_17`], each reachable from
+    /// a tag, so `git gc --auto` packs them; the words naming it to git.
+    fn bare_due_gc(case: &Case, path: &Path) -> String {
+        let bare = path.to_str().expect("the temp folder is UTF-8");
+        git(&["init", "--bare", "-q", bare]);
+        let git_dir = format!("--git-dir={bare}");
+        git(&[&git_dir, "config", "gc.auto", "1"]);
+        for (number, content) in LOOSE_IN_17.iter().enumerate() {
+            let file = case.base.join(format!("blob-{number}"));
+            fs::write(&file, content).expect("the blob's content is written");
+            let shown = file.to_str().expect("the temp folder is UTF-8");
+            let id = git(&[&git_dir, "hash-object", "-w", "--no-filters", shown]);
+            git(&[&git_dir, "update-ref", &format!("refs/tags/t{number}"), &id]);
+        }
+        git_dir
+    }
+
+    /// The count of loose objects of the bare repository `git_dir` names, as `git count-objects` says it.
+    fn loose_objects(git_dir: &str) -> String {
+        git(&[git_dir, "count-objects", "-v"]).lines().next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn an_age_prune_runs_gc_in_each_bare_repository() {
+        let case = Case::new("gc-each");
+        let bares = ["a.git", "b.git"].map(|name| bare_due_gc(&case, &case.root.join(name)));
+
+        let (status, console) = case.sweep();
+
+        assert_eq!(
+            (status, console.out),
+            (0, vec![summary(0, 0)]),
+            "a passing gc says nothing: {:?}",
+            console.err
+        );
+        assert!(console.err.is_empty(), "{:?}", console.err);
+        for bare in &bares {
+            assert_eq!(loose_objects(bare), "count: 0", "{bare}");
+        }
+    }
+
+    #[test]
+    fn a_bare_repository_whose_gc_fails_is_named_and_the_next_is_collected() {
+        let case = Case::new("gc-fails");
+        let failing = case.root.join("a.git");
+        let failing = failing.to_str().expect("the temp folder is UTF-8");
+        git(&["init", "--bare", "-q", failing]);
+        // git refuses to read a `gc.auto` that is no number, so its gc exits 128.
+        git(&[&format!("--git-dir={failing}"), "config", "gc.auto", "bogus"]);
+        let next = bare_due_gc(&case, &case.root.join("b.git"));
+
+        let (status, console) = case.sweep();
+
+        assert_eq!(status, 0, "a failed gc fails no prune: {:?}", console.err);
+        assert_eq!(console.out.len(), 2, "{:?}", console.out);
+        assert_eq!(console.out[0], summary(0, 0));
+        let failed = "gate: remote prune gc failed: a.git: fatal: bad numeric config value 'bogus' for 'gc.auto'";
+        assert!(console.out[1].starts_with(failed), "{:?}", console.out);
+        assert!(console.err.is_empty(), "{:?}", console.err);
+        assert_eq!(loose_objects(&next), "count: 0", "the next bare is collected");
+    }
+
+    #[test]
+    fn a_root_another_account_may_write_in_gets_no_gc() {
+        let case = Case::new("gc-open-root");
+        let bare = bare_due_gc(&case, &case.root.join("a.git"));
+        fs::set_permissions(&case.root, fs::Permissions::from_mode(0o777)).expect("the root is opened up");
+
+        let (status, console) = case.sweep();
+
+        assert_eq!(status, FAILED_STATUS, "{:?}", console.out);
+        assert_eq!(loose_objects(&bare), "count: 2", "no gc runs");
+    }
+
+    #[test]
+    fn a_bare_repository_another_account_may_write_in_is_named_and_gets_no_gc() {
+        let case = Case::new("gc-open-bare");
+        let path = case.root.join("a.git");
+        let bare = bare_due_gc(&case, &path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).expect("the bare is opened to the group");
+
+        let (status, console) = case.sweep();
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        let named = format!("gate: remote prune gc failed: a.git: {} is writable by others", path.display());
+        assert_eq!(console.out, [summary(0, 0), named]);
+        assert_eq!(loose_objects(&bare), "count: 2", "no gc runs");
+    }
+
+    #[test]
+    fn a_link_named_as_a_bare_repository_gets_no_gc() {
+        let case = Case::new("gc-link");
+        let real = case.base.join("real.git");
+        let bare = bare_due_gc(&case, &real);
+        symlink(&real, case.root.join("c.git")).expect("the link is made");
+
+        let (status, console) = case.sweep();
+
+        assert_eq!(
+            (status, console.out),
+            (0, vec![summary(0, 0)]),
+            "a skipped bare says nothing: {:?}",
+            console.err
+        );
+        assert_eq!(loose_objects(&bare), "count: 2", "the link's target is not collected");
+    }
+
+    #[test]
+    fn a_drain_barrier_raised_during_a_gc_stops_the_next_bare_s() {
+        let case = Case::new("gc-drained");
+        let [first, next] = ["a.git", "b.git"].map(|name| bare_due_gc(&case, &case.root.join(name)));
+        let shim = case.base.join("git-shim");
+        let barrier = r#"{"Raised":1,"Lapses":99999999999,"Generation":1}"#;
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in\n\
+             *\" gc \"*) mkdir -p -m 700 '{drain}' && echo '{barrier}' > '{drain}/barrier';;\nesac\nexec '{git}' \"$@\"\n",
+            drain = case.root.join("drain").display(),
+            git = crate::git::test_program::real_git().display()
+        );
+        fs::write(&shim, script).expect("the shim is written");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).expect("the shim is made runnable");
+        crate::git::test_program::set(&shim);
+
+        let (status, console) = case.sweep();
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(
+            console.out,
+            [summary(0, 0), "gate: remote prune gc stopped: the builder is drained".to_owned()]
+        );
+        assert_eq!(loose_objects(&first), "count: 0", "the gc under way ends");
+        assert_eq!(loose_objects(&next), "count: 2", "no further gc starts");
+    }
+
+    /// Makes the file at its path when dropped, so a stand-in that waits for it is let go though the case fails.
+    struct LetGo(PathBuf);
+
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            fs::write(&self.0, "").expect("the held gc is let go");
+        }
+    }
+
+    /// How long a case waits for a gc to begin before it calls the pass hung: a hang guard, never reached by one that
+    /// works.
+    const GC_HANG_GUARD: Duration = Duration::from_mins(5);
+
+    #[test]
+    fn an_age_prune_beside_a_gc_pass_sweeps_and_starts_no_gc() {
+        let case = Case::new("gc-under-way");
+        let bares = ["a.git", "b.git"].map(|name| bare_due_gc(&case, &case.root.join(name)));
+        let (shim, begun, let_go) = (case.base.join("git-shim"), case.base.join("begun"), case.base.join("let-go"));
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in\n\
+             *\" gc \"*) : > '{begun}'; until [ -e '{let_go}' ]; do sleep 0.05; done;;\nesac\nexec '{git}' \"$@\"\n",
+            begun = begun.display(),
+            let_go = let_go.display(),
+            git = crate::git::test_program::real_git().display()
+        );
+        fs::write(&shim, script).expect("the shim is written");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).expect("the shim is made runnable");
+
+        std::thread::scope(|scope| {
+            let collecting = scope.spawn(|| {
+                crate::git::test_program::set(&shim);
+                case.sweep()
+            });
+            let held = LetGo(let_go.clone());
+            let hung = std::time::Instant::now() + GC_HANG_GUARD;
+            while !begun.exists() {
+                assert!(std::time::Instant::now() < hung, "hung: the first prune began no gc");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let folder = case.folder(TWO_DAYS);
+
+            let (status, console) = case.sweep();
+
+            assert_eq!(status, 0, "{:?}", console.err);
+            assert_eq!(console.out, [format!("gate: remote pruned {KEY}: idle 48 h"), summary(1, 1)]);
+            assert!(console.err.is_empty(), "{:?}", console.err);
+            assert!(!folder.exists(), "the idle folder goes while the gc runs");
+            for bare in &bares {
+                assert_eq!(loose_objects(bare), "count: 2", "{bare}: the second prune starts no gc");
+            }
+            drop(held);
+            let (status, console) = collecting.join().expect("the first prune ends");
+            assert_eq!((status, console.out), (0, vec![summary(0, 0)]), "{:?}", console.err);
+        });
+        for bare in &bares {
+            assert_eq!(loose_objects(bare), "count: 0", "{bare}: the first prune collects it");
+        }
+    }
+
+    #[test]
+    fn an_age_prune_whose_gc_lock_another_holds_sweeps_and_says_nothing_of_it() {
+        let case = Case::new("gc-lock-held");
+        let folder = case.folder(TWO_DAYS);
+        let bare = bare_due_gc(&case, &case.root.join("a.git"));
+        let _held = held_for_test(&case.root.join("prune-gc.lock"));
+
+        let (status, console) = case.sweep();
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(console.out, [format!("gate: remote pruned {KEY}: idle 48 h"), summary(1, 1)]);
+        assert!(console.err.is_empty(), "{:?}", console.err);
+        assert!(!folder.exists(), "the idle folder goes");
+        assert_eq!(loose_objects(&bare), "count: 2", "no gc runs");
     }
 
     #[test]

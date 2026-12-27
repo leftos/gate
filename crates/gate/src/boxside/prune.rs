@@ -33,7 +33,7 @@
 //! Both modes first read the builder's drain barrier, read only ([`drain::barrier_stands`]), and the keyed prune reads
 //! it again before each key: while it stands, the age prune touches nothing and the keyed prune keeps each key left. A
 //! barrier that cannot be read fails the prune. Once its sweep is done, the age prune runs `git gc --auto` in each bare
-//! repository, one at a time in name order, since the bares' pushes run no gc of their own: only in a root
+//! repository, one at a time in name order, since the preflight has turned off the gc a push to one would start: only in a root
 //! [`gate_win32::check_work_root`] passes, and each only while the barrier, read again before it, does not stand. A gc
 //! that fails is said and the next goes on.
 
