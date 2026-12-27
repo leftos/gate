@@ -645,6 +645,7 @@ fn runs_pair_queue_take_release_by_pid_and_process_start() {
                 host: None,
                 fallback: None,
                 reason: None,
+                log: Some(r"C:\work\repo\.tmp\run.log".to_owned()),
                 pid: 200,
                 process_start: START.to_owned(),
                 parent_pid: None,
@@ -675,6 +676,7 @@ fn runs_pair_queue_take_release_by_pid_and_process_start() {
                 host: None,
                 fallback: None,
                 reason: None,
+                log: Some(r"C:\work\repo\.tmp\run.log".to_owned()),
                 pid: 100,
                 process_start: START.to_owned(),
                 parent_pid: None,
@@ -720,6 +722,28 @@ fn a_queue_reason_is_the_runs_reason() {
 }
 
 #[test]
+fn a_queue_log_is_the_runs_log() {
+    let first = Gate::new(100, START, COMMAND);
+    let covered = Gate::new(200, START, COMMAND);
+    let lines = [
+        first.line("queue", &ago(30), json!({"log": "first.log"})),
+        first.line("queue", &ago(29), json!({"log": "second.log"})),
+        first.take(&ago(28), 0.5),
+        covered.line("covered", &ago(27), json!({"parentPid": 100})),
+    ];
+
+    let history = history_of("a_queue_log_is_the_runs_log", &lines);
+    let of = |pid: u32| history.runs.iter().find(|run| run.pid == pid).expect("the run is in the history");
+
+    assert_eq!(
+        of(100).log.as_deref(),
+        Some("first.log"),
+        "the first queue line's log stands, not the second's"
+    );
+    assert_eq!(of(200).log, None, "a covered run has no queue line, so no log, though its parent has one");
+}
+
+#[test]
 fn a_history_run_serializes_reason_only_when_it_has_one() {
     let gate = Gate::new(100, START, COMMAND);
     let history = history_of(
@@ -736,6 +760,25 @@ fn a_history_run_serializes_reason_only_when_it_has_one() {
     run.reason = Some("why".to_owned());
     let shape = serde_json::to_value(&run).expect("a run serializes");
     assert_eq!(shape["reason"], "why");
+}
+
+#[test]
+fn a_history_run_serializes_log_only_when_it_has_one() {
+    let gate = Gate::new(100, START, COMMAND);
+    let history = history_of(
+        "a_history_run_serializes_log_only_when_it_has_one",
+        &[gate.line("queue", &ago(30), json!({"log": "run.log"}))],
+    );
+    let mut run = history.runs.into_iter().next().expect("the run is in the history");
+
+    assert_eq!(run.log.as_deref(), Some("run.log"));
+    run.log = None;
+    let shape = serde_json::to_value(&run).expect("a run serializes");
+    assert_eq!(shape.get("log"), None, "a run without one serialises no key");
+
+    run.log = Some("run.log".to_owned());
+    let shape = serde_json::to_value(&run).expect("a run serializes");
+    assert_eq!(shape["log"], "run.log");
 }
 
 #[test]

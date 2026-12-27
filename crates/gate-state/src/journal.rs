@@ -101,6 +101,10 @@ pub struct HistoryRun {
     /// The free text the run gave `--reason`, from its `queue` line; serialised only when it carries one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The path of the run's log as its `queue` line wrote it; `None` for a run without a queue line, as one lent its
+    /// parent's slot before it queued or a covered one; serialised only when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
     /// The run's own gate's pid, from its run key.
     pub pid: u32,
     /// The run's own gate's process start, as the journal wrote it (ISO 8601 UTC, seven fractional digits); with
@@ -296,6 +300,8 @@ struct Run {
     critical_pid: Option<u32>,
     /// The free text the run's `queue` line carries from `--reason`; the first such line's when more than one names one.
     reason: Option<String>,
+    /// The path of the run's log from its `queue` line; the first such line's when more than one names one.
+    log: Option<String>,
     /// The remote take a fallback ended, kept for the reader: its start and wait, and when the run fell back.
     remote_take: Option<RemoteTake>,
     waited_seconds: Option<f64>,
@@ -357,6 +363,8 @@ struct Line {
     host: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    log: Option<String>,
     /// Whether the run was routed to a builder with a cold work folder: read from a `release` line only.
     #[serde(default)]
     cold: Option<bool>,
@@ -683,6 +691,7 @@ impl Run {
             cold: None,
             critical_pid: None,
             reason: None,
+            log: None,
             remote_take: None,
             waited_seconds: None,
             held_seconds: None,
@@ -714,6 +723,9 @@ impl Run {
                 self.queued.get_or_insert(stamp);
                 if self.reason.is_none() {
                     self.reason.clone_from(&line.reason);
+                }
+                if self.log.is_none() {
+                    self.log.clone_from(&line.log);
                 }
                 self.route(line.remote, line.host.clone(), line.critical_pid);
             }
@@ -862,6 +874,7 @@ impl Run {
             host: self.host.clone(),
             fallback: self.fallback.clone(),
             reason: self.reason.clone(),
+            log: self.log.clone(),
             pid: *pid,
             process_start: process_start.clone(),
             parent_pid: self.parent.map(|(pid, _)| pid),

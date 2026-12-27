@@ -1841,6 +1841,8 @@ The history that ops-tower serves (`HistoryRun`, `GET /api/gate/history`) carrie
 
 It also carries `reason`, the free text the run's `queue` line holds from `--reason`, omitted when the run gave none; the first `queue` line that names one wins. A covered run, and one lent its parent's slot before queueing, writes no `queue` line, so it carries no reason.
 
+It carries `log`, the path of the run's log as the `queue` line holds it, by the same rules: the first `queue` line that names one wins, and a run with no `queue` line omits it.
+
 It carries `cold` (`true`) when the run's `release` line says `"cold": true` ([Cold run](GLOSSARY.md)), and omits it otherwise: a run with no release, and a release without the field, have none.
 
 It carries `criticalPid` when the run's latest remote line names one ([Routing](#routing), "What routes"): the gate of the critical request that sent the light run to a builder. A fallback clears it, and every other run omits it.
