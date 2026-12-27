@@ -23,6 +23,8 @@ From the main checkout, as a background command (`run_in_background`), beside th
 uv run --no-project python -I .claude/skills/route-local-runs/watch_local.py watch
 ```
 
+A session that has only the `REPL` tool runs the same command there with a short timeout, which moves it to the background. A shell command can be ended after 2 hours, so it adds `--hours 1.9`, reads `scan` before it arms again, and arms again on exit 1.
+
 It exits 0 with a report when something is pending, and 1 after 8 hours with nothing pending; re-arm it after either, once the report is handled. A shape stays in every report until it is marked, so decide them all before re-arming. `scan` takes the same options and reports at once without waiting. State is `.tmp/local-runs-state.json`; losing it only means shapes are looked at again.
 
 ## Decide each pending shape
@@ -45,7 +47,7 @@ Take the first row that holds, then record the decision with `watch_local.py mar
 | 4 | `reason=declared local` | The repo keeps it here in `.gate/local.toml`. Mark `local`, its reason there as the note. When the block also has a `routable inside:` line, book the caller as in row 5r too (mark `booked`). |
 | 5 | `reason=--local: <text>` where the text names something no work can move off this PC | Mark `local`, the reason as the note. |
 | 4a | `reason=gitignored folder` | The run's folder is gitignored, so the snapshot cannot send it: scratch work. Mark `local`, note `gitignored folder`. |
-| 5r | `reason=routable under parent` | A caller wrapped a command that gates its own steps in an outer gate, and those steps match routing patterns: the caller should run it bare. Inbox request to the caller repo naming the family and the `routable inside:` patterns; mark `booked`. |
+| 5r | `reason=routable under parent` | A caller wrapped a command that gates its own steps in an outer gate, and those steps match routing patterns: the caller should run it bare. Inbox request to the caller repo naming the family and the `routable inside:` patterns; mark `booked`. Take row 6 instead when the outer command's other steps need this PC, such as an engine run in a window, and the routable step only builds for them: run bare, the engine would start outside the gate and its build would leave the PC that loads it. |
 | 5a | `reason=` any other value: `--local` with a removable reason, `sibling absent`, `gitignored input`, `another worktree`, `nothing sent`, `outside path`, `built here` | The gate said why it stayed. Book that cause, mark `booked`. |
 | 5b | `matched=yes` and `reason=none` | A matching command stayed here with no reason given. Book it, mark `booked`. |
 | 6 | The command drives this PC's own state: a window, a GPU session, an install into this PC's folders, a rig or measurement of its own processes, a build whose exes are started on this PC by a repo with no `outputs` for them | Mark `local`, the reason as the note. |
