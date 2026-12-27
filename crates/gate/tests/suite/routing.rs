@@ -3901,6 +3901,95 @@ fn a_project_build_that_ends_while_a_routed_run_holds_the_key_adds_nothing_once_
     assert!(build.stderr.lines().any(|line| line == not_added), "{build:?}");
 }
 
+/// The words of a whole-solution Release build here of [`APP_SLN`].
+const SOLUTION_BUILD: [&str; 5] = [r".\dotnet.cmd", "build", "App.sln", "-c", "Release"];
+
+/// [`SOLUTION_BUILD`] with its outputs sent elsewhere, so the build has no built-here entry.
+const SOLUTION_BUILD_ELSEWHERE: [&str; 7] = [r".\dotnet.cmd", "build", "App.sln", "-c", "Release", "-o", "out"];
+
+/// The words of a run here whose key wait is cut to 200 ms, with no later work folder.
+const SHORT_KEY_WAIT: [&str; 7] = [
+    "--local",
+    LOCAL_REASON[0],
+    LOCAL_REASON[1],
+    "--test-key-wait-ms",
+    "200",
+    "--test-lanes",
+    "1",
+];
+
+/// The line a run here logs when it leaves a nothing-back record standing for a routed run in flight.
+const RECORD_KEPT: &str = "gate: nothing-back record kept: a routed run of the worktree was in flight";
+
+/// [`project_case`] with the solution of its two projects.
+fn solution_case(name: &str) -> Case {
+    let case = project_case(name);
+    fs::write(case.folder().join("App.sln"), APP_SLN).expect("the solution can be written");
+    case
+}
+
+/// The key is let go while the solution build that just ended waits for it, the record written again first, as the
+/// routed run that held it would: the build leaves that record standing.
+#[test]
+fn a_solution_build_that_ends_while_a_routed_run_holds_the_key_keeps_the_record_the_run_wrote() {
+    let case = solution_case("routing-nothing-back-solution-key-freed");
+    let (_, name) = key_lock(&case);
+    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
+    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
+
+    let words = [&KEPT_HERE[..], &["--test-lanes", "1"]].concat();
+    let build = case.start(&run_words("build.log", &words, &SOLUTION_BUILD));
+    build.wait_until("the wait for the key", || {
+        fs::read_to_string(case.folder().join("build.log")).is_ok_and(|text| text.contains(KEY_WAIT_TO_REMOVE))
+    });
+    rewrite_record(&case, RELEASE_RECORD);
+    drop(held);
+    let build = build.finish();
+
+    assert_eq!(build.code, Some(0), "{build:?}");
+    assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{build:?}");
+    let logged = log_text(&case, "build.log");
+    assert!(logged.lines().any(|said| said.ends_with(RECORD_KEPT)), "{logged}");
+    assert!(!build.stderr.contains(RECORD_KEPT), "said in the log only: {build:?}");
+}
+
+#[test]
+fn a_solution_build_while_a_later_work_folder_is_held_keeps_the_record() {
+    let case = solution_case("routing-nothing-back-solution-lane-held");
+    let (key, _) = key_lock(&case);
+    let held = hold_folder_mutex(&case, &format!("{key}-2"));
+
+    let build = finish(case.gate(&run_words("build.log", &KEPT_HERE, &SOLUTION_BUILD)));
+
+    drop(held);
+    assert_eq!(build.code, Some(0), "{build:?}");
+    assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{build:?}");
+}
+
+#[test]
+fn a_solution_build_with_no_built_here_entry_keeps_the_record_while_the_key_is_held() {
+    let case = solution_case("routing-nothing-back-solution-no-entry-held");
+    let (_, name) = key_lock(&case);
+    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
+    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
+
+    let build = finish(case.gate(&run_words("build.log", &SHORT_KEY_WAIT, &SOLUTION_BUILD_ELSEWHERE)));
+
+    drop(held);
+    assert_eq!(build.code, Some(0), "{build:?}");
+    assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{build:?}");
+}
+
+#[test]
+fn a_solution_build_with_no_built_here_entry_clears_the_record_when_no_routed_run_is_in_flight() {
+    let case = solution_case("routing-nothing-back-solution-no-entry-free");
+
+    let build = finish(case.gate(&run_words("build.log", &SHORT_KEY_WAIT, &SOLUTION_BUILD_ELSEWHERE)));
+
+    assert_eq!(build.code, Some(0), "{build:?}");
+    assert_eq!(nothing_back(&case), None, "{build:?}");
+}
+
 #[test]
 fn a_no_build_run_of_another_project_still_drops_its_word() {
     let case = project_case("routing-nothing-back-other-project");
