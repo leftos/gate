@@ -222,7 +222,7 @@ A measurement that needs a quiet machine (a timing comparison, a phase profile, 
 
 To time the suite, add `--profile timing` to the nextest command. Its junit report, with every case's seconds, lands in `target\nextest\timing\junit.xml`. To count the git processes a case starts, set `GIT_TRACE2_EVENT=<a folder under target\tmp>` on the run. It costs almost nothing, where a WMI process tracer slows a case four times over.
 
-A commit goes through the gate: `-Slot heavy -TimeoutSeconds 300 -- git commit -F .tmp/msg-<slug>.txt`.
+A commit goes through the gate: `-Slot light -TimeoutSeconds 300 -- git commit -F .tmp/msg-<slug>.txt`; its hooks are quick text checks, so it never waits behind a heavy slot.
 
 ## Docs-owner map
 
