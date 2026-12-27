@@ -3647,6 +3647,248 @@ fn a_run_after_another_builder_s_run_sends_outputs_full_and_the_next_on_the_same
     );
 }
 
+/// A stand-in dotnet.cmd whose build of X\X.csproj writes X\bin\Release\X.dll holding the text of X\X.cs, as a build of
+/// one project makes that project's output and no other's. Its restore passes and writes nothing.
+const COMPILING_DOTNET: &str = "@echo off\r\nif \"%1\"==\"restore\" exit /b 0\r\n\
+                                if not exist \"%~dp2bin\\Release\" mkdir \"%~dp2bin\\Release\"\r\n\
+                                type \"%~dp2%~n2.cs\"> \"%~dp2bin\\Release\\%~n2.dll\"\r\nexit /b 0\r\n";
+
+/// The output of project B in a [`two_projects_case`].
+const B_DLL: &str = r"B\bin\Release\B.dll";
+
+/// A [`build_case`] with the restored projects A and B, whose stand-in dotnet is [`COMPILING_DOTNET`].
+fn two_projects_case(name: &str) -> Case {
+    let case = build_case(name);
+    write(&case, ".gitignore", &format!("{CLIENT_IGNORED}bin/\nobj/\n"));
+    write(&case, "dotnet.cmd", COMPILING_DOTNET);
+    for project in ["A", "B"] {
+        write(&case, &format!(r"{project}\{project}.csproj"), "<Project />\n");
+        write(&case, &format!(r"{project}\{project}.cs"), "old");
+        write(&case, &format!(r"{project}\obj\project.assets.json"), "{}\n");
+    }
+    case
+}
+
+/// A passing routed build of `project` alone in `case`, logging to `{name}.log`, with the words `tuned` changes and `settings` last.
+fn routed_project(case: &Case, name: &str, tuned: &Tuned<'_>, project: &str, settings: &[&str]) -> Outcome {
+    let steps = ssh_steps(case, name, &["ok"; 3]);
+    let project = format!(r"{project}\{project}.csproj");
+    let mut command = vec![r".\dotnet.cmd", "build", project.as_str(), "-c", "Release"];
+    command.extend_from_slice(settings);
+    let outcome = finish(client_gate_tuned(case, &format!("{name}.log"), &steps, tuned, &command));
+    assert_eq!(outcome.code, Some(0), "{name}: {outcome:?}");
+    assert_eq!(
+        calls(&steps).get(1).map(String::as_str),
+        Some("run"),
+        "{name} ran on the builder: {outcome:?}"
+    );
+    outcome
+}
+
+/// Asserts the run `outcome` on `builder` kept the PC's newer B and did not count the install whole: the line naming it
+/// once and no other line about it, the pending marker standing, and no outputs-from record naming `builder`.
+fn assert_kept_b(case: &Case, outcome: &Outcome, builder: &str) {
+    let line = "gate: outputs: kept B/bin/Release/B.dll, newer here than the builder's copy";
+    assert_eq!(outcome.stderr.matches(line).count(), 1, "{outcome:?}");
+    assert!(
+        !outcome.stderr.contains("not fully brought back"),
+        "the line is the only one: {outcome:?}"
+    );
+    assert!(pending_marker(case).exists(), "keeping the file leaves the install short: {outcome:?}");
+    let record = case.root().join("remote").join(format!("{}.outputs-from", key_of(&events(case))));
+    let named = fs::read_to_string(record).ok();
+    assert_ne!(named.as_deref(), Some(builder), "the run records no complete pull: {outcome:?}");
+}
+
+/// A passing run here of the stand-in dotnet's `words` in `case`, kept here by `--local` and logging to `{name}.log`.
+fn dotnet_here(case: &Case, name: &str, words: &[&str]) -> Outcome {
+    let here = Tuned {
+        extra: &["--local", "--reason", "built here"],
+        ..Tuned::default()
+    };
+    let unused = ssh_steps(case, name, &[]);
+    let command = [&[r".\dotnet.cmd"], words].concat();
+    let outcome = finish(client_gate_tuned(case, &format!("{name}.log"), &unused, &here, &command));
+    assert_eq!(outcome.code, Some(0), "{name}: {outcome:?}");
+    outcome
+}
+
+/// A [`two_projects_case`] whose builder built B before it changed, an hour ago, and whose PC built it here after.
+fn b_built_here_case(name: &str) -> Case {
+    let case = two_projects_case(name);
+    let tuned = Tuned {
+        extra: &PC_SDKS_ANSWERING,
+        ..Tuned::default()
+    };
+    routed_project(&case, "first", &tuned, "B", &[]);
+    assert_eq!(worktree_text(&case, B_DLL), "old", "the builder's build of B came back");
+    write(&case, r"B\B.cs", "new");
+    let local = dotnet_here(&case, "local", &["build", r"B\B.csproj", "-c", "Release"]);
+    assert_eq!(worktree_text(&case, B_DLL), "new", "the build here made B anew: {local:?}");
+    // The builder's copy is made an hour old, so the PC's is later by more than the second the install compares in.
+    backdate(&case, &shown(&work_folder(&case).join(B_DLL)), HOUR);
+    case
+}
+
+/// A build here through the gate removes the outputs-from record, so the next routed run asks for every output that
+/// differs (`OutputsFull`), and the builder still holds the output of B it built before B changed. A routed build of A
+/// alone does not write it, so the PC's newer one stays.
+#[test]
+fn a_routed_build_of_one_project_keeps_the_newer_output_a_build_here_made_of_another() {
+    let case = b_built_here_case("client-outputs-newer-here");
+    let tuned = Tuned {
+        extra: &PC_SDKS_ANSWERING,
+        ..Tuned::default()
+    };
+
+    let outcome = routed_project(&case, "second", &tuned, "A", &[]);
+
+    let there = fs::read_to_string(work_folder(&case).join(B_DLL)).ok();
+    assert_eq!(
+        there.as_deref(),
+        Some("old"),
+        "the builder keeps its older B, which this run did not build"
+    );
+    assert_eq!(worktree_text(&case, r"A\bin\Release\A.dll"), "old", "A's output came back: {outcome:?}");
+    assert_eq!(worktree_text(&case, B_DLL), "new", "the PC's newer B stays: {outcome:?}");
+    assert_kept_b(&case, &outcome, HOST);
+}
+
+/// A PC file kept as newer may be built from an edit undone since, so the routed build that kept it leaves the
+/// nothing-back record: a `--no-build` run of B here drops the word and builds the code as it is now.
+#[test]
+fn a_no_build_run_here_after_a_kept_newer_output_builds_first() {
+    let case = b_built_here_case("client-outputs-newer-undone");
+    let tuned = Tuned {
+        extra: &PC_SDKS_ANSWERING,
+        ..Tuned::default()
+    };
+    write(&case, r"B\B.cs", "old");
+    let kept = routed_project(&case, "second", &tuned, "A", &[]);
+    assert_eq!(worktree_text(&case, B_DLL), "new", "the PC's newer B stays: {kept:?}");
+
+    let outcome = dotnet_here(&case, "test", &["test", r"B\B.csproj", "-c", "Release", "--no-build"]);
+
+    let line = format!("gate: dropped --no-build: the last build ran on {HOST} and brought nothing back");
+    assert!(outcome.stderr.contains(&line), "{outcome:?}");
+    assert_eq!(worktree_text(&case, B_DLL), "old", "B is built from its code as it is now: {outcome:?}");
+}
+
+/// Asserts that a package file v1 installed here is replaced by the later v2 a failing run left on the builder, in the
+/// case `name`, with `between` done, given the case and its words, once v1 was installed.
+fn assert_newer_package_installed(name: &str, between: impl FnOnce(&Case, &Tuned<'_>)) {
+    let case = two_projects_case(name);
+    write(&case, ".gitignore", &format!("{CLIENT_IGNORED}bin/\nobj/\npackages/\n"));
+    let packages = shown(&case.folder().join("packages"));
+    let dotnet = format!(
+        "@echo off\r\nif \"%1\"==\"restore\" exit /b 0\r\n\
+         if not exist \"%~dp2bin\\Release\" mkdir \"%~dp2bin\\Release\"\r\n\
+         if exist \"{packages}\\Pkg.dll\" copy /y \"{packages}\\Pkg.dll\" \"%~dp2bin\\Release\\Pkg.dll\" >nul\r\n\
+         if exist \"{packages}\\fail\" exit /b 1\r\nexit /b 0\r\n"
+    );
+    write(&case, "dotnet.cmd", &dotnet);
+    let (package, installed) = (r"packages\Pkg.dll", r"A\bin\Release\Pkg.dll");
+    let tuned = Tuned {
+        extra: &PC_SDKS_ANSWERING,
+        ..Tuned::default()
+    };
+    write(&case, package, "v1");
+    written_at(&case, package, SystemTime::UNIX_EPOCH + Duration::from_secs(1_660_000_000));
+    let first = routed_project(&case, "first", &tuned, "A", &[]);
+    assert_eq!(worktree_text(&case, installed), "v1", "the package came back: {first:?}");
+    between(&case, &tuned);
+
+    write(&case, package, "v2");
+    written_at(&case, package, SystemTime::UNIX_EPOCH + Duration::from_secs(1_690_000_000));
+    write(&case, r"packages\fail", "");
+    let steps = ssh_steps(&case, "failing", &["ok", "ok"]);
+    let command = [r".\dotnet.cmd", "build", r"A\A.csproj", "-c", "Release"];
+    let failed = finish(client_gate_tuned(&case, "failing.log", &steps, &tuned, &command));
+    assert_eq!(failed.code, Some(1), "{failed:?}");
+    let there = fs::read_to_string(work_folder(&case).join(installed)).ok();
+    assert_eq!(there.as_deref(), Some("v2"), "the failing run left v2 on the builder: {failed:?}");
+    assert_eq!(worktree_text(&case, installed), "v1", "a failing run brings no outputs back: {failed:?}");
+    fs::remove_dir_all(case.folder().join("packages")).expect("the packages can be removed");
+
+    let outcome = routed_project(&case, "third", &tuned, "A", &[]);
+
+    assert_eq!(
+        worktree_text(&case, installed),
+        "v2",
+        "the builder's newer package is installed: {outcome:?}"
+    );
+}
+
+/// A package file a build copies keeps its source's old last write on the builder, while the install stamps it here with
+/// the run's snapshot time. A later package a failing run left on the builder is newer than the one installed here by the
+/// builder's own times, so the next run installs it, old as both are.
+#[test]
+fn a_newer_package_file_a_failed_run_left_on_the_builder_replaces_the_one_installed_here() {
+    assert_newer_package_installed("client-outputs-package-file", |_, _| {});
+}
+
+/// The same when the installed record was lost after the package was installed and a build of B made a new one, which
+/// lacks the package: the file here is no later than that record, so it is not taken for one built here.
+#[test]
+fn a_newer_package_file_replaces_one_installed_here_before_the_installed_record_was_made() {
+    assert_newer_package_installed("client-outputs-package-unrecorded", |case, tuned| {
+        let record = case.root().join("remote").join(format!("{}.outputs-installed", key_of(&events(case))));
+        fs::remove_file(&record).expect("the first run left a record");
+        routed_project(case, "other", tuned, "B", &[]);
+        let made = fs::read_to_string(&record).expect("the build of B made a new record");
+        assert!(made.contains("B/bin/Release/Pkg.dll"), "{made}");
+        assert!(!made.contains("A/bin/Release/Pkg.dll"), "{made}");
+    });
+}
+
+/// The same after a builder switch: `builder-a` built B before it changed and `host` after, so a build of A back on
+/// `builder-a` asks for every output that differs, and that builder's older B must not replace the newer one `host` sent.
+#[test]
+fn a_run_back_on_an_earlier_builder_keeps_the_newer_output_another_builder_made() {
+    let case = two_projects_case("client-outputs-newer-elsewhere");
+    let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let routing = json!({
+        "host": HOST,
+        "repos": { &repo: ["*On=b*"] },
+        "outputs": { &repo: BIN },
+        "builders": [{ "host": FIRST_BUILDER, "os": "windows", "repos": { &repo: ["*On=a*"] } }],
+    });
+    write_remote_json(&case, &routing.to_string());
+    fs::create_dir_all(case.folder().join("builder")).expect("the builders' folder can be made");
+    let folders = map_folders(&case);
+    let tuned = Tuned {
+        folders: Some(&folders),
+        extra: &PC_SDKS_ANSWERING,
+        ..Tuned::default()
+    };
+    routed_project(&case, "first", &tuned, "B", &["-p:On=a"]);
+    write(&case, r"B\B.cs", "new");
+    // The snapshot is made two hours old, so B's copy here is stamped earlier than `builder-a`'s older B below: only the
+    // time host itself wrote it says which is newer.
+    let aged = Tuned {
+        extra: &[PC_SDKS_ANSWERING[0], PC_SDKS_ANSWERING[1], "--test-remote-snapshot-age-ms", "7200000"],
+        ..tuned
+    };
+    routed_project(&case, "second", &aged, "B", &["-p:On=b"]);
+    assert_eq!(worktree_text(&case, B_DLL), "new", "host's build of the changed B came back");
+
+    let key = key_of(&events(&case));
+    let older = builder_folder(&case, "a").join("work").join(key).join(B_DLL);
+    // Made an hour old, so host's write of B is later by more than the second the install compares in.
+    backdate(&case, &shown(&older), HOUR);
+    let written = |path: &Path| fs::metadata(path).and_then(|metadata| metadata.modified()).expect("a last write");
+    assert!(
+        written(&case.folder().join(B_DLL)) < written(&older),
+        "the copy here is stamped earlier than the older one"
+    );
+
+    let outcome = routed_project(&case, "third", &tuned, "A", &["-p:On=a"]);
+
+    assert_eq!(worktree_text(&case, r"A\bin\Release\A.dll"), "old", "A's output came back: {outcome:?}");
+    assert_eq!(worktree_text(&case, B_DLL), "new", "the newer B stays: {outcome:?}");
+    assert_kept_b(&case, &outcome, FIRST_BUILDER);
+}
+
 #[test]
 fn a_box_of_another_version_is_not_routed() {
     let case = client_case("client-version");

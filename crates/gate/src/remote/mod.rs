@@ -317,7 +317,7 @@ pub(crate) struct RemoteCall<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LaneCall<'a> {
     /// The worktree's own work-folder key, which names the worktree's records: built-here, nothing-back, outputs
-    /// pending and outputs-from.
+    /// pending, outputs-from and outputs-installed.
     pub base: &'a str,
     /// How long the run waits for a worktree lock another run holds: its own key-wait bound, as runs in the worktree's
     /// other work folders hold it for their pre-run phases.

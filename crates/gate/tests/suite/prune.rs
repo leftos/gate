@@ -168,6 +168,7 @@ fn pc_files(case: &Case) -> PcFiles {
             v1::warm_log_path(&state, KEY),
             v1::warm_lock_path(&state, KEY),
             v1::remote_dir(&state).join(format!("{KEY}.outputs-from")),
+            v1::remote_dir(&state).join(format!("{KEY}.outputs-installed")),
             v1::remote_dir(&state).join(format!("{KEY}.built-here")),
         ],
     };
@@ -347,6 +348,7 @@ fn keyed(case: &Case, key: &str, (root, common): (&str, &str)) -> (PathBuf, Vec<
         v1::outputs_pending_path(&state, key),
         v1::nothing_back_path(&state, key),
         v1::outputs_from_path(&state, key),
+        v1::remote_dir(&state).join(format!("{key}.outputs-installed")),
         v1::built_here_path(&state, key),
     ];
     for file in &shared {

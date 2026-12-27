@@ -80,7 +80,7 @@ impl HashCache {
 }
 
 /// The line `file` holds, when it can be read and is at most [`MANIFEST_LIMIT`] bytes long.
-fn read_line(file: File) -> Option<String> {
+pub(super) fn read_line(file: File) -> Option<String> {
     let limit = u64::try_from(MANIFEST_LIMIT).ok()?;
     if file.metadata().ok()?.len() > limit {
         return None;
@@ -91,7 +91,7 @@ fn read_line(file: File) -> Option<String> {
 }
 
 /// Writes `line` to `temp` and moves it over `path`, making `path`'s folder when missing.
-fn write_then_rename(temp: &Path, path: &Path, line: &str) -> io::Result<()> {
+pub(super) fn write_then_rename(temp: &Path, path: &Path, line: &str) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -100,7 +100,7 @@ fn write_then_rename(temp: &Path, path: &Path, line: &str) -> io::Result<()> {
 }
 
 /// The temporary sibling a save of `path` writes first: `<path>.<pid>.tmp`.
-fn temp_of(path: &Path) -> PathBuf {
+pub(super) fn temp_of(path: &Path) -> PathBuf {
     let mut temp = path.as_os_str().to_owned();
     temp.push(format!(".{}.tmp", std::process::id()));
     PathBuf::from(temp)

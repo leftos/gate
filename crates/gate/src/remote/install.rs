@@ -14,11 +14,15 @@
 //! the run to the box's own last write, clamped to that same time, so an output an earlier build left on the box never
 //! looks newer than the sources it was built from; then checked against the manifest once more, moved into place, unless
 //! its PC file is now in place by the same rule, which is left as it is, or something holds it open against the move,
-//! which is skipped as in use and said. A complete install also keeps the hash of each file it put in place, at the
-//! stamp that file's handle reads after the move, in the worktree's hash cache, so the next run takes it instead of
-//! reading the file again. The success line says what came back; every end removes the archive and the stage this run
-//! made, and the pending marker is cleared by a success whose skips a refetch would not clear, and by a refusal a
-//! refetch of the same archive would be refused the same way.
+//! which is skipped as in use and said. A file the run did not write whose PC file is newer than the box's is left out
+//! before any of that, the PC's file kept, and one line says so: a file an install put here is as old as the box it came
+//! from wrote it, which the worktree's installed record holds for each file the moves put in place, and any other as old
+//! as its own last write, unless the record lacks it and is no older than it, when nothing says who wrote it and the
+//! box's is installed. A complete install also keeps the hash of each file it put in place, at the stamp that file's
+//! handle reads after the move, in the worktree's hash cache, so the next run takes it instead of reading the file
+//! again. The success line says what came back; every end removes the archive and the stage this run made, and the
+//! pending marker is cleared by a success whose skips every later run would repeat, and by a refusal a refetch of the
+//! same archive would be refused the same way.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -44,6 +48,7 @@ use crate::outputs::archive::{Entry, PcFiles, UnpackError, below, check_folder, 
 use crate::outputs::cache::{HashCache, file_time_now};
 use crate::outputs::glob::Globs;
 use crate::outputs::hash::file_sha256;
+use crate::outputs::installed::{InstalledFile, InstalledRecord};
 use crate::outputs::manifest::{Manifest, Wrote};
 use crate::outputs::walk::{Stamp, in_context, stamp_of};
 use crate::route::is_run_log;
@@ -61,6 +66,8 @@ const UTF16_BE_BOM: &[u8] = b"\xFE\xFF";
 /// The bytes a UTF-32 text file starts with to say its body is 32-bit units in little-endian byte order, which would
 /// otherwise read as UTF-16 little-endian with a leading NUL unit: a file the install rewrites is never one.
 const UTF32_LE_BOM: &[u8] = b"\xFF\xFE\x00\x00";
+/// The Windows file time ticks of 100 ns in a second.
+const TICKS_PER_SECOND: u64 = 10_000_000;
 /// The largest file the install rewrites, 16 MiB: a larger one is skipped before it is read.
 const REWRITE_LIMIT: u64 = 16 * 1024 * 1024;
 /// The most files, members and copies together, and the most folders a run's outputs archive may bring back: well past
@@ -129,11 +136,13 @@ struct Installed {
 }
 
 /// A file the install moved into place: the archive's entry for it, whose SHA-256 [`unpack`] verified against the
-/// staged bytes, and the stamp the installed file's handle reads after the move; none when that read failed.
+/// staged bytes, the stamp the installed file's handle reads after the move, none when that read failed, and the box's
+/// own last write of it, as a Windows file time.
 #[derive(Debug, PartialEq, Eq)]
 struct Moved {
     entry: Entry,
     stamp: Option<Stamp>,
+    builder: u64,
 }
 
 impl Installed {
@@ -156,6 +165,8 @@ enum Skip {
     Unrewritable(Unrewritable),
     /// It is this run's own log, or the log's `.err` file, which the run is writing ([`own_logs`]).
     OwnLog,
+    /// The run did not write it and the PC's file is newer than the box's ([`newer_here`]).
+    NewerHere,
 }
 
 impl Skip {
@@ -167,16 +178,18 @@ impl Skip {
             Skip::Unrewritable(Unrewritable::NotText) => "cannot be rewritten (it is not UTF-8 or UTF-16 with a byte order mark)".to_owned(),
             Skip::Unrewritable(Unrewritable::TooLarge(bytes)) => format!("cannot be rewritten ({bytes} bytes, over 16 MiB)"),
             Skip::OwnLog => "is this run's own log".to_owned(),
+            Skip::NewerHere => "is newer here than the builder's copy".to_owned(),
         }
     }
 
     /// Whether this skip keeps the pending marker and makes the install incomplete, so a later run asks for every output
-    /// again: a file git tracks, or one in use or read-only, differs from the PC's next run, while a file the install
-    /// cannot rewrite, or this run's own log, is skipped the same way on every run, so it needs no full send and does not
-    /// stop an install counting whole.
+    /// again: a file git tracks, or one in use or read-only, differs from the PC's next run, and a PC file kept as newer
+    /// than the box's is not what the builder holds and may be built from an edit undone since, so no record may count it
+    /// as brought back. A file the install cannot rewrite, or this run's own log, is skipped the same way on every run, so
+    /// it needs no full send and does not stop an install counting whole.
     fn keeps_marker(self) -> bool {
         match self {
-            Skip::Tracked | Skip::InUse => true,
+            Skip::Tracked | Skip::InUse | Skip::NewerHere => true,
             Skip::Unrewritable(_) | Skip::OwnLog => false,
         }
     }
@@ -291,7 +304,7 @@ pub(super) fn pc_spelling(root: &str) -> io::Result<PathBuf> {
 
 /// The end of a passing run whose outputs archive `fetched` holds was fetched whole: installed, it says the success
 /// line and ends 0, clearing the pending marker unless it skipped a file that keeps it ([`Skip::keeps_marker`]): one git
-/// tracks, one in use or read-only, which it says ([`said`]).
+/// tracks, one in use or read-only, or one the PC holds newer, which it says ([`said`]).
 /// A refusal says why the outputs were not brought back and ends the run 1, clearing the marker when a refetch of the
 /// same archive would be refused the same way ([`Kind`]), but one refused only because the PC changed its own copies
 /// leaves a passing run's outputs install 0, keeping those copies ([`Kind::PcChanged`]); a Ctrl+C ends it as an
@@ -393,8 +406,10 @@ fn ending(bringing: Bringing, unmet: Unmet) -> (End, Vec<String>) {
 
 /// Installs the archive `fetched` holds into the attempt's worktree, as [`installed`] says, marking `staged` once the
 /// unpack ended having made the stage folder ([`stage_made`]); it drops from the hash cache the entry of every file it
-/// is about to move ([`forgotten`]), then moves them; and it returns what it installed and the file time its moves
-/// began, which the hash cache keeps their hashes against ([`cached`]).
+/// is about to move ([`forgotten`]), then moves them, and writes each it moved, whether or not the moves ended whole, to
+/// the worktree's installed record ([`remembered`]), which it read before to tell which PC files are newer
+/// ([`newer_here`]); and it returns what it installed and the file time its moves began, which the hash cache keeps their
+/// hashes against ([`cached`]).
 fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>) -> Result<(Installed, u64), Unmet> {
     let path = fetched.archive.path();
     let name = path
@@ -431,6 +446,9 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>
     let checks = checked(&root, &items, globs, fetched.manifest).map_err(Unmet::Refused)?;
     let in_place: HashSet<&str> = checks.in_place.iter().map(String::as_str).collect();
     let items: Vec<Item> = items.into_iter().filter(|item| !in_place.contains(item.entry.path.as_str())).collect();
+    let record_path = v1::outputs_installed_path(attempt.call.state_dir, attempt.call.base_key());
+    let record = InstalledRecord::load(&record_path);
+    let items = newer_here((&fetched.stage, &root), items, fetched.manifest, record.as_ref(), &mut skipped)?;
     skipped.extend(skips(attempt, &root, &items, &checks.in_use)?);
     let skipped_paths: HashSet<&str> = skipped.iter().map(|(path, _)| path.as_str()).collect();
     let items: Vec<Item> = items
@@ -454,15 +472,17 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>
     let total = items.len();
     // The file time the moves begin at, from which the racy rule keeps the hash of a file written long enough before.
     let started = file_time_now();
-    let moves = moved((&fetched.stage, &root), &items, fetched.manifest, fetched.snapshot, |done| {
+    let (moves, ended) = moved((&fetched.stage, &root), &items, fetched.manifest, fetched.snapshot, |done| {
         if done == 1
             && let Some(interrupt) = raise
         {
             interrupt.raise();
         }
         attempt.go_on().is_ok()
-    })
-    .map_err(|unmoved| match unmoved {
+    });
+    let record = record.unwrap_or_else(|| InstalledRecord::new(started));
+    remembered(&record_path, &root, record, &moves.moved);
+    ended.map_err(|unmoved| match unmoved {
         Unmoved::Interrupted { done } => Unmet::Interrupted { done, total },
         Unmoved::Failed(reason) => transient(reason),
         Unmoved::PcChanged(reason) => Unmet::Refused(Refused {
@@ -509,6 +529,55 @@ impl Member for Item {
     fn entry(&self) -> &Entry {
         &self.entry
     }
+}
+
+/// Those of `items` the install goes on with, in archive order: each [`is_newer_here`] says the PC's own copy of is
+/// newer is left out and listed in `skipped` as [`Skip::NewerHere`], the PC's file kept. With no `record` of what the
+/// installs put here nothing tells a file built here from one installed under a run's own time, so every item goes on.
+fn newer_here(
+    (stage, root): (&Path, &Path),
+    items: Vec<Item>,
+    manifest: &Manifest,
+    record: Option<&InstalledRecord>,
+    skipped: &mut Vec<(String, Skip)>,
+) -> Result<Vec<Item>, Unmet> {
+    let Some(record) = record else {
+        return Ok(items);
+    };
+    let mut going = Vec::with_capacity(items.len());
+    for item in items {
+        if is_newer_here((stage, root), &item, manifest, record)? {
+            skipped.push((item.entry.path, Skip::NewerHere));
+        } else {
+            going.push(item);
+        }
+    }
+    Ok(going)
+}
+
+/// Whether the run did not write `item` ([`Wrote::Earlier`]) and the PC's file, as `manifest` holds it, was written in a
+/// later whole second than its staged file below `stage`, which still has the box's last write, held to the second. A PC
+/// file `record` holds at the manifest's own stamp is the one an install put there, written when its builder wrote it;
+/// one it holds at another stamp was written here since, at its own last write, and so was one it lacks whose last write
+/// is later than the record's own start ([`InstalledRecord::since`]). Any other it lacks is not newer: an install may
+/// have put it there before there was a record, under its run's time; nor is one deleted below `root` since the manifest,
+/// which leaves nothing to keep. Else why the staged file cannot be read.
+fn is_newer_here((stage, root): (&Path, &Path), item: &Item, manifest: &Manifest, record: &InstalledRecord) -> Result<bool, Unmet> {
+    let (Wrote::Earlier, Some(held)) = (item.wrote, manifest.get(&item.entry.path)) else {
+        return Ok(false);
+    };
+    if !below(root, &item.entry.path).exists() {
+        return Ok(false);
+    }
+    let staged = below(stage, &item.entry.path);
+    let metadata = fs::metadata(&staged).map_err(|error| transient(in_context(&staged, &error).to_string()))?;
+    let written = match record.get(&item.entry.path) {
+        Some(installed) if installed.stamp == held.stamp => installed.builder,
+        None if held.stamp.modified <= record.since() => return Ok(false),
+        _ => held.stamp.modified,
+    };
+    // Both are Windows file times, whose start is a whole number of seconds before 1970.
+    Ok(written / TICKS_PER_SECOND > stamp_of(&metadata).modified / TICKS_PER_SECOND)
 }
 
 /// What the install skips of `entries`, below the worktree `root`, `in_use` being the paths of those whose PC file is in
@@ -682,12 +751,25 @@ fn uncounted_start_line(bringing: Bringing) -> String {
     format!("gate: installing {}", bringing.pulled())
 }
 
+/// The one line naming the files of `skipped` the install kept as newer here than the builder's ([`Skip::NewerHere`]):
+/// the first in archive order, and how many more; none when it kept none.
+fn kept_line(skipped: &[(String, Skip)]) -> Option<String> {
+    let mut kept = skipped.iter().filter(|(_, skip)| *skip == Skip::NewerHere).map(|(path, _)| path);
+    let first = escaped(kept.next()?);
+    Some(match kept.count() {
+        0 => format!("gate: outputs: kept {first}, newer here than the builder's copy"),
+        more => format!("gate: outputs: kept {first} and {more} more, newer here than the builder's copies"),
+    })
+}
+
 /// The lines an install of what `bringing` names that put `installed` into the worktree says, `seconds` after its fetch
-/// started, the fetch alone having taken `pulled`: one for each file it skipped, saying why, then the success line.
+/// started, the fetch alone having taken `pulled`: one for each file it skipped, saying why, but one for all it kept as
+/// newer here ([`kept_line`]), then the success line.
 fn said(bringing: Bringing, installed: &Installed, seconds: f64, pulled: f64) -> Vec<String> {
     let mut lines: Vec<String> = installed
         .skipped
         .iter()
+        .filter(|(_, skip)| *skip != Skip::NewerHere)
         .map(|(path, skip)| {
             format!(
                 "gate: {} not fully brought back: {}",
@@ -696,6 +778,7 @@ fn said(bringing: Bringing, installed: &Installed, seconds: f64, pulled: f64) ->
             )
         })
         .collect();
+    lines.extend(kept_line(&installed.skipped));
     lines.push(success_line(bringing, installed, seconds, pulled));
     lines
 }
@@ -1092,18 +1175,18 @@ struct Moves {
 /// its last write the `snapshot` time, or this PC's clock as the moves begin when that is earlier; each written before
 /// it ([`Wrote::Earlier`]) keeps the box's last write when that is earlier still. A member whose PC file changed after the
 /// checks ([`Placed::Changed`]) ends them as [`Unmoved::PcChanged`] when none was moved yet, and as the failure naming
-/// it otherwise. What the moves did ([`Moves`]); a member left in place ([`Placed::InPlace`]) is in neither list.
+/// it otherwise. What the moves did ([`Moves`]), whether or not they ended whole, and why they stopped when they did not;
+/// a member left in place ([`Placed::InPlace`]) is in neither list.
 fn moved(
     (stage, root): (&Path, &Path),
     items: &[Item],
     manifest: &Manifest,
     snapshot: SystemTime,
-    mut go_on: impl FnMut(usize) -> bool,
-) -> Result<Moves, Unmoved> {
+    go_on: impl FnMut(usize) -> bool,
+) -> (Moves, Result<(), Unmoved>) {
     let stamped = snapshot.min(SystemTime::now());
-    let total = items.len();
     let mut moves = Moves {
-        moved: Vec::with_capacity(total),
+        moved: Vec::with_capacity(items.len()),
         in_use: Vec::new(),
     };
     let mut moving = Moving {
@@ -1113,15 +1196,26 @@ fn moved(
         stamped,
         checked: HashSet::new(),
     };
+    let ended = move_each(&mut moving, items, &mut moves, go_on);
+    (moves, ended)
+}
+
+/// The moves [`moved`] makes, each file's counted in `moves` as it ends; else why they stopped.
+fn move_each(moving: &mut Moving<'_>, items: &[Item], moves: &mut Moves, mut go_on: impl FnMut(usize) -> bool) -> Result<(), Unmoved> {
+    let total = items.len();
     for (done, item) in items.iter().enumerate() {
         if !go_on(done) {
             return Err(Unmoved::Interrupted { done });
         }
         let entry = &item.entry;
-        let placed = move_one(&mut moving, item)
+        let placed = move_one(moving, item)
             .map_err(|error| Unmoved::Failed(format!("{done} of {total} files were installed before {} failed: {error}", entry.path)))?;
         match placed {
-            Placed::Moved(stamp) => moves.moved.push(Moved { entry: entry.clone(), stamp }),
+            Placed::Moved { stamp, builder } => moves.moved.push(Moved {
+                entry: entry.clone(),
+                stamp,
+                builder,
+            }),
             Placed::InPlace => {}
             Placed::InUse => moves.in_use.push(entry.path.clone()),
             Placed::Changed if moves.moved.is_empty() => {
@@ -1137,14 +1231,15 @@ fn moved(
             }
         }
     }
-    Ok(moves)
+    Ok(())
 }
 
 /// How [`move_one`] put a member in place.
 #[derive(Debug, PartialEq, Eq)]
 enum Placed {
-    /// Moved from the stage, with the stamp its handle read after the move; none when that read failed.
-    Moved(Option<Stamp>),
+    /// Moved from the stage, with the stamp its handle read after the move, none when that read failed, and the box's own
+    /// last write of it, as a Windows file time.
+    Moved { stamp: Option<Stamp>, builder: u64 },
     /// Left as it was: the PC's file changed during the run to the member's own bytes, or it records a root and changed
     /// during the run at all ([`Pc::InPlace`]).
     InPlace,
@@ -1266,7 +1361,8 @@ impl Moving<'_> {
 /// rename error is the failure at once.
 /// The stamp read after the move through a handle opened on the staged file before it, that clamp included, is returned:
 /// the moved file's own, never that of a file put at its path after the move. None when the handle cannot be opened or
-/// read, which costs the file its hash cache entry only.
+/// read, which costs the file its hash cache entry and its installed record's. With it comes the box's last write, read
+/// before the stage's was set.
 fn move_one(moving: &mut Moving<'_>, item: &Item) -> io::Result<Placed> {
     let entry = &item.entry;
     let path = entry.path.as_str();
@@ -1277,9 +1373,10 @@ fn move_one(moving: &mut Moving<'_>, item: &Item) -> io::Result<Placed> {
         .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
         .open(&source)?;
     // The unpack set the box's last write on the staged file; one the run did not write keeps it when it is earlier.
+    let written = staged.metadata()?;
     let last_write = match item.wrote {
         Wrote::ThisRun => moving.stamped,
-        Wrote::Earlier => staged.metadata()?.modified()?.min(moving.stamped),
+        Wrote::Earlier => written.modified()?.min(moving.stamped),
     };
     staged.set_modified(last_write)?;
     drop(staged);
@@ -1298,9 +1395,10 @@ fn move_one(moving: &mut Moving<'_>, item: &Item) -> io::Result<Placed> {
         return Ok(placed);
     }
     // No stamp is the right answer for a handle that cannot be opened or read: the file is installed, its hash not kept.
-    Ok(Placed::Moved(
-        handle.and_then(|file| file.metadata()).ok().map(|metadata| stamp_of(&metadata)),
-    ))
+    Ok(Placed::Moved {
+        stamp: handle.and_then(|file| file.metadata()).ok().map(|metadata| stamp_of(&metadata)),
+        builder: stamp_of(&written).modified,
+    })
 }
 
 /// Whether a rename failed because something holds one of its files open: a sharing or lock violation, or the access
@@ -1379,6 +1477,27 @@ fn cached(path: &Path, installed: &Installed, started: u64) {
     }
 }
 
+/// Writes the installed record at `path`, `record` as the install read it, or a new one when there was none, for the
+/// files `moved` put in place below the worktree `root`: each one's entry added or replaced, or dropped when its stamp
+/// could not be read, the others left, and those of files no longer there dropped. Nothing is written when no file was
+/// moved.
+fn remembered(path: &Path, root: &Path, mut record: InstalledRecord, moved: &[Moved]) {
+    if moved.is_empty() {
+        return;
+    }
+    for file in moved {
+        match file.stamp {
+            Some(stamp) => {
+                let builder = file.builder;
+                record.insert(file.entry.path.clone(), InstalledFile { stamp, builder });
+            }
+            None => record.remove(&file.entry.path),
+        }
+    }
+    record.drop_missing(root);
+    record.save(path);
+}
+
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test that cannot make its files must fail loudly")]
 mod tests {
@@ -1397,14 +1516,16 @@ mod tests {
 
     use super::outputs::{Cause, Narrowed};
     use super::{
-        Bringing, Checked, Index, Installed, Kind as RefusalKind, Moved, Moves, Moving, Placed, Refused, Skip, Unmet, Unmoved, Unrewritable, cached,
-        checked, ending, install_start_line, moved, own_logs, reasons, rewritten, said, stage_made, success_line, tracked, unmet_of, unpacked,
+        Bringing, Checked, Index, Installed, Kind as RefusalKind, Moved, Moves, Moving, Placed, Refused, Skip, TICKS_PER_SECOND, Unmet, Unmoved,
+        Unrewritable, cached, checked, ending, install_start_line, newer_here, own_logs, reasons, rewritten, said, stage_made, success_line, tracked,
+        unmet_of, unpacked,
     };
     use crate::boxside::outputs::OUTPUTS_BUDGET;
     use crate::outputs::archive::{Entry, PcFiles, UnpackError, pack};
     use crate::outputs::cache::{HashCache, file_time_now};
     use crate::outputs::glob::Globs;
     use crate::outputs::hash::{file_sha256, sha256_of};
+    use crate::outputs::installed::{InstalledFile, InstalledRecord};
     use crate::outputs::manifest::{Chosen, Held, HeldBy, Manifest, Wrote};
     use crate::outputs::walk::{Stamp, walk};
     use crate::remote::client::End;
@@ -1416,6 +1537,18 @@ mod tests {
     /// The line ending a passing run's outputs install that was refused only because the PC changed its own copies.
     const KEPT_AS_THE_PC_HAS_THEM: &str =
         "gate: the command passed; none of its outputs were brought back, since the PC changed the files named above during the run";
+
+    /// What the moves of `items` did when they ended whole ([`super::moved`]); else why they stopped.
+    fn moved(
+        folders: (&Path, &Path),
+        items: &[Item],
+        manifest: &Manifest,
+        snapshot: SystemTime,
+        go_on: impl FnMut(usize) -> bool,
+    ) -> Result<Moves, Unmoved> {
+        let (moves, ended) = super::moved(folders, items, manifest, snapshot, go_on);
+        ended.map(|()| moves)
+    }
 
     /// The trees of a run of one repo: the box's work folder, rewritten to the worktree's root.
     fn one_tree() -> Vec<(String, String)> {
@@ -4007,6 +4140,195 @@ mod tests {
         let manifest = Manifest::default();
         let items = unpacked_from(archive, stage, root, &manifest).expect("the archive unpacks");
         moved((stage, root), &items, &manifest, snapshot, |_| true).expect("the files move")
+    }
+
+    /// The folder, its `pc` root, the manifest and the items of an archive of `bin/a.dll`, holding `box`, last written
+    /// `BOX_WRITTEN` seconds after 1970 and marked as `wrote` says; the PC holds `pc!` there last written `pc_written`,
+    /// or nothing when `None`.
+    fn one_file_case(name: &str, wrote: Wrote, pc_written: Option<SystemTime>) -> (PathBuf, PathBuf, Manifest, Vec<Item>) {
+        let folder = scratch(name);
+        let root = folder.join("pc");
+        fs::create_dir_all(&root).expect("the root can be made");
+        let manifest = match pc_written {
+            Some(at) => {
+                set_written(&put(&root, "bin/a.dll", b"pc!"), at);
+                manifest_hashed(&root, &["bin/a.dll"])
+            }
+            None => Manifest::default(),
+        };
+        let mut archive = Vec::new();
+        let mut packer = Packer::new(&mut archive, WINDOW_LOG_MAX).expect("a packer");
+        packer.add("bin/a.dll", 3, BOX_WRITTEN, &b"box"[..], wrote).expect("a packs");
+        packer.finish().expect("the archive ends");
+        let items = unpacked_from(&archive[..], &folder.join("stage"), &root, &manifest).expect("the archive unpacks");
+        (folder, root, manifest, items)
+    }
+
+    /// Sets the last write of the file at `full` to `at`.
+    fn set_written(full: &Path, at: SystemTime) {
+        File::options()
+            .write(true)
+            .open(full)
+            .and_then(|file| file.set_modified(at))
+            .expect("the last write can be set");
+    }
+
+    /// The paths `newer_here` keeps of the items of `folder`'s stage when no install put the PC's files there, and the
+    /// moves of the rest into `root`.
+    fn moved_but_the_newer(folder: &Path, root: &Path, manifest: &Manifest, items: Vec<Item>) -> (Vec<String>, Moves) {
+        let stage = folder.join("stage");
+        let mut kept = Vec::new();
+        let items = newer_here((&stage, root), items, manifest, Some(&InstalledRecord::new(0)), &mut kept).expect("the staged files read");
+        assert!(kept.iter().all(|(_, skip)| *skip == Skip::NewerHere), "{kept:?}");
+        let moves = moved((&stage, root), &items, manifest, an_hour_ago(), |_| true).expect("the files move");
+        (kept.into_iter().map(|(path, _)| path).collect(), moves)
+    }
+
+    #[test]
+    fn a_pc_file_written_a_second_after_the_box_s_unwritten_one_is_kept_untouched() {
+        let later = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN + 1);
+        let (folder, root, manifest, items) = one_file_case("newer-later", Wrote::Earlier, Some(later));
+
+        let (kept, moves) = moved_but_the_newer(&folder, &root, &manifest, items);
+
+        let file = root.join("bin").join("a.dll");
+        assert_eq!(kept, ["bin/a.dll"]);
+        assert!(moves.moved.is_empty(), "{moves:?}");
+        assert_eq!(fs::read(&file).expect("the PC's file"), b"pc!");
+        assert_eq!(modified(&file), later);
+    }
+
+    #[test]
+    fn a_pc_file_written_no_later_than_the_box_s_second_is_replaced() {
+        let box_second = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN);
+        for (name, at) in [
+            ("newer-same-second", box_second + Duration::from_millis(900)),
+            ("newer-earlier", box_second - Duration::from_secs(1)),
+        ] {
+            let (folder, root, manifest, items) = one_file_case(name, Wrote::Earlier, Some(at));
+
+            let (kept, moves) = moved_but_the_newer(&folder, &root, &manifest, items);
+
+            assert_eq!(kept, Vec::<String>::new(), "{name}");
+            assert_eq!(moves.moved.len(), 1, "{name}: {moves:?}");
+            assert_eq!(fs::read(root.join("bin").join("a.dll")).expect("the installed file"), b"box", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_the_pc_lacks_and_one_the_run_wrote_are_installed_whatever_the_times() {
+        let later = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN + 100);
+        for (name, wrote, pc_written) in [("newer-lacking", Wrote::Earlier, None), ("newer-this-run", Wrote::ThisRun, Some(later))] {
+            let (folder, root, manifest, items) = one_file_case(name, wrote, pc_written);
+
+            let (kept, moves) = moved_but_the_newer(&folder, &root, &manifest, items);
+
+            assert_eq!(kept, Vec::<String>::new(), "{name}");
+            assert_eq!(moves.moved.len(), 1, "{name}: {moves:?}");
+            assert_eq!(fs::read(root.join("bin").join("a.dll")).expect("the installed file"), b"box", "{name}");
+        }
+    }
+
+    /// Which file is newer when an install may have put the PC's there: with no record nothing is kept, a file at the
+    /// recorded stamp is as old as its builder wrote it, whatever its own last write, and one changed here since is as
+    /// old as its own.
+    #[test]
+    fn a_recorded_pc_file_is_judged_by_its_builder_s_time_and_one_changed_since_by_its_own() {
+        // The Windows file time `BOX_WRITTEN` is.
+        let box_ticks = (BOX_WRITTEN + 11_644_473_600) * TICKS_PER_SECOND;
+        let (earlier, later) = (box_ticks - TICKS_PER_SECOND, box_ticks + TICKS_PER_SECOND);
+        // Each case: the PC file's last write against the box's in seconds, the recorded builder time when there is a
+        // record, whether the file changed here since, and whether it is kept.
+        let cases = [
+            ("no-record", 100, None, false, false),
+            ("builder-later", -100, Some(later), false, true),
+            ("builder-same-second", 100, Some(box_ticks + TICKS_PER_SECOND - 1), false, false),
+            ("builder-earlier", 100, Some(earlier), false, false),
+            ("changed-later", 100, Some(earlier), true, true),
+            ("changed-earlier", -100, Some(later), true, false),
+        ];
+        for (name, offset, builder, changed, kept) in cases {
+            let at = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN.saturating_add_signed(offset));
+            let (folder, root, manifest, items) = one_file_case(&format!("newer-record-{name}"), Wrote::Earlier, Some(at));
+            let record = builder.map(|builder| {
+                let mut stamp = manifest.get("bin/a.dll").expect("the PC holds it").stamp;
+                stamp.modified -= u64::from(changed);
+                let mut record = InstalledRecord::new(0);
+                record.insert("bin/a.dll".to_owned(), InstalledFile { stamp, builder });
+                record
+            });
+            let mut skipped = Vec::new();
+
+            let going = newer_here((&folder.join("stage"), &root), items, &manifest, record.as_ref(), &mut skipped).expect("the staged file reads");
+
+            assert_eq!((skipped.len(), going.len()), if kept { (1, 0) } else { (0, 1) }, "{name}");
+        }
+    }
+
+    /// A PC file the record lacks was written here only when its last write is later than the record's own start: one no
+    /// later may be an earlier install's, stamped with its run's time, so the box's copy replaces it.
+    #[test]
+    fn a_pc_file_the_record_lacks_is_kept_only_when_written_after_the_record_was_created() {
+        let at = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN + 100);
+        let ticks = (BOX_WRITTEN + 100 + 11_644_473_600) * TICKS_PER_SECOND;
+        for (name, since, kept) in [
+            ("at-since", ticks, false),
+            ("a-tick-later", ticks - 1, true),
+            ("before-since", ticks + 1, false),
+        ] {
+            let (folder, root, manifest, items) = one_file_case(&format!("newer-lacks-{name}"), Wrote::Earlier, Some(at));
+            let record = InstalledRecord::new(since);
+            let mut skipped = Vec::new();
+
+            let going = newer_here((&folder.join("stage"), &root), items, &manifest, Some(&record), &mut skipped).expect("the staged file reads");
+
+            assert_eq!((skipped.len(), going.len()), if kept { (1, 0) } else { (0, 1) }, "{name}");
+        }
+    }
+
+    /// A PC file gone since the manifest is not newer here: nothing is left to keep, so the box's copy is installed.
+    #[test]
+    fn a_pc_file_deleted_during_the_run_is_not_kept_as_newer() {
+        let later = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN + 100);
+        let (folder, root, manifest, items) = one_file_case("newer-deleted", Wrote::Earlier, Some(later));
+        fs::remove_file(root.join("bin").join("a.dll")).expect("the PC's file goes");
+        let mut skipped = Vec::new();
+
+        let going = newer_here(
+            (&folder.join("stage"), &root),
+            items,
+            &manifest,
+            Some(&InstalledRecord::new(0)),
+            &mut skipped,
+        )
+        .expect("the staged file reads");
+
+        assert_eq!((skipped.len(), going.len()), (0, 1), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_kept_member_still_serves_the_copy_listed_from_it() {
+        let folder = scratch("newer-copied-from");
+        let root = folder.join("pc");
+        let later = UNIX_EPOCH + Duration::from_secs(BOX_WRITTEN + 1);
+        set_written(&put(&root, "bin/a.dll", b"pc!"), later);
+        let manifest = manifest_hashed(&root, &["bin/a.dll"]);
+        let (sha256, size) = sha256_of(&b"box"[..]).expect("bytes hash");
+        let mut archive = Vec::new();
+        let mut packer = Packer::new(&mut archive, WINDOW_LOG_MAX).expect("a packer");
+        packer.add("bin/a.dll", size, BOX_WRITTEN, &b"box"[..], Wrote::Earlier).expect("a packs");
+        packer
+            .copy("bin/b.dll", size, BOX_WRITTEN, &sha256, Wrote::Earlier)
+            .expect("the copy is listed");
+        packer.finish().expect("the archive ends");
+        let items = unpacked_from(&archive[..], &folder.join("stage"), &root, &manifest).expect("the archive unpacks");
+
+        let (kept, moves) = moved_but_the_newer(&folder, &root, &manifest, items);
+
+        assert_eq!(kept, ["bin/a.dll"]);
+        assert_eq!(moves.moved.len(), 1, "{moves:?}");
+        assert_eq!(fs::read(root.join("bin").join("a.dll")).expect("the PC's file"), b"pc!");
+        assert_eq!(fs::read(root.join("bin").join("b.dll")).expect("the copy"), b"box");
     }
 
     /// The last write a file the run did not write is listed or packed with, in seconds since 1970: well before any

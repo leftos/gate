@@ -184,6 +184,17 @@ pub fn write_outputs_from(path: &Path, alias: &str) -> io::Result<()> {
     write_replacing_once(path, alias)
 }
 
+/// The installed record of the work folder `key`, `<root>\remote\<key>.outputs-installed`, one for all the worktree's
+/// builders: the JSON object `{"v":1,"since":…,"files":{"<path>":{"size":…,"modified":…,"builder":…}}}` holding when
+/// the record was first created, which every later write keeps, and, for each output file an install put in the worktree,
+/// its size and last write there and the last write it had on its builder, every time a Windows file time. An install compares its builder's files by it, so a file it did not write never replaces a newer
+/// one another build made; an entry counts only while the file still has its size and last write,
+/// and a file with none counts as written there only when its last write is later than `since`.
+#[must_use]
+pub fn outputs_installed_path(root: &Path, key: &str) -> PathBuf {
+    remote_dir(root).join(format!("{key}.outputs-installed"))
+}
+
 /// The built-here record of the work folder `key`, `<root>\remote\<key>.built-here`: the JSON object
 /// `{"v": 1, "projects": {"<project key>": {"configuration": …, "framework": …, "runtime": …, "seq": …}}}`
 /// ([`BuiltHereRecord`]), whichever builder the worktree's runs go to. Each passing dotnet build here that builds in
