@@ -18,6 +18,7 @@
 - [ ] GATE-1361 Keep the runs on the Windows builder from using all its memory — High · Remote
 - [/] GATE-1363 Offer the Mac mini every test, format and check it can run — High · Remote
 - [ ] GATE-1380 Install Pester 5 on the Windows builder and route game-dev-tools' PowerShell tests — High · Remote
+- [ ] GATE-1381 Install jq on the Windows builder for claude-config's routed tests — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
