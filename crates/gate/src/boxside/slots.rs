@@ -27,8 +27,8 @@ use gate_win32::{Descriptor, Job, Launch, LaunchOutput, Running};
 use gate_wire::drain::{DRAIN, LOCK, LOCK_RETRY};
 use gate_wire::slots::{
     Asker, BoxSlots, COUNT_FILE, CRITICAL_SLOT, Claim, Decision, HOLD_LINE_POLLS, HOLD_POLL, HoldClaim, Live, NO_COUNT_LINE, Pool, SLOTS,
-    SessionClaim, Taken, ceiling_line, claim_index, claim_name, count_of, critical_dead, critical_line, decided, full_line, hold_behind_line, holder_line,
-    holder_refusal, lock_name, unread_count_line, waiting_line,
+    SessionClaim, Taken, ceiling_line, claim_index, claim_name, count_of, critical_dead, critical_line, decided, full_line, hold_behind_line,
+    holder_line, holder_refusal, lock_name, unread_count_line, waiting_line,
 };
 use gate_wire::{Payload, Refusal, escaped, refused_line};
 use jiff::Timestamp;

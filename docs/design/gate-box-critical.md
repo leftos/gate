@@ -1,11 +1,26 @@
-# A critical pool on a builder
+# A critical run on a builder
 
-**Not built.** A critical gate never routes ([design.md, Routing](../design.md#routing)); it holds the PC it was started on ([design.md, Critical drain and nesting](../design.md#critical-drain-and-nesting)). This note holds the design a builder's critical pool would take, and when it is worth building.
+A critical run is a measuring run that needs a whole builder to itself. **The box side is built on both builders; nothing on the PC sends a critical run.**
+
+So a critical gate never routes ([design.md, Routing](../design.md#routing)) and holds the PC it was started on ([design.md, Critical drain and nesting](../design.md#critical-drain-and-nesting)). The rules and the lines of the box side are [design.md, A critical run's hold of a builder](../design.md#a-critical-runs-hold-of-a-builder); this note says why they are so.
 
 ## Rulings
 
-- Routing a critical gate to a builder is opt-in per repo: `remote.json` says, by pattern, which of a repo's critical commands may use the builder's critical pool. A repo that does not opt in keeps every critical gate on the PC.
-- It is built only when critical runs that could move still obstruct the PC. The critical runs that hold it longest are graphics-cost measurements, whose figures belong to the PC's own graphics card, so they would not move, and the owner keeps measurements on the PC.
+- Routing a critical gate to a builder is opt-in per repo: a repo that does not opt in keeps every critical gate on the PC.
+- A critical run on a builder is ended at 10 minutes, not counting its wait for the builder's running work to finish; a longer measurement is split into several runs. Nothing is killed to make room.
+- While a measuring run waits for or holds a builder, a run that can use the other builder goes there, and one that cannot waits for the measurement to end. It does not fall back to the PC because of the hold.
+- A commit's checks are the one exception: they try the other builder, wait up to 60 seconds, then run on the PC, as with a full builder.
+
+## What is built, and why
+
+- **The builder holds the state.** A GitHub Actions job takes a builder slot with `gate box hold`, so a hold kept on the PC alone would not stop it. A builder with no slot count refuses a critical run.
+- **The record is a session claim at slot index 64**, past every numbered slot, taken under the drain lock. It is judged, released and listed as every claim is, and lapses with its session, so a PC that dies frees the builder.
+- **The wait is at the preflight.** A critical preflight that finds work going is refused and leaves its claim, which keeps new work out while the running work ends. No run call is open while it waits. A wait inside `box run` would not serve: the PC's backstop measures the whole run call, so it would cut a waiting run.
+- **The 10 minutes run from getting the builder**, not from the command's start: the claim is stamped then, the box ends the command 600 s after the stamp, and every judge treats a claim older than 660 s as dead. A new work folder's checkout and build count against them, so a measurement is built first by an ordinary run.
+- **The command is held to wall time**, with no load adjustment: a measurement's own load is what the run is for.
+- **A desktop hold leaves a marker** beside the slots. A critical run that finds one waits without writing its claim, so it holds nobody back meanwhile; a desktop hold that finds a claim waits.
+- **A prune passes over a builder whose claim stands**, its `git gc` included, so neither runs beside a measurement.
+- **Priority is not raised** on either builder: macOS cannot without root, so only one of two compared machines would have it, and nothing else of gate's runs beside the measurement.
 
 ## Why neither existing mechanism serves
 
@@ -17,26 +32,6 @@
 
 **Taking every builder slot** starves: slots have no queue, so each one that frees goes to whichever run polls first.
 
-## The design
+## What can still disturb a measurement
 
-A critical record on the builder, beside the slot claims, taken under the drain lock and tied to the session's liveness, with its own queue in arrival order.
-
-- While a record stands, a new slot take, `box hold` included, is refused as full, and the refusal names the critical run.
-- The critical run waits inside `box run`, just before its command starts, until the other slot claims, the command jobs and the desktop holder have ended. It ignores the claims of sessions that are themselves queued critical runs, or two would wait for each other.
-- It leaves a drain barrier alone, and a drain waits for it as for any run.
-- The box's prune and its `git gc` pass over a builder whose critical record stands.
-- On the PC a routed critical run takes one builder slot and its work folder's key, and writes no local critical ticket: with one it would still bar the PC.
-- Its command runs at High priority, which needs a key in the run payload, a priority class on the box's piped launch and a field in the desktop helper's spawn request. Whether the box's restricted token may set High is not known.
-- It runs on Windows builders only, and the wait's length is sent to the box as the desktop lock's is, so the PC's backstop does not cut it.
-
-Still disturbing a measurement with this design: a `gate push`, a finished run's outputs being packed and sent, Defender outside the excluded folders, and the builder's keep-alive tasks.
-
-## The parts
-
-Each lands alone, in this order, on a feature branch:
-
-1. The command's priority on the box.
-2. The critical record and the wait before the launch.
-3. The `critical` section of `remote.json`, with `gate remote` and `gate check`.
-4. The routing decision and the PC's side of the run.
-5. `--alone` on a builder, whose load snapshot is then taken there.
+A `gate push`, a finished run's outputs being packed and sent, Defender outside the excluded folders, and the builder's keep-alive tasks.

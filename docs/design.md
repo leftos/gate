@@ -1683,7 +1683,7 @@ A missing file, or a missing key, gives the default silently. A file unreadable 
 
 ### Builder-side slots
 
-The builder's own slots ([Slots](#slots)) are three kinds of file beneath the builder's work root `<root>`, which the box alone reads and writes, except `slots.json`, which `gate push` writes (`gate_wire::slots` holds the formats; `gate-state` reads none of these files, only the PC's cache of the box slots line below).
+The builder's own slots ([Slots](#slots)) are a few kinds of file beneath the builder's work root `<root>`, which the box alone reads and writes, except `slots.json`, which `gate push` writes (`gate_wire::slots` holds the formats; `gate-state` reads none of these files, only the PC's cache of the box slots line below).
 
 The paths below are the Windows box's; the Unix box keeps the same files under `<root>/` with `/`, `slots/` at mode 0700 and each `{n}.lock` an `flock` ([The Unix box](#the-unix-box), `hold`). The rules of the common formats apply: strict JSON, `v` 1, UTF-8, a file that does not read as below is unreadable.
 
@@ -1693,7 +1693,39 @@ The paths below are the Windows box's; the Unix box keeps the same files under `
 - `<root>\slots\<n>.json`, made as `drain\` is (a protected folder), one claim per held slot `n` from 0. A session claim is `{"v":1,"kind":"session","session":<id>,"pc":<text>,"repo":<text>,"command":<text>,"taken":<UTC text>}`, the session a drain session id, `pc` and `repo` capped at 100 characters and `command` at 300 as the drain's session record caps them.
 
   A holder claim is `{"v":1,"kind":"hold","holder":<text>,"ceiling":<seconds>,"pid":<pid>,"started":<UTC text>}`, `holder` the text of `--holder` (not empty, no control character, at most 300 characters), `ceiling` above 0 and `pid` the hold's process id above 0. A claim that does not read names no session and is live only while its lock is held.
+
+  A critical run's session claim ([A critical run's hold](#a-critical-runs-hold-of-a-builder)) adds `"critical":true` and, once it has the builder, `"admitted":<UTC text>`; an ordinary claim has neither. It is written at index 64, past every numbered slot, and judged by its text, not its index.
 - `<root>\slots\<n>.lock`: the lock of a hold's slot, opened by the hold and shared with no one for its whole life, so a claim of kind `hold` is live exactly while the lock is held; a dead one is removed by the next taker.
+- `<root>\slots\desktop-<pid>.lock`, the Windows box's alone: the marker of a `gate box desktop-hold`, opened and shared with no one until the hold ends. It names no slot, and a dead one is removed by the next judge.
+
+#### A critical run's hold of a builder
+
+A critical run, which measures, takes the whole builder. Its payload says `Critical` ([The box side](#the-box-side)), and its session claim is written at index 64. Both boxes decide by the pure rules of `gate_wire::slots` (`decided`), all under the drain lock and before the count. Nothing on the PC sends a `Critical` payload.
+
+| Who asks | Outcome |
+|---|---|
+| A critical preflight or run call, no slot count that reads | refused `uncounted`; nothing is changed |
+| A critical one, another session's critical claim stands | refused `critical` |
+| A critical one, anything of another still going (a slot, or a desktop hold) | refused `going` |
+| A critical one, nothing of another going | gets the builder; its claim is stamped `admitted`, an earlier stamp kept |
+| An ordinary one whose session holds a live claim | keeps it, whatever critical claim stands |
+| An ordinary one with no claim, another's critical claim stands | refused `critical`, with or without a count |
+| `gate box hold`, `gate box desktop-hold` behind a critical claim | waits within `--wait`, then exits 75 |
+| An age prune, a keyed prune, the prune's gc while a critical claim stands | removes and collects nothing |
+
+A call with no session takes nothing and passes. The critical session's own claims are no other work. A `going` refusal writes the critical claim, without `admitted`, when the session has none, no desktop hold is live and index 64 is free, so no new work starts while the running work ends; nothing is killed to make room.
+
+A critical claim is live while its session is (a held `.lock` does not keep it) and, once stamped, only within 660 s of `admitted`, either side; an `admitted` that is no time makes it dead. One with no `admitted` has no age and lapses with its session. A dead claim is removed by the judge that finds it, and judged as none.
+
+The run's end removes it with the session's other claims, and so does a preflight that fails after it got the builder; a preflight refused `going` leaves it.
+
+Each refusal is exit 75, its tag `gate-remote-refused: {nonce} critical|going|uncounted` followed by its line:
+
+- `critical`: `gate: remote builder is held for a measuring run of {repo} since {taken}: {command}`, without `: {command}` for a claim that names none.
+- `going`: `gate: waiting for the builder to empty: {n} still going: {names}`, the first 5 names joined by `; `, then ` and {k} more`. A name is `{repo}: {command}` for a session claim (`{repo}` alone with no command; an ordinary claim that has none takes the one its session's record has), `{holder}` for a hold, `a hold whose claim does not read`, or `the desktop, held by an agent`.
+- `uncounted`: `gate: a critical run needs the builder's slot count; run gate push`.
+
+A claim's texts are cut as the claim's writer cuts them and escaped. The box ends the run's command 600 s after `admitted` ([The box side](#the-box-side), the ceiling).
 
 The preflight of either box says the slots a builder holds on one stdout line, the box slots line `gate: remote box slots {json}` (`gate_wire::slots::BoxSlots`, with `BOX_SLOTS_LINE`, `line` and `of_line`; the PC's client reads it into the box slots cache below).
 
@@ -1701,21 +1733,23 @@ The JSON is compact, on one line: `{"v":1,"now":<box UTC text>,"count":<n>|null,
 
 `holders` is sorted by `slot` and holds at most 64, and no more than keep the whole line within 65,536 bytes (`MOST_LINE_BYTES`, the PC's per-line cap, the client's `LINE_CAP`); `more` counts the holders left out, from the highest slot down. A session holder is `{"slot":<n>,"kind":"session","session":<id>,"pc":<text>,"repo":<text>,"command":<text>,"taken":<UTC text>}`, with `pc` and `repo` cut to 100 characters and `command` to 300.
 
+A critical claim's holder, at `slot` 64, adds `critical` and `admitted` as its file has them.
+
 A hold holder is `{"slot":<n>,"kind":"hold","holder":<text>,"ceiling":<seconds>,"builderPid":<pid>,"started":<UTC text>}`, with `holder` cut to 300; the claim file on disk still says `pid`. Only a claim named exactly `<n>.json` is a holder; the Windows box reads the name in any letter case (`0.JSON`), as its judge does, and the Unix box reads it exactly.
 
 The box reads the slots for this line without the drain lock and never as a judge: it takes no slot, waits for nothing and removes no file. A claim that does not parse or cannot be read counts in `unreadable`; one removed between the listing and the read is left out. The Windows box looks through its held root handle before the sdks and tool probes, so its snapshot can be as old as the probes take; the Unix box looks after the probes.
 
-When the line is said: on a passing preflight, with or without a session (a `gate check`'s sessionless preflight and the 5 s full-wait poll included), it is the last line, after the sdks and tool lines; on a `full` refusal it comes right after the version line, before the refusal.
+When the line is said: on a passing preflight, with or without a session (a `gate check`'s sessionless preflight and the 5 s full-wait poll included), it is the last line, after the sdks and tool lines; on a `full`, `critical`, `going` or `uncounted` refusal of a preflight it comes right after the version line, before the refusal.
 
 A root with neither `slots.json` nor `slots/` says no line, and a version or root refusal says none. A `slots/` that cannot be listed (on the Unix box also one that is a link or a plain file) says `gate: slots look failed: {why}` on stderr and no box slots line.
 
 The box slots cache is the PC's copy of that line, `{state root}\remote\<builder id>.box-slots` (`remote\host.box-slots` for `remote.json`'s `host`), which the PC's `gate` writes and ops-tower can read through `gate-state` (`v1::box_slots`). It is compact JSON with `v` first: `{"v":1,"at":<ISO UTC, 7 fractional digits>,"now":<box UTC text>,"count":<n>|null,"countProblem":<why>,"unreadable":<n>,"more":<n>,"holders":[...]}`.
 
-`at` is this PC's clock when it read the line; every other field is the box's line as it said it, its times the box's own text, so a holder's age is `now` minus its `taken` or `started`.
+`at` is this PC's clock when it read the line; every other field, but a critical holder's `critical` and `admitted`, which the cache does not carry, is the box's line as it said it, its times the box's own text, so a holder's age is `now` minus its `taken` or `started`.
 
 A holder is `{"kind":"session","slot":<n>,"session":<id>,"pc":<text>,"repo":<text>,"command":<text>,"taken":<text>}` or `{"kind":"hold","slot":<n>,"holder":<text>,"ceiling":<s>,"builderPid":<pid>,"started":<text>}`; a hold's `builderPid` is a process on the builder, never on this PC, and a holder with a field its kind lacks is refused, as is another `v`.
 
-A routed run's preflight that passes or is refused `full` by a box of this build (the 5 s full-wait poll included) and every `gate check --builder` overwrite the file whole or not at all, the last writer winning, `at` being the moment the preflight call returned.
+A routed run's preflight that passes or is refused `full` (or `critical`, `going` or `uncounted`, which the PC reads as `full`) by a box of this build (the 5 s full-wait poll included) and every `gate check --builder` overwrite the file whole or not at all, the last writer winning, `at` being the moment the preflight call returned.
 
 Such a preflight with no box slots line, or a malformed one, removes the file instead, so a stale copy is never shown. A `full` refusal from a box of another build neither writes nor removes it, and a version refusal or a box that refuses its work root leaves it as it was, in `gate check --builder` too.
 
@@ -1809,7 +1843,7 @@ Fields beyond J1's:
   `transfer-timed-out` is a routed run's fetch after the command cut at its transfer ceiling. `transfer-failed` is a routed command that exited 0 whose transfer after it failed every attempt as a connection fails; the verdict comes from the client's outcome, never from the log line.
 
   A routed run is a kill only when the gate killed it; a command that exits 124 on its own is `failed`.
-- `fallback`: `reason`, one of `full` (no remote slot within the run's remote wait, a commit stage's drain wait that ran out, said once when the wait listed several builders' pools, or the box's `full` refusal tag, from the builder's own slot count, still given once the run has waited out the rest of that wait for a slot there), `busy`, `unreachable`, `wedged` (the box's `wedged` refusal tag, or the check of the work volume after a stalled preflight or push finding the write stuck), `push` (the snapshot push to a builder that answered its preflight failed), `parity`, `rebooted`, `tools` (T5), `layout` (the box could not clear or lay out its work folder), `version` ([The box side](#the-box-side)), `client` (the remote client could not start, as when it finds no usable ssh), `inputs` (the run's ignored inputs could not be sent, a sibling pair declared inputs, or the box refused the run because its work folder no longer held the inputs sent), `lfs` (the run's Git LFS content could not be listed or sent, or the box refused the run because its store does not hold the content the snapshot's pointers name or it could not make the run's LFS scratch folder), `desktop` (the builder could not give the run its desktop; the client reads the box's `desktop` refusal tag as this reason) `replaced` (the builder's desktop helper runs another gate build than the box; the client reads the box's `replaced` refusal tag as this reason, also in the release line's `fellBack`) `lock` (the builder refused a `--lock` run; the client reads the box's `lock` refusal tag as this reason) `install` (the builder's gate is not installed where only administrators can change it; the client reads the box's install refusal on the preflight, inputs and run calls, and its `install` refusal tag, as this reason) and `root` (the builder's work root is not locked down or is busy; the client reads the box's root lines on the preflight, before the version check, as it reads `install`).
+- `fallback`: `reason`, one of `full` (no remote slot within the run's remote wait, a commit stage's drain wait that ran out, said once when the wait listed several builders' pools, or the box's `full` refusal tag, from the builder's own slot count, still given once the run has waited out the rest of that wait for a slot there; the box's `critical`, `going` and `uncounted` tags are read as it), `busy`, `unreachable`, `wedged` (the box's `wedged` refusal tag, or the check of the work volume after a stalled preflight or push finding the write stuck), `push` (the snapshot push to a builder that answered its preflight failed), `parity`, `rebooted`, `tools` (T5), `layout` (the box could not clear or lay out its work folder), `version` ([The box side](#the-box-side)), `client` (the remote client could not start, as when it finds no usable ssh), `inputs` (the run's ignored inputs could not be sent, a sibling pair declared inputs, or the box refused the run because its work folder no longer held the inputs sent), `lfs` (the run's Git LFS content could not be listed or sent, or the box refused the run because its store does not hold the content the snapshot's pointers name or it could not make the run's LFS scratch folder), `desktop` (the builder could not give the run its desktop; the client reads the box's `desktop` refusal tag as this reason) `replaced` (the builder's desktop helper runs another gate build than the box; the client reads the box's `replaced` refusal tag as this reason, also in the release line's `fellBack`) `lock` (the builder refused a `--lock` run; the client reads the box's `lock` refusal tag as this reason) `install` (the builder's gate is not installed where only administrators can change it; the client reads the box's install refusal on the preflight, inputs and run calls, and its `install` refusal tag, as this reason) and `root` (the builder's work root is not locked down or is busy; the client reads the box's root lines on the preflight, before the version check, as it reads `install`).
 
   A desktop run's final end writes no `fallback` line, as a pinned run's does not: it ends failed.
 
@@ -4013,7 +4047,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The box's output passes through to the log and the console, except the box's heartbeats and its machine lines, which the client hides from both and keeps out of the lines it holds.
 
-    The machine lines are the start marker `gate-remote-started: <nonce>` and the refusal tag `gate-remote-refused: <nonce> busy|tools|layout|inputs|sent|lfs|desktop|install|drain|full`, each naming this run's `Nonce` and read on stderr only, as a whole line, and the kill tag, the adjusted line, the status line, the no-back-commit line and the checkout lines below.
+    The machine lines are the start marker `gate-remote-started: <nonce>` and the refusal tag `gate-remote-refused: <nonce> busy|tools|layout|inputs|sent|lfs|desktop|install|drain|full|critical|going|uncounted`, each naming this run's `Nonce` and read on stderr only, as a whole line, and the kill tag, the adjusted line, the status line, the no-back-commit line and the checkout lines below.
 
     The client matches those protocol lines on the raw line, before any unstamping, so a command's own line, stamped by the box, never reads as one; the checkout lines alone are matched with their stamp, which must be tagged `gat`.
 
@@ -4037,7 +4071,7 @@ A command that names none of those, whose first positional word is a folder that
 
     With no line (an older box) ssh's code stands. The lost-connection arm (ssh 255) and the refusal arms are unchanged, so a command whose status has low byte 255 still reads as a lost connection.
 
-    A status 75 is a refusal only when this run's refusal tag came on stderr before any start marker (`busy`, `tools`, `layout`, `inputs`, `lfs`, `desktop`, `replaced`, `install`, `full` or `wedged`, the fallback reason; `full` is a builder whose own slots are all held, the preflight's tag read as the run's is; `drain` is a refusal the run waits on, never a fallback reason, see Builder drain below); a tag after the marker is ignored, so a command that prints the human busy, tools, layout, inputs, lfs, desktop or install line, or a tag of its own, and exits 75 ends with status 75 and no fallback.
+    A status 75 is a refusal only when this run's refusal tag came on stderr before any start marker (`busy`, `tools`, `layout`, `inputs`, `lfs`, `desktop`, `replaced`, `install`, `full` or `wedged`, the fallback reason; `critical`, `going` and `uncounted` are read as `full`; `full` is a builder whose own slots are all held, the preflight's tag read as the run's is; `drain` is a refusal the run waits on, never a fallback reason, see Builder drain below); a tag after the marker is ignored, so a command that prints the human busy, tools, layout, inputs, lfs, desktop or install line, or a tag of its own, and exits 75 ends with status 75 and no fallback.
 
     The `sent` tag, read the same way, is no fallback: the client makes the run call once more with `--no-build` dropped ([Routing](#routing)).
 
@@ -4896,7 +4930,9 @@ The PC builds `Needs` with `remote::payload::preflight_word` from the tools it w
 
 Unknown keys are ignored, and `Outputs`, `OutputsFull` and `OutputFolder`, which the outputs transport owns (GATE-44), are read only by `run` (the outputs) and `outputs` (`Name`, `OutputFolder`); `preflight`, `stop` and `boot` ignore them.
 
-`Timeout` is the run's ceiling in whole seconds, 1 to 2147483647, which the box counts in load-adjusted time; absent or null means no box ceiling and no adjusted line, and anything else is refused before the lock with `gate: box payload Timeout is not a whole number of seconds` and exit 2. `Host` is the PC's `remote.json` name for the builder, which the box's kill lines name, control characters escaped; absent leaves it out of them.
+`Timeout` is the run's ceiling in whole seconds, 1 to 2147483647, which the box counts in load-adjusted time (a critical run's in wall time, the ceiling below); absent or null means no box ceiling and no adjusted line, and anything else is refused before the lock with `gate: box payload Timeout is not a whole number of seconds` and exit 2. `Host` is the PC's `remote.json` name for the builder, which the box's kill lines name, control characters escaped; absent leaves it out of them.
+
+`preflight` and `run` read an optional `Critical` (true or false, false when absent or null, else `gate: box payload Critical is not true or false` and exit 2): the call of a critical run ([A critical run's hold](#a-critical-runs-hold-of-a-builder)).
 
 A `run` payload may also hold `Desktop` (true or false, false when absent or null, else `gate: box payload Desktop is not true or false` and exit 2) and `DesktopWait` (whole seconds, 1 to 2147483647, else `gate: box payload DesktopWait is not a whole number of seconds` and exit 2), which together ask for a desktop run, the command on the builder's logged-on desktop (The desktop run, below).
 
@@ -5009,6 +5045,8 @@ Built verbs:
 
   Right after its drain admission and before anything else it does for the run, a preflight with a `Session` on a root that has a `slots.json` takes a builder-side slot for its session ([Builder-side slots](#slots)): a session that already holds one keeps it, else it takes the lowest free one with a session claim.
 
+  A `Critical` preflight takes the whole builder in its place, and either is refused behind a measuring run ([A critical run's hold](#a-critical-runs-hold-of-a-builder)), with the lines a full one says but its own tag and line.
+
   With every slot held it says `gate: remote version {v}` and the box slots line ([Formats](#builder-side-slots)) on stdout, then on stderr and unstamped `gate-remote-refused: {nonce} full` (when the payload has a `Nonce`) and `gate: remote builder is full: {held} of {slots} slots held`, and exits 75, having made no bare repository, work folder or record. A slot pool that cannot be read or written says the version line, then `gate: slots failed: {why}` on stderr, and exits 1.
 
   A preflight that fails after its take lets the slot go before it returns, as a run's end does (`gate: slot release failed: {why}` on stderr when the claim could not be removed); one that passes keeps it for the run. A preflight with no `Session`, or on a root with no `slots.json`, takes nothing.
@@ -5034,6 +5072,8 @@ Built verbs:
   **The free-space lines.** Right after the boot line it says `gate: remote free <free_bytes> <total_bytes>`: the bytes the box's user may still write on the work root's volume and the volume's size (`gate_wire::floor`, `free_line` and `free_of_line`). A volume that cannot be read says neither this line nor the next and starts nothing; nothing here fails the preflight or changes its status.
 
   A volume whose free bytes are under the floor's low mark (the age prune's free-space floor, below; `floor_marks(total).low`) gets a second line, what the preflight did about the age prune: `gate: remote prune started` (it started the prune), `gate: remote prune started <n> s ago` (another preflight started it `<n>` whole seconds ago, so it started none) or `gate: remote prune not started: <why>` (`PruneStart` in `gate_wire::floor`).
+
+  A `Critical` preflight starts no prune and says no such line.
 
   The start is rate-limited by the stamp file `<root>\prune-started`: a stamp written under 10 minutes ago stops a new start, a stamp in the future counts as stale, and a stamp that cannot be written does not stop the start, since a volume too full for it needs the prune most. The stamp is written before the start and removed when the start fails.
 
@@ -5153,6 +5193,8 @@ Built verbs:
 
   A run with a `Session` under a root that has a `slots.json` holds a builder-side slot ([Builder-side slots](#slots)) from after its drain admission to its end: the slot its preflight took, kept; or, when that claim lapsed and was taken, a free one; or with every slot held it is refused as the preflight is, `gate-remote-refused: {nonce} full` and the full line on stderr, exit 75.
 
+  A `Critical` run keeps or takes anew the whole builder, and either kind of run may be refused `critical`, `going` or `uncounted` the same way.
+
   A slot pool that cannot be read or written says `gate: slots failed: {why}` and exits 1 (a drain lock still held past its retry at the slot take is the busy refusal of `drain`, The gated verbs), and a pair run also says `gate: remote back commits: failed`.
 
   The run's slot is let go when the run returns, with `gate: slot release failed: {why}` on the box's stderr when its claim could not be removed. The release is armed only once the work-folder lock is taken, so a second call of a session refused `busy` leaves the live run's claim alone.
@@ -5182,6 +5224,10 @@ Built verbs:
   The ceiling: with a `Timeout` in the payload, the box watches the command from its start with the local watchdog's arithmetic (`boxside/ceiling.rs`; sampling every 5 s, demand every core at normal priority, the stall left to the client through the heartbeat).
 
   At the load-adjusted ceiling it ends the job and says `gate: TIMED OUT on <host> after <n> s of load-adjusted time (wall <w> s, machine free <p>% on average); killed <command> and its children`; at 5 x the ceiling of wall time it says `gate: BACKSTOP on <host>: <w> s of wall time (5 x <n> s ceiling, load-adjusted <a> s, machine free <p>% on average); killed <command> and its children`, the clause reading `machine load unknown: the sampler failed` after a sampler failure.
+
+  A critical run's command, which measures, is held to wall time: it ends at the earlier of `Timeout`, unadjusted, and 600 s after the builder was got, with or without a `Timeout`, and a stage preparation is left to its own budget.
+
+  Its kill line is `gate: TIMED OUT on <host> after <n> s (wall <w> s, machine free <p>% on average); killed <command> and its children`, preceded by `gate: a critical run may hold a builder for 600 s; ended` when the 600 s ended it, with the tag `timed-out` and exit 124. When the 600 s are over before a command starts, it is not started: `gate: a critical run may hold a builder for 600 s; they passed before the command started`, and the run fails with status 1.
 
   At a kill the box writes nothing of its own before the job is ended. It ends the job and drains the command's output first, then says, in order, the peak commit line, the kill line, `gate-remote-killed: <nonce> timed-out|backstop` and the adjusted line `gate-remote-adjusted: <nonce> <s.sss>`, and exits 124. It makes no back commit (`refs/gate-back/<key>`).
 
@@ -6002,7 +6048,9 @@ Built verbs:
 
   **The free-space floor.** After its cap pass the age form reads the free bytes of the root's volume that the box user may write (`GetDiskFreeSpaceExW`) and the volume's size. While the free space is under the low mark, the greater of 20% of the volume and 100 GiB, it removes the work folders the cap pass kept and no run holds, least recently used first by the last use above (the lock's stamp included), whatever their age, one at a time with the free space read again after each, until it reaches the high mark, the greater of 30% and 150 GiB. A key the age pass could not prune is not tried again, and neither the cap pass nor the floor pass deletes a ref.
 
-  It prints `gate: remote pruned <key>: <g> GiB free` per folder (`g` the whole GiB free before that removal). On stderr it prints `gate: remote could not read the free space of <root>: <error>` (and does no floor pass) and `gate: remote prune could not reach the free-space floor: <g> GiB free` when it ends under the high mark, with no folder left to remove or a removal that freed nothing. The keyed form runs no cap or floor pass, and under a drain barrier the age form touches nothing.
+  It prints `gate: remote pruned <key>: <g> GiB free` per folder (`g` the whole GiB free before that removal). On stderr it prints `gate: remote could not read the free space of <root>: <error>` (and does no floor pass) and `gate: remote prune could not reach the free-space floor: <g> GiB free` when it ends under the high mark, with no folder left to remove or a removal that freed nothing.
+
+  The keyed form runs no cap or floor pass, and under a drain barrier or a critical claim the age form touches nothing.
 
   **Out of schedule.** Besides the scheduled task `\build-box\gate-prune-work`, a preflight that finds the root's volume under the low mark starts that same task at once, through the Task Scheduler, rate-limited by the stamp `<root>\prune-started` (the preflight's free-space lines, above). The task's `IgnoreNew` keeps the start from running a second sweep beside one in progress.
 
@@ -6011,6 +6059,10 @@ Built verbs:
   The age form deletes no ref: a worktree still alive may have pushed `refs/gate/{key}` just before the lock was taken, and deleting it would fail that run's fetch. Only the keyed form deletes refs, below.
 
   Under a standing drain barrier ([`drain`](#the-box-side), below) the age form touches nothing and says `gate: remote prune skipped: the builder is drained` on stdout, exit 0. A barrier that cannot be read is `gate: remote prune failed: {why}` on stderr and exit 1. The barrier read is read only: the prune takes no drain lock, and a `drain` entry that is a link, junction or file reads as no barrier.
+
+  A critical claim that stands holds the prune back wherever the barrier does: `gate: remote prune skipped: the builder is held for a measuring run`, `gate: remote prune gc stopped: the builder is held for a measuring run` and, per key, `gate: remote kept {key}: the builder is held for a measuring run`.
+
+  The claim stands while its session's holder is held open or its record called within the lease, and it is not dead by age. The read takes no lock and writes and removes nothing; a claim that cannot be read is read again over about a second, then fails the prune as an unreadable barrier does.
 
   **The gc.** After the sweep, once the root passes `check_work_root` (checked only when the root holds a `*.git` name; a refusal says `gate: remote prune gc failed: {root}: {why}`), the age form runs `git --git-dir={root}\{name} -c gc.autoDetach=false gc --auto` in each whole bare under the root, in name order, one at a time.
 
@@ -6102,6 +6154,8 @@ Built verbs:
 
   It looks for a free slot under the drain lock: with none, it waits up to `--wait` seconds, looking every 5 s (`--test-box-hold-poll-ms <n>` in milliseconds in a `test-seams` build) and saying `gate: waiting for a builder slot: {held} of {slots} held` on its first look and every 30 s, else says on stderr and unstamped `gate-remote-refused: hold full` and `gate: remote builder is full: {held} of {slots} slots held` and exits 75.
 
+  Behind a critical claim the waiting line is `gate: waiting for a builder slot: held for a measuring run of {repo}`, and the wait's end says the `full` tag and the `critical` line ([A critical run's hold](#a-critical-runs-hold-of-a-builder)).
+
   With a slot it writes its holder claim and keeps `slots\{n}.lock` open, shared with no one, for its whole life; a hold killed by any means frees its slot, since a claim whose lock is not held is dead.
 
   Its exit status is the command's own. At the ceiling it ends the command's job, says `gate: hold ended at its ceiling of {s} s` on stderr and exits 124. A command it cannot start says `gate: hold could not start {program}: {why}` and exits 127. Any other failure is `gate: hold failed: {why}` on stderr and exit 1; a slot that cannot be let go says `gate: slot release failed: {why}`. The Unix box builds it too ([The Unix box](#the-unix-box), `hold`).
@@ -6110,7 +6164,13 @@ Built verbs:
 
   `--ceiling` is whole seconds from 1, `--wait` whole seconds from 0 (0 when not given), both at most 86400. A holder that is not 1 to 80 characters of ASCII letters, digits, spaces and `- _ . : ( ) / @ + ,` says `gate box desktop-hold: --holder must be ...` and exits 2, by the one rule the PC's parse shares.
 
-  It opens, waits for, holds and lets go the lock on one thread, since a mutex belongs to its thread; a helper thread only reads stdin to its end. It waits up to `--wait` as a locked run does, ending the wait when stdin ends, with the same busy-wait line, naming the holder in the record, and abandoned-lock line. Once it holds the lock it writes the holder record `desktop-holder.json` in `<folder>` (the PC passes the builder's `work` folder, where its locked runs keep theirs; [The desktop run's design](#the-desktop-runs-design), The desktop lock) as `{"repo": "<holder>", "since": ...}`, so a waiting locked run names the hold, and says on stdout `gate: holding the builder's desktop as {holder} (ceiling {s} s)`.
+  It opens, waits for, holds and lets go the lock on one thread, since a mutex belongs to its thread; a helper thread only reads stdin to its end. Before it waits for the lock it takes its marker `slots\desktop-<pid>.lock` beside `<folder>`, under the drain lock and only while no critical claim stands, and keeps it to its end; a builder with neither `slots\` nor `slots.json` takes none.
+
+  Behind a critical claim it looks every 5 s (`--test-box-hold-poll-ms`), says `gate: desktop hold: waiting for a measuring run of {repo} to end` on its first look and every 30 s, and ends as for a busy desktop when the wait runs out. Slots that cannot be read or marked are `gate: desktop hold failed: {why}`, exit 1.
+
+  It waits up to `--wait`, the marker's wait counted, as a locked run does, ending the wait when stdin ends, with the same busy-wait line, naming the holder in the record, and abandoned-lock line.
+
+  Once it holds the lock it writes the holder record `desktop-holder.json` in `<folder>` (the PC passes the builder's `work` folder, where its locked runs keep theirs; [The desktop run's design](#the-desktop-runs-design), The desktop lock) as `{"repo": "<holder>", "since": ...}`, so a waiting locked run names the hold, and says on stdout `gate: holding the builder's desktop as {holder} (ceiling {s} s)`.
 
   It holds until stdin ends, then removes the record before it lets the lock go, says `gate: desktop hold released` on stderr and exits 0; or until its ceiling, saying `gate: desktop hold ended at its ceiling of {s} s` and exiting 124. A desktop still held by another after the wait says `gate: desktop hold: the builder's desktop stayed busy for {n} s` and exits 75; a lock that cannot be opened or waited for says `gate: desktop hold failed: the builder's desktop lock cannot be opened: {error}` (or `waited for`) and exits 1. Stdin that ends while the hold waits, or as the lock is taken, says `gate: desktop hold ended before it held the desktop` and exits 0, writing no record and holding no lock; stdin that cannot be watched says `gate: desktop hold failed: its input cannot be watched: {error}` and exits 1.
 
@@ -6508,7 +6568,9 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   **The drain barrier.** The age prune reads the builder's drain barrier ([`drain`](#the-unix-box), below) after the root check and before it opens `work`. Under a standing barrier it says `gate: remote prune skipped: the builder is drained` on stdout and exits 0, removing nothing: no age pass, no floor pass, no leftover run folders. The keyed prune says `gate: remote kept <key>: the builder is drained` on stdout for each key, and removes nothing.
 
-  A barrier that cannot be read is `gate: remote prune failed: <why>` on stderr and exit 1. A lapsed barrier does not stop the prune. The read takes no drain lock, and a `drain` that is not the box user's 0700 folder (a link, a file, or a folder of another owner or mode) reads as no barrier.
+  A barrier that cannot be read is `gate: remote prune failed: <why>` on stderr and exit 1. A lapsed barrier does not stop the prune.
+
+  A standing critical claim holds the prune back the same way, with the Windows box's `the builder is held for a measuring run` lines, the time read anew at each look. The Unix box reads every claim for a critical one and passes over a claim it cannot read. The read takes no drain lock, and a `drain` that is not the box user's 0700 folder (a link, a file, or a folder of another owner or mode) reads as no barrier.
 
   **The gc.** The age prune's last step, after its summary line, runs `git gc --auto` in each whole bare under the root, in name order, one at a time, never detached (`gc.autoDetach=false`), with a 30-minute bound, since the preflight turns `receive.autogc` off in each bare and no push starts one.
 
@@ -6533,6 +6595,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 - **`hold`** (`slots.rs`) is the Windows box's `hold` ([The box side](#the-box-side), `hold`) on the Unix box: `gate-box box hold --root {root} --holder "{text}" --ceiling {s} [--wait {s}] -- {command}`, with the same words, limits, lines and statuses (75 after the full lines, 124 at the ceiling, 127 for a command that cannot start, 2 for no slot count or a bad holder, 1 for `gate: hold failed: {why}`).
 
   Where it differs: the command's status is the box's own, 128 plus the signal number when a signal ended it; the slot files are `{root}/slots/` (mode 0700), `{n}.json` claims and `{n}.lock` files, and the hold's holder is an `flock` on the lock file, which the kernel frees when the hold dies; the take and every judge run under the drain lock (`under_drain_lock` in `drain.rs`); and the command runs in a process group of its own, which the ceiling ends, but there is no kill-on-close job, so a hold killed hard (SIGKILL) frees its slot and leaves its command's group running.
+
+  A critical run takes the whole builder as on the Windows box ([A critical run's hold](#a-critical-runs-hold-of-a-builder)); this box has no `desktop-hold`, so it keeps no marker.
 
   A preflight or run with a `Session` under a root that has a `slots.json` takes, keeps and lets go of a builder-side slot as the Windows box's do ([The box side](#the-box-side), `preflight` and `run`), with the same refusal (the version line, `gate-remote-refused: {nonce} full`, the full line, exit 75), `gate: slots failed: {why}` (exit 1) and the unreadable-count line.
 
@@ -6808,6 +6872,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
     The cores are `available_parallelism`, unweighted. The ceiling and the heartbeat share one CPU source: the pump's group CPU when the run has a pump, else the ceiling's own reading of the command group. The first read is at the watch's start.
 
     The ceiling reading ([Watchdog](#watchdog)) is `<Work>.ceiling`, text as the Windows box's: written before the spawn, rewritten after each sample by a temporary file renamed over it, without a sync to the disk, and removed once the runner is done with the command. A cross build uses the same path for its commands one after the other. The first failed write or removal is kept for the run's end and said as `gate: cannot write the ceiling reading <path>: <error>` or `gate: cannot remove the ceiling reading <path>: <error>`.
+
+    A critical run's command and cross build are held to wall time and to the run's hold of the builder, with the Windows box's lines ([The box side](#the-box-side), the ceiling).
 
     A command past its ceiling in load-adjusted time is ended through the runner. The run then says, in one write, an optional note (`gate: note: the box's {ceiling|backstop} kill could not end job <job>: <why>` when the group is still there, else `gate: note: after the box's {ceiling|backstop} kill: <why>`), the kill line, `gate-remote-killed: <nonce> timed-out|backstop` and `gate-remote-adjusted: <nonce> <s.sss>`, and exits 124 with the records kept.
 
@@ -7186,6 +7252,8 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
   Each takes whole milliseconds above 0 on `gate run`. The sample and stall knobs drive the watchdog.
 
   Two seams of `gate box` shape the command's console: `--test-box-console fail-before` makes the UTF-8 console fail before the command starts, and `--test-box-park-launch <path>` parks the launch until `<path>` exists ([The box side](#the-box-side)). `--test-box-token refused` refuses the start with the restricted token, for the fallback to the box's own token. `--test-outputs-budget-bytes <n>` replaces the 50 GiB outputs budget of the box's trim.
+
+`--test-box-critical-limit-ms <n>`, on both boxes, replaces the 600 s a critical run may hold a builder.
 
   Two more seams make a run end by Ctrl+C without a console: `--test-interrupt-after-samples <n>` raises the interrupt after the n-th sample, and `--test-interrupt-queued` raises it when the waiting line is printed, so once no slot is free for the gate, and at the wait for a routed run's work folder.
 
