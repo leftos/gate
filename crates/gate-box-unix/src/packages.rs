@@ -660,7 +660,7 @@ mod restore {
     /// manager's line for the folder rewritten when it passes. Every manager's line for the folder, this one's included,
     /// is dropped, and the record written, before the install starts, since whatever its end it rewrites the
     /// `node_modules` they were for, so one that fails or is stopped leaves the folder unrecorded; a record without such
-    /// a line is not written then.
+    /// a line is not written then. An install that crashed is run once more ([`ran_install_again_after_a_crash`]).
     fn update_folder<S: LineSink + 'static>(restore: &Restore<'_, '_, S>, manager: &'static Manager, folder: &Path) -> Result<(), Unready> {
         let (request, output) = (restore.request, restore.output);
         let digest = hash(manager, folder, &read).map_err(|line| Unready::Ended(said(output, &[&line], FAILED_STATUS)))?;
@@ -678,7 +678,7 @@ mod restore {
         if dropped {
             record_written(&path, &record, restore.lock, output).map_err(Unready::Ended)?;
         }
-        let status = match ran_install(restore, manager, folder, &place) {
+        let status = match ran_install_again_after_a_crash(restore, manager, folder, &place) {
             Installed::Exited(0) => {
                 record.set(&key, &digest);
                 return record_written(&path, &record, restore.lock, output).map_err(Unready::Ended);
@@ -696,6 +696,34 @@ mod restore {
             Installed::Ended(status) => return Err(Unready::Ended(status)),
         };
         Err(refused(request, manager, status, output))
+    }
+
+    /// [`ran_install`], run once more, after a line saying so, when the package manager crashed ([`crashed`]); the
+    /// second install's end is the answer, a second crash included. The second meets the stop marker before it starts,
+    /// as the first does.
+    fn ran_install_again_after_a_crash<S: LineSink + 'static>(
+        restore: &Restore<'_, '_, S>,
+        manager: &Manager,
+        folder: &Path,
+        place: &str,
+    ) -> Installed {
+        match ran_install(restore, manager, folder, place) {
+            Installed::Signalled(signal) if crashed(signal) => {
+                let line = format!("gate: remote {} install crashed (signal {signal}); installing once more", manager.name);
+                let _ = restore.output.say(Stream::Err, GAT, &line);
+                ran_install(restore, manager, folder, place)
+            }
+            ended => ended,
+        }
+    }
+
+    /// Whether the signal that ended an install is one a crash raises, rather than one that ends a process from
+    /// outside.
+    fn crashed(signal: i32) -> bool {
+        matches!(
+            signal,
+            libc::SIGILL | libc::SIGTRAP | libc::SIGABRT | libc::SIGBUS | libc::SIGFPE | libc::SIGSEGV
+        )
     }
 
     /// Refuses the run for `manager`'s install that ended with `status`: the failed line, then the `tools` tag and
@@ -1532,6 +1560,106 @@ mod restore {
             assert_eq!(status, 0, "{said:?}");
             assert_eq!(case.installs().len(), 3, "the third run installs: {said:?}");
             assert_eq!(fs::read_to_string(case.record()).expect("the packages record is written"), recorded);
+        }
+
+        /// A pnpm shim's lines that end its first install by the signal `signal`, noted by a file beside the case's
+        /// work root, so each later install goes on to what follows them.
+        fn signalled_once(case: &Case, signal: &str) -> String {
+            format!("[ -e '{0}' ] || {{ : > '{0}'; kill -{signal} $$; }}", case.base.join("crashed").display())
+        }
+
+        /// The lines of `said` saying a crashed install is run once more.
+        fn said_crashed(said: &[String]) -> Vec<&str> {
+            said.iter().map(String::as_str).filter(|line| line.contains("install crashed")).collect()
+        }
+
+        /// The line said before a pnpm install the signal `signal` crashed is run once more.
+        fn crashed_line(signal: i32) -> String {
+            format!("gate: remote pnpm install crashed (signal {signal}); installing once more")
+        }
+
+        #[test]
+        fn a_crashed_install_is_run_once_more_and_the_run_goes_on() {
+            let case = Case::new("crash-then-pass");
+            let once = signalled_once(&case, "SEGV");
+            case.shim("pnpm", &format!("{once}\nmkdir -p node_modules"));
+            case.put("pnpm-lock.yaml", LOCKFILE);
+            let (status, said) = case.restored_along_shims(&["pnpm", "test"]);
+            assert_eq!(status, 0, "{said:?}");
+            assert_eq!(said_crashed(&said), [crashed_line(libc::SIGSEGV)], "{said:?}");
+            assert_eq!(case.installs().len(), 2, "{said:?}");
+            let record = fs::read_to_string(case.record()).expect("the packages record is written");
+            assert_eq!(record.lines().count(), 1, "one line for the folder: {record:?}");
+        }
+
+        #[test]
+        fn an_install_that_crashes_twice_ends_the_run_with_the_signal_line() {
+            let case = Case::new("crash-twice");
+            let once = signalled_once(&case, "ABRT");
+            case.shim("pnpm", &format!("{once}\nkill -BUS $$"));
+            case.put("pnpm-lock.yaml", LOCKFILE);
+            let (status, said) = case.restored_along_shims(&["pnpm", "test"]);
+            assert_eq!(status, 1, "{said:?}");
+            assert_eq!(said_crashed(&said), [crashed_line(libc::SIGABRT)], "{said:?}");
+            let last = format!("gate: remote package restore failed (signal {})", libc::SIGBUS);
+            assert_eq!(said.last(), Some(&last), "{said:?}");
+            assert_eq!(case.installs().len(), 2, "{said:?}");
+            assert!(!case.record().exists(), "no packages record");
+        }
+
+        #[test]
+        fn a_failure_after_a_crash_refuses_the_run_with_the_second_status() {
+            let case = Case::new("crash-then-fail");
+            let once = signalled_once(&case, "ILL");
+            case.shim("pnpm", &format!("{once}\nexit 3"));
+            case.put("pnpm-lock.yaml", LOCKFILE);
+            let (status, said) = case.restored_along_shims(&["pnpm", "test"]);
+            assert_eq!(status, REFUSED_STATUS, "{said:?}");
+            assert_eq!(said_crashed(&said), [crashed_line(libc::SIGILL)], "{said:?}");
+            assert!(
+                said.iter().any(|line| line == "gate: remote package restore failed (status 3)"),
+                "{said:?}"
+            );
+            assert_eq!(case.installs().len(), 2, "{said:?}");
+            assert!(!case.record().exists(), "no packages record");
+        }
+
+        #[test]
+        fn an_ordinary_install_failure_is_not_run_again() {
+            let case = Case::new("fails-once");
+            case.shim("pnpm", "exit 3");
+            case.put("pnpm-lock.yaml", LOCKFILE);
+            let (status, said) = case.restored_along_shims(&["pnpm", "test"]);
+            assert_eq!(status, REFUSED_STATUS, "{said:?}");
+            assert_eq!(said_crashed(&said), [""; 0], "{said:?}");
+            assert_eq!(case.installs().len(), 1, "{said:?}");
+        }
+
+        #[test]
+        fn an_install_ended_by_sigterm_is_not_run_again() {
+            let case = Case::new("terminated");
+            case.shim("pnpm", "kill -TERM $$");
+            case.put("pnpm-lock.yaml", LOCKFILE);
+            let (status, said) = case.restored_along_shims(&["pnpm", "test"]);
+            assert_eq!(status, 1, "{said:?}");
+            assert_eq!(said_crashed(&said), [""; 0], "{said:?}");
+            assert_eq!(case.installs().len(), 1, "{said:?}");
+        }
+
+        #[test]
+        fn a_stop_between_a_crash_and_the_next_install_starts_none() {
+            let case = Case::new("crash-then-stop");
+            let job = format!("gate-remote-{KEY}-0123456789ab");
+            // The stop comes from inside the first install, so it stands before the second is started.
+            let script = format!("echo {job} > '{}.stop'\nkill -SEGV $$", case.work().display());
+            case.shim("pnpm", &script);
+            case.put("pnpm-lock.yaml", LOCKFILE);
+            let (status, said) = case.restored_along_shims(&["pnpm", "test"]);
+            assert_eq!(status, 1, "{said:?}");
+            assert_eq!(said_crashed(&said), [crashed_line(libc::SIGSEGV)], "{said:?}");
+            let stopped = format!("gate: the gate failed while running the command: the job {job}-packages was stopped before the command started");
+            assert_eq!(said.last(), Some(&stopped), "{said:?}");
+            assert_eq!(case.installs().len(), 1, "{said:?}");
         }
 
         #[test]

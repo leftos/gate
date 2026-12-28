@@ -9888,6 +9888,117 @@ fn box_run_refuses_tools_when_the_pnpm_install_fails() {
     wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
+/// A crashed install's exit status, heap corruption, as `cmd` writes it.
+const HEAP_CORRUPTION: i32 = -1_073_740_940;
+/// The line the box says before it runs a pnpm install that crashed with [`HEAP_CORRUPTION`] once more.
+const CRASHED_ONCE_MORE: &str = "gate: remote pnpm install crashed (status 0xC0000374); installing once more";
+
+/// The batch lines that end a stub's first install with [`HEAP_CORRUPTION`], noted by a file in the case's folder, so
+/// each later install goes on to the stub's own exit.
+fn crashing_once(case: &Case) -> String {
+    let crashed = shown(&case.folder().join("crashed"));
+    format!("if not exist \"{crashed}\" (type nul>\"{crashed}\" & exit /b {HEAP_CORRUPTION})\r\n")
+}
+
+/// The run of a `pnpm run x` case whose stub pnpm ends its install with `exit` after `before`, and its payload.
+fn pnpm_run(case: &Case, exit: i32, before: &str) -> (Value, Outcome) {
+    let payload = pnpm_payload(case, &[]);
+    let path = path_for_pnpm(&[stub_pnpm(case, exit, before)]);
+    let outcome = pnpm_box(case, &payload, &path).finish_read();
+    (payload, outcome)
+}
+
+/// How often `outcome` said that a crashed install is run once more.
+fn said_crashed(outcome: &Outcome) -> usize {
+    lines(&outcome.stderr).iter().filter(|line| line.contains("install crashed")).count()
+}
+
+/// Asserts that `outcome` refused the run for an install that failed with `status` after `installs_run` installs, and
+/// recorded nothing.
+fn assert_refused_install(case: &Case, payload: &Value, outcome: &Outcome, status: i32, installs_run: usize) {
+    assert_eq!(outcome.code, Some(75), "{outcome:?}");
+    let failed = format!("gate: remote package restore failed (status {status})");
+    assert!(lines(&outcome.stderr).contains(&failed.as_str()), "{failed:?} in {outcome:?}");
+    assert_eq!(installs(case), installs_run, "{outcome:?}");
+    assert_eq!(pnpm_calls(case).len(), installs_run, "the command never ran: {outcome:?}");
+    assert!(!Path::new(&packages_record(payload)).exists(), "no record");
+}
+
+#[test]
+fn box_run_installs_once_more_after_an_install_crashes() {
+    let case = Case::new("box_run_pnpm_install_crashes_once");
+
+    let (payload, outcome) = pnpm_run(&case, 0, &crashing_once(&case));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(lines(&outcome.stderr).contains(&CRASHED_ONCE_MORE), "{outcome:?}");
+    assert_eq!(said_crashed(&outcome), 1, "{outcome:?}");
+    let work = field(&payload, "Work");
+    assert_eq!(
+        pnpm_calls(&case),
+        [install_call(work), install_call(work), command_call(work, "run x")],
+        "two installs, then the command: {outcome:?}"
+    );
+    let record = fs::read_to_string(packages_record(&payload)).expect("the record is written");
+    assert_eq!(record.lines().count(), 1, "one line for the folder: {record:?}");
+}
+
+#[test]
+fn box_run_refuses_tools_when_the_install_crashes_twice() {
+    let case = Case::new("box_run_pnpm_install_crashes_twice");
+    // 0xC0000005, an access violation.
+    let second = -1_073_741_819;
+
+    let (payload, outcome) = pnpm_run(&case, second, &crashing_once(&case));
+
+    assert_refused_install(&case, &payload, &outcome, second, 2);
+    assert_eq!(said_crashed(&outcome), 1, "a second crash is not run again: {outcome:?}");
+}
+
+#[test]
+fn box_run_refuses_tools_when_the_install_after_a_crash_fails() {
+    let case = Case::new("box_run_pnpm_install_crashes_then_fails");
+
+    let (payload, outcome) = pnpm_run(&case, 3, &crashing_once(&case));
+
+    assert_refused_install(&case, &payload, &outcome, 3, 2);
+    assert_eq!(said_crashed(&outcome), 1, "{outcome:?}");
+}
+
+#[test]
+fn box_run_an_ordinary_install_failure_is_not_retried() {
+    let case = Case::new("box_run_pnpm_install_fails_once");
+
+    let (payload, outcome) = pnpm_run(&case, 3, "");
+
+    assert_refused_install(&case, &payload, &outcome, 3, 1);
+    assert_eq!(said_crashed(&outcome), 0, "{outcome:?}");
+}
+
+#[test]
+fn box_run_an_install_ended_by_control_c_is_not_retried() {
+    let case = Case::new("box_run_pnpm_install_control_c");
+    // 0xC000013A, STATUS_CONTROL_C_EXIT.
+    let control_c = -1_073_741_510;
+
+    let (payload, outcome) = pnpm_run(&case, control_c, "");
+
+    assert_refused_install(&case, &payload, &outcome, control_c, 1);
+    assert_eq!(said_crashed(&outcome), 0, "{outcome:?}");
+}
+
+#[test]
+fn box_run_an_install_ended_by_a_libuv_error_is_not_retried() {
+    let case = Case::new("box_run_pnpm_install_libuv_error");
+    // libuv's EPERM, which npm exits with.
+    let eperm = -4048;
+
+    let (payload, outcome) = pnpm_run(&case, eperm, "");
+
+    assert_refused_install(&case, &payload, &outcome, eperm, 1);
+    assert_eq!(said_crashed(&outcome), 0, "{outcome:?}");
+}
+
 #[test]
 fn box_run_refuses_tools_when_pnpm_cannot_start() {
     let case = Case::new("box_run_pnpm_cannot_start");

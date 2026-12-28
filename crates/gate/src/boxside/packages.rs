@@ -41,7 +41,7 @@ use crate::boxside::stop::{packages_job_name, terminate_and_wait};
 use crate::boxside::tools::{read_record, write_record_file};
 use crate::console::Console;
 use crate::remote::{Refusal, refused_line};
-use crate::run::{ERROR_FILE_NOT_FOUND, Written, written};
+use crate::run::{CONTROL_C_EXIT, ERROR_FILE_NOT_FOUND, Written, written};
 
 /// What follows the work folder's path in its packages record's, `{Work}.packages`; the interrupted-command clear
 /// removes the record by it too.
@@ -114,6 +114,10 @@ const MANAGERS: [&Manager; 3] = [&PNPM, &BUN, &NPM];
 
 /// The hex digit of each hash byte's high nibble, the low nibble reading from the same table.
 const HEX: &[u8; 16] = b"0123456789abcdef";
+/// The lowest exit status of an NT error, which a process that crashed ends with.
+const NT_ERROR: u32 = 0xC000_0000;
+/// The highest exit status of an NT error: a status above it, as -1 or a libuv error number is, is an ordinary failure.
+const NT_ERROR_LAST: u32 = 0xCFFF_FFFF;
 /// The path git is asked about: with its trailing separator, so a folder pattern such as `node_modules/` matches it
 /// before the folder exists.
 const NODE_MODULES: &str = "node_modules/";
@@ -636,6 +640,37 @@ fn install(request: &Request<'_>, lockfile: &Lockfile<'_>, key: &str, beat: &Bea
     })
 }
 
+/// [`install`], run once more, after a line saying so, when the package manager crashed ([`crashed`]); the second
+/// install's end is the answer, a second crash included. The first install's job has closed by then, and the second
+/// looks at the stop signal before it starts anything, as the first does.
+fn install_again_after_a_crash(
+    request: &Request<'_>,
+    lockfile: &Lockfile<'_>,
+    key: &str,
+    beat: &Beat<'_>,
+    console: &mut Console,
+) -> Result<Installed, String> {
+    match install(request, lockfile, key, beat, console)? {
+        Installed::Status(status) if crashed(status) => {
+            let line = format!(
+                "gate: remote {} install crashed (status 0x{:08X}); installing once more",
+                lockfile.manager.name,
+                status.cast_unsigned()
+            );
+            stamping::err(console, &line);
+            install(request, lockfile, key, beat, console)
+        }
+        ended => Ok(ended),
+    }
+}
+
+/// Whether an install ended with `status` crashed: an NT error status, 0xC0000000 to 0xCFFFFFFF, other than the one of a
+/// process ended from outside by Ctrl+C.
+fn crashed(status: i32) -> bool {
+    let status = status.cast_unsigned();
+    (NT_ERROR..=NT_ERROR_LAST).contains(&status) && status != CONTROL_C_EXIT
+}
+
 /// Starts `launch` suspended in `job`, then, unless a stop came meanwhile, resumes it and starts forwarding its two
 /// streams through the box's output lock: the install running and its readers, or `Ok(Err)` with status 1 for a stop
 /// that came first, its job terminated and its line said; `Err` with why it could not be started. `starting` is what
@@ -842,7 +877,8 @@ struct Lockfile<'a> {
 /// there (said); else the manager's install in the folder, the manager's line for the folder in `<Work>.packages`
 /// rewritten when it passes. The other managers' lines for the folder are dropped, and the record written, before the
 /// install starts, since whatever its end it rewrites the `node_modules` they were for; a record
-/// without such a line is not written then. `Ok` when nothing ran or the install passed; else `Err` with the status the run
+/// without such a line is not written then. An install that crashed is run once more
+/// ([`install_again_after_a_crash`]). `Ok` when nothing ran or the install passed; else `Err` with the status the run
 /// ends on, its lines said: 75 when the install failed or could not start; 1 when a package file could not be read,
 /// the record could not be written, a stop came before or during the install, or the box could not wait for it; 255
 /// when the client closed the connection during it.
@@ -866,7 +902,7 @@ fn update_folder(request: &Request<'_>, git: &WorkGit, lockfile: &Lockfile<'_>, 
     if dropped {
         write(&path, &record, console)?;
     }
-    let status = match install(request, lockfile, &place, beat, console) {
+    let status = match install_again_after_a_crash(request, lockfile, &place, beat, console) {
         Ok(Installed::Status(status)) => status,
         Ok(Installed::Ended(status)) => return Err(status),
         Err(message) => {
@@ -896,6 +932,19 @@ mod tests {
         BUN, Found, NPM, PNPM, Record, hash, holds_other_lockfile, is_command, lockfile_folder, lockfile_for, record_key, same_place, start_folder,
         start_named, start_word,
     };
+
+    use super::crashed;
+
+    #[test]
+    fn only_an_nt_error_status_other_than_control_c_is_a_crash() {
+        for status in [0xC000_0374_u32, 0xC000_0005, 0xC000_0409] {
+            assert!(crashed(status.cast_signed()), "0x{status:08X} is a crash");
+        }
+        // -4048 and -4058 are libuv's EPERM and ENOENT, which npm exits with.
+        for status in [0, 3, -1, -4048, -4058, 0xC000_013A_u32.cast_signed(), 0xE043_4352_u32.cast_signed()] {
+            assert!(!crashed(status), "{status} is not a crash");
+        }
+    }
 
     #[test]
     fn lockfile_folders_are_one_place_whatever_their_letter_case() {

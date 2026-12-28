@@ -5611,6 +5611,8 @@ Built verbs:
 
   One that cannot start prints `gate: remote could not start the pnpm install: <message>` (`bun install` for bun, `npm install` for npm; `cannot make its restricted token: <error>` when the token cannot be made); a non-zero one prints `gate: remote package restore failed (status <n>)` then `gate-remote-refused: <nonce> tools` and `gate: remote work folder <key> could not restore its pnpm packages` (`bun packages` for bun, `npm packages` for npm), and exits 75 with the command never started, as the tool restore's does.
 
+  An install that crashed, ending with an NT error status (0xC0000000 to 0xCFFFFFFF, but not 0xC000013A, a Ctrl+C), is run once more after `gate: remote pnpm install crashed (status 0x<8 hex digits>); installing once more`. Its second end counts, a second crash included; any other failure is never run again.
+
   A stop already set, a stop during the install and a client that closes the connection give the tool restore's lines naming `{job}-packages`: `the job {job}-packages was stopped before the command started`, `gate: remote stopped job {job}-packages` and `gate: remote the client closed the connection; stopping job {job}-packages`.
 
   A process that keeps the install's output open after the job ended prints `gate: remote the package restore's output is still held open by a leftover process; stopped reading`.
@@ -7066,6 +7068,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   A `check-ignore` ended by a signal, a `box stop` among them, ends the run with status 1 and `gate: remote check-ignore failed: git ended with signal <n>`, and one the stop marker refuses ends it with the refused git step's line (`stop`, above).
 
   A manager missing from the login `PATH`, or an install that fails, refuses the run 75 with the `tools` tag and `gate: remote work folder <key> could not restore its <name> packages`, the failed install first saying `gate: remote package restore failed (status <n>)`; one ended by a signal says `(signal <n>)` and ends 1 with no tag.
+
+  An install a crash's signal ended (SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE or SIGSEGV) is run once more after `gate: remote <name> install crashed (signal <n>); installing once more`, and its second end counts.
 
   The other lines are the Windows box's, with `could not start the <name> install: <why>` and `could not see the <name> install to its end: <why>` for the Unix install's own failures; a client gone during it ends 255.
 
