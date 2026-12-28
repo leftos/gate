@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gate_args::is_godot_console;
 use gate_watchdog::{Config, CpuSource, Kill, Machine, Pump, Sample, SystemTimes, Ticks};
+use gate_wire::slots::{Wall, critical_left, limit_ended_line, limit_passed_line};
 use gate_wire::stamp::Tag;
 use gate_wire::{BoxKill, GATE_FOLDER_MARK, adjusted_line, escaped, killed_line, started_line};
 
@@ -31,6 +32,7 @@ use crate::lines::{Along, CommandEnd, Godot, command_environment, command_status
 use crate::process::{EndedBy, Ending, Forward, GroupRecord, Halt, NotRan, Ran, Watch, is_still_there, run_watched};
 use crate::process_lines::ProcessLines;
 use crate::run::{group_record, stop_marked};
+use crate::slots;
 
 /// How long the command's group has, once asked to end with `SIGTERM`, before `SIGKILL`: the git steps' grace.
 const END_GRACE: Duration = Duration::from_secs(2);
@@ -70,8 +72,10 @@ pub struct Launch<'a> {
     pub blender_names: &'a [String],
     /// The work lock, held: no record is written or removed once it is lost.
     pub lock: &'a HeldLock,
-    /// The run's ceiling in whole seconds of load-adjusted time, `None` for none.
+    /// The run's ceiling in whole seconds, of load-adjusted time or for a critical run of wall time, `None` for none.
     pub timeout: Option<u64>,
+    /// A critical run's hold of the builder, which ends its command too; `None` for any other run.
+    pub hold: Option<Hold<'a>>,
     /// The PC's name for the builder, empty when the payload gave none.
     pub host: &'a str,
     /// How often the box's ceiling samples the command.
@@ -80,6 +84,31 @@ pub struct Launch<'a> {
     pub sampler: Sampler,
     /// The heartbeat, which watches the command's group while it runs; `None` when it could not start.
     pub pump: Option<&'a Pump>,
+}
+
+impl Launch<'_> {
+    /// The end of a critical run's command started now ([`Wall`]); `None` for any other run.
+    fn wall(&self) -> Option<Wall> {
+        self.hold.map(|hold| Wall::of(self.timeout, hold.left()))
+    }
+}
+
+/// A critical run's hold of the whole builder.
+#[derive(Clone, Copy, Debug)]
+pub struct Hold<'a> {
+    /// When it got the builder, in UTC, as its claim says.
+    pub since: &'a str,
+    /// How long it may hold it.
+    pub limit: Duration,
+    /// The Unix second its age is read at (`--test-box-now`); `None` for the box's clock.
+    pub test_now: Option<u64>,
+}
+
+impl Hold<'_> {
+    /// What is left of it, on the clock its claim was stamped by.
+    fn left(self) -> Duration {
+        critical_left(self.since, slots::now(self.test_now), self.limit)
+    }
 }
 
 /// Where the box's ceiling reads the machine's load from: the machine's own counters, or a test seam's.
@@ -101,11 +130,14 @@ pub enum Sampler {
 /// decides and the line of its sampler's failure are kept for the run's end, as this thread writes nothing. The command
 /// reads the ceiling from its reading ([`ceiling_record`]), written before it starts, rewritten after each sample and
 /// removed once the runner is done with it; the line of the first failed rewrite is kept for the run's end too, unless
-/// the first write's failure was said.
+/// the first write's failure was said. A critical run's command, which measures, is held to wall time instead ([`Wall`]),
+/// which its watch, read for the seconds alone, never comes before.
 struct Ceiling {
     /// The ceiling in seconds and the path of the command's ceiling reading ([`ceiling_record`]), `None` for no
     /// ceiling.
     limit: Option<(u64, String)>,
+    /// The end of a critical run's command, looked at in place of the watch's own.
+    wall: Option<Wall>,
     sample: Duration,
     sampler: Sampler,
     /// Whether a failed write of the reading was said, so no later one is.
@@ -193,12 +225,14 @@ impl Synthetic {
     }
 }
 
-/// What the ceiling leaves for the run's end lines: the kill it decided, the lines of its sampler's failure and of the
-/// first failed rewrite of its reading, in that order, and the load-adjusted seconds of its closed watch, `None` for no
+/// What the ceiling leaves for the run's end lines: the kill it decided, a critical run's wall-time end, the lines of its
+/// sampler's failure and of the first failed rewrite of its reading, in that order, and the load-adjusted seconds of its closed watch, `None` for no
 /// ceiling or once the sampler failed.
 #[derive(Default)]
 struct Verdict {
     kill: Option<Kill>,
+    /// The end of a critical run's command.
+    wall: Option<Wall>,
     failed: Vec<String>,
     adjusted: Option<f64>,
 }
@@ -209,12 +243,18 @@ impl Ceiling {
     fn new(timeout: Option<u64>, sample: Duration, sampler: Sampler, work: &str) -> Ceiling {
         Ceiling {
             limit: timeout.map(|timeout| (timeout, ceiling_record(work))),
+            wall: None,
             sample,
             sampler,
             reading_said: Cell::new(false),
             watching: RefCell::new(None),
             kill: Cell::new(None),
         }
+    }
+
+    /// This ceiling with the end `wall` of a critical run's command, `None` for any other run's.
+    fn walled(self, wall: Option<Wall>) -> Ceiling {
+        Ceiling { wall, ..self }
     }
 
     /// Writes the command's reading before it starts, no seconds counted yet; nothing for no ceiling. A write that
@@ -248,10 +288,11 @@ impl Ceiling {
     }
 
     /// Begins the watch now, the command started, on every core of the builder, with a first read of `cpu`, the
-    /// command's group's CPU, and of the machine's times; nothing for a run with no ceiling. A first read that fails is
-    /// the sampler's failure, its line kept, and its reading rewritten at once from the watch's state.
+    /// command's group's CPU, and of the machine's times; nothing for a run with no ceiling, which a critical run
+    /// always has. A first read that fails is the sampler's failure, its line kept, and its reading rewritten at once from the watch's state.
     fn begin(&self, cpu: Arc<dyn CpuSource>) {
-        let Some(&(timeout, _)) = self.limit.as_ref() else {
+        let given = self.limit.as_ref().map(|(timeout, _)| *timeout);
+        let Some(timeout) = self.wall.map(Wall::seconds).or(given) else {
             return;
         };
         let cores = thread::available_parallelism().map_or(1, |cores| u32::try_from(cores.get()).unwrap_or(u32::MAX));
@@ -323,7 +364,16 @@ impl Ceiling {
             watching.next = began + self.sample;
             watching.take_sample(began, self.reading_at());
         }
-        let kill = watching.watch.kill_check(watching.started.elapsed())?;
+        let ran = watching.started.elapsed();
+        let kill = match self.wall {
+            Some(wall) if ran < wall.limit => return None,
+            Some(wall) => Kill::TimedOut {
+                timeout: wall.seconds(),
+                wall: ran,
+                free_percent: watching.watch.free_percent(),
+            },
+            None => watching.watch.kill_check(ran)?,
+        };
         self.kill.set(Some(kill));
         Some(Halt(kill.note_word().to_owned()))
     }
@@ -343,6 +393,7 @@ impl Ceiling {
         let watching = watching.as_ref();
         Verdict {
             kill: self.kill.get(),
+            wall: self.wall,
             failed: watching
                 .into_iter()
                 .flat_map(|watching| watching.failed.iter().chain(&watching.reading_failed).cloned())
@@ -484,6 +535,9 @@ pub fn ran_removed(work: &str) -> io::Result<()> {
 /// nothing else said or written ([`stopped_already`]); one marked later, before the program runs, says that line after
 /// the start marker and leaves no record.
 ///
+/// A critical run whose hold of the builder is over by now ends [`CommandEnd::Failed`] the same way, its line said
+/// ([`hold_passed`]).
+///
 /// The start marker is said first otherwise; the client is probed, and a run whose chosen Blender did not resolve
 /// ([`Launch::blender`]) says that line and ends [`CommandEnd::NotStarted`], nothing written; the interrupted-command record written
 /// (`{UTC start} {job}`, [`files::replace_plain`]), and the client probed again, so a client gone at either probe
@@ -522,7 +576,7 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
         let _ = output.say(Stream::Err, GAT, &failed_line("the run has no command"));
         return CommandEnd::Failed;
     };
-    if stopped_already(launch, output) {
+    if hold_passed(launch, output) || stopped_already(launch, output) {
         return CommandEnd::Failed;
     }
     // A client that has gone has no one left to tell; the probe below ends the run.
@@ -551,7 +605,7 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
     let group = GroupRecord::new(PathBuf::from(group_record(launch.work)), launch.job, launch.lock).stoppable(launch.work, launch.job);
     let forwarding: Arc<dyn Forwarding> = Arc::clone(output) as Arc<dyn Forwarding>;
     let processes = ProcessLines::new(Arc::clone(&forwarding));
-    let ceiling = Ceiling::new(launch.timeout, launch.sample, launch.sampler, launch.work);
+    let ceiling = Ceiling::new(launch.timeout, launch.sample, launch.sampler, launch.work).walled(launch.wall());
     let ran = ran_record(launch.work);
     let started = |group: i32| {
         let cpu = (beat.cpu_of)(group);
@@ -600,6 +654,17 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
     ended(launch, &record, ran, &ceiling.verdict(), output)
 }
 
+/// Whether the hold of the builder of the critical run `launch` is of is over before its command starts, its line said
+/// ([`limit_passed_line`]); never for any other run.
+fn hold_passed<S: LineSink>(launch: &Launch<'_>, output: &Output<S>) -> bool {
+    let passed = launch.hold.is_some_and(|hold| hold.left().is_zero());
+    if passed {
+        // A client that has gone has no one left to tell; the run's own next look finds it gone.
+        let _ = output.say(Stream::Err, GAT, &limit_passed_line());
+    }
+    passed
+}
+
 /// Whether a `box stop` marked the run `launch` is of before its command started, its line said ([`stopped_line`]). A
 /// marker that cannot be read is said and counts as none, so the command starts.
 fn stopped_already<S: LineSink>(launch: &Launch<'_>, output: &Output<S>) -> bool {
@@ -637,15 +702,19 @@ pub enum CrossEnd {
 /// Runs a passing command's cross build, `words`, as `launch` started the command: in its place, with its
 /// environment, its group written to `<work>.pgid` from the child so `box stop` ends it, its streams forwarded as the
 /// command's, ended `SIGTERM` first on a gone client; under a ceiling of its own of the payload's `Timeout`
-/// ([`Ceiling`]) and watched by the heartbeat while it runs. No interrupted-command record, kill tag or load-adjusted
+/// ([`Ceiling`]), a critical run's within what is left of its hold of the builder and not started once that is over
+/// ([`hold_passed`]), and watched by the heartbeat while it runs. No interrupted-command record, kill tag or load-adjusted
 /// line is said or written for it: the run's are the command's. Its own start line is the caller's
 /// ([`gate_wire::CROSS_STEP_START`]), said before this is called.
 pub fn run_cross<S: LineSink + 'static>(launch: &Launch<'_>, words: &[String], output: &Arc<Output<S>>) -> CrossEnd {
     let Some((program, rest)) = words.split_first() else {
         return CrossEnd::Ended(command_status(CommandEnd::NotStarted));
     };
+    if hold_passed(launch, output) {
+        return CrossEnd::Ended(command_status(CommandEnd::Failed));
+    }
     let group = GroupRecord::new(PathBuf::from(group_record(launch.work)), launch.job, launch.lock).stoppable(launch.work, launch.job);
-    let ceiling = Ceiling::new(launch.timeout, launch.sample, launch.sampler, launch.work);
+    let ceiling = Ceiling::new(launch.timeout, launch.sample, launch.sampler, launch.work).walled(launch.wall());
     let started = |group: i32| {
         let cpu: Arc<dyn CpuSource> = Arc::new(GroupCpu::new(group));
         ceiling.begin(Arc::clone(&cpu));
@@ -837,7 +906,8 @@ fn said_together<S: LineSink>(output: &Output<S>, lines: &[(Stamp, String)]) {
 /// [`CommandEnd::Gone`] and nothing said once the client is gone; else, said together, the line of the
 /// ceiling's sampler's failure when `verdict` holds one, the line of a leftover still holding the output open when one
 /// did, a note when the ending failed (that the group could not be ended when it was still there after `SIGKILL`, else
-/// what failed after the kill), the kill line, the kill tag and the load-adjusted seconds when `verdict` has them, then
+/// what failed after the kill), for a critical run whose hold of the builder ended it the line saying so, the kill line,
+/// a critical run's naming no load-adjusted time ([`Wall::kill_line`]), the kill tag and the load-adjusted seconds when `verdict` has them, then
 /// [`CommandEnd::Killed`], as the run is a kill whatever its ending left.
 fn killed<S: LineSink>(launch: &Launch<'_>, kill: Kill, ran: Result<Ran, NotRan>, verdict: &Verdict, output: &Output<S>) -> CommandEnd {
     if output.client_gone() {
@@ -851,7 +921,12 @@ fn killed<S: LineSink>(launch: &Launch<'_>, kill: Kill, ran: Result<Ran, NotRan>
         not => format!("gate: note: after the box's {what} kill: {}", unran(not)),
     });
     let spoken = escaped(&launch.words.join(" "));
-    let line = kill.line_for(&spoken, &escaped(launch.host));
+    let host = escaped(launch.host);
+    let line = match (verdict.wall, kill) {
+        (Some(wall), Kill::TimedOut { wall: ran, free_percent, .. }) => wall.kill_line(ran, free_percent, &spoken, &host),
+        _ => kill.line_for(&spoken, &host),
+    };
+    let of_hold = verdict.wall.is_some_and(|wall| wall.of_hold).then(|| (GAT, limit_ended_line()));
     let tagged = killed_line(launch.nonce, tag);
     let adjusted = verdict.adjusted.map(|seconds| (Stamp::Bare, adjusted_line(launch.nonce, seconds)));
     let lines: Vec<(Stamp, String)> = verdict
@@ -861,6 +936,7 @@ fn killed<S: LineSink>(launch: &Launch<'_>, kill: Kill, ran: Result<Ran, NotRan>
         .map(|line| (GAT, line))
         .chain(leftover)
         .chain(note.map(|note| (GAT, note)))
+        .chain(of_hold)
         .chain([(GAT, line)])
         .chain([(Stamp::Bare, tagged)])
         .chain(adjusted)
@@ -1081,8 +1157,8 @@ mod tests {
     use gate_wire::{BoxKill, adjusted_line, adjusted_prefix, killed_line, started_line};
 
     use super::{
-        Beat, Ceiling, CrossEnd, LEFTOVER, Launch, Sampler, Verdict, command_record, cross_end, cross_of, end_of, ended, removed_if_held,
-        run_command, run_with, with_folder,
+        Beat, Ceiling, CrossEnd, Hold, LEFTOVER, Launch, Sampler, Verdict, command_record, cross_end, cross_of, end_of, ended, removed_if_held,
+        run_command, run_cross, run_with, with_folder,
     };
     use crate::console::{Forwarding, HungUpSink, LineSink, Output, RecordingSink, Stamp, Stream};
     use crate::files::{HeldLock, held_for_test};
@@ -1167,6 +1243,7 @@ mod tests {
                 blender_names: &[],
                 lock: &self.lock,
                 timeout: watched.timeout,
+                hold: None,
                 host: watched.host,
                 sample: watched.sample,
                 sampler: watched.sampler,
@@ -1751,6 +1828,39 @@ mod tests {
         assert!(case.record().exists(), "a killed command's record is kept");
         assert!(!case.group_record().exists(), "the group record is removed");
         assert!(group_gone_soon(group), "the command's group is ended");
+    }
+
+    /// A hold of the builder that began at the Unix second 1800000000 and has `left` seconds left of its 600.
+    fn hold_with(left: u64) -> Hold<'static> {
+        Hold {
+            since: "2027-01-15T08:00:00Z",
+            limit: Duration::from_mins(10),
+            test_now: Some(1_800_000_600 - left),
+        }
+    }
+
+    #[test]
+    fn a_critical_run_s_cross_build_is_not_started_once_its_hold_is_over_and_runs_before() {
+        let case = Case::new("cross-hold");
+        let made = case.base.join("made");
+        let words = ["/usr/bin/touch".to_owned(), made.display().to_string()];
+        let crossed = |left| {
+            let output = recording();
+            let launch = Launch {
+                hold: Some(hold_with(left)),
+                ..case.launch(&words, &unwatched())
+            };
+            let end = run_cross(&launch, &words, &output);
+            (end, said(&output, Stream::Err), made.exists())
+        };
+
+        let over = crossed(0);
+        let (within, _, started) = crossed(600);
+
+        let line = "gate: a critical run may hold a builder for 600 s; they passed before the command started";
+        assert_eq!(over, (CrossEnd::Ended(1), vec![line.to_owned()], false));
+        assert!(matches!(within, CrossEnd::Passed(_)), "{within:?}");
+        assert!(started, "within its hold it runs");
     }
 
     #[test]

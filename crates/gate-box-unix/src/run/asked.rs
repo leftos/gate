@@ -273,6 +273,8 @@ impl<'p> Request<'p> {
         let outputs = Asked::new((&globs, &failure), full, key, nonce, payload.output_folder(work)?)?
             .map(|asked| asked.crossed_for(cross.as_ref().map(|cross| cross.rid.as_str())));
         let (timeout, host) = (payload.timeout()?, payload.optional_text("Host")?);
+        // Judged here, before the admission; the run's take of the builder reads it.
+        payload.critical()?;
         let desktop = payload.desktop()?;
         if desktop && payload.desktop_wait()?.is_none() {
             return Err("gate: box payload lacks DesktopWait".to_owned());

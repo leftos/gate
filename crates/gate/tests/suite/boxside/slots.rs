@@ -725,6 +725,31 @@ fn a_critical_preflight_with_work_going_is_refused_going_and_keeps_its_claim_unt
 }
 
 #[test]
+fn the_going_line_names_the_command_of_a_session_s_record_when_its_claim_has_none() {
+    let case = Case::new("the_going_line_names_the_command_of_a_session_s_record_when_its_claim_has_none");
+    let root = root_of(&case);
+    let base = rooted(&case);
+    counted(&root, 2);
+    preflight_passes(&case, &ordinary(&base, "s1"), T);
+    let run = verb_at(&case, "run", &ordinary(&base, "s1"), T + 1, &[]);
+    assert_eq!(run.code, Some(0), "{run:?}");
+    preflight_passes(&case, &ordinary(&base, "s1"), T + 2);
+    let held = claim(&root, 0).expect("the ordinary claim");
+
+    let going = verb_at(&case, "preflight", &critical(&base, "c1"), T + 3, &[]);
+
+    assert_eq!(held["command"], json!(""), "a preflight's claim names no command: {held}");
+    let record = fs::read_to_string(root.join("drain").join("sessions").join("s1")).expect("the session's record");
+    let record: Value = serde_json::from_str(&record).expect("a record is JSON");
+    let command = gate_wire::escaped(record["Command"].as_str().expect("the record's command"));
+    assert!(!command.is_empty(), "the run call recorded its command: {record}");
+    let line = format!("gate: waiting for the builder to empty: 1 still going: repo1: {command}");
+    let said = slots_line(&root, T + 3, Some(2), &[0, 64]);
+    refused_preflight(&case, &going, &base, ("going", &line), &said);
+    assert_eq!(claim(&root, 0), Some(held), "the claim is only read");
+}
+
+#[test]
 fn a_critical_session_s_second_preflight_keeps_its_first_stamp() {
     let case = Case::new("a_critical_session_s_second_preflight_keeps_its_first_stamp");
     let root = root_of(&case);
@@ -1133,7 +1158,8 @@ fn a_critical_run_with_no_timeout_is_ended_at_the_hold_s_limit_and_lets_the_buil
         &[
             &started_line(&measured),
             "gate: a critical run may hold a builder for 600 s; ended\n",
-            "gate: TIMED OUT ",
+            "gate: TIMED OUT",
+            " after 1 s (wall ",
             &timed_out_tag(&measured),
         ],
     );
@@ -1157,6 +1183,10 @@ fn a_critical_run_s_timeout_counts_wall_time_on_a_busy_builder() {
 
     assert_eq!(ended.code, Some(124), "{ended:?}");
     assert!(ended.stderr.contains(&timed_out_tag(&measured)), "a ceiling kill, no backstop: {ended:?}");
+    assert!(
+        ended.stderr.contains(" after 1 s (wall "),
+        "its line says no load-adjusted time: {ended:?}"
+    );
     assert!(!ended.stderr.contains("may hold a builder"), "its own timeout ended it: {ended:?}");
 }
 

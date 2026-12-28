@@ -392,7 +392,7 @@ pub(super) fn removed(folder: &File, name: &str) -> io::Result<bool> {
 }
 
 /// The drain's files under one hold of its lock.
-struct State<'a> {
+pub(super) struct State<'a> {
     drain: &'a File,
     security: &'a Descriptor,
     clock: Clock,
@@ -501,7 +501,7 @@ impl State<'_> {
 
     /// Whether the session `id` is live for a call of its own: a holder of it held, or its record called within the
     /// lease. Each dead holder of it met is removed.
-    fn own_session_live(&self, id: &str) -> Result<bool, String> {
+    pub(super) fn own_session_live(&self, id: &str) -> Result<bool, String> {
         let Some(folder) = existing(self.drain, SESSIONS).map_err(|error| self.cannot("read", SESSIONS, &error))? else {
             return Ok(false);
         };
@@ -513,6 +513,16 @@ impl State<'_> {
         }
         let record = read_text(&folder, id).map_err(|error| self.cannot("read", id, &error))?;
         Ok(record.is_some_and(|(text, written)| self.clock.within_lease(Record::of(&text, written).called)))
+    }
+
+    /// The command the session `id`'s record names, which its run call wrote; empty for a record that names none, is missing
+    /// or does not read as a record. Else why it could not be read.
+    pub(super) fn command_of(&self, id: &str) -> Result<String, String> {
+        let Some(folder) = existing(self.drain, SESSIONS).map_err(|error| self.cannot("read", SESSIONS, &error))? else {
+            return Ok(String::new());
+        };
+        let fields = record_fields(&folder, id).map_err(|error| self.cannot("read", id, &error))?;
+        Ok(fields.get("Command").and_then(Value::as_str).unwrap_or_default().to_owned())
     }
 
     /// The live sessions, each dead one's record and every dead holder removed. A session whose job is one of a key in
@@ -924,16 +934,16 @@ fn renew(state: &State<'_>, id: &str, test_now: Option<u64>) -> Result<Admitted,
 }
 
 /// Runs `under` in one hold of the drain lock under the root `root`, `drain\` readied as an admission readies it, giving
-/// it the judge of whether a session is live for a call of its own ([`State::own_session_live`]): the one lock every
+/// it the drain, which judges whether a session is live for a call of its own ([`State::own_session_live`]): the one lock every
 /// take and judge of the builder's own slots runs under. Else [`DrainError::Busy`] for a lock another process held past
 /// its retry, why the drain could not be read or written, or `under`'s own error.
 pub(super) fn under_drain_lock<T>(
     root: &HeldRoot<'_>,
     seams: &BoxSeams,
     console: &mut Console,
-    under: impl FnOnce(&dyn Fn(&str) -> Result<bool, String>) -> Result<T, String>,
+    under: impl FnOnce(&State<'_>) -> Result<T, String>,
 ) -> Result<T, DrainError> {
-    locked(root, seams, console, |state| under(&|id| state.own_session_live(id)))
+    locked(root, seams, console, under)
 }
 
 /// The drain session `payload` names (`Session`, `Pc`, `Repo`, the last two empty when absent) for a call of `command`

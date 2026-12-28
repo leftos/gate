@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 
 use crate::drain::{MOST_COMMAND_CHARS, MOST_NAME_CHARS};
-use crate::{escaped, is_session_id};
+use crate::{Refusal, escaped, is_session_id};
 
 /// The count file beneath the work root.
 pub const COUNT_FILE: &str = "slots.json";
@@ -307,6 +307,23 @@ impl Claim {
         }
     }
 
+    /// Whether it is live at `now`, its slot's lock `held` or not and `session_live` saying whether a session is: a critical
+    /// one while its session is and it is not too old ([`critical_dead`]); any other while the lock is held or its session
+    /// is live.
+    ///
+    /// # Errors
+    ///
+    /// Why its session could not be judged.
+    pub fn live(&self, held: bool, now: Timestamp, session_live: impl FnOnce(&str) -> Result<bool, String>) -> Result<bool, String> {
+        if self.critical().is_some_and(|critical| critical_dead(critical, now)) {
+            return Ok(false);
+        }
+        if held && self.critical().is_none() {
+            return Ok(true);
+        }
+        self.session().map_or(Ok(false), session_live)
+    }
+
     /// The session claim it is, for a critical one.
     #[must_use]
     pub fn critical(&self) -> Option<&SessionClaim> {
@@ -336,6 +353,49 @@ pub fn critical_left(admitted: &str, now: Timestamp, limit: Duration) -> Duratio
         let held = Duration::try_from(now.duration_since(admitted)).unwrap_or(Duration::ZERO);
         limit.saturating_sub(held)
     })
+}
+
+/// The end of a critical run's command, in wall time from its start, whatever the load: the earlier of its own timeout
+/// and the end of its hold of the builder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wall {
+    /// How long the command may run.
+    pub limit: Duration,
+    /// Whether the hold's end is the earlier.
+    pub of_hold: bool,
+}
+
+impl Wall {
+    /// The end of a command with the ceiling `timeout`, in seconds, in a run that may hold the builder for `left` more.
+    #[must_use]
+    pub fn of(timeout: Option<u64>, left: Duration) -> Wall {
+        match timeout.map(Duration::from_secs) {
+            Some(timeout) if timeout <= left => Wall {
+                limit: timeout,
+                of_hold: false,
+            },
+            _ => Wall { limit: left, of_hold: true },
+        }
+    }
+
+    /// Its limit in whole seconds, a part of one counted whole.
+    #[must_use]
+    pub fn seconds(self) -> u64 {
+        self.limit.as_secs() + u64::from(self.limit.subsec_nanos() > 0)
+    }
+
+    /// The kill line of the command `spoken` ended here after `ran`, the machine `free_percent` free on average:
+    /// `gate-watchdog`'s line of a ceiling kill without its load-adjusted time, naming the builder as `host`, or none
+    /// when that is empty. Both texts are given escaped.
+    #[must_use]
+    pub fn kill_line(self, ran: Duration, free_percent: f64, spoken: &str, host: &str) -> String {
+        let place = if host.is_empty() { String::new() } else { format!(" on {host}") };
+        format!(
+            "gate: TIMED OUT{place} after {} s (wall {} s, machine free {free_percent}% on average); killed {spoken} and its children",
+            self.seconds(),
+            ran.as_secs_f64().round_ties_even()
+        )
+    }
 }
 
 /// The first `most` characters of `text`.
@@ -457,6 +517,24 @@ impl Pool {
         self.live.iter().find_map(Live::critical)
     }
 
+    /// This pool, each ordinary session claim that names no command, as one a preflight made, given the one its session's
+    /// record has by now, which `command_of` reads, empty for none: what [`going_line`] names it by.
+    ///
+    /// # Errors
+    ///
+    /// Why a record could not be read.
+    pub fn with_commands(mut self, command_of: impl Fn(&str) -> Result<String, String>) -> Result<Pool, String> {
+        for slot in &mut self.live {
+            if let Some(Claim::Session(claim)) = &mut slot.claim
+                && !claim.is_critical()
+                && claim.command.is_empty()
+            {
+                claim.command = command_of(&claim.session)?;
+            }
+        }
+        Ok(self)
+    }
+
     /// The critical claim of a session other than `session`.
     fn critical_of_another(&self, session: &str) -> Option<&SessionClaim> {
         self.live.iter().filter_map(Live::critical).find(|claim| claim.session != session)
@@ -539,6 +617,51 @@ pub enum Decision {
     },
     /// The builder has no slot count that reads, so it takes no critical run.
     Uncounted,
+}
+
+/// What a session that was let go on holds ([`Decision::taken`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Taken {
+    /// Whether it holds a claim, which its run's end lets go.
+    pub holds: bool,
+    /// When a critical one got the builder, in UTC, as its claim says.
+    pub admitted: Option<String>,
+}
+
+impl Decision {
+    /// The claim it says to write and the slot it goes at, `fresh` being the one its session would make now.
+    #[must_use]
+    pub fn to_write<'a>(&'a self, fresh: &'a SessionClaim) -> Option<(usize, &'a SessionClaim)> {
+        match self {
+            Decision::Free(n) | Decision::Going { at: Some(n), .. } => Some((*n, fresh)),
+            Decision::Admitted { claim, at: Some(n) } => Some((*n, claim)),
+            _ => None,
+        }
+    }
+
+    /// The refusal it is, and the line said after its tag; `None` for one that lets the session go on.
+    #[must_use]
+    pub fn refusal(&self) -> Option<(Refusal, String)> {
+        match self {
+            Decision::Full { held, count } => Some((Refusal::Full, full_line(*held, *count))),
+            Decision::Critical(claim) => Some((Refusal::Critical, critical_line(claim))),
+            Decision::Going { names, .. } => Some((Refusal::Going, going_line(names))),
+            Decision::Uncounted => Some((Refusal::Uncounted, UNCOUNTED_LINE.to_owned())),
+            Decision::Kept(_) | Decision::Free(_) | Decision::Unneeded | Decision::Admitted { .. } => None,
+        }
+    }
+
+    /// What the session it let go on holds.
+    #[must_use]
+    pub fn taken(&self) -> Taken {
+        Taken {
+            holds: !matches!(self, Decision::Unneeded),
+            admitted: match self {
+                Decision::Admitted { claim, .. } => claim.admitted().map(str::to_owned),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// What `asker` gets of the builder whose slots are `pool` and whose count is `count`, `None` with none that reads. An
@@ -934,9 +1057,9 @@ mod tests {
 
     use super::{
         Asker, BOX_SLOTS_LINE, BoxSlots, CRITICAL_LIMIT, CRITICAL_SLOT, Claim, Decision, HoldClaim, Holder, Judged, Live, MOST_LINE_BYTES,
-        MOST_SLOTS, Pool, SessionClaim, SessionKind, Take, UNCOUNTED_LINE, chosen, claim_index, claim_name, count_of, critical_dead, critical_left,
-        critical_line, decided, desktop_behind_line, full_line, going_line, hold_behind_line, holder_line, holder_refusal, limit_ended_line,
-        limit_passed_line, lock_name, waiting_line,
+        MOST_SLOTS, Pool, SessionClaim, SessionKind, Take, UNCOUNTED_LINE, Wall, chosen, claim_index, claim_name, count_of, critical_dead,
+        critical_left, critical_line, decided, desktop_behind_line, full_line, going_line, hold_behind_line, holder_line, holder_refusal,
+        limit_ended_line, limit_passed_line, lock_name, waiting_line,
     };
     use crate::drain::{MOST_COMMAND_CHARS, MOST_NAME_CHARS};
 
@@ -1747,6 +1870,66 @@ mod tests {
         assert_eq!(
             limit_passed_line(),
             "gate: a critical run may hold a builder for 600 s; they passed before the command started"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_claim_with_no_command_is_given_its_session_s_recorded_one() {
+        let bare = |id| live(0, Claim::Session(SessionClaim::capped(id, "pc1", "repo1", "", TAKEN)));
+        let recorded = |id: &str| Ok(if id == "s1" { "cargo build".to_owned() } else { String::new() });
+        let asked = fresh("c1", LATER);
+        for (own, name) in [
+            (bare("s1"), "repo1: cargo build"),
+            (bare("s2"), "repo1"),
+            (ordinary("s1"), "repo1: cargo test"),
+        ] {
+            let pool = with_critical(fresh("c1", TAKEN), &[own])
+                .with_commands(recorded)
+                .expect("the records read");
+            assert_eq!(decided(Asker::Critical(&asked), &pool, Some(2)), going(&[name], None));
+        }
+        let own = SessionClaim {
+            command: String::new(),
+            ..fresh("c1", TAKEN)
+        };
+        let critical = with_critical(own, &[]);
+        assert_eq!(
+            critical.clone().with_commands(|_| Err("read".to_owned())),
+            Ok(critical),
+            "a critical claim takes its command from its own call"
+        );
+        assert_eq!(
+            pool(&[bare("s1")]).with_commands(|_| Err("why".to_owned())),
+            Err("why".to_owned()),
+            "a record that cannot be read is said"
+        );
+    }
+
+    #[test]
+    fn a_critical_command_ends_at_the_earlier_of_its_timeout_and_its_hold_s_end() {
+        let left = Duration::from_millis(90_500);
+        let at = |timeout| {
+            let wall = Wall::of(timeout, left);
+            (wall.limit, wall.of_hold, wall.seconds())
+        };
+        assert_eq!(at(Some(90)), (Duration::from_secs(90), false, 90));
+        assert_eq!(at(Some(91)), (left, true, 91));
+        assert_eq!(at(None), (left, true, 91));
+        let even = Wall::of(Some(60), Duration::from_mins(1));
+        assert!(!even.of_hold, "a timeout reached with the hold is the timeout's");
+    }
+
+    #[test]
+    fn a_critical_run_s_kill_line_names_wall_time_alone() {
+        let wall = Wall::of(Some(90), Duration::from_mins(10));
+        let ran = Duration::from_millis(90_400);
+        assert_eq!(
+            wall.kill_line(ran, 88.0, "cargo bench", "builder"),
+            "gate: TIMED OUT on builder after 90 s (wall 90 s, machine free 88% on average); killed cargo bench and its children"
+        );
+        assert_eq!(
+            wall.kill_line(ran, 12.5, "cargo bench", ""),
+            "gate: TIMED OUT after 90 s (wall 90 s, machine free 12.5% on average); killed cargo bench and its children"
         );
     }
 

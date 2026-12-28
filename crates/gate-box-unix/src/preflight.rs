@@ -30,13 +30,14 @@ use crate::{boot, drain, files, probe, process, prune, slots};
 
 /// Says the free-space line of the work root `root`'s volume ([`free_line`]), and on a volume under its floor's low mark
 /// ([`is_low`]) the line of what it did about the age prune ([`prune_started`]). A space that cannot be read says neither
-/// and starts nothing. Nothing here fails the preflight or changes its status.
-fn say_free_space(root: &str, seams: &BoxSeams, console: &mut Console) {
+/// and starts nothing, and a `critical` run, which measures, starts no prune beside itself. Nothing here fails the
+/// preflight or changes its status.
+fn say_free_space(root: &str, critical: bool, seams: &BoxSeams, console: &mut Console) {
     let Some(space) = space_of(root, seams) else {
         return;
     };
     console.out(&free_line(space.free, space.total));
-    if is_low(space.free, space.total) {
+    if !critical && is_low(space.free, space.total) {
         console.out(&prune_started(root, seams).line());
     }
 }
@@ -171,7 +172,9 @@ fn folder_refusal(flaw: FolderFlaw, private: bool) -> Refusal {
 /// before anything is made; a work root another account may write in is refused after the version line with the
 /// work-root line, as the Windows box refuses one. Once the root is trusted and before any record of the work folder is
 /// read, the call is admitted by the drain ([`drain::admit`]) or refused after the version line, as the Windows box
-/// refuses it, so a refused preflight makes no bare repository. It makes every bare repository, then reads the work
+/// refuses it, so a refused preflight makes no bare repository. Right after its admission it takes a builder slot,
+/// or for a `Critical` payload, a measuring run's, the whole builder ([`slots::taken`]), let go again when a later step
+/// fails ([`slots::Release`]). It makes every bare repository, then reads the work
 /// folder's records ([`readied`]), before its first line, the version line; it takes no work lock, runs no git in the
 /// work folder and writes nothing in or beside it. It says [`NEW_WORK_TREE`] after the warm line when a run of one repo
 /// has no plain file at its tree's `.git/HEAD` ([`plain_head`]), when anything is at the interrupted-command record
@@ -184,8 +187,8 @@ pub fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> 
         let (root, parent) = checked_root(folders.work, folders.bare, folders.pair.is_some())?;
         Ok((folders, root, parent))
     });
-    let drain_read = drain::session_of(payload, "", "").and_then(|session| Ok((session, payload.no_ticket()?)));
-    let ((folders, root, parent), (session, no_ticket)) = match checked.and_then(|checked| Ok((checked, drain_read?))) {
+    let drain_read = drain::session_of(payload, "", "").and_then(|session| Ok((session, payload.no_ticket()?, payload.critical()?)));
+    let ((folders, root, parent), (session, no_ticket, critical)) = match checked.and_then(|checked| Ok((checked, drain_read?))) {
         Ok(checked) => checked,
         Err(line) => {
             console.err(&line);
@@ -220,7 +223,8 @@ pub fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> 
             return unpassed.said(payload, console);
         }
     };
-    // Before anything else is done for the run, so a builder whose own slots are all held refuses it with nothing made.
+    // Before anything else is done for the run, so a builder whose own slots are all held, one a measuring run holds, or
+    // for a critical run one with work still going, refuses it with nothing made.
     let claimed = match slots::taken(Path::new(&root), session.as_ref(), payload, seams, console) {
         Ok(claimed) => claimed,
         Err(status) => return status,
@@ -243,7 +247,7 @@ pub fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> 
         console.out(NEW_WORK_TREE);
     }
     boot::say(console);
-    say_free_space(&root, seams, console);
+    say_free_space(&root, critical, seams, console);
     say_sdks_and_tools(payload, console);
     // Said last, so every line before it keeps its place.
     slots::look_said(slots::looked(Path::new(&root), seams), console);

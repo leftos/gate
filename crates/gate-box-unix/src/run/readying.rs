@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use gate_args::BoxSeams;
 use gate_wire::drain::refused_lines;
+use gate_wire::slots::Taken;
 use gate_wire::{Payload, Refusal, busy_line, checkout_done_line, checkout_start_line, escaped, layout_text, refused_line};
 
 use gate_watchdog::Pump;
@@ -77,6 +78,8 @@ pub struct Ready<'p> {
     /// kept pack and before the lock, an unwind's drop included: the slot goes while the work lock and the session are
     /// still held, so no call of the session waiting on the lock takes it while this run's claim is still to go.
     pub(crate) slot: Option<slots::Release>,
+    /// When a critical run got the builder, in UTC, as its claim says; `None` for any other run.
+    pub(crate) builder_since: Option<String>,
     /// The run's LFS content, covered by the checkout and held through the back commit: each covered repo's store lock
     /// and its scratch folder, which every step of that repo's git is pinned to ([`RunLfs::storage_of`]); closed at
     /// the run's end ([`run_reading`](super::commanded::run_reading)). Declared before [`Ready::lock`], so on an unwind too the scratch folders go
@@ -173,7 +176,7 @@ pub(super) fn prepared<'p, S: LineSink + 'static>(
     // Held until the run ends, its command and back commit done, so a drain counts the run as going.
     let admitted = admitted(payload, &request, &sources.drain.seams(), output)?;
     // A session whose slot lapsed and was taken takes a free one, else the run is refused as its preflight would be.
-    let claimed = slot_taken(payload, &request, &sources.drain.seams(), output)?;
+    let taken = slot_taken(payload, &request, &sources.drain.seams(), output)?;
     let lock = match files::take_lock(Path::new(request.lock)) {
         Ok(Locked::Held(lock)) => lock,
         Ok(Locked::Busy) => return Err(refused(output, &request, Refusal::Busy, &busy_line(request.key))),
@@ -187,7 +190,7 @@ pub(super) fn prepared<'p, S: LineSink + 'static>(
     // Made once the lock is held and only when the session holds a claim, so a second call of the session refused busy
     // leaves the live run's slot alone, and dropped at every later end of the run, before its admission and so while
     // its session is held: the session's builder slot is let go.
-    let slot = claimed.then(|| slots::Release::at_end(Path::new(&request.root), payload));
+    let slot = taken.holds.then(|| slots::Release::at_end(Path::new(&request.root), payload));
     match locked(&request, &lock, output, periods, sources) {
         Ok(Placed {
             place,
@@ -202,6 +205,7 @@ pub(super) fn prepared<'p, S: LineSink + 'static>(
         }) => Ok(Ready {
             request,
             slot,
+            builder_since: taken.admitted,
             lock,
             place,
             pump,
@@ -539,14 +543,14 @@ fn admitted<S: LineSink>(payload: &Payload, request: &Request<'_>, seams: &BoxSe
     })
 }
 
-/// Holds the builder slot of the run of `request`, from `payload`, admitted as the session `payload` names
-/// ([`slots::run_taken`]), the drain's clock as `seams` set it: whether the session holds a claim. A line it said, a
+/// Holds the builder slot, or for a critical run the whole builder, of the run of `request`, from `payload`, admitted as the session `payload` names
+/// ([`slots::run_taken`]), the drain's clock as `seams` set it: what the session now holds. A line it said, a
 /// count file that cannot be read or a drain moved aside, is said stamped `gat`. Else the status the run ends on, its
-/// lines said: with every slot held the `full` tag and the full line, bare, and [`REFUSED_STATUS`]; a drain lock another
+/// lines said: refused, the refusal's tag and line, bare, and [`REFUSED_STATUS`]; a drain lock another
 /// process held past its retry, the `busy` tag and [`gate_wire::drain::builder_busy_line`], bare, and
 /// [`REFUSED_STATUS`]; a slot pool that could not be read or written fails the run as a drain that could not be, its back
 /// commits never made.
-pub(super) fn slot_taken<S: LineSink>(payload: &Payload, request: &Request<'_>, seams: &BoxSeams, output: &Output<S>) -> Result<bool, u8> {
+pub(super) fn slot_taken<S: LineSink>(payload: &Payload, request: &Request<'_>, seams: &BoxSeams, output: &Output<S>) -> Result<Taken, u8> {
     let command = request.command.join(" ");
     let mut console = Console::captured();
     let taken = slots::run_taken(&request.root, payload, (&command, request.job), seams, &mut console);
@@ -555,9 +559,9 @@ pub(super) fn slot_taken<S: LineSink>(payload: &Payload, request: &Request<'_>, 
         let _ = output.say(Stream::Err, GAT, line);
     }
     taken.map_err(|untaken| match untaken {
-        Untaken::Full { held, count } => {
-            let [tag, full] = slots::full_lines(request.nonce, held, count);
-            said_as(output, &[(Stamp::Bare, &tag), (Stamp::Bare, &full)], REFUSED_STATUS)
+        Untaken::Refused(refusal, line) => {
+            let tag = refused_line(request.nonce, refusal);
+            said_as(output, &[(Stamp::Bare, &tag), (Stamp::Bare, &line)], REFUSED_STATUS)
         }
         Untaken::Busy(why) => {
             let tag = refused_line(request.nonce, Refusal::Busy);

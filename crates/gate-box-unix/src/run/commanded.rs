@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gate_wire::{CROSS_STEP_START, CrossBuild, Payload, escaped};
 
-use crate::command::{self, CrossEnd, Launch, run_command};
+use crate::command::{self, CrossEnd, Hold, Launch, run_command};
 use crate::console::{GAT, LineSink, Output};
 use crate::cross;
 use crate::heartbeat;
@@ -143,6 +143,11 @@ pub(super) fn commanded<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<O
         blender_names: &request.blender_names,
         lock: &ready.lock,
         timeout: request.timeout,
+        hold: ready.builder_since.as_deref().map(|since| Hold {
+            since,
+            limit: watches.critical_limit,
+            test_now: watches.drain.now,
+        }),
         host: request.host,
         sample: ready.periods.sample,
         sampler: watches.sampler,

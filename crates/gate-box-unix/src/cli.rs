@@ -230,6 +230,19 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "test-seams")]
+    #[test]
+    fn the_critical_limit_seam_given_before_the_verb_reaches_the_run() {
+        let seams = BoxSeams {
+            critical_limit_ms: Some(300),
+            ..BoxSeams::default()
+        };
+        assert_eq!(
+            action(words("box --test-box-critical-limit-ms 300 run --stdin")),
+            verb_action(BoxVerb::Run, seams, None, &[])
+        );
+    }
+
     #[test]
     fn a_prune_with_a_root_is_that_verb_and_reads_no_request() {
         assert_eq!(

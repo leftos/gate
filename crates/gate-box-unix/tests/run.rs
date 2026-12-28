@@ -4388,13 +4388,12 @@ mod unix {
         assert_eq!(claimed_by(&root, 1).as_deref(), Some("s2"));
     }
 
-    #[test]
-    fn a_preflight_that_fails_after_its_slot_take_leaves_no_claim() {
+    /// The preflight of `case` with `extra` keys at [`DRAIN_NOW`], failing past its slot take: its bare repository is missing
+    /// and cannot be made.
+    fn preflighted_with_no_bare(case: &Case, extra: &Value) -> Ended {
         use std::os::unix::fs::PermissionsExt;
 
-        let case = Case::new("slots-failed-preflight");
         let root = case.root();
-        counted(&root, 1);
         // The folders the admission and the slot take write in are there, the bare's lock file is already there so it
         // opens, and the root itself takes no new entry, so the missing bare repository cannot be made.
         for folder in ["drain/tickets", "drain/sessions", "slots"] {
@@ -4406,8 +4405,17 @@ mod unix {
         fs::write(format!("{}.lock", case.bare()), "").expect("the bare's lock file is there");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).expect("the root is made read-only");
 
-        let failed = preflighted(&case, &session_keys("s1"));
+        let failed = preflighted(case, extra);
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("the root is made writable again");
+        failed
+    }
+
+    #[test]
+    fn a_preflight_that_fails_after_its_slot_take_leaves_no_claim() {
+        let case = Case::new("slots-failed-preflight");
+        let root = case.root();
+        counted(&root, 1);
+        let failed = preflighted_with_no_bare(&case, &session_keys("s1"));
 
         assert!(failed.status.is_some_and(|status| status != 0 && status != 75), "{:?}", failed.err);
         assert!(
@@ -4495,6 +4503,537 @@ mod unix {
         );
         assert_eq!(ended.status, Some(0), "{:?}", ended.err);
         assert_eq!(claim(&root, 0), None, "the live run's end lets the slot go");
+    }
+
+    /// The payload keys naming the critical drain session `id` of the PC `pc1` and the repo `bench`.
+    fn critical_keys(id: &str) -> Value {
+        json!({ "Session": id, "Pc": "pc1", "Repo": "bench", "Critical": true })
+    }
+
+    /// The preflight of `case` with `extra` keys set over its payload, at the Unix second `now` and with the seams `seams`.
+    fn preflight_at(case: &Case, now: u64, seams: &[&str], extra: &Value) -> Ended {
+        let now = now.to_string();
+        let words = [&["--test-box-now", &now], seams, &["preflight"]].concat();
+        boxed(&words, format!("{}\n", case.request("", extra)).into_bytes())
+    }
+
+    /// The run of `case` checking out `commit` with `extra` keys set over its payload, at the Unix second `now` and with the
+    /// seams `seams`, read to its end.
+    fn run_at(case: &Case, commit: &str, now: u64, seams: &[&str], extra: &Value) -> Ended {
+        let now = now.to_string();
+        let words = [&["--test-box-now", &now], seams].concat();
+        ran(&words, &case.request(commit, extra), Reading::All, &case.base.join("beaten"))
+    }
+
+    /// A preflight at `now` that passes.
+    fn preflight_passes(case: &Case, now: u64, extra: &Value) {
+        let passed = preflight_at(case, now, &[], extra);
+        assert_eq!(passed.status, Some(0), "{:?}", passed.err);
+    }
+
+    /// Asserts the preflight `ended` was refused `refusal` with `line`, after its version line and its box slots line.
+    fn preflight_refused(ended: &Ended, refusal: Refusal, line: &str) {
+        assert_eq!(ended.status, Some(75), "{:?}", ended.err);
+        assert_eq!(ended.out.len(), 2, "{:?}", ended.out);
+        assert!(ended.out[0].starts_with("gate: remote version "), "{:?}", ended.out);
+        assert!(ended.out[1].starts_with("gate: remote box slots "), "{:?}", ended.out);
+        assert_eq!(ended.err, [refused_line(NONCE, refusal), line.to_owned()]);
+    }
+
+    /// Asserts the run `ended` was refused `refusal` with `line`, both bare and last, its command never started.
+    fn run_refused(ended: &Ended, refusal: Refusal, line: &str) {
+        assert_eq!(ended.status, Some(75), "{:?}", ended.err);
+        assert!(ended.err.ends_with(&[refused_line(NONCE, refusal), line.to_owned()]), "{:?}", ended.err);
+        assert!(!ended.err_has(&started_line(NONCE)), "the command never started: {:?}", ended.err);
+    }
+
+    /// The Unix second `second` as a claim says it.
+    fn utc(second: u64) -> String {
+        jiff::Timestamp::from_second(i64::try_from(second).expect("a second"))
+            .expect("a time")
+            .to_string()
+    }
+
+    /// The line a refusal says of the critical claim `bench` made at [`DRAIN_NOW`] and naming no command.
+    fn measuring_line() -> String {
+        format!("gate: remote builder is held for a measuring run of bench since {}", utc(DRAIN_NOW))
+    }
+
+    /// The line of a critical run that waits for the one session `repo`, whose record names no command.
+    const GOING_LINE: &str = "gate: waiting for the builder to empty: 1 still going: repo";
+    /// The line of a critical run on a builder with no slot count.
+    const UNCOUNTED_LINE: &str = "gate: a critical run needs the builder's slot count; run gate push";
+
+    /// Sets when the critical claim under the root `root` got the builder to the Unix second `second`.
+    fn set_admitted(root: &str, second: u64) {
+        let mut held = claim(root, 64).expect("the critical claim");
+        held["admitted"] = json!(utc(second));
+        fs::write(format!("{root}/slots/64.json"), held.to_string()).expect("the claim is written");
+    }
+
+    #[test]
+    fn a_critical_preflight_on_an_idle_builder_gets_it_and_its_run_lets_it_go() {
+        let case = Case::new("critical-idle");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 1);
+        let seen = case.base.join("seen.json");
+        let mut keys = critical_keys("c1");
+        keys["Command"] = json!(["/bin/cp", format!("{root}/slots/64.json"), seen]);
+
+        preflight_passes(&case, DRAIN_NOW, &critical_keys("c1"));
+        let held = claim(&root, 64).expect("the critical claim");
+        let numbered = claim(&root, 0);
+        let run = run_at(&case, &commit, DRAIN_NOW + 1, &[], &keys);
+
+        assert_eq!(held["critical"], json!(true), "{held}");
+        assert_eq!(held["admitted"], json!(utc(DRAIN_NOW)), "{held}");
+        assert_eq!(numbered, None, "it takes no numbered slot");
+        assert_eq!(run.status, Some(0), "{:?}", run.err);
+        let seen: Value = serde_json::from_str(&fs::read_to_string(&seen).expect("the command read the claim")).expect("a claim is JSON");
+        assert!(
+            seen["command"].as_str().is_some_and(|command| command.starts_with("/bin/cp ")),
+            "the run call adds its command to the claim: {seen}"
+        );
+        assert_eq!(seen["admitted"], json!(utc(DRAIN_NOW)), "and keeps its first stamp: {seen}");
+        assert_eq!(claim(&root, 64), None, "the run's end lets the builder go");
+    }
+
+    #[test]
+    fn a_critical_preflight_with_work_going_is_refused_going_and_keeps_its_claim_until_it_gets_the_builder() {
+        let case = Case::new("critical-going");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 2);
+        preflight_passes(&case, DRAIN_NOW, &session_keys("s1"));
+
+        let going = preflight_at(&case, DRAIN_NOW, &[], &critical_keys("c1"));
+        let waiting = claim(&root, 64).expect("the refused preflight's claim stays");
+        let again = preflight_at(&case, DRAIN_NOW + 1, &[], &critical_keys("c1"));
+        let second = preflight_at(&case, DRAIN_NOW + 1, &[], &other_keys(&case, "s2"));
+        let own = preflight_at(&case, DRAIN_NOW + 2, &[], &session_keys("s1"));
+        let run = run_at(&case, &commit, DRAIN_NOW + 3, &[], &session_keys("s1"));
+        let after_run = claim(&root, 64);
+        let got = preflight_at(&case, DRAIN_NOW + 4, &[], &critical_keys("c1"));
+
+        preflight_refused(&going, Refusal::Going, GOING_LINE);
+        assert_eq!(waiting["critical"], json!(true), "{waiting}");
+        assert!(waiting.get("admitted").is_none(), "it has not got the builder: {waiting}");
+        preflight_refused(&again, Refusal::Going, GOING_LINE);
+        preflight_refused(&second, Refusal::Critical, &measuring_line());
+        assert!(!Path::new(&format!("{root}/other.git")).exists(), "a refused preflight makes nothing");
+        assert_eq!(own.status, Some(0), "a session with a live claim passes: {:?}", own.err);
+        assert_eq!(run.status, Some(0), "and runs: {:?}", run.err);
+        assert_eq!(after_run, Some(waiting), "nothing changes the critical claim meanwhile");
+        assert_eq!(got.status, Some(0), "{:?}", got.err);
+        assert_eq!(claim(&root, 64).expect("the critical claim")["admitted"], json!(utc(DRAIN_NOW + 4)));
+    }
+
+    #[test]
+    fn a_critical_session_that_has_the_builder_is_refused_going_beside_other_work_and_keeps_its_stamp() {
+        let case = Case::new("critical-own-going");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 2);
+        preflight_passes(&case, DRAIN_NOW, &session_keys("s1"));
+        let other = format!("{root}/slots/0.json");
+        let text = fs::read_to_string(&other).expect("the ordinary claim");
+        fs::remove_file(&other).expect("the ordinary claim is taken away");
+        preflight_passes(&case, DRAIN_NOW, &critical_keys("c1"));
+        let held = claim(&root, 64);
+        fs::write(&other, text).expect("the ordinary claim is put back");
+
+        let run = run_at(&case, &commit, DRAIN_NOW + 1, &[], &critical_keys("c1"));
+        let after_run = claim(&root, 64);
+        let preflight = preflight_at(&case, DRAIN_NOW + 2, &[], &critical_keys("c1"));
+
+        run_refused(&run, Refusal::Going, GOING_LINE);
+        assert_eq!(after_run, held);
+        preflight_refused(&preflight, Refusal::Going, GOING_LINE);
+        assert_eq!(claim(&root, 64), held);
+    }
+
+    #[test]
+    fn the_going_line_names_the_command_of_a_session_s_record_when_its_claim_has_none() {
+        let case = Case::new("critical-going-command");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 2);
+        preflight_passes(&case, DRAIN_NOW, &session_keys("s1"));
+        let run = run_at(&case, &commit, DRAIN_NOW + 1, &[], &session_keys("s1"));
+        assert_eq!(run.status, Some(0), "{:?}", run.err);
+        preflight_passes(&case, DRAIN_NOW + 2, &session_keys("s1"));
+        let ordinary = claim(&root, 0).expect("the ordinary claim");
+
+        let going = preflight_at(&case, DRAIN_NOW + 3, &[], &critical_keys("c1"));
+
+        assert_eq!(ordinary["command"], json!(""), "a preflight's claim names no command: {ordinary}");
+        preflight_refused(&going, Refusal::Going, &format!("{GOING_LINE}: true"));
+        assert_eq!(claim(&root, 0), Some(ordinary), "the claim is only read");
+    }
+
+    #[test]
+    fn a_critical_session_s_second_preflight_keeps_its_first_stamp() {
+        let case = Case::new("critical-again");
+        let root = case.root();
+        counted(&root, 1);
+
+        preflight_passes(&case, DRAIN_NOW, &critical_keys("c1"));
+        preflight_passes(&case, DRAIN_NOW + 9, &critical_keys("c1"));
+
+        assert_eq!(claim(&root, 64).expect("the critical claim")["admitted"], json!(utc(DRAIN_NOW)));
+    }
+
+    #[test]
+    fn a_critical_call_behind_another_s_claim_is_refused_critical_and_writes_none() {
+        let case = Case::new("critical-behind");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 1);
+        preflight_passes(&case, DRAIN_NOW, &critical_keys("c1"));
+        let held = claim(&root, 64);
+
+        let preflight = preflight_at(&case, DRAIN_NOW + 1, &[], &critical_keys("c2"));
+        let run = run_at(&case, &commit, DRAIN_NOW + 1, &[], &critical_keys("c2"));
+
+        preflight_refused(&preflight, Refusal::Critical, &measuring_line());
+        run_refused(&run, Refusal::Critical, &measuring_line());
+        assert_eq!(claim(&root, 64), held);
+    }
+
+    #[test]
+    fn a_critical_call_on_a_builder_with_no_count_is_refused_uncounted_and_changes_nothing() {
+        let case = Case::new("critical-uncounted");
+        let commit = case.snapshot();
+        let root = case.root();
+
+        let bare = preflight_at(&case, DRAIN_NOW, &[], &critical_keys("c1"));
+        let run = run_at(&case, &commit, DRAIN_NOW, &[], &critical_keys("c1"));
+        let made = Path::new(&format!("{root}/slots")).exists();
+        counted(&root, 1);
+        preflight_passes(&case, DRAIN_NOW + 1, &session_keys("s1"));
+        preflight_refused(&preflight_at(&case, DRAIN_NOW + 1, &[], &critical_keys("c1")), Refusal::Going, GOING_LINE);
+        let held = claim(&root, 64);
+        fs::remove_file(format!("{root}/slots.json")).expect("the count file is removed");
+        let own = preflight_at(&case, DRAIN_NOW + 2, &[], &critical_keys("c1"));
+        let kept = preflight_at(&case, DRAIN_NOW + 3, &[], &session_keys("s1"));
+        let ordinary_claim = claim(&root, 0);
+        let ordinary = preflight_at(&case, DRAIN_NOW + 3, &[], &other_keys(&case, "s2"));
+
+        assert_eq!(bare.status, Some(75), "{:?}", bare.err);
+        assert_eq!(bare.out.len(), 1, "a root without slots says no slots line: {:?}", bare.out);
+        assert_eq!(bare.err, [refused_line(NONCE, Refusal::Uncounted), UNCOUNTED_LINE.to_owned()]);
+        run_refused(&run, Refusal::Uncounted, UNCOUNTED_LINE);
+        assert!(!made, "no slots folder is made");
+        preflight_refused(&own, Refusal::Uncounted, UNCOUNTED_LINE);
+        assert_eq!(kept.status, Some(0), "a session with a live claim passes: {:?}", kept.err);
+        assert!(ordinary_claim.is_some(), "and keeps it");
+        assert_eq!(
+            ordinary.status,
+            Some(75),
+            "no count admits nobody beside a critical claim: {:?}",
+            ordinary.err
+        );
+        assert!(ordinary.err_has(&refused_line(NONCE, Refusal::Critical)), "{:?}", ordinary.err);
+        assert_eq!(claim(&root, 64), held, "the claim is as it was");
+    }
+
+    #[test]
+    fn a_call_with_no_session_passes_beside_a_critical_claim_and_changes_nothing() {
+        let case = Case::new("critical-no-session");
+        let root = case.root();
+        counted(&root, 1);
+        preflight_passes(&case, DRAIN_NOW, &critical_keys("c1"));
+        let held = claim(&root, 64);
+
+        preflight_passes(&case, DRAIN_NOW + 1, &json!({}));
+
+        assert!(held.is_some(), "the critical claim stands");
+        assert_eq!(claim(&root, 64), held);
+        assert_eq!(claim(&root, 0), None);
+    }
+
+    #[test]
+    fn a_critical_run_call_whose_claim_lapsed_gets_the_builder_anew() {
+        let case = Case::new("critical-lapsed");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 1);
+        let (started, go) = (case.base.join("started"), case.base.join("go"));
+        let mut keys = critical_keys("c1");
+        keys["Command"] = json!(["/bin/sh", "-c", waits_for_go(&started, &go)]);
+        let request = case.request(&commit, &keys);
+        let beaten = case.base.join("beaten");
+        let now = (DRAIN_NOW + 9).to_string();
+        let live = thread::spawn(move || ran(&["--test-box-now", &now], &request, Reading::All, &beaten));
+        waited_for("the live run's command", || started.exists() || live.is_finished());
+        assert!(started.exists(), "the live run's command started");
+
+        let held = claim(&root, 64);
+        let busy = run_at(&case, &commit, DRAIN_NOW + 10, &[], &critical_keys("c1"));
+        let after_busy = claim(&root, 64);
+        fs::write(&go, "").expect("the go marker is made");
+        let ended = live.join().expect("the live run's reader ends");
+
+        let held = held.expect("the run takes the critical claim");
+        assert_eq!(held["admitted"], json!(utc(DRAIN_NOW + 9)), "{held}");
+        assert!(
+            held["command"].as_str().is_some_and(|command| command.starts_with("/bin/sh -c ")),
+            "a run call names its command: {held}"
+        );
+        assert_eq!(busy.status, Some(75), "{:?}", busy.err);
+        assert!(busy.err_has(&refused_line(NONCE, Refusal::Busy)), "{:?}", busy.err);
+        assert_eq!(after_busy, Some(held), "a call refused busy leaves the live run's claim");
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        assert_eq!(claim(&root, 64), None, "the run's end lets the builder go");
+    }
+
+    #[test]
+    fn a_critical_run_call_with_work_going_is_refused_going_and_leaves_its_claim() {
+        let case = Case::new("critical-run-going");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 2);
+        preflight_passes(&case, DRAIN_NOW, &session_keys("s1"));
+
+        let refused = run_at(&case, &commit, DRAIN_NOW + 1, &[], &critical_keys("c1"));
+
+        run_refused(&refused, Refusal::Going, GOING_LINE);
+        let held = claim(&root, 64).expect("its claim stays");
+        assert!(held.get("admitted").is_none(), "{held}");
+    }
+
+    #[test]
+    fn an_ordinary_run_whose_claim_lapsed_is_refused_critical() {
+        let case = Case::new("critical-ordinary-lapsed");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 1);
+        preflight_passes(&case, DRAIN_NOW - 1, &session_keys("s1"));
+        let first = preflight_at(&case, DRAIN_NOW, &["--test-box-drain-lease-ms", "500"], &critical_keys("c1"));
+        assert_eq!(first.status, Some(0), "s1's lease lapsed: {:?}", first.err);
+        let held = claim(&root, 64);
+
+        let run = run_at(&case, &commit, DRAIN_NOW + 1, &[], &session_keys("s1"));
+
+        run_refused(&run, Refusal::Critical, &measuring_line());
+        assert_eq!(claim(&root, 64), held);
+        assert_eq!(claim(&root, 0), None, "it takes no slot");
+    }
+
+    #[test]
+    fn a_hold_waits_behind_a_critical_claim_and_exits_75_at_its_wait_s_end() {
+        let case = Case::new("critical-hold");
+        let commit = case.snapshot();
+        let root = case.root();
+        counted(&root, 4);
+        preflight_passes(&case, DRAIN_NOW, &critical_keys("c1"));
+        let poll = ["--test-box-hold-poll-ms", "50"];
+        let long = [&HOLD_OPTIONS[..], &["--wait", "600"]].concat();
+
+        let gave_up = held(hold_command(&root, &poll, &HOLD_OPTIONS, &["/bin/echo", "never"]));
+        let mut waiting = hold_command(&root, &poll, &long, &["/bin/echo", "took"])
+            .spawn()
+            .expect("gate-box starts");
+        let mut err = BufReader::new(waiting.stderr.take().expect("stderr is piped"));
+        let mut first_line = String::new();
+        err.read_line(&mut first_line).expect("the waiting hold's stderr is read");
+        let run = run_at(&case, &commit, DRAIN_NOW, &[], &critical_keys("c1"));
+        let mut rest = String::new();
+        err.read_to_string(&mut rest).expect("the waiting hold's stderr is read");
+        let took = waiting.wait_with_output().expect("the waiting hold is waited for");
+
+        assert_eq!(gave_up.status, Some(75), "{:?}", gave_up.err);
+        assert!(gave_up.out.is_empty(), "the command never ran: {:?}", gave_up.out);
+        assert_eq!(gave_up.err, [refused_line("hold", Refusal::Full), measuring_line()]);
+        assert_eq!(first_line, "gate: waiting for a builder slot: held for a measuring run of bench\n");
+        assert_eq!(run.status, Some(0), "{:?}", run.err);
+        assert_eq!(took.status.code(), Some(0), "{rest}");
+        assert_eq!(String::from_utf8_lossy(&took.stdout), "took\n", "{rest}");
+    }
+
+    #[test]
+    fn a_critical_claim_past_660_s_is_removed_whatever_its_session() {
+        let case = Case::new("critical-aged");
+        let root = case.root();
+        counted(&root, 1);
+        preflight_passes(&case, DRAIN_NOW, &critical_keys("c1"));
+        set_admitted(&root, DRAIN_NOW + 10 - 660);
+
+        let at_660 = preflight_at(&case, DRAIN_NOW + 10, &[], &session_keys("s1"));
+        let kept = claim(&root, 64);
+        let past = preflight_at(&case, DRAIN_NOW + 11, &[], &session_keys("s1"));
+
+        assert_eq!(at_660.status, Some(75), "{:?}", at_660.err);
+        assert!(kept.is_some(), "at 660 s it stands");
+        assert_eq!(past.status, Some(0), "{:?}", past.err);
+        assert_eq!(claim(&root, 64), None);
+        assert_eq!(claimed_by(&root, 0).as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn a_critical_preflight_that_fails_after_it_got_the_builder_lets_it_go() {
+        let case = Case::new("critical-failed-preflight");
+        let root = case.root();
+        counted(&root, 1);
+
+        let failed = preflighted_with_no_bare(&case, &critical_keys("c1"));
+
+        assert!(failed.status.is_some_and(|status| status != 0 && status != 75), "{:?}", failed.err);
+        assert!(
+            failed.err.iter().any(|line| line.starts_with("gate: remote git init --bare failed")),
+            "the git step's line: {:?}",
+            failed.err
+        );
+        assert_eq!(claim(&root, 64), None, "the builder is let go");
+        assert!(!failed.err.iter().any(|line| line.contains("slot release failed")), "{:?}", failed.err);
+    }
+
+    #[test]
+    fn a_critical_preflight_on_a_full_disk_starts_no_prune() {
+        let case = Case::new("critical-disk");
+        counted(&case.root(), 1);
+        let record = case.base.join("prune-start.record");
+        let start = format!("record:{}", record.display());
+        let seams = ["--test-box-space", "1000:1000000000000", "--test-box-prune-start", &start];
+
+        let passed = preflight_at(&case, DRAIN_NOW, &seams, &critical_keys("c1"));
+
+        assert_eq!(passed.status, Some(0), "{:?}", passed.err);
+        assert!(
+            passed.out.iter().any(|line| line == "gate: remote free 1000 1000000000000"),
+            "{:?}",
+            passed.out
+        );
+        assert!(!passed.out.iter().any(|line| line.starts_with("gate: remote prune")), "{:?}", passed.out);
+        assert!(!record.exists(), "no prune is started");
+    }
+
+    #[test]
+    fn a_critical_that_is_not_a_bool_is_a_usage_error() {
+        let case = Case::new("critical-usage");
+        let commit = case.snapshot();
+        let mut wrong = critical_keys("c1");
+        wrong["Critical"] = json!("yes");
+
+        let preflight = preflight_at(&case, DRAIN_NOW, &[], &wrong);
+        let run = run_at(&case, &commit, DRAIN_NOW, &[], &wrong);
+
+        for ended in [&preflight, &run] {
+            assert_eq!(ended.status, Some(2), "{:?}", ended.err);
+            assert_eq!(ended.err_texts(), ["gate: box payload Critical is not true or false"]);
+        }
+        assert!(!Path::new(&format!("{}/drain", case.root())).exists(), "nothing is made");
+    }
+
+    /// The keys of a critical run of a command that never ends by itself, its root counted and the builder got by its
+    /// preflight.
+    fn endless(case: &Case) -> Value {
+        counted(&case.root(), 1);
+        let mut keys = critical_keys("c1");
+        keys["Command"] = json!(["/bin/sh", "-c", "sleep 600"]);
+        preflight_passes(case, DRAIN_NOW, &keys);
+        keys
+    }
+
+    /// Where the first line of `ended`'s stderr that starts with `start` is.
+    fn said_at(ended: &Ended, start: &str) -> usize {
+        let at = ended.err_texts().iter().position(|line| line.starts_with(start));
+        assert!(at.is_some(), "no line starts with {start:?}: {:?}", ended.err);
+        at.expect("a line that was found")
+    }
+
+    #[test]
+    fn a_critical_run_with_no_timeout_is_ended_at_the_hold_s_limit_and_lets_the_builder_go() {
+        let case = Case::new("critical-limit");
+        let commit = case.snapshot();
+        let keys = endless(&case);
+
+        // The box's clock stands still, so the limit counts from the command's start however long the checkout took.
+        let ended = run_at(&case, &commit, DRAIN_NOW, &["--test-box-critical-limit-ms", "300"], &keys);
+
+        assert_eq!(ended.status, Some(124), "{:?}", ended.err);
+        let limit = said_at(&ended, "gate: a critical run may hold a builder for 600 s; ended");
+        let kill = said_at(&ended, "gate: TIMED OUT on mac-test after 1 s (wall ");
+        let tag = said_at(&ended, &killed_line(NONCE, BoxKill::TimedOut));
+        assert!(said_at(&ended, &started_line(NONCE)) < limit, "{:?}", ended.err);
+        assert!(limit < kill && kill < tag, "{:?}", ended.err);
+        assert_eq!(claim(&case.root(), 64), None, "the claim goes as the box run ends");
+        assert!(case.lock_free(), "and so does the work lock");
+    }
+
+    #[test]
+    fn a_critical_run_s_timeout_counts_wall_time_on_a_busy_builder() {
+        let case = Case::new("critical-wall");
+        let commit = case.snapshot();
+        let mut keys = endless(&case);
+        keys["Timeout"] = json!(1);
+
+        // With 1% of the machine free the load-adjusted clock never gets there: only the backstop would end it.
+        let ended = run_at(&case, &commit, DRAIN_NOW, &["--test-box-free-percent", "1"], &keys);
+
+        assert_eq!(ended.status, Some(124), "{:?}", ended.err);
+        said_at(&ended, "gate: TIMED OUT on mac-test after 1 s (wall ");
+        assert!(ended.err_has(&killed_line(NONCE, BoxKill::TimedOut)), "no backstop: {:?}", ended.err);
+        assert!(
+            !ended.err.iter().any(|line| line.contains("may hold a builder")),
+            "its own timeout ended it: {:?}",
+            ended.err
+        );
+    }
+
+    #[test]
+    fn a_critical_run_whose_limit_passed_before_its_command_starts_nothing_and_fails() {
+        let case = Case::new("critical-passed");
+        let commit = case.snapshot();
+        let keys = endless(&case);
+        set_admitted(&case.root(), DRAIN_NOW - 600);
+
+        let failed = run_at(&case, &commit, DRAIN_NOW, &[], &keys);
+
+        assert_eq!(failed.status, Some(1), "{:?}", failed.err);
+        said_at(
+            &failed,
+            "gate: a critical run may hold a builder for 600 s; they passed before the command started",
+        );
+        assert!(!failed.err_has(&started_line(NONCE)), "no marker says it started: {:?}", failed.err);
+        assert_eq!(claim(&case.root(), 64), None, "the builder is let go");
+        case.ended_clean();
+    }
+
+    #[test]
+    fn a_prune_leaves_everything_while_a_critical_claim_stands() {
+        let case = Case::new("critical-prune");
+        let root = case.root();
+        counted(&root, 1);
+        let idle = PathBuf::from(case.work());
+        fs::create_dir(&idle).expect("the work folder is made");
+        backdated(&idle, std::time::Duration::from_hours(48));
+        preflight_passes(&case, DRAIN_NOW, &critical_keys("c1"));
+        let held = claim(&root, 64);
+        let tmp = case.base.join("tmp");
+        fs::create_dir(&tmp).expect("the temp folder is made");
+        let free = (1000u64 << 30).to_string();
+        let env = [
+            ("GATE_BOX_TEST_TMP_ROOT", tmp.to_str().expect("the temp folder is UTF-8")),
+            ("GATE_BOX_TEST_FREE_BYTES", &free),
+            ("GATE_BOX_TEST_TOTAL_BYTES", &free),
+        ];
+        let at = |now: u64, words: &[&str]| pruned_with(&["--test-box-now", &now.to_string()], words, &env);
+
+        let aged = at(DRAIN_NOW + 1, &["--root", &root]);
+        let keyed = at(DRAIN_NOW + 1, &["--root", &root, "--keys", KEY]);
+        let stood = (idle.exists(), claim(&root, 64));
+        let after = at(DRAIN_NOW + 661, &["--root", &root, "--keys", KEY]);
+
+        assert_eq!(aged.status, Some(0), "{:?}", aged.err);
+        assert_eq!(aged.out, ["gate: remote prune skipped: the builder is held for a measuring run"]);
+        assert_eq!(keyed.status, Some(0), "{:?}", keyed.err);
+        assert_eq!(keyed.out, [format!("gate: remote kept {KEY}: the builder is held for a measuring run")]);
+        assert_eq!(stood, (true, held.clone()), "nothing is removed or written");
+        assert_eq!(after.status, Some(0), "{:?}", after.err);
+        assert!(!idle.exists(), "a claim that lapsed holds no prune back: {:?}", after.out);
+        assert_eq!(claim(&root, 64), held, "the reading removes no dead claim");
     }
 
     /// The holder text of every hold of the suite.

@@ -19,9 +19,10 @@
 //! of the work root.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -310,7 +311,7 @@ pub(crate) fn cannot(what: &str, path: &Path, error: &io::Error) -> String {
 }
 
 /// The drain's files under one hold of its lock.
-struct State<'a> {
+pub(crate) struct State<'a> {
     drain: &'a Path,
     clock: Clock,
 }
@@ -423,7 +424,7 @@ impl State<'_> {
 
     /// Whether the session `id` is live for a call of its own: a holder of it held, or its record called within the
     /// lease. Each dead holder of it met is removed.
-    fn own_session_live(&self, id: &str) -> Result<bool, String> {
+    pub(crate) fn own_session_live(&self, id: &str) -> Result<bool, String> {
         let folder = self.drain.join(SESSIONS);
         for name in names_in(&folder)? {
             if holder_of(&name) == Some(id) && holder_live(&folder.join(&name))? {
@@ -432,6 +433,13 @@ impl State<'_> {
         }
         let record = read_text(&folder.join(id))?;
         Ok(record.is_some_and(|(text, written)| self.clock.within_lease(Record::of(&text, written).called)))
+    }
+
+    /// The command the session `id`'s record names, which its run call wrote; empty for a record that names none, is missing
+    /// or does not read as a record. Else why it could not be read.
+    pub(crate) fn command_of(&self, id: &str) -> Result<String, String> {
+        let fields = record_fields(&self.drain.join(SESSIONS).join(id))?;
+        Ok(fields.get("Command").and_then(Value::as_str).unwrap_or_default().to_owned())
     }
 
     /// The live sessions, in the order of their ids ([`State::session`]), their jobs judged by the records in the work
@@ -771,6 +779,55 @@ pub(crate) fn barrier_stands(root: &Path, clock: Clock) -> Result<bool, String> 
     Ok(read.is_some_and(|(text, written)| matches!(barrier_of(&text, written, clock), Barrier::Standing(_))))
 }
 
+/// Whether the session `id` is live for a call of its own under the work root `root` at `clock`, as
+/// [`State::own_session_live`] judges it but read only: no lock of the drain is taken and no dead holder is removed. A
+/// holder counts while it is held, however long ago the session last called. None is live where no barrier could stand
+/// ([`barrier_stands`]). Else why the sessions could not be read.
+pub(crate) fn session_stands(root: &Path, id: &str, clock: Clock) -> Result<bool, String> {
+    let drain = root.join(DRAIN);
+    let folder = drain.join(SESSIONS);
+    if found(&drain)? != Found::Own || found(&folder)? != Found::Own {
+        return Ok(false);
+    }
+    // Listed before the record is read, and probed after it: a call writes its record before it takes its holder, so the
+    // probe never meets a holder being taken, whose record is fresh by then.
+    let names = names_in(&folder)?;
+    let record = read_text(&folder.join(id))?;
+    if record.is_some_and(|(text, written)| clock.within_lease(Record::of(&text, written).called)) {
+        return Ok(true);
+    }
+    for name in names.iter().filter(|name| holder_of(name) == Some(id)) {
+        if holder_held(&folder.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether another open holds the `flock` of the holder `path`, asked with a shared lock let go at once; nothing is made
+/// or removed, and a holder gone meanwhile is held by no one. Else why it could not be looked at.
+fn holder_held(path: &Path) -> Result<bool, String> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(cannot("read", path, &error)),
+    };
+    // SAFETY: the descriptor is `file`'s, open for the whole call; `flock` reads nothing else.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(true)
+    } else {
+        Err(cannot("read", path, &error))
+    }
+}
+
 /// The session a holder's file name `{session}.{pid}` names; `None` for any other name.
 fn holder_of(name: &str) -> Option<&str> {
     let (id, pid) = name.split_once('.')?;
@@ -801,14 +858,14 @@ pub(crate) struct Session<'p> {
 }
 
 /// Runs `under` in one hold of the drain lock under the work root `root`, `drain/` readied as an admission readies it,
-/// giving it the judge of whether a session is live for a call of its own ([`State::own_session_live`]): the one lock
+/// giving it the drain, which judges whether a session is live for a call of its own ([`State::own_session_live`]): the one lock
 /// every take and judge of the builder's own slots runs under. Else [`DrainError::Busy`] for a lock another process held
 /// past its retry, why the drain could not be read or written, or `under`'s own error.
 pub(crate) fn under_drain_lock<T>(
     root: &Path,
     seams: &BoxSeams,
     console: &mut Console,
-    under: impl FnOnce(&dyn Fn(&str) -> Result<bool, String>) -> Result<T, String>,
+    under: impl FnOnce(&State<'_>) -> Result<T, String>,
 ) -> Result<T, DrainError> {
     let drain = root.join(DRAIN);
     ready_drain(&drain, console)?;
@@ -817,7 +874,7 @@ pub(crate) fn under_drain_lock<T>(
         drain: &drain,
         clock: Clock::of(seams),
     };
-    under(&|id| state.own_session_live(id)).map_err(DrainError::Failed)
+    under(&state).map_err(DrainError::Failed)
 }
 
 /// The folder `folder`, readied as one of the drain's own: made at mode 0700 when missing, and refused unless it is the

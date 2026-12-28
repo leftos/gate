@@ -20,7 +20,8 @@
 //! in daily use is never idle, and its build outputs grow without end. A folder the age pass found held is not
 //! measured. Then it removes the temp folders runs ended hard left in `/tmp`, idle for over a day. Last, it runs
 //! `git gc --auto` in each bare repository, one at a time in name order, since the preflight has turned off the gc a push
-//! to one would start; each only while the drain barrier, read again before it, does not stand. A gc that fails is said
+//! to one would start; each only while neither the drain barrier nor a measuring run's critical claim, read again
+//! before it, stands. A gc that fails is said
 //! and the next goes on. The gc pass runs once the sweep's lock is let go, under a lock of its own, so a prune started
 //! meanwhile sweeps.
 //! The sweep works only in a root private to the box user: the box's own folder, writable by no one but the builder, as
@@ -51,6 +52,7 @@ use crate::drain::barrier_stands;
 use crate::files::{self, HeldLock, Locked};
 use crate::git::{GIT_LONG_LIMIT, Git, said_why};
 use crate::lines::{FAILED_STATUS, OwnerFlaw, Recorded, USAGE_STATUS, WRITABLE_BY_OTHERS, owner_flaw, recorded_group, signal_guard};
+use crate::slots::critical_stands;
 use crate::stop::{Record, own_group, record_current, records_folder, unusable_refusal};
 
 /// How long a work folder goes unused before a sweep removes it.
@@ -123,7 +125,8 @@ const REFS_STEP: &str = "update-ref";
 ///
 /// Both modes first read the builder's drain barrier, read only, at the clock `drain_seams` give ([`barrier_stands`]):
 /// while one stands the age prune says it skipped and removes nothing, and the keyed prune keeps each key it has not
-/// begun; a barrier that cannot be read fails the prune.
+/// begun; a barrier that cannot be read fails the prune. A critical claim that stands ([`critical_stands`]), a measuring
+/// run having the builder, is read beside the barrier each time and holds the prune back the same way ([`barred`]).
 pub fn prune(root: &Path, keys: &[String], now: SystemTime, drain_seams: &BoxSeams, console: &mut Console) -> u8 {
     let tmp = tmp_root();
     let seams = Seams {
@@ -242,8 +245,6 @@ struct Seams<'a> {
     clock: Clock,
 }
 
-/// The line of an age prune that removed nothing, a drain barrier standing.
-const SKIPPED_DRAINED: &str = "gate: remote prune skipped: the builder is drained";
 /// What the age prune says, before it removes anything, when another age prune holds the root's prune lock.
 const SKIPPED_RUNNING: &str = "gate: remote prune skipped: another prune is running";
 /// The lock in the root every age prune holds for its sweep, up to its summary line and not for the gc pass after it,
@@ -254,16 +255,23 @@ pub(crate) const PRUNE_LOCK: &str = "prune.lock";
 /// repositories at a time, and one that does keeps no other prune from sweeping.
 const GC_LOCK: &str = "prune-gc.lock";
 
-/// Whether a drain barrier stands on the root `root` at the clock `clock` ([`barrier_stands`]); else the line saying
-/// the prune failed for why it could not be read.
-fn drained(root: &str, clock: Clock) -> Result<bool, String> {
-    barrier_stands(Path::new(root), clock).map_err(|why| format!("gate: remote prune failed: {why}"))
+/// Why no prune may touch the root `root` at the clock `clock`: a drain barrier stands ([`barrier_stands`]), or a measuring
+/// run has the builder ([`critical_stands`]); `None` when it may. Both are only read. Else the line saying the prune failed
+/// for why one could not be.
+fn barred(root: &str, clock: Clock) -> Result<Option<&'static str>, String> {
+    let root = Path::new(root);
+    let failed = |why: String| format!("gate: remote prune failed: {why}");
+    if barrier_stands(root, clock).map_err(failed)? {
+        return Ok(Some("the builder is drained"));
+    }
+    let measuring = critical_stands(root, clock).map_err(failed)?;
+    Ok(measuring.then_some("the builder is held for a measuring run"))
 }
 
-/// Says each key of `keys` kept, the builder being drained.
-fn kept_drained(keys: &[String], console: &mut Console) {
+/// Says each key of `keys` kept, for `why` ([`barred`]).
+fn kept_barred(keys: &[String], why: &str, console: &mut Console) {
     for key in keys {
-        console.out(&format!("gate: remote kept {}: the builder is drained", escaped(key)));
+        console.out(&format!("gate: remote kept {}: {why}", escaped(key)));
     }
 }
 
@@ -374,10 +382,10 @@ fn pruned_with(root: &Path, keys: &[String], now: SystemTime, seams: &Seams<'_>,
 /// key kept for a failure; then collects each bare repository ([`bares_collected`]), and gives 0. Else the line saying
 /// why the sweep ended. A root or work folder that is not there holds nothing to remove.
 fn aged(root: &str, now: SystemTime, seams: &Seams<'_>, console: &mut Console) -> Result<u8, String> {
-    // Before anything is opened, so a drained builder has nothing of its root removed: no work folder, no floor pass
+    // Before anything is opened, so a drained or measuring builder has nothing of its root removed: no work folder, no floor pass
     // and no leftover run folder.
-    if drained(root, seams.clock)? {
-        console.out(SKIPPED_DRAINED);
+    if let Some(why) = barred(root, seams.clock)? {
+        console.out(&format!("gate: remote prune skipped: {why}"));
         return Ok(0);
     }
     // Held for the sweep up to its summary line, without waiting: another age prune holding it is sweeping the root already.
@@ -437,8 +445,8 @@ fn named(root: &str, keys: &[String], now: SystemTime, seams: &Seams<'_>, consol
         }
         Ok(FAILED_STATUS)
     };
-    if drained(root, seams.clock)? {
-        kept_drained(keys, console);
+    if let Some(why) = barred(root, seams.clock)? {
+        kept_barred(keys, why, console);
         return Ok(0);
     }
     let sweep = match root_found(Path::new(root), seams.volumes) {
@@ -460,9 +468,9 @@ fn named(root: &str, keys: &[String], now: SystemTime, seams: &Seams<'_>, consol
     };
     let mut failed = false;
     for (at, key) in keys.iter().enumerate() {
-        // Read again before each key, so a barrier raised meanwhile keeps every key not yet begun.
-        if drained(root, seams.clock)? {
-            kept_drained(keys.get(at..).unwrap_or_default(), console);
+        // Read again before each key, so a barrier raised or a builder got meanwhile keeps every key not yet begun.
+        if let Some(why) = barred(root, seams.clock)? {
+            kept_barred(keys.get(at..).unwrap_or_default(), why, console);
             break;
         }
         match sweep.pruned_key(key, Mode::Named, console) {
@@ -1095,13 +1103,13 @@ fn ref_deleted(git: &Git<'_>, safety: &[&str], git_dir: &str, reference: &str) -
     })
 }
 
-/// Runs `git gc --auto` in each bare repository of the root `root` ([`bare_collected`]), one at a time in name order and
-/// each only while the drain barrier does not stand at `clock`: the preflight has turned off the gc a push to one would
-/// start. A gc that fails, a bare another account may write in and a root that cannot be listed are each a line on
-/// stdout, and the next bare goes on; a standing barrier is a line that ends the gc. A root that is not there has none.
-/// The pass holds the root's gc lock ([`GC_LOCK`]), taken without waiting: while another pass holds it, this one collects
-/// nothing and says nothing, and a lock that cannot be taken is a line on stdout and no gc. Else the line saying the
-/// barrier could not be read.
+/// Runs `git gc --auto` in each bare repository of the root `root` ([`bare_collected`]), one at a time in name order
+/// and each only while neither the drain barrier nor a critical claim stands at `clock` ([`barred`]): the preflight
+/// has turned off the gc a push to one would start. A gc that fails, a bare another account may write in and a root
+/// that cannot be listed are each a line on stdout, and the next bare goes on; either standing is a line that ends the
+/// gc. A root that is not there has none. The pass holds the root's gc lock ([`GC_LOCK`]), taken without waiting:
+/// while another pass holds it, this one collects nothing and says nothing, and a lock that cannot be taken is a line
+/// on stdout and no gc. Else the line saying why one could not be read.
 fn bares_collected(root: &str, clock: Clock, console: &mut Console) -> Result<(), String> {
     let names = match bare_names(Path::new(root)) {
         Ok(names) if names.is_empty() => return Ok(()),
@@ -1127,8 +1135,8 @@ fn bares_collected(root: &str, clock: Clock, console: &mut Console) -> Result<()
 /// does under the gc lock its caller holds.
 fn each_collected(root: &str, names: &[String], clock: Clock, console: &mut Console) -> Result<(), String> {
     for name in names {
-        if drained(root, clock)? {
-            console.out("gate: remote prune gc stopped: the builder is drained");
+        if let Some(why) = barred(root, clock)? {
+            console.out(&format!("gate: remote prune gc stopped: {why}"));
             return Ok(());
         }
         if let Err(why) = bare_collected(root, name) {
@@ -1413,6 +1421,7 @@ mod tests {
     use gate_args::BoxSeams;
     use gate_wire::ROOT_UNSAFE;
     use gate_wire::drain::Clock;
+    use gate_wire::slots::{Claim, SessionClaim};
 
     use super::{
         GIB, IDLE_AGE, PRUNE_LOCK, RECORDS_BEFORE, Seams, Space, folder_bytes, idle_for, key_file_stem, no_rename_seen, prune, pruned_with,
@@ -2376,6 +2385,39 @@ mod tests {
         assert_eq!(
             console.out,
             [summary(0, 0), "gate: remote prune gc stopped: the builder is drained".to_owned()]
+        );
+        assert_eq!(loose_objects(&first), "count: 0", "the gc under way ends");
+        assert_eq!(loose_objects(&next), "count: 2", "no further gc starts");
+    }
+
+    #[test]
+    fn a_critical_claim_made_during_a_gc_stops_the_next_bare_s() {
+        let case = Case::new("gc-critical");
+        let [first, next] = ["a.git", "b.git"].map(|name| bare_due_gc(&case, &case.root.join(name)));
+        let shim = case.base.join("git-shim");
+        let claim = SessionClaim::capped("c1", "pc1", "bench", "bench", "2027-01-15T08:00:00Z").critical();
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in\n\
+             *\" gc \"*) mkdir -m 700 '{root}/slots' '{root}/drain' '{root}/drain/sessions' \
+             && echo '{{\"Called\":99999999999}}' > '{root}/drain/sessions/c1' \
+             && echo '{claim}' > '{root}/slots/64.json';;\nesac\nexec '{git}' \"$@\"\n",
+            root = case.root.display(),
+            claim = Claim::Session(claim).text(),
+            git = crate::git::test_program::real_git().display()
+        );
+        fs::write(&shim, script).expect("the shim is written");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).expect("the shim is made runnable");
+        crate::git::test_program::set(&shim);
+
+        let (status, console) = case.sweep();
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(
+            console.out,
+            [
+                summary(0, 0),
+                "gate: remote prune gc stopped: the builder is held for a measuring run".to_owned()
+            ]
         );
         assert_eq!(loose_objects(&first), "count: 0", "the gc under way ends");
         assert_eq!(loose_objects(&next), "count: 2", "no further gc starts");

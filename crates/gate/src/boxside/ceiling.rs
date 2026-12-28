@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use gate_args::{BoxSeams, Slot};
 use gate_watchdog::{Config, Kill, Sample, SystemTimes, Ticks, Watch};
 use gate_win32::Job;
-use gate_wire::slots::limit_ended_line;
+use gate_wire::slots::{Wall, limit_ended_line};
 
 use crate::boxside::forward::OutputLock;
 use crate::boxside::stamping;
@@ -36,33 +36,6 @@ pub(super) struct Spec<'a> {
     pub(super) host: String,
     pub(super) spoken: String,
     pub(super) nonce: &'a str,
-}
-
-/// The end of a critical run's command, in wall time from its start, whatever the load: the earlier of its own timeout
-/// and the end of its hold of the builder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Wall {
-    limit: Duration,
-    /// Whether the hold's end is the earlier.
-    of_hold: bool,
-}
-
-impl Wall {
-    /// The end of a command with the ceiling `timeout` in a run that may hold the builder for `left` more.
-    fn of(timeout: Option<u64>, left: Duration) -> Wall {
-        match timeout.map(Duration::from_secs) {
-            Some(timeout) if timeout <= left => Wall {
-                limit: timeout,
-                of_hold: false,
-            },
-            _ => Wall { limit: left, of_hold: true },
-        }
-    }
-
-    /// Its limit in whole seconds, a part of one counted whole.
-    fn seconds(self) -> u64 {
-        self.limit.as_secs() + u64::from(self.limit.subsec_nanos() > 0)
-    }
 }
 
 /// The watch of one command under the box's ceiling: the pure watch, the job it reads, the lock its lines take, and
@@ -226,7 +199,8 @@ impl<'a> Ceiling<'a> {
 
     /// The command was killed for `kill`, its job ended as `ending` says and its readers drained: says, in one hold of
     /// the box's output lock, a note naming what was left when the job still holds processes or could not be ended,
-    /// then, for a critical run whose hold of the builder ended it, the line saying so, then the kill line and the kill
+    /// then, for a critical run whose hold of the builder ended it, the line saying so, then the kill line, a
+    /// critical run's naming no load-adjusted time ([`Wall::kill_line`]), and the kill
     /// tag, as the run is a kill however its ending went, then the load-adjusted seconds.
     pub(super) fn killed(&self, kill: Kill, ending: &io::Result<Ending>, console: &mut Console) {
         let name = self.job.name();
@@ -247,7 +221,11 @@ impl<'a> Ceiling<'a> {
         if self.wall.is_some_and(|wall| wall.of_hold) {
             stamping::err(console, &limit_ended_line());
         }
-        stamping::err(console, &kill.line_for(&self.spoken, &self.host));
+        let line = match (self.wall, kill) {
+            (Some(wall), Kill::TimedOut { wall: ran, free_percent, .. }) => wall.kill_line(ran, free_percent, &self.spoken, &self.host),
+            _ => kill.line_for(&self.spoken, &self.host),
+        };
+        stamping::err(console, &line);
         stamping::protocol(console, &killed_line(self.nonce, tag));
         if let Some(line) = self.adjusted() {
             stamping::protocol(console, &line);
@@ -346,26 +324,5 @@ fn first_read(sampler: &Sampler, job: &Job) -> io::Result<(SystemTimes, Ticks)> 
             let job_cpu = Ticks(job.accounting()?.cpu);
             Ok((crate::watch::system_times()?, job_cpu))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::Wall;
-
-    #[test]
-    fn a_critical_command_ends_at_the_earlier_of_its_timeout_and_its_hold_s_end() {
-        let left = Duration::from_millis(90_500);
-        let at = |timeout| {
-            let wall = Wall::of(timeout, left);
-            (wall.limit, wall.of_hold, wall.seconds())
-        };
-        assert_eq!(at(Some(90)), (Duration::from_secs(90), false, 90));
-        assert_eq!(at(Some(91)), (left, true, 91));
-        assert_eq!(at(None), (left, true, 91));
-        let even = Wall::of(Some(60), Duration::from_mins(1));
-        assert!(!even.of_hold, "a timeout reached with the hold is the timeout's");
     }
 }
