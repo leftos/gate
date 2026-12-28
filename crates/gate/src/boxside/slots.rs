@@ -299,6 +299,18 @@ pub(super) fn looked(root: &HeldRoot<'_>, seams: &BoxSeams) -> Result<Option<Box
     Ok(Some(BoxSlots::looked(&now(seams).to_string(), count, claims)))
 }
 
+/// Each slot claim under the root above the work folder `work`, its slot and its text, read without the drain lock as
+/// [`looked`] reads them; empty for a work folder under no root or a root with no `slots\`. Else why they could not be
+/// listed.
+pub(super) fn claims_above(work: &Path) -> Result<Vec<(usize, Option<String>)>, String> {
+    let Some((root, held)) = root_above(work)? else {
+        return Ok(Vec::new());
+    };
+    let path = root.join(SLOTS);
+    let folder = drain::existing(&held, SLOTS).map_err(|error| cannot("open", &path, &error))?;
+    folder.map_or_else(|| Ok(Vec::new()), |folder| claims_read(&folder, &path))
+}
+
 /// Each claim `{n}.json` in `folder` at `path`, its slot and its text, `None` for one that could not be read; one
 /// gone since the listing is left out. Else why the folder could not be listed.
 fn claims_read(folder: &File, path: &Path) -> Result<Vec<(usize, Option<String>)>, String> {

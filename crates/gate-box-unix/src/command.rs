@@ -29,6 +29,7 @@ use crate::console::{Forwarding, GAT, LineSink, Output, Stamp, Stream};
 use crate::cpu::{GroupCpu, LoadTotals, host_cpu_load};
 use crate::files::{self, HeldLock};
 use crate::lines::{Along, CommandEnd, Godot, command_environment, command_status, round_trip, write_failure};
+use crate::load;
 use crate::process::{EndedBy, Ending, Forward, GroupRecord, Halt, NotRan, Ran, Watch, is_still_there, run_watched};
 use crate::process_lines::ProcessLines;
 use crate::run::{group_record, stop_marked};
@@ -87,6 +88,11 @@ pub struct Launch<'a> {
 }
 
 impl Launch<'_> {
+    /// Whether the run's sampler is the failing seam's.
+    pub(crate) fn sampler_fails(&self) -> bool {
+        self.sampler == Sampler::Failing
+    }
+
     /// The end of a critical run's command started now ([`Wall`]); `None` for any other run.
     fn wall(&self) -> Option<Wall> {
         self.hold.map(|hold| Wall::of(self.timeout, hold.left()))
@@ -102,11 +108,15 @@ pub struct Hold<'a> {
     pub limit: Duration,
     /// The Unix second its age is read at (`--test-box-now`); `None` for the box's clock.
     pub test_now: Option<u64>,
+    /// The box's root, whose slot claims the run's load windows say.
+    pub root: &'a str,
+    /// How long each load window of the run measures.
+    pub window: Duration,
 }
 
 impl Hold<'_> {
     /// What is left of it, on the clock its claim was stamped by.
-    fn left(self) -> Duration {
+    pub(crate) fn left(self) -> Duration {
         critical_left(self.since, slots::now(self.test_now), self.limit)
     }
 }
@@ -576,6 +586,7 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
         let _ = output.say(Stream::Err, GAT, &failed_line("the run has no command"));
         return CommandEnd::Failed;
     };
+    let measured = load::started(launch, output);
     if hold_passed(launch, output) || stopped_already(launch, output) {
         return CommandEnd::Failed;
     }
@@ -651,7 +662,9 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
         Err(error) => Err(NotRan::Start(error)),
     };
     ceiling.reading_removed(output);
-    ended(launch, &record, ran, &ceiling.verdict(), output)
+    let end = ended(launch, &record, ran, &ceiling.verdict(), output);
+    load::ended(measured, launch, end, output);
+    end
 }
 
 /// Whether the hold of the builder of the critical run `launch` is of is over before its command starts, its line said
@@ -1837,6 +1850,8 @@ mod tests {
             since: "2027-01-15T08:00:00Z",
             limit: Duration::from_mins(10),
             test_now: Some(1_800_000_600 - left),
+            root: "",
+            window: Duration::from_secs(1),
         }
     }
 

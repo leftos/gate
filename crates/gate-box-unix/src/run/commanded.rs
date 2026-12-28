@@ -147,6 +147,8 @@ pub(super) fn commanded<S: LineSink + 'static>(ready: &Ready<'_>, output: &Arc<O
             since,
             limit: watches.critical_limit,
             test_now: watches.drain.now,
+            root: &request.root,
+            window: watches.load_window,
         }),
         host: request.host,
         sample: ready.periods.sample,

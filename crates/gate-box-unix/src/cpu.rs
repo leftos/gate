@@ -291,6 +291,30 @@ fn reaped_in_tree(vanished: &Gone, read: &BTreeMap<i32, u64>, gone: &BTreeMap<i3
 #[cfg(target_os = "macos")]
 pub use mac::GroupCpu;
 
+/// One process as a load window reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessSnapshot {
+    pub pid: u32,
+    /// Its start, in mach ticks: with the pid, what tells a reused pid from the process before it.
+    pub start: u64,
+    pub name: String,
+    /// The CPU it has used itself, user and system, in 100 ns ticks.
+    pub cpu: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use mac::all_processes;
+
+/// The processes are listed only on macOS.
+///
+/// # Errors
+///
+/// Always.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn all_processes() -> Result<Vec<ProcessSnapshot>, String> {
+    Err(format!("the processes are not listed on {}", std::env::consts::OS))
+}
+
 /// A process group's CPU is read only on macOS: elsewhere every read fails, which ends the heartbeats.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub struct GroupCpu;
@@ -322,7 +346,41 @@ mod mac {
 
     use gate_watchdog::CpuSource;
 
-    use super::{ProcRead, Tally, UNKNOWN_PARENT, mach_to_ticks};
+    use super::{ProcRead, ProcessSnapshot, Tally, UNKNOWN_PARENT, mach_to_ticks};
+    use crate::process_scan::all_pids;
+
+    /// The bytes a process's name is read into.
+    const NAME_BYTES: u32 = 256;
+
+    /// Every process this user can read, each with its own CPU; one that cannot be read, another user's, is left out.
+    pub(crate) fn all_processes() -> Result<Vec<ProcessSnapshot>, String> {
+        let (numer, denom) = timebase()?;
+        Ok(all_pids()?
+            .into_iter()
+            // The kernel's own task, which no user can read.
+            .filter(|pid| *pid != 0)
+            .filter_map(|pid| {
+                let read = usage(pid).ok()?;
+                Some(ProcessSnapshot {
+                    pid: u32::try_from(pid).ok()?,
+                    start: read.start,
+                    name: name_of(pid),
+                    cpu: mach_to_ticks(read.own, numer, denom),
+                })
+            })
+            .collect())
+    }
+
+    /// The name of the process `pid`, `?` when it cannot be read.
+    fn name_of(pid: i32) -> String {
+        let mut name = [0_u8; NAME_BYTES as usize];
+        // SAFETY: the buffer is `NAME_BYTES` bytes, which `proc_name` fills no further than that size.
+        let filled = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), NAME_BYTES) };
+        match usize::try_from(filled) {
+            Ok(filled) if filled > 0 => String::from_utf8_lossy(&name[..filled.min(name.len())]).into_owned(),
+            _ => "?".to_owned(),
+        }
+    }
 
     /// How a group's processes are listed: [`crate::stop::group_pids_into`], or a test's own.
     type Listing = fn(i32, &mut Vec<i32>) -> Result<(), String>;

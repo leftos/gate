@@ -67,6 +67,9 @@ pub(super) fn command(request: &Request<'_>, one: &One<'_>, beat: &Beat<'_>, con
         console: PipedConsole::Hidden,
         token: command_token(request, console)?,
     };
+    if one.of == Of::Run {
+        beat.load_start(None, request.work, console);
+    }
     if one.of != Of::StagePrep {
         beat.hold_lasts(console)?;
     }
@@ -132,6 +135,7 @@ pub(super) fn command(request: &Request<'_>, one: &One<'_>, beat: &Beat<'_>, con
     if one.of != Of::Run {
         ended_whole(&job, beat, console);
     }
+    beat.load_end(&job, request.work, &watched, console);
     watched
 }
 

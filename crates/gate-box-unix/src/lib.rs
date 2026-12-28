@@ -13,6 +13,9 @@ pub mod cross;
 pub mod forward;
 pub mod heartbeat;
 pub mod lines;
+/// The load windows of a critical run.
+#[cfg(unix)]
+mod load;
 pub mod packages;
 pub mod request;
 

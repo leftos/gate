@@ -11,18 +11,23 @@ use std::time::{Duration, Instant};
 use gate_args::BoxSeams;
 use gate_watchdog::Pump;
 use gate_win32::{Job, NamedEvent};
+use gate_wire::load::builder_claim_lines;
 use gate_wire::slots::{CRITICAL_LIMIT, critical_left, limit_passed_line};
 
 use crate::boxside::forward::{ClientGone, OutputLock};
 use crate::boxside::heartbeat;
-use crate::boxside::run::{FAILED_STATUS, Look, look};
+use crate::boxside::run::{FAILED_STATUS, Look, Ran, STARTING_COMMAND, look};
 use crate::boxside::slots;
 use crate::boxside::stamping;
 use crate::boxside::stop::Ending;
 use crate::console::Console;
+use crate::load::{self, Measuring, When};
 
 #[cfg(doc)]
 use crate::boxside::run::{pack_after_kill, started_at};
+
+/// What the run goes on doing when the stop signal cannot be read before its end window.
+const MEASURING_LOAD: &str = "measuring the load";
 
 /// What the run writes besides its console lines: the lock every line on the box's own output takes, and the
 /// heartbeat pump writing under it, `None` when it could not be started; the seams that may make the command's
@@ -42,6 +47,8 @@ pub(in crate::boxside) struct Beat<'a> {
     pub(super) started: Instant,
     /// When a critical run got the builder, in UTC, as its claim says; `None` for any other run.
     pub(super) admitted: Option<&'a str>,
+    /// Whether the run's start load window was said, so an end window follows ([`Beat::load_end`]).
+    pub(super) load_said: Cell<bool>,
 }
 
 impl Beat<'_> {
@@ -50,6 +57,68 @@ impl Beat<'_> {
     pub(super) fn hold_left(&self) -> Option<Duration> {
         let limit = self.seams.critical_limit_ms.map_or(CRITICAL_LIMIT, Duration::from_millis);
         self.admitted.map(|admitted| critical_left(admitted, slots::now(self.seams), limit))
+    }
+
+    /// Says the load window of a critical run's start, just before its command starts: the machine's load over a window
+    /// ([`load::WINDOW`], `--test-box-load-window-ms`) and the builder's other slot claims. Nothing for any other run,
+    /// and nothing when less than the window's length is left of the hold or the run is stopped, which the existing
+    /// checks then decide. `job` is the command's once it has one, `work` the run's work folder.
+    pub(super) fn load_start(&self, job: Option<&Job>, work: &str, console: &mut Console) {
+        if self.hold_left().is_some_and(|left| left >= self.window()) && !self.stopped(STARTING_COMMAND, console) {
+            self.say_load(When::Start, job, work, console);
+            self.load_said.set(true);
+        }
+    }
+
+    /// Says the load window of a run's end as `watched` found it, for a run that said its start window, ran its
+    /// command, was not stopped and whose client is still there.
+    pub(super) fn load_end<E>(&self, job: &Job, work: &str, watched: &Result<Ran, E>, console: &mut Console) {
+        if self.load_said.replace(false) && !matches!(watched, Ok(Ran::Gone)) && !self.client_gone() && !self.stopped(MEASURING_LOAD, console) {
+            self.say_load(When::End, Some(job), work, console);
+        }
+    }
+
+    /// Whether a stop came, the line saying the signal cannot be read, ending with `then`, said the first time under
+    /// the output lock.
+    fn stopped(&self, then: &str, console: &mut Console) -> bool {
+        match self.stop.look(then) {
+            Look::Stopped => true,
+            Look::Go(unread) => {
+                if let Some(line) = unread {
+                    self.say(console, &line);
+                }
+                false
+            }
+        }
+    }
+
+    /// The length of each load window.
+    fn window(&self) -> Duration {
+        self.seams.load_window_ms.map_or(load::WINDOW, Duration::from_millis)
+    }
+
+    /// Measures the window `when` and says its lines in one hold of the output lock, measured outside it, so the
+    /// heartbeat keeps beating meanwhile.
+    fn say_load(&self, when: When, job: Option<&Job>, work: &str, console: &mut Console) {
+        let processors = {
+            let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            crate::wait::processors(console)
+        };
+        let measuring = Measuring {
+            pid: std::process::id(),
+            start_ms: 0,
+            root: Path::new(work),
+            job,
+            window: self.window(),
+            interrupt: None,
+        };
+        let (mut lines, problems) = load::machine_block(when, &measuring, processors, self.seams.sampler_fail);
+        lines.extend(builder_claim_lines(when, slots::claims_above(Path::new(work))));
+        lines.extend(problems);
+        let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        for line in &lines {
+            stamping::err(console, line);
+        }
     }
 
     /// Ends a critical run whose hold of the builder reached its limit before its command started: its line said, and

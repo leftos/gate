@@ -1558,7 +1558,12 @@ fn the_ceiling_kills_a_desktop_command() {
 /// A desktop command that never ends by itself, its snapshot made and its root counted, held by the critical session
 /// `c1`.
 fn endless_desktop(case: &Case) -> Value {
-    let mut base = desktop_payload(case, "k", &[FAKE_TOOL, "sleep", UNTIL_KILLED], 30);
+    critical_desktop(case, &[FAKE_TOOL, "sleep", UNTIL_KILLED])
+}
+
+/// A desktop run of `command`, its snapshot made and its root counted, held by the critical session `c1`.
+fn critical_desktop(case: &Case, command: &[&str]) -> Value {
+    let mut base = desktop_payload(case, "k", command, 30);
     snapshot(case, &mut base, &[("a.txt", "a\n")]);
     counted(&root_of(case), 1);
     let measured = critical(&base, "c1");
@@ -1612,6 +1617,48 @@ fn a_critical_desktop_run_whose_limit_passed_before_the_hand_off_starts_nothing_
     );
     assert!(!failed.stderr.contains(&started_line(&measured)), "no marker says it started: {failed:?}");
     assert_eq!(claim(&root_of(&case), 64), None, "the builder is let go");
+}
+
+#[test]
+fn a_critical_desktop_run_ended_at_the_hold_s_limit_says_its_load_around_the_command_and_after_its_kill() {
+    let case = Case::new("desktop_critical_load_limit");
+    let measured = endless_desktop(&case);
+
+    let ended = measured_call(
+        &case,
+        &measured,
+        &["--test-box-load-window-ms", "100", "--test-box-critical-limit-ms", "2000"],
+    );
+
+    assert_eq!(ended.code, Some(124), "{ended:?}");
+    assert_in_order(
+        &ended.stderr,
+        &[
+            "gate: load at start over ",
+            &started_line(&measured),
+            &timed_out_tag(&measured),
+            "gate: load at end over ",
+        ],
+    );
+}
+
+#[test]
+fn a_critical_desktop_run_says_its_load_before_the_start_marker_and_after_its_command() {
+    let case = Case::new("desktop_critical_load_passed");
+    let measured = critical_desktop(&case, &[FAKE_TOOL, "err", "the last words"]);
+
+    let ran = measured_call(&case, &measured, &["--test-box-load-window-ms", "100"]);
+
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert_in_order(
+        &ran.stderr,
+        &[
+            "gate: load at start over ",
+            &started_line(&measured),
+            "the last words",
+            "gate: load at end over ",
+        ],
+    );
 }
 
 #[test]

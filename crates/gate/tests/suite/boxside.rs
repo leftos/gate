@@ -37,6 +37,7 @@ mod desktop;
 mod drain;
 mod inputs;
 mod lfs;
+mod load;
 mod outputs;
 mod prune;
 mod register;

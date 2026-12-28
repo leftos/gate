@@ -227,6 +227,15 @@ pub enum Claim {
 }
 
 impl Claim {
+    /// How a line names who holds it: a session claim by its repository, then its command when it has one; a hold by
+    /// its holder. Each is cut and escaped.
+    pub(crate) fn named(&self) -> String {
+        match self {
+            Claim::Session(claim) => with_command(said(&claim.repo, MOST_NAME_CHARS), claim),
+            Claim::Hold(hold) => said(&hold.holder, MOST_COMMAND_CHARS),
+        }
+    }
+
     /// The claim the text `text` gives.
     ///
     /// # Errors
@@ -493,11 +502,7 @@ impl Live {
 
     /// How the going line names it.
     fn name(&self) -> String {
-        match &self.claim {
-            Some(Claim::Session(claim)) => with_command(said(&claim.repo, MOST_NAME_CHARS), claim),
-            Some(Claim::Hold(hold)) => said(&hold.holder, MOST_COMMAND_CHARS),
-            None => UNREAD_GOING.to_owned(),
-        }
+        self.claim.as_ref().map_or_else(|| UNREAD_GOING.to_owned(), Claim::named)
     }
 }
 

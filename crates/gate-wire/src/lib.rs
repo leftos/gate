@@ -25,6 +25,7 @@ use serde_json::{Map, Value};
 pub mod commit_memory;
 pub mod drain;
 pub mod floor;
+pub mod load;
 pub use floor::{FloorMarks, GIB, floor_marks};
 pub mod slots;
 pub mod stamp;

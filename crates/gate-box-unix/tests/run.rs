@@ -5001,6 +5001,154 @@ mod unix {
         case.ended_clean();
     }
 
+    /// The start of every line of a start window.
+    const LOAD_START: &str = "gate: load at start";
+    /// The start of every line of an end window.
+    const LOAD_END: &str = "gate: load at end";
+    /// The seams of a window short enough that no case waits on it.
+    const SHORT_WINDOW: [&str; 2] = ["--test-box-load-window-ms", "100"];
+
+    /// The keys of a critical run of `script`, its preflight passed.
+    fn measured(case: &Case, script: &str) -> Value {
+        counted(&case.root(), 1);
+        let mut keys = critical_keys("c1");
+        keys["Command"] = json!(["/bin/sh", "-c", script]);
+        preflight_passes(case, DRAIN_NOW, &keys);
+        keys
+    }
+
+    /// Asserts `ended` said the block starting `prefix`, its headline and remainder with figures that parse.
+    fn assert_block(ended: &Ended, prefix: &str) {
+        let headline = ended.err_texts()[said_at(ended, &format!("{prefix} over "))].to_owned();
+        let words: Vec<&str> = headline.split_whitespace().collect();
+        let busy = words
+            .iter()
+            .position(|word| *word == "of")
+            .map(|at| (words[at - 1].parse::<f64>(), words[at + 1].parse::<u32>()));
+        assert!(matches!(busy, Some((Ok(_), Ok(_)))), "{headline}");
+        assert!(headline.ends_with(" cores busy outside this gate"), "{headline}");
+        let rest = &ended.err_texts()[said_at(ended, &format!("{prefix}:   unattributed "))];
+        let figure = rest.split_whitespace().rev().nth(1).map(str::parse::<f64>);
+        assert!(matches!(figure, Some(Ok(_))), "{rest}");
+        said_at(ended, &format!("{prefix}: GPU use is not read on macOS"));
+        said_at(ended, &format!("{prefix}: other gates: none"));
+    }
+
+    fn says_no_load(ended: &Ended) {
+        assert!(!ended.err_texts().iter().any(|line| line.starts_with("gate: load at")), "{:?}", ended.err);
+    }
+
+    #[test]
+    fn an_ordinary_run_says_no_load_line() {
+        let case = Case::new("load-ordinary");
+        let commit = case.snapshot();
+
+        let ended = run_at(&case, &commit, DRAIN_NOW, &SHORT_WINDOW, &json!({}));
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        says_no_load(&ended);
+    }
+
+    #[test]
+    fn a_critical_run_says_its_load_before_the_start_marker_and_after_its_command() {
+        let case = Case::new("load-passed");
+        let commit = case.snapshot();
+        let keys = measured(&case, "echo the-last-words >&2");
+
+        let ended = run_at(&case, &commit, DRAIN_NOW, &SHORT_WINDOW, &keys);
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        assert_block(&ended, LOAD_START);
+        assert_block(&ended, LOAD_END);
+        assert!(said_at(&ended, LOAD_START) < said_at(&ended, &started_line(NONCE)), "{:?}", ended.err);
+        assert!(said_at(&ended, "the-last-words") < said_at(&ended, LOAD_END), "{:?}", ended.err);
+        assert_eq!(claim(&case.root(), 64), None, "the builder is let go");
+    }
+
+    #[test]
+    fn a_critical_run_ended_at_the_hold_s_limit_says_its_kill_and_then_its_end_load() {
+        let case = Case::new("load-limit");
+        let commit = case.snapshot();
+        let keys = measured(&case, "sleep 600");
+        let seams = [&SHORT_WINDOW[..], &["--test-box-critical-limit-ms", "2000"]].concat();
+
+        let ended = run_at(&case, &commit, DRAIN_NOW, &seams, &keys);
+
+        assert_eq!(ended.status, Some(124), "{:?}", ended.err);
+        let tag = said_at(&ended, &killed_line(NONCE, BoxKill::TimedOut));
+        assert!(
+            said_at(&ended, "gate: TIMED OUT ") < tag && tag < said_at(&ended, LOAD_END),
+            "{:?}",
+            ended.err
+        );
+        assert_block(&ended, LOAD_END);
+    }
+
+    #[test]
+    fn a_critical_run_with_less_than_a_window_left_says_no_load_line() {
+        let case = Case::new("load-short-hold");
+        let commit = case.snapshot();
+        let keys = measured(&case, "true");
+
+        let ended = run_at(&case, &commit, DRAIN_NOW, &["--test-box-load-window-ms", "700000"], &keys);
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        says_no_load(&ended);
+    }
+
+    #[test]
+    fn a_load_sampler_that_fails_says_so_and_leaves_the_status() {
+        let case = Case::new("load-sampler");
+        let commit = case.snapshot();
+        let keys = measured(&case, "true");
+        let seams = [&SHORT_WINDOW[..], &["--test-box-sampler-fail", "true"]].concat();
+
+        let ended = run_at(&case, &commit, DRAIN_NOW, &seams, &keys);
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        said_at(&ended, "gate: load at start: cannot read the system's CPU times: ");
+        said_at(&ended, "gate: load at end: cannot read the system's CPU times: ");
+    }
+
+    #[test]
+    fn a_stop_during_a_critical_command_is_answered_and_the_run_ends() {
+        let case = Case::new("load-stop");
+        let commit = case.snapshot();
+        let marker = case.base.join("started");
+        let keys = measured(&case, &format!(": > '{}'; sleep 600", marker.display()));
+        let request = case.request(&commit, &keys);
+        let now = DRAIN_NOW.to_string();
+        let seams = [&["--test-box-now", &now][..], &SHORT_WINDOW].concat();
+        let run = lock_run(&seams, &request, Vec::new(), false, None);
+        until(|| marker.exists(), "the command started");
+
+        let stopped = boxed(&["stop"], format!("{request}\n").into_bytes());
+        let ended = run.ended();
+
+        assert_eq!(stopped.status, Some(0), "{:?}", stopped.err);
+        assert!(ended.status.is_some_and(|status| status != 0), "{:?}", ended.err);
+        assert_block(&ended, LOAD_START);
+        assert!(
+            !ended.err_texts().iter().any(|line| line.starts_with(LOAD_END)),
+            "a stopped run measures no end window: {:?}",
+            ended.err
+        );
+    }
+
+    #[test]
+    fn a_critical_run_whose_client_is_gone_says_no_end_load() {
+        let case = Case::new("load-gone");
+        let commit = case.snapshot();
+        let keys = measured(&case, "sleep 600");
+        let now = DRAIN_NOW.to_string();
+        let seams = [&["--test-box-now", &now][..], &SHORT_WINDOW].concat();
+
+        let ended = ran(&seams, &case.request(&commit, &keys), Reading::CloseAfterStart, &case.base.join("beaten"));
+
+        assert_eq!(ended.status, Some(255), "{:?}", ended.err);
+        assert!(!ended.err_texts().iter().any(|line| line.starts_with(LOAD_END)), "{:?}", ended.err);
+    }
+
     #[test]
     fn a_prune_leaves_everything_while_a_critical_claim_stands() {
         let case = Case::new("critical-prune");

@@ -261,22 +261,33 @@ pub(crate) fn taken(root: &Path, session: Option<&Session<'_>>, payload: &Payloa
 pub(crate) fn looked(root: &Path, seams: &BoxSeams) -> Result<Option<BoxSlots>, String> {
     let count = count_at(root);
     let folder = root.join(SLOTS);
-    let claims = if files::plain_folder(&folder) {
-        claims_read(&folder)?
-    } else if files::exists(&folder) {
-        // A link or a file where the folder belongs, which every take refuses too.
-        return Err(format!("cannot list {}: it is not a plain folder", escaped(&folder.to_string_lossy())));
-    } else if matches!(count, Ok(None)) {
-        return Ok(None);
-    } else {
-        Vec::new()
+    let claims = match claims_at(&folder)? {
+        Some(claims) => claims,
+        None if matches!(count, Ok(None)) => return Ok(None),
+        None => Vec::new(),
     };
     Ok(Some(BoxSlots::looked(&now(seams.now).to_string(), count, claims)))
 }
 
+/// Each claim of a folder, its slot and its text, `None` for one that could not be read.
+pub(crate) type ClaimTexts = Vec<(usize, Option<String>)>;
+
+/// The claims in `folder` ([`claims_read`]); `None` when nothing is there. Else why they cannot be listed, a link or
+/// anything but a plain folder there included.
+pub(crate) fn claims_at(folder: &Path) -> Result<Option<ClaimTexts>, String> {
+    if files::plain_folder(folder) {
+        return claims_read(folder).map(Some);
+    }
+    if files::exists(folder) {
+        // A link or a file where the folder belongs, which every take refuses too.
+        return Err(format!("cannot list {}: it is not a plain folder", escaped(&folder.to_string_lossy())));
+    }
+    Ok(None)
+}
+
 /// Each claim `{n}.json` in `folder`, its slot and its text, `None` for one that could not be read; one gone since the
 /// listing is left out. Else why the folder could not be listed.
-fn claims_read(folder: &Path) -> Result<Vec<(usize, Option<String>)>, String> {
+pub(crate) fn claims_read(folder: &Path) -> Result<Vec<(usize, Option<String>)>, String> {
     let mut claims = Vec::new();
     for name in drain::names_in(folder)? {
         // Only the name a claim is written under, as the judge reads it.

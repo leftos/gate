@@ -31,19 +31,28 @@ pub(crate) fn own_processes() -> Result<Vec<ProcessInfo>, String> {
 #[cfg(target_os = "macos")]
 const LIST_TRIES: usize = 4;
 
+/// The pids [`libc::proc_listallpids`] says it gave, `given`. It returns 0 on failure, never a negative number.
+#[cfg(target_os = "macos")]
+fn listed_count(given: libc::c_int) -> Result<usize, String> {
+    usize::try_from(given)
+        .ok()
+        .filter(|given| *given > 0)
+        .ok_or_else(|| format!("proc_listallpids failed: {}", std::io::Error::last_os_error()))
+}
+
 /// Every pid the system lists ([`libc::proc_listallpids`]). Else why not.
 #[cfg(target_os = "macos")]
-fn all_pids() -> Result<Vec<i32>, String> {
+pub(crate) fn all_pids() -> Result<Vec<i32>, String> {
     // SAFETY: a null buffer of no bytes asks only for the count, writing nothing.
     let counted = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let mut room = usize::try_from(counted).map_err(|_| format!("proc_listallpids failed: {}", std::io::Error::last_os_error()))?;
+    let mut room = listed_count(counted)?;
     for _ in 0..LIST_TRIES {
         room = room.saturating_mul(2).max(64);
         let mut pids = vec![0_i32; room];
         let bytes = i32::try_from(room * std::mem::size_of::<i32>()).map_err(|_| "the pid list is too long to read".to_owned())?;
         // SAFETY: `pids` holds `bytes` bytes and lives across the call, which writes at most that much into it.
         let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-        let filled = usize::try_from(filled).map_err(|_| format!("proc_listallpids failed: {}", std::io::Error::last_os_error()))?;
+        let filled = listed_count(filled)?;
         // A list that filled its room may have left pids out: read again with more.
         if filled < room {
             pids.truncate(filled);

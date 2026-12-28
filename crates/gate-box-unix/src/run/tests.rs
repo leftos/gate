@@ -519,6 +519,7 @@ fn free_watches() -> Watches {
         budget: OUTPUTS_BUDGET,
         drain: DrainSeams::default(),
         critical_limit: gate_wire::slots::CRITICAL_LIMIT,
+        load_window: Duration::from_millis(100),
         started: Instant::now(),
         pack_delay: None,
         park_outputs: None,

@@ -105,6 +105,9 @@ pub struct BoxSeams {
     /// The period of `gate box run`'s samples of its machine, in milliseconds, in place of the built-in 5 s; `None`
     /// without the feature.
     pub sample_ms: Option<u64>,
+    /// How long each load window of a critical `gate box run` measures, in milliseconds, in place of the built-in 3 s;
+    /// `None` without the feature.
+    pub load_window_ms: Option<u64>,
     /// Make every sample `gate box run` takes of its machine fail; `false` without the feature.
     pub sampler_fail: bool,
     /// The share of its machine, in whole percent from 1 to 100, that `gate box run`'s samples find free, others

@@ -220,6 +220,9 @@ pub(super) fn hand_off(here: &Here<'_, '_>, console: &mut Console) -> Result<Ran
     if let Some(park) = beat.seams.park_launch.as_deref() {
         wait_for_path(park, console);
     }
+    beat.load_start(Some(&job), here.request.work, console);
+    // The window may have used up what was left of a critical run's hold.
+    beat.hold_lasts(console).map_err(DesktopEnd::Ended)?;
     beat.say_protocol(console, &started_line(here.request.nonce));
     match beat.stop.look(STARTING_COMMAND) {
         Look::Stopped => return Err(DesktopEnd::Ended(stopped_before_start(&job, beat.lock, console))),
@@ -265,6 +268,7 @@ pub(super) fn hand_off(here: &Here<'_, '_>, console: &mut Console) -> Result<Ran
     let watched = watch(started, console);
     stopper.armed = false;
     process_lines.finish(&job);
+    beat.load_end(&job, here.request.work, &watched, console);
     watched.map_err(DesktopEnd::Ended)
 }
 

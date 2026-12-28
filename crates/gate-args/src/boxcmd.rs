@@ -9,7 +9,8 @@
 //! `--test-outputs-budget-bytes <n>`, `--test-box-failure-cap-bytes <n>` (the Windows box's alone: the Unix box always
 //! holds failure outputs to the built-in caps), `--test-inputs-budget-bytes <n>`, `--test-lfs-budget-bytes <n>`,
 //! `--test-dotnet-limit-ms <n>`,
-//! `--test-box-sample-ms <n>`, `--test-box-pack-delay-ms <n>` (the pack waits once its archive file is made, before its
+//! `--test-box-sample-ms <n>`, `--test-box-load-window-ms <n>`,
+//! `--test-box-pack-delay-ms <n>` (the pack waits once its archive file is made, before its
 //! first byte), `--test-box-short-memory-ms <n>` (the first try of each file call that waits for memory fails, and each
 //! wait lasts `n` ms), `--test-box-sampler-fail true|false`, `--test-box-free-percent <1-100>`,
 //! `--test-box-drain-lease-ms <n>`, `--test-box-drain-lapse-ms <n>`, `--test-box-drain-lock-ms <n>`, `--test-box-now <unix s>`,
@@ -272,6 +273,8 @@ enum Seam {
     DotnetLimitMs,
     /// `--test-box-sample-ms <n>`: the period of the run's samples of its machine.
     SampleMs,
+    /// `--test-box-load-window-ms <n>`: how long each load window of a critical run measures.
+    LoadWindowMs,
     /// `--test-box-pack-delay-ms <n>`: how long the run's pack waits once its archive file is made, before its first
     /// byte.
     PackDelayMs,
@@ -385,6 +388,7 @@ impl Seam {
             "--test-lfs-budget-bytes" => Some(Seam::LfsBudgetBytes),
             "--test-dotnet-limit-ms" => Some(Seam::DotnetLimitMs),
             "--test-box-sample-ms" => Some(Seam::SampleMs),
+            "--test-box-load-window-ms" => Some(Seam::LoadWindowMs),
             "--test-box-pack-delay-ms" => Some(Seam::PackDelayMs),
             "--test-box-short-memory-ms" => Some(Seam::ShortMemoryMs),
             "--test-box-sampler-fail" => Some(Seam::SamplerFail),
@@ -444,6 +448,7 @@ impl Seam {
             Seam::LfsBudgetBytes => "--test-lfs-budget-bytes",
             Seam::DotnetLimitMs => "--test-dotnet-limit-ms",
             Seam::SampleMs => "--test-box-sample-ms",
+            Seam::LoadWindowMs => "--test-box-load-window-ms",
             Seam::PackDelayMs => "--test-box-pack-delay-ms",
             Seam::ShortMemoryMs => "--test-box-short-memory-ms",
             Seam::SamplerFail => "--test-box-sampler-fail",
@@ -547,6 +552,7 @@ fn set_seam(seams: &mut BoxSeams, seam: Seam, value: Result<Option<String>, Prob
         Seam::LfsBudgetBytes => seams.lfs_budget_bytes = Some(crate::values::above_zero(name, &value)?),
         Seam::DotnetLimitMs => seams.dotnet_limit_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::SampleMs => seams.sample_ms = Some(crate::values::above_zero(name, &value)?),
+        Seam::LoadWindowMs => seams.load_window_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::PackDelayMs => seams.pack_delay_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::ShortMemoryMs => seams.short_memory_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::SamplerFail => seams.sampler_fail = crate::values::true_or_false(name, &value)?,

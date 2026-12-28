@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gate_args::BoxSeams;
+use gate_wire::load::WINDOW;
 use gate_wire::slots::CRITICAL_LIMIT;
 use gate_wire::{BACK_COMMITS_FAILED, PathForm, Payload, Refusal, bare_stem, refused_line};
 
@@ -56,6 +57,8 @@ pub struct Watches {
     pub drain: DrainSeams,
     /// How long a critical run may hold the builder: [`CRITICAL_LIMIT`], or `--test-box-critical-limit-ms`.
     pub critical_limit: Duration,
+    /// How long each load window of a critical run measures: [`WINDOW`], or `--test-box-load-window-ms`.
+    pub load_window: Duration,
     /// When the run verb started, taken as its watches are read ([`started_at`]). The pack after a kill measures the
     /// PC's backstop from it ([`pack_after_kill`](brought_back::pack_after_kill)).
     pub started: Instant,
@@ -147,6 +150,7 @@ impl Watches {
             (false, None) => Sampler::Machine,
         };
         Watches {
+            load_window: seams.load_window_ms.map_or(WINDOW, Duration::from_millis),
             periods,
             sampler,
             budget: outputs::budget(seams),

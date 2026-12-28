@@ -98,6 +98,7 @@ pub(super) fn in_work_folder(
         adjusted: Cell::new(None),
         started,
         admitted,
+        load_said: Cell::new(false),
     };
     // The MSYS keeper (`boxside::msys`): up once the heartbeat beats and before the checkout's first git call, held
     // until the run returns, so no MSYS start of the run can leave Git's shared section locked. A stop ends the wait

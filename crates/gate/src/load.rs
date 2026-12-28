@@ -16,46 +16,19 @@ use std::time::{Duration, Instant};
 
 use gate_state::v1::{self, Claim};
 use gate_win32::{AdapterUse, Gpu3dWindow, Interrupt, Job, SystemTimes, system_times};
+use gate_wire::load::{CpuFigures, ProcessLoad, cpu_lines, gained_cores, shown_command};
+pub(crate) use gate_wire::load::{WINDOW, When};
 use proc_table::system_list::{self, ProcessCpu};
 
 use crate::console::Console;
 use crate::slots::{Liveness, epoch_ms, gate_liveness, is_claim_file};
 
-/// How long a window measures, unless the suite's seam shortens it.
-pub(crate) const WINDOW: Duration = Duration::from_secs(3);
 /// How long past the window the GPU's reading may take before its line says it timed out.
 const GPU_GRACE: Duration = Duration::from_secs(5);
-/// How many processes a window lists at most, busiest first.
-const LISTED: usize = 8;
-/// The cores a process must use, strictly more than, to be listed.
-const LISTED_FLOOR: f64 = 0.01;
-/// `FILETIME` ticks (100 ns) in a second.
-const TICKS_PER_SECOND: f64 = 10_000_000.0;
 /// The idle process, whose time is the processors' idle time and never a load.
 const IDLE_PID: u32 = 0;
-/// The characters of another gate's command its load line shows at most, so the line stays far shorter than the
-/// console tail's cut and the tail still finds the block.
-const COMMAND_SHOWN: usize = 200;
 /// The name of the thread that reads the GPU's 3D use.
 const GPU_THREAD: &str = "gate-gpu-load";
-
-/// Which end of the held machine a window measures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum When {
-    /// After the holds line, before the command starts.
-    Start,
-    /// After the command and what it left have ended, before the verdict.
-    End,
-}
-
-impl When {
-    fn as_str(self) -> &'static str {
-        match self {
-            When::Start => "start",
-            When::End => "end",
-        }
-    }
-}
 
 /// The gate a window is measured for: its own pid and start, the state root its claims are under, the job of its
 /// command once it has one, the window's length, and the console interrupt that ends the window early.
@@ -66,14 +39,6 @@ pub(crate) struct Measuring<'a> {
     pub job: Option<&'a Job>,
     pub window: Duration,
     pub interrupt: Option<Interrupt>,
-}
-
-/// One process's CPU over a window.
-#[derive(Clone, Debug, PartialEq)]
-struct ProcessLoad {
-    name: String,
-    pid: u32,
-    cores: f64,
 }
 
 /// What one claim file of the state root says, as the window's lines show it.
@@ -109,13 +74,35 @@ struct Sample {
 /// Measures the machine's load over `measuring`'s window and gathers its lines as notes for the log, never said on the
 /// console: the window's whole cost is its length. The lines gathered, so the log's tail can leave them out.
 pub(crate) fn log_load(when: When, measuring: &Measuring<'_>, processors: usize, console: &mut Console) -> Vec<String> {
+    let (mut sample, problems) = sampled(when, measuring, processors);
+    let live = |pid, start_ms| !matches!(gate_liveness(pid, start_ms), Liveness::Gone);
+    sample.claims = claim_lines(read_claims(measuring.root), (measuring.pid, measuring.start_ms), live);
+    let mut said = lines(when, &sample);
+    said.extend(problems);
+    console.note_block(&said);
+    said
+}
+
+/// The machine's lines of a window as a box says them: `measuring`'s own process and job alone are the run's tree, no
+/// claim is read, and a `failing` sampler's window says it cannot read the CPU times. The CPU and GPU lines, then the
+/// problem lines.
+pub(crate) fn machine_block(when: When, measuring: &Measuring<'_>, processors: usize, failing: bool) -> (Vec<String>, Vec<String>) {
+    let (mut sample, problems) = sampled(when, measuring, processors);
+    if failing {
+        sample.busy = Err("cannot read the system's CPU times: --test-box-sampler-fail (test seam only)".to_owned());
+    }
+    (machine_lines(when, &sample), problems)
+}
+
+/// Measures the window of `measuring`: the sample with no claim in it yet, and the problem lines.
+fn sampled(when: When, measuring: &Measuring<'_>, processors: usize) -> (Sample, Vec<String>) {
     let mut own = HashSet::from([measuring.pid]);
     let listed_before = own_job(measuring.job, &mut own);
     let measured = measure(measuring.window, measuring.interrupt);
     let listed_after = own_job(measuring.job, &mut own);
     let mut problems: Vec<String> = listed_before.err().or(listed_after.err()).into_iter().collect();
     problems.extend(measured.problems);
-    let live = |pid, start_ms| !matches!(gate_liveness(pid, start_ms), Liveness::Gone);
+    let problems = problems.iter().map(|problem| format!("{}: {problem}", when.prefix())).collect();
     let sample = Sample {
         seconds: measured.seconds,
         processors,
@@ -123,12 +110,9 @@ pub(crate) fn log_load(when: When, measuring: &Measuring<'_>, processors: usize,
         processes: measured.processes,
         own,
         gpu: measured.gpu,
-        claims: claim_lines(read_claims(measuring.root), (measuring.pid, measuring.start_ms), live),
+        claims: Vec::new(),
     };
-    let mut said = lines(when, &sample);
-    said.extend(problems.iter().map(|problem| format!("gate: load at {}: {problem}", when.as_str())));
-    console.note_block(&said);
-    said
+    (sample, problems)
 }
 
 /// Adds the pids of `job`'s processes to `own`, or says why they cannot be listed.
@@ -301,25 +285,7 @@ fn busy_share(before: io::Result<SystemTimes>, after: io::Result<SystemTimes>) -
         (Err(error), _) | (_, Err(error)) => return Err(format!("cannot read the system's CPU times: {error}")),
     };
     let total = (after.kernel + after.user).saturating_sub(before.kernel + before.user);
-    let idle = after.idle.saturating_sub(before.idle);
-    if total == 0 {
-        return Err("the system's CPU times did not move over the window".to_owned());
-    }
-    Ok(ticks_f64(total.saturating_sub(idle)) / ticks_f64(total))
-}
-
-/// The cores a process used gaining `after - before` ticks of CPU over `seconds`.
-fn gained_cores(before: u64, after: u64, seconds: f64) -> f64 {
-    if seconds <= 0.0 {
-        return 0.0;
-    }
-    ticks_f64(after.saturating_sub(before)) / TICKS_PER_SECOND / seconds
-}
-
-/// A count of ticks as a float; a count past 2^53 loses its lowest digits, which no window's gain reaches.
-#[expect(clippy::cast_precision_loss, reason = "a window's ticks stay far below 2^53")]
-fn ticks_f64(ticks: u64) -> f64 {
-    ticks as f64
+    gate_wire::load::busy_share(after.idle.saturating_sub(before.idle), total)
 }
 
 /// Every claim file of the root's claims folder, by file name, each read or why it could not be; a folder that does
@@ -373,29 +339,11 @@ fn claim_lines(read: Vec<Result<Claim, String>>, own: (u32, u64), live: impl Fn(
         .collect()
 }
 
-/// `command` as one line of at most [`COMMAND_SHOWN`] characters: its line breaks become spaces, and a longer one is
-/// cut after a whole character and ends in `…`.
-fn shown_command(command: &str) -> String {
-    let one_line = command.replace(['\r', '\n'], " ");
-    if one_line.chars().count() <= COMMAND_SHOWN {
-        return one_line;
-    }
-    one_line.chars().take(COMMAND_SHOWN - 1).chain(['…']).collect()
-}
-
 /// The lines of `sample` measured at `when`: the busy cores, the busiest processes outside the gate's own tree and the
 /// remainder no listed process accounts for, the GPU's 3D use, and the other gates' claims.
 fn lines(when: When, sample: &Sample) -> Vec<String> {
-    let at = format!("gate: load at {}", when.as_str());
-    let mut lines = cpu_lines(&at, sample);
-    match &sample.gpu {
-        Ok(adapters) => lines.extend(
-            adapters
-                .iter()
-                .map(|adapter| format!("{at}: GPU 3D {:.0}% on adapter {}", adapter.percent, adapter.luid)),
-        ),
-        Err(why) => lines.push(format!("{at}: GPU 3D: counter unavailable ({why})")),
-    }
+    let at = when.prefix();
+    let mut lines = machine_lines(when, sample);
     if sample.claims.is_empty() {
         lines.push(format!("{at}: other gates: none"));
     }
@@ -406,44 +354,36 @@ fn lines(when: When, sample: &Sample) -> Vec<String> {
     lines
 }
 
-/// The CPU lines of `sample`, each starting `at`: the headline, the busiest processes outside the gate's own tree and
-/// the unattributed remainder; when the machine's busy cores cannot be read, the line saying why and the processes.
-fn cpu_lines(at: &str, sample: &Sample) -> Vec<String> {
-    let (own, outside): (Vec<&ProcessLoad>, Vec<&ProcessLoad>) = sample.processes.iter().partition(|process| sample.own.contains(&process.pid));
-    let mut busiest: Vec<&ProcessLoad> = outside.iter().copied().filter(|process| process.cores > LISTED_FLOOR).collect();
-    busiest.sort_by(|a, b| b.cores.total_cmp(&a.cores).then(a.pid.cmp(&b.pid)));
-    busiest.truncate(LISTED);
-    let listed = busiest
-        .iter()
-        .map(|process| format!("{at}:   {} {} {:.2} cores", process.name, process.pid, process.cores));
-    let Ok(share) = sample.busy.as_ref() else {
-        let why = sample.busy.as_ref().err().map_or("", String::as_str);
-        return std::iter::once(format!("{at}: {why}")).chain(listed).collect();
-    };
-    let own_cores: f64 = own.iter().map(|process| process.cores).sum();
-    let listed_cores: f64 = busiest.iter().map(|process| process.cores).sum();
-    let busy = (share * processors_f64(sample.processors) - own_cores).max(0.0);
-    let unattributed = (busy - listed_cores).max(0.0);
-    let headline = format!(
-        "{at} over {:.1} s: {busy:.2} of {} cores busy outside this gate",
-        sample.seconds, sample.processors
+/// The CPU and GPU lines of `sample` measured at `when`.
+fn machine_lines(when: When, sample: &Sample) -> Vec<String> {
+    let at = when.prefix();
+    let mut lines = cpu_lines(
+        when,
+        &CpuFigures {
+            seconds: sample.seconds,
+            processors: sample.processors,
+            busy: &sample.busy,
+            processes: &sample.processes,
+            own: &sample.own,
+        },
     );
-    std::iter::once(headline)
-        .chain(listed)
-        .chain(std::iter::once(format!("{at}:   unattributed {unattributed:.2} cores")))
-        .collect()
-}
-
-/// A processor count as a float.
-#[expect(clippy::cast_precision_loss, reason = "a processor count stays far below 2^53")]
-fn processors_f64(processors: usize) -> f64 {
-    processors as f64
+    match &sample.gpu {
+        Ok(adapters) => lines.extend(
+            adapters
+                .iter()
+                .map(|adapter| format!("{at}: GPU 3D {:.0}% on adapter {}", adapter.percent, adapter.luid)),
+        ),
+        Err(why) => lines.push(format!("{at}: GPU 3D: counter unavailable ({why})")),
+    }
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use gate_state::v1::ClaimKind;
     use jiff::Timestamp;
+
+    use gate_wire::load::{COMMAND_SHOWN, LISTED};
 
     use super::*;
 
