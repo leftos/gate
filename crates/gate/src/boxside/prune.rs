@@ -32,9 +32,11 @@
 //! `.git` folder without `HEAD`, `objects` and `refs`, is skipped; and a link inside a folder is removed as itself.
 //! Both modes first read the builder's drain barrier, read only ([`drain::barrier_stands`]), and the keyed prune reads
 //! it again before each key: while it stands, the age prune touches nothing and the keyed prune keeps each key left. A
-//! barrier that cannot be read fails the prune. Once its sweep is done, the age prune runs `git gc --auto` in each bare
+//! barrier that cannot be read fails the prune. A critical claim that stands ([`slots::critical_stands`]), a measuring
+//! run having the builder, is read beside the barrier each time and holds the prune back the same way. Once its sweep
+//! is done, the age prune runs `git gc --auto` in each bare
 //! repository, one at a time in name order, since the preflight has turned off the gc a push to one would start: only in a root
-//! [`gate_win32::check_work_root`] passes, and each only while the barrier, read again before it, does not stand. A gc
+//! [`gate_win32::check_work_root`] passes, and each only while neither the barrier nor a critical claim, read again before it, stands. A gc
 //! that fails is said and the next goes on.
 
 use std::cell::RefCell;
@@ -60,7 +62,7 @@ use crate::answer::{FAILED_STATUS, USAGE_STATUS};
 use crate::boxside::forward::{ClientGone, OutputLock};
 use crate::boxside::preflight::{Git, GitClass, GitFailure, GitOutput, GitStep, Pipe, Shared, Streams, is_folder_itself, written_beneath};
 use crate::boxside::run::{FILE_FLAG_OPEN_REPARSE_POINT, LOCK_VIOLATION, SHARING_VIOLATION};
-use crate::boxside::{drain, stamping};
+use crate::boxside::{drain, slots, stamping};
 use crate::console::Console;
 
 /// How long a work folder goes unused before a sweep removes it.
@@ -152,12 +154,12 @@ fn aged(root: &str, now: SystemTime, seams: &BoxSeams, console: &mut Console) ->
 /// the records of a key whose folder is gone, then those of the cap pass ([`Sweep::cap_removed`]), the size of each
 /// folder read by `reads`, then those of the floor pass ([`Sweep::floor_removed`]), the space of the root's volume read
 /// by `reads`; says each folder removed and how many, with a line on stderr for each key kept for a failure, then runs
-/// gc in each bare repository ([`Gc::bares_collected`]), and gives 0. Under a standing drain barrier, judged at the time
-/// `seams` give, it says so and touches nothing. Else the line saying why the sweep ended, or the barrier could not be
+/// gc in each bare repository ([`Gc::bares_collected`]), and gives 0. Under a standing drain barrier or a critical claim ([`barred`]), judged at
+/// the time `seams` give, it says so and touches nothing. Else the line saying why the sweep ended, or the barrier could not be
 /// read. A root or work folder that is not there holds nothing to remove.
 fn aged_with(root: &str, now: SystemTime, seams: &BoxSeams, reads: &Reads<'_>, console: &mut Console) -> Result<u32, String> {
-    if drained(root, seams)? {
-        stamping::out(console, "gate: remote prune skipped: the builder is drained");
+    if let Some(why) = barred(root, seams)? {
+        stamping::out(console, &format!("gate: remote prune skipped: {why}"));
         return Ok(0);
     }
     let Some(sweep) = Sweep::opened(root, now, Mode::Aged, console)? else {
@@ -377,8 +379,8 @@ impl Gc<'_> {
             return Ok(false);
         }
         for name in names {
-            if drained(self.root, self.seams)? {
-                stamping::out(console, "gate: remote prune gc stopped: the builder is drained");
+            if let Some(why) = barred(self.root, self.seams)? {
+                stamping::out(console, &format!("gate: remote prune gc stopped: {why}"));
                 return Ok(true);
             }
             match self.collected(&name, console) {
@@ -444,16 +446,24 @@ impl Gc<'_> {
     }
 }
 
-/// Whether the drain barrier stands under the root `root`, given without a trailing separator, at the time `seams`
-/// give ([`drain::barrier_stands`]); else the line saying the prune failed for why it could not be read.
-fn drained(root: &str, seams: &BoxSeams) -> Result<bool, String> {
-    drain::barrier_stands(Path::new(&root_name(root)), seams).map_err(|why| format!("gate: remote prune failed: {why}"))
+/// Why no prune may touch the root `root`, given without a trailing separator, at the time `seams` give: the drain
+/// barrier stands ([`drain::barrier_stands`]), or a measuring run has the builder ([`slots::critical_stands`]); `None`
+/// when it may. Both are only read. Else the line saying the prune failed for why one could not be.
+fn barred(root: &str, seams: &BoxSeams) -> Result<Option<&'static str>, String> {
+    let root = root_name(root);
+    let root = Path::new(&root);
+    let failed = |why: String| format!("gate: remote prune failed: {why}");
+    if drain::barrier_stands(root, seams).map_err(failed)? {
+        return Ok(Some("the builder is drained"));
+    }
+    let measuring = slots::critical_stands(root, seams).map_err(failed)?;
+    Ok(measuring.then_some("the builder is held for a measuring run"))
 }
 
-/// Says each key of `keys` kept, the builder being drained.
-fn kept_drained(keys: &[String], console: &mut Console) {
+/// Says each key of `keys` kept, for `why` ([`barred`]).
+fn kept_barred(keys: &[String], why: &str, console: &mut Console) {
     for key in keys {
-        stamping::out(console, &format!("gate: remote kept {}: the builder is drained", escaped(key)));
+        stamping::out(console, &format!("gate: remote kept {}: {why}", escaped(key)));
     }
 }
 
@@ -471,8 +481,8 @@ fn named(root: &str, keys: &[String], seams: &BoxSeams, now: SystemTime, console
         }
         return Ok(u32::from(FAILED_STATUS));
     }
-    if drained(root, seams)? {
-        kept_drained(keys, console);
+    if let Some(why) = barred(root, seams)? {
+        kept_barred(keys, why, console);
         return Ok(0);
     }
     let Some(mut sweep) = Sweep::opened(root, now, Mode::Named, console)? else {
@@ -845,8 +855,8 @@ impl Sweep {
     fn named_keys(&self, keys: &[String], seams: &BoxSeams, console: &mut Console) -> Result<bool, String> {
         let mut failed = false;
         for (at, key) in keys.iter().enumerate() {
-            if drained(&self.root, seams)? {
-                kept_drained(keys.get(at..).unwrap_or_default(), console);
+            if let Some(why) = barred(&self.root, seams)? {
+                kept_barred(keys.get(at..).unwrap_or_default(), why, console);
                 break;
             }
             match self.pruned_key(key, Mode::Named, console) {
@@ -1281,6 +1291,7 @@ mod tests {
     use gate_router::escaped;
     use gate_win32::DiskSpace;
     use gate_wire::GIB;
+    use gate_wire::slots::{Claim, SessionClaim, SessionKind};
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
     use super::{
@@ -1298,7 +1309,7 @@ mod tests {
 
     #[test]
     #[expect(clippy::expect_used, reason = "a test that cannot make or remove its root must fail loudly")]
-    fn the_gc_reads_the_barrier_before_each_bare_and_stops_under_a_standing_one() {
+    fn the_gc_reads_the_barrier_and_the_critical_claim_before_each_bare_and_stops_under_either() {
         let root = crate::test_support::temp_dir().join(format!("gate-prune-gc-drained-{}", std::process::id()));
         if root.exists() {
             fs::remove_dir_all(&root).expect("an earlier root can be removed");
@@ -1318,7 +1329,18 @@ mod tests {
             root_walk_stop: Some(walk_stop.clone()),
             ..BoxSeams::default()
         };
-        let (standing, lapsed) = (at(2000), at(2800));
+        // A critical claim got the builder just as the barrier lapsed, its session last called then.
+        fs::create_dir_all(root.join("slots")).expect("the slots folder can be made");
+        fs::create_dir_all(root.join(r"drain\sessions")).expect("the sessions folder can be made");
+        let claim = SessionClaim {
+            kind: SessionKind::Critical {
+                admitted: Some("1970-01-01T00:46:40Z".to_owned()),
+            },
+            ..SessionClaim::capped("c1", "pc1", "bench", "bench", "1970-01-01T00:46:40Z")
+        };
+        fs::write(root.join(r"slots\64.json"), Claim::Session(claim).text()).expect("the claim can be written");
+        fs::write(root.join(r"drain\sessions\c1"), r#"{"Called":2800}"#).expect("the session can be written");
+        let (standing, measuring, lapsed) = (at(1000), at(2850), at(3000));
         let gc = |seams| {
             Gc {
                 root: &text,
@@ -1330,12 +1352,14 @@ mod tests {
         };
 
         let under_barrier = gc(&standing);
+        let beside_a_measuring_run = gc(&measuring);
         let after_lapse = gc(&lapsed);
 
         drop(root_folder);
         fs::remove_dir_all(&root).expect("the root can be removed");
         assert_eq!(under_barrier, Ok(true), "a standing barrier stops the gc before the bare");
-        assert_eq!(after_lapse, Ok(false), "a lapsed one lets it run");
+        assert_eq!(beside_a_measuring_run, Ok(true), "a critical claim stops it the same way");
+        assert_eq!(after_lapse, Ok(false), "once both are over it runs");
     }
 
     #[test]

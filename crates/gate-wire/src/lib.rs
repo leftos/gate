@@ -695,6 +695,16 @@ impl Payload {
         }
     }
 
+    /// Whether the call is of a critical run, which takes the whole builder to measure on it, `Critical`: true or false,
+    /// false when the key is absent or null; else the usage line saying it is not true or false.
+    pub fn critical(&self) -> Result<bool, String> {
+        match self.object.get("Critical") {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(critical)) => Ok(*critical),
+            Some(_) => Err("gate: box payload Critical is not true or false".to_owned()),
+        }
+    }
+
     /// The run's `DesktopWait`: whole seconds from 1 to 2147483647, how long the box may wait for the builder's
     /// desktop; `None` when the key is absent or null. Else the usage line.
     pub fn desktop_wait(&self) -> Result<Option<u64>, String> {
@@ -1926,6 +1936,12 @@ pub enum Refusal {
     Drain,
     /// Every one of the builder's own slots is held.
     Full,
+    /// Another session's critical claim holds the whole builder.
+    Critical,
+    /// This critical run waits for work that is still going on the builder.
+    Going,
+    /// The run is critical and the builder has no slot count that reads.
+    Uncounted,
     /// The data channel did not complete: nothing was installed. A pull's outputs archive is kept; a put's stage is
     /// removed.
     Channel,
@@ -1951,6 +1967,9 @@ impl Refusal {
             Refusal::Lfs => "lfs",
             Refusal::Drain => "drain",
             Refusal::Full => "full",
+            Refusal::Critical => "critical",
+            Refusal::Going => "going",
+            Refusal::Uncounted => "uncounted",
             Refusal::Channel => "channel",
             Refusal::Lock => "lock",
             Refusal::Wedged => "wedged",
@@ -2697,6 +2716,9 @@ mod tests {
                 (Refusal::Lfs, "lfs"),
                 (Refusal::Drain, "drain"),
                 (Refusal::Full, "full"),
+                (Refusal::Critical, "critical"),
+                (Refusal::Going, "going"),
+                (Refusal::Uncounted, "uncounted"),
                 (Refusal::Channel, "channel"),
                 (Refusal::Lock, "lock"),
                 (Refusal::Wedged, "wedged"),
@@ -2747,6 +2769,20 @@ mod tests {
                 let asked = payload(&json!({ "Pc": bad, "Repo": bad }));
                 assert_eq!(asked.pc(), Err("gate: box payload Pc is not a text".to_owned()), "{bad}");
                 assert_eq!(asked.repo(), Err("gate: box payload Repo is not a text".to_owned()), "{bad}");
+            }
+        }
+
+        #[test]
+        fn critical_is_a_bool_that_defaults_to_false() {
+            assert_eq!(payload(&json!({})).critical(), Ok(false));
+            assert_eq!(payload(&json!({ "Critical": null })).critical(), Ok(false));
+            assert_eq!(payload(&json!({ "Critical": true })).critical(), Ok(true));
+            assert_eq!(payload(&json!({ "Critical": false })).critical(), Ok(false));
+            for other in [json!("yes"), json!(1), json!([])] {
+                assert_eq!(
+                    payload(&json!({ "Critical": other })).critical(),
+                    Err("gate: box payload Critical is not true or false".to_owned())
+                );
             }
         }
 

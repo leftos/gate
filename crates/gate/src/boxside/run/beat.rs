@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 use gate_args::BoxSeams;
 use gate_watchdog::Pump;
 use gate_win32::{Job, NamedEvent};
+use gate_wire::slots::{CRITICAL_LIMIT, critical_left, limit_passed_line};
 
 use crate::boxside::forward::{ClientGone, OutputLock};
 use crate::boxside::heartbeat;
-use crate::boxside::run::{Look, look};
+use crate::boxside::run::{FAILED_STATUS, Look, look};
+use crate::boxside::slots;
 use crate::boxside::stamping;
 use crate::boxside::stop::Ending;
 use crate::console::Console;
@@ -38,6 +40,27 @@ pub(in crate::boxside) struct Beat<'a> {
     /// When the run verb started ([`started_at`]), which the pack after a kill measures the PC's backstop from
     /// ([`pack_after_kill`]).
     pub(super) started: Instant,
+    /// When a critical run got the builder, in UTC, as its claim says; `None` for any other run.
+    pub(super) admitted: Option<&'a str>,
+}
+
+impl Beat<'_> {
+    /// What is left of the time a critical run may hold the builder ([`CRITICAL_LIMIT`], `--test-box-critical-limit-ms`),
+    /// on the clock its claim was stamped by; `None` for any other run.
+    pub(super) fn hold_left(&self) -> Option<Duration> {
+        let limit = self.seams.critical_limit_ms.map_or(CRITICAL_LIMIT, Duration::from_millis);
+        self.admitted.map(|admitted| critical_left(admitted, slots::now(self.seams), limit))
+    }
+
+    /// Ends a critical run whose hold of the builder reached its limit before its command started: its line said, and
+    /// [`FAILED_STATUS`].
+    pub(super) fn hold_lasts(&self, console: &mut Console) -> Result<(), u32> {
+        if self.hold_left().is_some_and(|left| left.is_zero()) {
+            self.say(console, &limit_passed_line());
+            return Err(FAILED_STATUS);
+        }
+        Ok(())
+    }
 }
 
 /// The run's stop signal as the box looks at it ([`look`]): set is a stop, unset none, and one that cannot be read is

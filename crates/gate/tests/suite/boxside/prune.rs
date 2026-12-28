@@ -1473,3 +1473,99 @@ fn a_relative_root_is_refused() {
         "{outcome:?}"
     );
 }
+
+/// Makes a critical claim of the session `c1` under `root` that got the builder at the Unix second [`T`], its session
+/// last called then.
+fn held_for_measuring(root: &Path) {
+    let admitted = jiff::Timestamp::from_second(i64::try_from(T).expect("a second"))
+        .expect("a time")
+        .to_string();
+    fs::create_dir_all(root.join("slots")).expect("the slots folder can be made");
+    fs::create_dir_all(root.join(r"drain\sessions")).expect("the sessions folder can be made");
+    let claim = json!({
+        "v": 1, "kind": "session", "session": "c1", "pc": "pc1", "repo": "bench", "command": "bench", "taken": admitted,
+        "critical": true, "admitted": admitted,
+    });
+    fs::write(root.join(r"slots\64.json"), claim.to_string()).expect("the claim can be written");
+    fs::write(root.join(r"drain\sessions\c1"), json!({ "Called": T }).to_string()).expect("the record can be written");
+}
+
+/// The holder of the session `c1` under `root` as its box run holds it: open, shared with no one.
+fn session_holder(root: &Path) -> File {
+    File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(root.join(r"drain\sessions\c1.7"))
+        .expect("the holder can be held")
+}
+
+/// The keyed prune of `k` under `root` with its judgements at the Unix second `now`, run to its end.
+fn prune_k_at(case: &Case, root: &Path, now: u64) -> Outcome {
+    let (root, stop, now) = (shown(root), shown(&case.folder()), now.to_string());
+    let words = [
+        "box",
+        "--test-box-now",
+        &now,
+        "--test-box-root-walk-stop",
+        &stop,
+        "prune",
+        "--root",
+        &root,
+        "--keys",
+        "k",
+    ];
+    finish(bare_box_command(case, &words))
+}
+
+#[test]
+fn no_prune_sweeps_while_a_critical_claim_s_session_is_held_open_past_its_last_call() {
+    let case = Case::new("prune_critical_held");
+    let root = root_with_k(&case);
+    age_k(&root);
+    let bare = root.join("a.git");
+    bare_due_gc(&case, &bare);
+    held_for_measuring(&root);
+    let holder = session_holder(&root);
+
+    let aged = prune_at(&case, &root, T + 500);
+    let keyed = prune_k_at(&case, &root, T + 500);
+    drop(holder);
+
+    assert_eq!(aged.code, Some(0), "{aged:?}");
+    assert_eq!(
+        aged.stdout, "gate: remote prune skipped: the builder is held for a measuring run\n",
+        "{aged:?}"
+    );
+    assert_eq!(keyed.code, Some(0), "{keyed:?}");
+    assert_eq!(
+        keyed.stdout, "gate: remote kept k: the builder is held for a measuring run\n",
+        "{keyed:?}"
+    );
+    assert_k_kept(&root, &aged);
+    assert!(!root.join("pruned").exists(), "nothing is made: {aged:?}");
+    assert!(!root.join(r"drain\lock").exists(), "no drain lock is taken: {aged:?}");
+    assert_eq!(loose_objects(&case, &bare), "count: 2", "no gc runs: {aged:?}");
+}
+
+#[test]
+fn a_prune_sweeps_beside_a_critical_claim_that_is_dead_and_leaves_its_files() {
+    for (name, now, held) in [("prune_critical_lapsed", T + 500, false), ("prune_critical_old", T + 661, true)] {
+        let case = Case::new(name);
+        let root = root_with_k(&case);
+        age_k(&root);
+        held_for_measuring(&root);
+        fs::write(root.join(r"drain\sessions\c1.7"), "").expect("a dead holder can be written");
+        let holder = held.then(|| session_holder(&root));
+
+        let outcome = prune_at(&case, &root, now);
+        drop(holder);
+
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+        assert_k_gone(&root, &outcome);
+        for file in [r"slots\64.json", r"drain\sessions\c1", r"drain\sessions\c1.7"] {
+            assert!(root.join(file).is_file(), "the prune only reads: {file}: {outcome:?}");
+        }
+    }
+}

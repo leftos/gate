@@ -110,6 +110,8 @@ impl Request<'_> {
         let nonce = payload.nonce()?;
         let outputs = Asked::new((&globs, &failure), full, key, nonce, payload.output_folder(work)?)?;
         let (timeout, host) = (payload.timeout()?, payload.optional_text("Host")?);
+        // Judged here, before the admission; the run's take of the builder reads it.
+        payload.critical()?;
         // Read and judged here; the run refuses it once read, before its admission and its work lock.
         let run_lock = payload.run_lock()?;
         // A run of the builder's desktop has to say how long it may wait for one; a wait no run asks for is ignored,

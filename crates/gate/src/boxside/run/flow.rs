@@ -38,13 +38,14 @@ use crate::run::{Written, written};
 #[cfg(doc)]
 use crate::boxside::run::{command, command_variables, ended_whole, missing_snapshot, watch_of};
 
-/// The run once the lock is held, its verb started at `started`: `Ok` with the status after the back commit, or `Err`
+/// The run once the lock is held, its verb started at `started` and, for a critical one, the builder got at
+/// `admitted`: `Ok` with the status after the back commit, or `Err`
 /// with the status of a run that ended before it, its lines said. The heartbeat starts once the subfolder is checked
 /// and stops on every way out.
 pub(super) fn in_work_folder(
     request: &Request<'_>,
     stop: &Rc<NamedEvent>,
-    (seams, started): (&BoxSeams, Instant),
+    (seams, started, admitted): (&BoxSeams, Instant, Option<&str>),
     console: &mut Console,
 ) -> Result<u32, u32> {
     // Before the run's first git call, so no lock an earlier run's ended git left fails it.
@@ -96,6 +97,7 @@ pub(super) fn in_work_folder(
         stop: StopSignal::sharing(stop, request.job, &unread_said),
         adjusted: Cell::new(None),
         started,
+        admitted,
     };
     // The MSYS keeper (`boxside::msys`): up once the heartbeat beats and before the checkout's first git call, held
     // until the run returns, so no MSYS start of the run can leave Git's shared section locked. A stop ends the wait

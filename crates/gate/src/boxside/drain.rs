@@ -247,6 +247,33 @@ pub(crate) fn barrier_stands(root: &Path, seams: &BoxSeams) -> Result<bool, Stri
     Ok(read.is_some_and(|(text, written)| matches!(barrier_of(&text, written, Clock::of(seams)), Barrier::Standing(_))))
 }
 
+/// Whether the session `id` is live for a call of its own under the held root `held` at `root`, as
+/// [`State::own_session_live`] judges it at the time `seams` give, but read only: no lock is taken and no dead holder is
+/// removed. A holder counts while it is held open, however long ago the session last called. Else why the sessions could
+/// not be read.
+pub(super) fn session_stands(held: &File, root: &Path, id: &str, seams: &BoxSeams) -> Result<bool, String> {
+    let path = root.join(DRAIN).join(SESSIONS);
+    let unread = |error: io::Error| cannot("read", &path, &error);
+    let Some(drain) = existing(held, DRAIN).map_err(unread)? else {
+        return Ok(false);
+    };
+    let Some(folder) = existing(&drain, SESSIONS).map_err(unread)? else {
+        return Ok(false);
+    };
+    for name in gate_win32::names_beneath(&folder).map_err(unread)? {
+        let Some(name) = name.to_str().filter(|name| holder_of(name) == Some(id)) else {
+            continue;
+        };
+        match existing(&folder, name) {
+            Ok(_) => {}
+            Err(error) if matches!(error.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)) => return Ok(true),
+            Err(error) => return Err(cannot("read", &path.join(name), &error)),
+        }
+    }
+    let record = read_text(&folder, id).map_err(|error| cannot("read", &path.join(id), &error))?;
+    Ok(record.is_some_and(|(text, written)| Clock::of(seams).within_lease(Record::of(&text, written).called)))
+}
+
 /// The ids of the processes the job `job` holds; none when no job has the name or it holds none. Else the system's
 /// error, so a job the box may not list holds the drain open.
 fn job_processes(job: &str) -> io::Result<Vec<u32>> {

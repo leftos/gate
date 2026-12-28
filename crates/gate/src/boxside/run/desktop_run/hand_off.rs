@@ -197,6 +197,7 @@ enum Exchanged {
 /// said once the command is taken into the job, still suspended, and before the stop signal is looked at; a command
 /// the helper could not create is said after the marker, as a command that could not be started (127).
 pub(super) fn hand_off(here: &Here<'_, '_>, console: &mut Console) -> Result<Ran, DesktopEnd> {
+    here.beat.hold_lasts(console).map_err(DesktopEnd::Ended)?;
     let program = identity_of(&here.prepared.application).map_err(|error| here.machinery(with_error(PROGRAM_UNREAD, &error), console))?;
     let (job, mut process_lines) = match box_run_job(here.request.job, true) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
@@ -246,6 +247,7 @@ pub(super) fn hand_off(here: &Here<'_, '_>, console: &mut Console) -> Result<Ran
     let mut stopper = Stopper { job: &job, armed: true };
     let spec = Spec {
         timeout: here.one.timeout,
+        hold_left: beat.hold_left(),
         host: escaped(here.request.host),
         spoken: escaped(&here.one.words.join(" ")),
         nonce: here.request.nonce,

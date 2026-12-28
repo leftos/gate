@@ -7097,7 +7097,7 @@ impl CheckoutSaid {
 /// What starts the box's line saying what it sent over a data channel ([`gate_wire::channel_sent_line`]).
 const CHANNEL_SENT: &str = "gate: data channel sent ";
 
-/// The start marker, the thirteen refusal tags, the two kill tags, the prefixes of the adjusted line, the peak commit
+/// The start marker, the refusal tags, the two kill tags, the prefixes of the adjusted line, the peak commit
 /// line and the status line, and the no-back-commit line of one call, made once for its readers, and the run call's checkout lines.
 struct ProtocolLines {
     drain: String,
@@ -7112,6 +7112,9 @@ struct ProtocolLines {
     install: String,
     lfs: String,
     full: String,
+    critical: String,
+    going: String,
+    uncounted: String,
     wedged: String,
     lock: String,
     timed_out: String,
@@ -7156,6 +7159,9 @@ impl ProtocolLines {
             install: refused_line(nonce, Refusal::Install),
             lfs: refused_line(nonce, Refusal::Lfs),
             full: refused_line(nonce, Refusal::Full),
+            critical: refused_line(nonce, Refusal::Critical),
+            going: refused_line(nonce, Refusal::Going),
+            uncounted: refused_line(nonce, Refusal::Uncounted),
             wedged: refused_line(nonce, Refusal::Wedged),
             lock: refused_line(nonce, Refusal::Lock),
             timed_out: killed_line(nonce, BoxKill::TimedOut),
@@ -7203,6 +7209,9 @@ impl ProtocolLines {
             (&self.install, Protocol::Refused(FallbackReason::Install)),
             (&self.lfs, Protocol::Refused(FallbackReason::Lfs)),
             (&self.full, Protocol::Refused(FallbackReason::Full)),
+            (&self.critical, Protocol::Refused(FallbackReason::Full)),
+            (&self.going, Protocol::Refused(FallbackReason::Full)),
+            (&self.uncounted, Protocol::Refused(FallbackReason::Full)),
             (&self.wedged, Protocol::Refused(FallbackReason::Wedged)),
             (&self.lock, Protocol::Refused(FallbackReason::Lock)),
             (&self.drain, Protocol::Drain),
@@ -10029,7 +10038,14 @@ mod tests {
         let other = refused_line("fedcba9876543210fedcba9876543210", Refusal::Busy);
         let full_tag = refused_line(NONCE, Refusal::Full);
         let full = gate_wire::slots::full_line(2, 2);
-        let cases: [(&str, String, String, Option<FallbackReason>); 11] = [
+        let tagged = |refusal, line: &str| format!("{}\n{line}\n", refused_line(NONCE, refusal));
+        let going = tagged(Refusal::Going, &gate_wire::slots::going_line(&["repo".to_owned()]));
+        let uncounted = tagged(Refusal::Uncounted, gate_wire::slots::UNCOUNTED_LINE);
+        let measuring = tagged(Refusal::Critical, "gate: remote builder is held for a measuring run of repo since now");
+        let cases: [(&str, String, String, Option<FallbackReason>); 14] = [
+            ("critical", String::new(), measuring, Some(FallbackReason::Full)),
+            ("going", String::new(), going, Some(FallbackReason::Full)),
+            ("uncounted", String::new(), uncounted, Some(FallbackReason::Full)),
             ("busy", String::new(), format!("{busy_tag}\n{busy}\n"), Some(FallbackReason::Busy)),
             ("full", String::new(), format!("{full_tag}\n{full}\n"), Some(FallbackReason::Full)),
             (

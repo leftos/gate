@@ -4,21 +4,27 @@
 //! the thread that owns it; a helper thread only reads the box's standard input to its end and says so. The hold ends
 //! when that input ends, which is the PC's gate letting it go or its ssh connection ending, or at its ceiling; either
 //! way the record is removed before the lock is let go.
+//!
+//! Before it waits for the lock it takes a marker beside the builder's slots ([`slots::desktop_marked`]), kept to its
+//! end, so no measuring run gets the builder beside it; while one has the builder, it waits for that first.
 
 use std::io::{self, Read};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gate_args::{BoxRequest, Problem};
+use gate_args::{BoxRequest, BoxSeams, Problem};
 use gate_router::escaped;
 use gate_win32::{MutexGuard, PrivateMutex};
+use gate_wire::slots::{HOLD_LINE_POLLS, desktop_behind_line};
 use jiff::Timestamp;
 
 use crate::answer::{FAILED_STATUS, USAGE_STATUS};
 use crate::boxside::desktop::lines::{Limits, abandoned_line, busy_wait_line};
 use crate::boxside::run::REFUSED_STATUS;
 use crate::boxside::run::desktop_run::{HolderRecord, Turns, Unheld, desktop_name, waited};
+use crate::boxside::slots::{self, DesktopMarker, Marking};
 use crate::boxside::stamping;
 use crate::console::Console;
 
@@ -37,13 +43,15 @@ enum Ended {
     Ceiling,
 }
 
-/// Answers `gate box desktop-hold`: takes the builder's desktop lock within the hold's wait, writes the holder record
-/// naming the hold's holder in its root, says the held line on stdout, and holds the lock until the box's standard
-/// input ends or its ceiling passes, then removes the record and lets the lock go. The exit status: 0 after the
-/// released line, or after the ended-before line for input that ended before the lock was held, which then writes no
+/// Answers `gate box desktop-hold`: takes its marker ([`marked`]) and then the builder's desktop lock, both within the
+/// hold's wait, writes the holder record naming the hold's holder in its root, says the held line on stdout, and
+/// holds the lock until the box's standard input ends or its ceiling passes, then removes the record and lets the
+/// lock go. The exit status: 0 after the released line, or after the ended-before line for input that ended before
+/// the lock was held, which then writes no
 /// record and holds nothing; [`CEILING_STATUS`] after the ceiling line; [`REFUSED_STATUS`] after the stayed-busy line when the
-/// lock stayed held for the whole wait; [`FAILED_STATUS`] after `gate: desktop hold failed: {why}` when the lock cannot
-/// be opened or waited for.
+/// lock stayed held, or a measuring run had the builder, for the whole wait; [`FAILED_STATUS`] after
+/// `gate: desktop hold failed: {why}` when the lock cannot be opened or waited for, or the builder's slots cannot be
+/// read or marked.
 pub(super) fn desktop_hold(request: &BoxRequest, console: &mut Console) -> u32 {
     let (Some(root), Some(hold)) = (request.root.as_deref(), request.hold.as_ref()) else {
         // The parse gives `desktop-hold` its root and its words always; a request without them is the box's usage error.
@@ -59,14 +67,17 @@ pub(super) fn desktop_hold(request: &BoxRequest, console: &mut Console) -> u32 {
         Ok(input) => input,
         Err(error) => return failed(&format!("its input cannot be watched: {error}"), console),
     };
-    let record = HolderRecord::in_root(Some(root));
-    let turns = Turns {
+    let wait = Wait {
+        began: Instant::now(),
         total: Duration::from_secs(hold.wait),
-        step: Limits::for_run(request.seams.desktop_ms.map(Duration::from_millis), None).wait_step,
-        now: Instant::now,
     };
-    let guard = match taken(&mutex, &turns, &record, &input, console) {
-        Ok(guard) => guard,
+    let record = HolderRecord::in_root(Some(root));
+    let step = Limits::for_run(request.seams.desktop_ms.map(Duration::from_millis), None).wait_step;
+    let held =
+        marked(root, &wait, &input, &request.seams, console).and_then(|marker| Ok((marker, taken(&mutex, (&wait, step), &record, &input, console)?)));
+    // The marker is kept until the hold returns, past the lock.
+    let (_marker, guard) = match held {
+        Ok(held) => held,
         Err(status) => return status,
     };
     // Input that ended as the lock was taken lets it go before the hold is said or recorded.
@@ -100,17 +111,71 @@ pub(super) fn desktop_hold(request: &BoxRequest, console: &mut Console) -> u32 {
     }
 }
 
-/// The builder's desktop lock `mutex`, taken within the hold's wait cut into `turns`, its `input` looked at before
+/// The hold's own wait: when it began and how long it lasts, for its marker and the desktop lock together.
+struct Wait {
+    began: Instant,
+    total: Duration,
+}
+
+impl Wait {
+    /// What is left of it.
+    fn left(&self) -> Duration {
+        self.total.saturating_sub(self.began.elapsed())
+    }
+}
+
+/// The hold's marker, taken as soon as no measuring run has the builder ([`slots::desktop_marked`]), looked for within
+/// `wait` every [`slots::hold_poll`], the waiting line said every [`HOLD_LINE_POLLS`] looks; `None` on a builder whose
+/// desktop needs none. Else the status to exit with, its line said: 0 for `input` that ended first.
+fn marked(work: &Path, wait: &Wait, input: &Receiver<()>, seams: &BoxSeams, console: &mut Console) -> Result<Option<DesktopMarker>, u32> {
+    let mut looks: u64 = 0;
+    loop {
+        let claim = match slots::desktop_marked(work, seams, console) {
+            Ok(Marking::Marked(marker)) => return Ok(Some(marker)),
+            Ok(Marking::Unneeded) => return Ok(None),
+            Ok(Marking::Behind(claim)) => claim,
+            Err(why) => return Err(failed(&why, console)),
+        };
+        let left = wait.left();
+        if left.is_zero() {
+            return Err(stayed_busy(wait, console));
+        }
+        if looks.is_multiple_of(HOLD_LINE_POLLS) {
+            stamping::err(console, &desktop_behind_line(&claim));
+        }
+        looks = looks.saturating_add(1);
+        if matches!(ended_by(input, slots::hold_poll(seams).min(left)), Ended::Released) {
+            stamping::err(console, ENDED_BEFORE);
+            return Err(0);
+        }
+    }
+}
+
+/// Says that the desktop stayed busy for the whole of `wait`; [`REFUSED_STATUS`].
+fn stayed_busy(wait: &Wait, console: &mut Console) -> u32 {
+    stamping::err(
+        console,
+        &format!("gate: desktop hold: the builder's desktop stayed busy for {} s", wait.total.as_secs()),
+    );
+    REFUSED_STATUS
+}
+
+/// The builder's desktop lock `mutex`, taken within what is left of the hold's `wait`, cut into turns of `step`, its `input` looked at before
 /// each turn: the busy-wait line, naming the holder `record` names, said once when another holds it and some of the
 /// wait is left, and a lock taken from a holder that ended holding it said. Else the status to exit with, its line
 /// said: 0 for input that ended first, which takes nothing.
 fn taken<'m>(
     mutex: &'m PrivateMutex,
-    turns: &Turns<impl Fn() -> Instant>,
+    (wait, step): (&Wait, Duration),
     record: &HolderRecord,
     input: &Receiver<()>,
     console: &mut Console,
 ) -> Result<MutexGuard<'m>, u32> {
+    let turns = Turns {
+        total: wait.left(),
+        step,
+        now: Instant::now,
+    };
     let busy = |console: &mut Console| {
         let holder = record.holder(&mut |line: &str| stamping::err(console, line));
         stamping::err(console, &busy_wait_line(holder.as_ref(), Timestamp::now()));
@@ -120,20 +185,14 @@ fn taken<'m>(
         Err(TryRecvError::Empty) => Ok(()),
         Ok(()) | Err(TryRecvError::Disconnected) => Err(0),
     };
-    match waited(turns, console, look, |bound| mutex.acquire(bound), busy) {
+    match waited(&turns, console, look, |bound| mutex.acquire(bound), busy) {
         Ok(guard) => {
             if guard.abandoned() {
                 stamping::err(console, &abandoned_line());
             }
             Ok(guard)
         }
-        Err(Unheld::Busy) => {
-            stamping::err(
-                console,
-                &format!("gate: desktop hold: the builder's desktop stayed busy for {} s", turns.total.as_secs()),
-            );
-            Err(REFUSED_STATUS)
-        }
+        Err(Unheld::Busy) => Err(stayed_busy(wait, console)),
         Err(Unheld::Failed(error)) => Err(failed(&format!("the builder's desktop lock cannot be waited for: {error}"), console)),
         Err(Unheld::Ended(status)) => {
             stamping::err(console, ENDED_BEFORE);

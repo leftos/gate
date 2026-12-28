@@ -133,8 +133,9 @@ pub(crate) fn git_failed(step: &str, code: i32) -> Failed {
 /// ([`drain::admit`]), the payload's `NoTicket` saying whether a refusal takes a place in line, and holds its session
 /// until it returns; a refusal or a drain that fails says the version line, then the drain's
 /// ([`drain::admission_said`]). Right after its admission, before anything else is done for the run, it takes a builder
-/// slot for its session when the root has a count file ([`slots::taken`]), refused `full` when none is free, and lets
-/// it go again when a later step fails ([`slots::Release`]). It readies the bare repositories, then reads the key's
+/// slot for its session when the root has a count file ([`slots::taken`]), refused `full` when none is free, or for a
+/// `Critical` payload, a measuring run's, the whole builder, refused while other work is going, and lets it go again
+/// when a later step fails ([`slots::Release`]). It readies the bare repositories, then reads the key's
 /// records beside the work folder ([`ready`]): it takes no work-folder lock and writes nothing in the work folder, which
 /// the run, inputs and LFS verbs lay out under the lock themselves. Its last line is the
 /// builder's own slots as a look without the drain lock finds them ([`slots::looked`]), for a root with a count file or
@@ -154,8 +155,8 @@ pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Conso
         payload.beside_work("Lock", work, "lock")?;
         Ok((bare, work, payload.pair()?))
     });
-    let drain_read = drain::session_of(payload, "", "").and_then(|session| Ok((session, payload.no_ticket()?)));
-    let ((bare, work, pair), (session, no_ticket)) = match read.and_then(|folders| Ok((folders, drain_read?))) {
+    let drain_read = drain::session_of(payload, "", "").and_then(|session| Ok((session, payload.no_ticket()?, payload.critical()?)));
+    let ((bare, work, pair), (session, no_ticket, critical)) = match read.and_then(|folders| Ok((folders, drain_read?))) {
         Ok(read) => read,
         Err(line) => {
             stamping::err(console, &line);
@@ -215,7 +216,7 @@ pub(crate) fn preflight(payload: &Payload, seams: &BoxSeams, console: &mut Conso
         stamping::out(console, NEW_WORK_TREE);
     }
     boot::say(console);
-    say_free_space(&root, seams, console);
+    say_free_space(&root, critical, seams, console);
     reboot::say(seams, console);
     // The run puts Git's `bin` at the front of its command's `PATH` when it finds a trusted one; a machine `PATH` that
     // leaves it untrusted resolves a recipe's bare `bash` to the system folder's WSL launcher, so the log says so
@@ -289,13 +290,14 @@ fn commit_of(seams: &BoxSeams) -> Option<gate_win32::CommitCharge> {
 
 /// Says the free-space line of the work root `root`'s volume ([`free_line`]), and on a volume under its floor's low mark
 /// ([`is_low`]) the line of what it did about the age prune ([`prune_started`]). A space that cannot be read says neither
-/// and starts nothing. Nothing here fails the preflight or changes its status.
-fn say_free_space(root: &str, seams: &BoxSeams, console: &mut Console) {
+/// and starts nothing, and a `critical` run, which measures, starts no prune beside itself. Nothing here fails the
+/// preflight or changes its status.
+fn say_free_space(root: &str, critical: bool, seams: &BoxSeams, console: &mut Console) {
     let Some(space) = space_of(root, seams) else {
         return;
     };
     stamping::out(console, &free_line(space.free_to_caller, space.total));
-    if is_low(space.free_to_caller, space.total) {
+    if !critical && is_low(space.free_to_caller, space.total) {
         stamping::out(console, &prune_started(root, seams).line());
     }
 }

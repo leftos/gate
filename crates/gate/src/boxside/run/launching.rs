@@ -67,6 +67,9 @@ pub(super) fn command(request: &Request<'_>, one: &One<'_>, beat: &Beat<'_>, con
         console: PipedConsole::Hidden,
         token: command_token(request, console)?,
     };
+    if one.of != Of::StagePrep {
+        beat.hold_lasts(console)?;
+    }
     before_the_job(beat.stop.look(STARTING_COMMAND), request.job, beat.lock, console)?;
     let (job, mut process_lines) = create_job(request.job, beat, console)?;
     // Started right after the job and kept until the command's wait is over, so its console outlives the command.
@@ -104,6 +107,8 @@ pub(super) fn command(request: &Request<'_>, one: &One<'_>, beat: &Beat<'_>, con
     let keep: Vec<u32> = donor.as_ref().map(Donor::pid).into_iter().collect();
     let spec = Spec {
         timeout: one.timeout,
+        // A stage preparation has its own budget, and the command after it finds the hold over.
+        hold_left: beat.hold_left().filter(|_| one.of != Of::StagePrep),
         host: escaped(request.host),
         spoken: escaped(&one.words.join(" ")),
         nonce: request.nonce,

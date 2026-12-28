@@ -4,6 +4,7 @@
 //! removes, nor `gate box hold --root <root> --holder <text> --ceiling <seconds> [--wait <seconds>] -- <command>
 //! [args...]`, nor `gate box desktop-hold --root <folder> --holder <text> --ceiling <seconds> [--wait <seconds>]`,
 //! whose words are all they take. A `test-seams` build also reads the hidden `--test-box-hold-poll-ms <n>`,
+//! `--test-box-critical-limit-ms <n>`,
 //! `--test-heartbeat-ms <n>`, `--test-box-console fail-before`, `--test-box-token refused`, `--test-box-park-launch <path>`,
 //! `--test-outputs-budget-bytes <n>`, `--test-box-failure-cap-bytes <n>` (the Windows box's alone: the Unix box always
 //! holds failure outputs to the built-in caps), `--test-inputs-budget-bytes <n>`, `--test-lfs-budget-bytes <n>`,
@@ -343,6 +344,8 @@ enum Seam {
     GitLongMs,
     /// `--test-box-hold-poll-ms <n>`: how long `hold` waits between its looks for a free slot, in milliseconds.
     HoldPollMs,
+    /// `--test-box-critical-limit-ms <n>`: how long a critical run may hold the builder, in milliseconds.
+    CriticalLimitMs,
     /// `--test-box-channel-ports <first>-<last>`: the ports a data channel may listen on.
     ChannelPorts,
     /// `--test-box-channel-accept-ms <n>`: how long a data channel waits for the PC's connection.
@@ -413,6 +416,7 @@ impl Seam {
             "--test-box-park-back-paths" => Some(Seam::ParkBackPaths),
             "--test-box-git-long-ms" => Some(Seam::GitLongMs),
             "--test-box-hold-poll-ms" => Some(Seam::HoldPollMs),
+            "--test-box-critical-limit-ms" => Some(Seam::CriticalLimitMs),
             "--test-box-channel-ports" => Some(Seam::ChannelPorts),
             "--test-box-channel-accept-ms" => Some(Seam::ChannelAcceptMs),
             "--test-box-channel-proof-ms" => Some(Seam::ChannelProofMs),
@@ -471,6 +475,7 @@ impl Seam {
             Seam::ParkBackPaths => "--test-box-park-back-paths",
             Seam::GitLongMs => "--test-box-git-long-ms",
             Seam::HoldPollMs => "--test-box-hold-poll-ms",
+            Seam::CriticalLimitMs => "--test-box-critical-limit-ms",
             Seam::ChannelPorts => "--test-box-channel-ports",
             Seam::ChannelAcceptMs => "--test-box-channel-accept-ms",
             Seam::ChannelProofMs => "--test-box-channel-proof-ms",
@@ -551,6 +556,7 @@ fn set_seam(seams: &mut BoxSeams, seam: Seam, value: Result<Option<String>, Prob
         Seam::DrainLockMs => seams.drain_lock_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::LockWaitMs => seams.lock_wait_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::HoldPollMs => seams.hold_poll_ms = Some(crate::values::above_zero(name, &value)?),
+        Seam::CriticalLimitMs => seams.critical_limit_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::Now => seams.now = Some(crate::values::above_zero(name, &value)?),
         Seam::DrainReadableOnly => {
             seams.drain_readable_only = if crate::values::true_or_false(name, &value)? {

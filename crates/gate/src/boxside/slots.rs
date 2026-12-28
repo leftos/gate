@@ -7,12 +7,18 @@
 //! session is live for a call of its own, a hold claim while its lock is held, and a dead claim is removed by the taker
 //! that finds it. Every claim in `slots\` counts against the count, one past a lowered count too. With no count file,
 //! nothing here takes a slot.
+//!
+//! A critical run, which measures, takes the whole builder with a critical claim at an index of its own
+//! ([`gate_wire::slots::CRITICAL_SLOT`]): it gets it once nothing else is live, and until it ends no other session and no hold gets a
+//! slot, whatever the count ([`decided`]). A desktop hold keeps a marker `slots\desktop-{pid}.lock` open the same way
+//! ([`desktop_marked`]), so neither starts beside the other. A prune asks whether a critical claim stands without
+//! writing anything ([`critical_stands`]).
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,8 +26,9 @@ use gate_args::{BoxRequest, BoxSeams, HoldRequest};
 use gate_win32::{Descriptor, Job, Launch, LaunchOutput, Running};
 use gate_wire::drain::{DRAIN, LOCK, LOCK_RETRY};
 use gate_wire::slots::{
-    BoxSlots, COUNT_FILE, Claim, HOLD_LINE_POLLS, HOLD_POLL, HoldClaim, Judged, NO_COUNT_LINE, SLOTS, SessionClaim, Take, ceiling_line, chosen,
-    claim_index, claim_name, count_of, full_line, holder_line, holder_refusal, lock_name, unread_count_line, waiting_line,
+    Asker, BoxSlots, COUNT_FILE, Claim, Decision, HOLD_LINE_POLLS, HOLD_POLL, HoldClaim, Live, NO_COUNT_LINE, Pool, SLOTS, SessionClaim,
+    UNCOUNTED_LINE, ceiling_line, claim_index, claim_name, count_of, critical_dead, critical_line, decided, full_line, going_line, hold_behind_line,
+    holder_line, holder_refusal, lock_name, unread_count_line, waiting_line,
 };
 use gate_wire::{Payload, Refusal, escaped, refused_line};
 use jiff::Timestamp;
@@ -30,6 +37,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 use crate::answer::{FAILED_STATUS, USAGE_STATUS};
 use crate::boxside::drain::{self, DrainError, HeldRoot, Session, cannot};
 use crate::boxside::inputs::{Leftover, protected_folder, protected_security};
+use crate::boxside::preflight;
 use crate::boxside::run::REFUSED_STATUS;
 use crate::boxside::stamping;
 use crate::console::Console;
@@ -75,58 +83,95 @@ fn slot_index(name: &str) -> Option<usize> {
     stem.parse().ok()
 }
 
-/// Every slot with a claim or a lock in `folder` at `path`, whatever its index, judged under the drain lock
-/// ([`judged_slot`]).
-fn judged(folder: &File, path: &Path, session_live: &dyn Fn(&str) -> Result<bool, String>) -> Result<Vec<Judged>, String> {
-    let names = gate_win32::names_beneath(folder).map_err(|error| cannot("list", path, &error))?;
-    let indexes: BTreeSet<usize> = names.iter().filter_map(|name| name.to_str()).filter_map(slot_index).collect();
-    indexes.into_iter().map(|n| judged_slot(folder, path, n, session_live)).collect()
+/// What a desktop hold's marker is named before its process id ([`marker_name`]).
+const MARKER_START: &str = "desktop-";
+/// What a desktop hold's marker is named after its process id.
+const MARKER_END: &str = ".lock";
+
+/// The file name of the marker of the desktop hold whose process is `pid`, which names no slot ([`slot_index`]).
+fn marker_name(pid: u32) -> String {
+    format!("{MARKER_START}{pid}{MARKER_END}")
 }
 
-/// Slot `n` in `folder` at `path`, judged under the drain lock: live while its lock is held ([`drain::held_open`]) or
-/// its claim's session is (`session_live`); a dead claim is removed.
-fn judged_slot(folder: &File, path: &Path, n: usize, session_live: &dyn Fn(&str) -> Result<bool, String>) -> Result<Judged, String> {
-    let (lock, name) = (lock_name(n), claim_name(n));
-    let held = drain::held_open(folder, &lock).map_err(|error| cannot("remove", &path.join(&lock), &error))?;
-    let read = drain::read_text(folder, &name).map_err(|error| cannot("read", &path.join(&name), &error))?;
-    // A claim that does not read names no session, and is live only while its lock is held.
-    let session = read
-        .as_ref()
-        .and_then(|(text, _)| Claim::of(text).ok())
-        .and_then(|claim| claim.session().map(str::to_owned));
-    let live = held
-        || match session.as_deref() {
-            Some(id) => session_live(id)?,
-            None => false,
-        };
-    if !live && read.is_some() {
-        drain::removed(folder, &name).map_err(|error| cannot("remove", &path.join(&name), &error))?;
+/// Whether `name` is a desktop hold's marker ([`marker_name`]).
+fn is_marker(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.strip_prefix(MARKER_START)
+        .and_then(|rest| rest.strip_suffix(MARKER_END))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The judge of the slots in `folder` at `path`, under the drain lock: `session_live` says whether a session is live,
+/// and a critical claim's age is read at `now`.
+struct Judge<'a> {
+    folder: &'a File,
+    path: &'a Path,
+    session_live: &'a dyn Fn(&str) -> Result<bool, String>,
+    now: Timestamp,
+}
+
+impl Judge<'_> {
+    /// Every slot found live, whatever its index ([`Judge::slot`]), and how many desktop holds are: a marker is live
+    /// while it is held open ([`drain::held_open`]), and a dead one is removed.
+    fn pool(&self) -> Result<Pool, String> {
+        let names = gate_win32::names_beneath(self.folder).map_err(|error| cannot("list", self.path, &error))?;
+        let names: Vec<&str> = names.iter().filter_map(|name| name.to_str()).collect();
+        let indexes: BTreeSet<usize> = names.iter().filter_map(|name| slot_index(name)).collect();
+        let mut pool = Pool::default();
+        for n in indexes {
+            pool.live.extend(self.slot(n)?);
+        }
+        for name in names.into_iter().filter(|name| is_marker(name)) {
+            pool.desktops += usize::from(self.held(name)?);
+        }
+        Ok(pool)
     }
-    Ok(Judged {
-        n,
-        live,
-        session: session.filter(|_| live),
-    })
+
+    /// Slot `n` when it is live: its lock is held, or its claim is live ([`Judge::claim_live`]). A dead claim is removed.
+    fn slot(&self, n: usize) -> Result<Option<Live>, String> {
+        let name = claim_name(n);
+        let held = self.held(&lock_name(n))?;
+        let read = drain::read_text(self.folder, &name).map_err(|error| cannot("read", &self.path.join(&name), &error))?;
+        // A claim that does not read names no session, and is live only while its lock is held.
+        let claim = read.as_ref().and_then(|(text, _)| Claim::of(text).ok());
+        let claim = match claim {
+            Some(claim) if self.claim_live(&claim, held)? => Some(claim),
+            _ => None,
+        };
+        if !held && claim.is_none() {
+            if read.is_some() {
+                drain::removed(self.folder, &name).map_err(|error| cannot("remove", &self.path.join(&name), &error))?;
+            }
+            return Ok(None);
+        }
+        Ok(Some(Live { n, claim }))
+    }
+
+    /// Whether `claim`, whose slot's lock is `held` or not, is live: a critical one while its session is and it is not
+    /// too old ([`critical_dead`]); any other while the lock is held or its session is live.
+    fn claim_live(&self, claim: &Claim, held: bool) -> Result<bool, String> {
+        if claim.critical().is_some_and(|critical| critical_dead(critical, self.now)) {
+            return Ok(false);
+        }
+        if held && claim.critical().is_none() {
+            return Ok(true);
+        }
+        claim.session().map_or(Ok(false), |id| (self.session_live)(id))
+    }
+
+    /// Whether the lock or marker `name` is held open; a dead one is removed.
+    fn held(&self, name: &str) -> Result<bool, String> {
+        drain::held_open(self.folder, name).map_err(|error| cannot("remove", &self.path.join(name), &error))
+    }
 }
 
-/// Now in UTC, or `--test-box-now`'s second.
-fn now_text(seams: &BoxSeams) -> String {
+/// Now, or `--test-box-now`'s second.
+pub(super) fn now(seams: &BoxSeams) -> Timestamp {
     seams
         .now
         .and_then(|second| i64::try_from(second).ok())
         .and_then(|second| Timestamp::from_second(second).ok())
         .unwrap_or_else(Timestamp::now)
-        .to_string()
-}
-
-/// What a session's look for its slot found.
-enum SessionTake {
-    /// The session holds a slot, kept or taken now.
-    Held,
-    /// The root has no count, so the session needs no slot and holds none.
-    Unneeded,
-    /// Every slot is held: `held` of `count`.
-    Full { held: usize, count: u32 },
 }
 
 /// The slot count of the root `root`; `None` with no count file, and for one that cannot be read, said on `console`.
@@ -140,42 +185,84 @@ fn count_said(root: &HeldRoot<'_>, console: &mut Console) -> Option<u32> {
     }
 }
 
-/// Takes a slot for `session` under the root `root` when it has a count file ([`count_said`]): a session that holds a
-/// slot keeps it, else it takes the lowest free one with its session claim. Else [`DrainError::Busy`] for a drain lock
+/// Takes a slot, or for a `critical` run the whole builder, for `session` under the root `root`, as [`decided`] says of
+/// its count ([`count_said`]) and its slots as they are judged under the drain lock, and writes the claim it says to. A
+/// root with no count file that reads refuses a critical run and changes nothing, and one with no `slots\` either holds
+/// no critical claim, so an ordinary run needs no slot and no lock is taken. Else [`DrainError::Busy`] for a drain lock
 /// another process held past its retry, or why the slot pool could not be read or written.
-fn session_took(root: &HeldRoot<'_>, session: &Session<'_>, seams: &BoxSeams, console: &mut Console) -> Result<SessionTake, DrainError> {
-    let Some(count) = count_said(root, console) else {
-        return Ok(SessionTake::Unneeded);
-    };
-    let claim = Claim::Session(SessionClaim::capped(
-        session.id,
-        session.pc,
-        session.repo,
-        session.command,
-        &now_text(seams),
-    ));
+fn session_took(
+    root: &HeldRoot<'_>,
+    (session, critical): (&Session<'_>, bool),
+    seams: &BoxSeams,
+    console: &mut Console,
+) -> Result<Decision, DrainError> {
+    let count = count_said(root, console);
+    let path = root.path.join(SLOTS);
+    if count.is_none()
+        && let Some(decision) = unjudged(root, critical)?
+    {
+        return Ok(decision);
+    }
+    let now = now(seams);
+    let fresh = SessionClaim::capped(session.id, session.pc, session.repo, session.command, &now.to_string());
+    let fresh = if critical { fresh.critical() } else { fresh };
     drain::under_drain_lock(root, seams, console, |session_live| {
         let (folder, security) = slots_folder(root.held, root.path)?;
-        let path = root.path.join(SLOTS);
-        match chosen(&judged(&folder, &path, session_live)?, count, Some(session.id)) {
-            Take::Kept(_) => Ok(SessionTake::Held),
-            Take::Free(n) => {
-                let name = claim_name(n);
-                drain::write_text(&folder, &name, &claim.text(), &security).map_err(|error| cannot("write", &path.join(&name), &error))?;
-                Ok(SessionTake::Held)
-            }
-            Take::Full { held } => Ok(SessionTake::Full { held, count }),
+        let judge = Judge {
+            folder: &folder,
+            path: &path,
+            session_live,
+            now,
+        };
+        let asker = if critical { Asker::Critical(&fresh) } else { Asker::Session(session.id) };
+        let decision = decided(asker, &judge.pool()?, count);
+        if let Some((n, claim)) = to_write(&decision, &fresh) {
+            let name = claim_name(n);
+            drain::write_text(&folder, &name, &Claim::Session(claim.clone()).text(), &security)
+                .map_err(|error| cannot("write", &path.join(&name), &error))?;
         }
+        Ok(decision)
     })
 }
 
-/// Says the `full` refusal tag of `payload`'s nonce, unstamped as every refusal tag is, and the full line of `held` of
-/// `count`; [`REFUSED_STATUS`].
-fn full_said(payload: &Payload, held: usize, count: u32, console: &mut Console) -> u32 {
-    if let Ok(nonce) = payload.nonce() {
-        stamping::protocol(console, &refused_line(nonce, Refusal::Full));
+/// What a session gets of the root `root`, which has no count that reads, without a judge of its slots: a `critical` one
+/// is refused, and an ordinary one needs no slot where there is no `slots\` to hold a critical claim. `None` when its
+/// slots are to be judged. Else why `slots\` could not be opened.
+fn unjudged(root: &HeldRoot<'_>, critical: bool) -> Result<Option<Decision>, String> {
+    if critical {
+        return Ok(Some(Decision::Uncounted));
     }
-    stamping::protocol(console, &full_line(held, count));
+    let folder = drain::existing(root.held, SLOTS).map_err(|error| cannot("open", &root.path.join(SLOTS), &error))?;
+    Ok(folder.is_none().then_some(Decision::Unneeded))
+}
+
+/// The claim `decision` says to write and the slot it goes at, `fresh` being the one its session would make now.
+fn to_write<'a>(decision: &'a Decision, fresh: &'a SessionClaim) -> Option<(usize, &'a SessionClaim)> {
+    match decision {
+        Decision::Free(n) | Decision::Going { at: Some(n), .. } => Some((*n, fresh)),
+        Decision::Admitted { claim, at: Some(n) } => Some((*n, claim)),
+        _ => None,
+    }
+}
+
+/// The refusal `decision` is, and the line said after its tag; `None` for one that lets the session go on.
+fn refusal_of(decision: &Decision) -> Option<(Refusal, String)> {
+    match decision {
+        Decision::Full { held, count } => Some((Refusal::Full, full_line(*held, *count))),
+        Decision::Critical(claim) => Some((Refusal::Critical, critical_line(claim))),
+        Decision::Going { names, .. } => Some((Refusal::Going, going_line(names))),
+        Decision::Uncounted => Some((Refusal::Uncounted, UNCOUNTED_LINE.to_owned())),
+        Decision::Kept(_) | Decision::Free(_) | Decision::Unneeded | Decision::Admitted { .. } => None,
+    }
+}
+
+/// Says the refusal tag `refusal` of `payload`'s nonce, unstamped as every refusal tag is, and `line`;
+/// [`REFUSED_STATUS`].
+fn refused_said(payload: &Payload, (refusal, line): (Refusal, &str), console: &mut Console) -> u32 {
+    if let Ok(nonce) = payload.nonce() {
+        stamping::protocol(console, &refused_line(nonce, refusal));
+    }
+    stamping::protocol(console, line);
     REFUSED_STATUS
 }
 
@@ -185,12 +272,13 @@ fn slots_failed(why: &str, console: &mut Console) -> u32 {
     u32::from(FAILED_STATUS)
 }
 
-/// Takes a slot for the admitted preflight of `session` under the root `root` when it has a count file
-/// ([`session_took`]): whether the session now holds a claim, which is false with no session or no count file. With
-/// every slot held: `version` and the box slots line ([`looked`]) on stdout, then the `full` refusal tag and the full
-/// line ([`full_said`]), and [`REFUSED_STATUS`]. A drain lock another process held past its retry is refused `busy`:
-/// `version`, then the busy tag and line ([`drain::busy_said`]), and [`REFUSED_STATUS`]. A slot pool that cannot be read
-/// or written fails the preflight: `version`, its line, and [`FAILED_STATUS`].
+/// Takes a slot, or for a payload that is `Critical` the whole builder, for the admitted preflight of `session` under the
+/// root `root` ([`session_took`]): whether the session now holds a claim to let go should the preflight fail, which is
+/// false with no session or for an ordinary run on a root with no count file. Refused: `version` and the box slots line
+/// ([`looked`]) on stdout, then the refusal's tag and line ([`refusal_of`]), and [`REFUSED_STATUS`]; a critical run
+/// refused `going` has its claim there all the same, and it stays. A drain lock another process held past its retry is
+/// refused `busy`: `version`, then the busy tag and line ([`drain::busy_said`]), and [`REFUSED_STATUS`]. A slot pool
+/// that cannot be read or written fails the preflight: `version`, its line, and [`FAILED_STATUS`].
 pub(super) fn taken(
     root: &HeldRoot<'_>,
     session: Option<&Session<'_>>,
@@ -202,14 +290,22 @@ pub(super) fn taken(
     let Some(session) = session else {
         return Ok(false);
     };
-    let took = session_took(root, session, seams, console);
-    if !matches!(took, Ok(SessionTake::Held | SessionTake::Unneeded)) {
+    let critical = match payload.critical() {
+        Ok(critical) => critical,
+        Err(line) => {
+            stamping::err(console, &line);
+            return Err(u32::from(USAGE_STATUS));
+        }
+    };
+    let took = session_took(root, (session, critical), seams, console);
+    let refused = took.as_ref().is_ok_and(|decision| refusal_of(decision).is_some());
+    if refused || took.is_err() {
         stamping::out(console, version);
     }
-    if matches!(took, Ok(SessionTake::Full { .. })) {
+    if refused {
         look_said(looked(root, seams), console);
     }
-    claim_held(took, payload, console)
+    claimed(took, payload, console).map(|taken| taken.holds)
 }
 
 /// The builder's own slots under the root `root` as a look without the drain lock finds them, at the box's clock
@@ -225,7 +321,7 @@ pub(super) fn looked(root: &HeldRoot<'_>, seams: &BoxSeams) -> Result<Option<Box
         None if matches!(count, Ok(None)) => return Ok(None),
         None => Vec::new(),
     };
-    Ok(Some(BoxSlots::looked(&now_text(seams), count, claims)))
+    Ok(Some(BoxSlots::looked(&now(seams).to_string(), count, claims)))
 }
 
 /// Each claim `{n}.json` in `folder` at `path`, its slot and its text, `None` for one that could not be read; one
@@ -258,37 +354,165 @@ pub(super) fn look_said(look: Result<Option<BoxSlots>, String>, console: &mut Co
     }
 }
 
-/// Whether the look `took` left the session holding a claim; with every slot held, the `full` refusal ([`full_said`]);
-/// a drain lock another process held past its retry, the `busy` refusal ([`drain::busy_said`]); a pool that could not
-/// be read or written, `gate: slots failed: {why}` and [`FAILED_STATUS`].
-fn claim_held(took: Result<SessionTake, DrainError>, payload: &Payload, console: &mut Console) -> Result<bool, u32> {
-    match took {
-        Ok(SessionTake::Held) => Ok(true),
-        Ok(SessionTake::Unneeded) => Ok(false),
-        Ok(SessionTake::Full { held, count }) => Err(full_said(payload, held, count, console)),
-        Err(DrainError::Busy(why)) => Err(drain::busy_said(payload, &why, console)),
-        Err(DrainError::Failed(why)) => Err(slots_failed(&why, console)),
-    }
+/// What a session that was let go on holds.
+#[derive(Debug, Default)]
+pub(crate) struct Taken {
+    /// Whether it holds a claim, which its run's end lets go.
+    pub(crate) holds: bool,
+    /// When a critical one got the builder, in UTC, as its claim says.
+    pub(crate) admitted: Option<String>,
 }
 
-/// Holds a slot for the admitted run of the session `payload` names, its command text `command` and job `job`, under
-/// the work folder `work`'s root: the slot its preflight took, or a free one when its claim lapsed and was taken
-/// ([`session_took`]): whether the session now holds a claim. With every slot held: the `full` refusal tag and the full
-/// line ([`full_said`]), and [`REFUSED_STATUS`]; a drain lock another process held past its retry, the `busy` tag and
-/// line ([`drain::busy_said`]), and [`REFUSED_STATUS`]. A run with no session, or under a root not there or with no
-/// count file, takes none. Else `gate: slots failed: {why}` and [`FAILED_STATUS`].
-pub(crate) fn run_taken(work: &str, payload: &Payload, run: (&str, &str), seams: &BoxSeams, console: &mut Console) -> Result<bool, u32> {
-    let session = drain::session_of(payload, run.0, run.1).map_err(|why| slots_failed(&why, console))?;
+/// What the look `took` left the session holding; for one refused, its tag and line ([`refused_said`]) and
+/// [`REFUSED_STATUS`]; a drain lock another process held past its retry, the `busy` refusal ([`drain::busy_said`]); a
+/// pool that could not be read or written, `gate: slots failed: {why}` and [`FAILED_STATUS`].
+fn claimed(took: Result<Decision, DrainError>, payload: &Payload, console: &mut Console) -> Result<Taken, u32> {
+    let decision = match took {
+        Ok(decision) => decision,
+        Err(DrainError::Busy(why)) => return Err(drain::busy_said(payload, &why, console)),
+        Err(DrainError::Failed(why)) => return Err(slots_failed(&why, console)),
+    };
+    if let Some((refusal, line)) = refusal_of(&decision) {
+        return Err(refused_said(payload, (refusal, &line), console));
+    }
+    Ok(Taken {
+        holds: !matches!(decision, Decision::Unneeded),
+        admitted: match &decision {
+            Decision::Admitted { claim, .. } => claim.admitted().map(str::to_owned),
+            _ => None,
+        },
+    })
+}
+
+/// Holds a slot, or for a payload that is `Critical` the whole builder, for the admitted run of the session `payload`
+/// names, its command text `command` and job `job`, under the work folder `work`'s root: the claim its preflight took,
+/// or a new one when that lapsed ([`session_took`]). Refused: the refusal's tag and line ([`refusal_of`]), and
+/// [`REFUSED_STATUS`]; a drain lock another process held past its retry, the `busy` tag and line
+/// ([`drain::busy_said`]), and [`REFUSED_STATUS`]. A run with no session takes nothing, and so does an ordinary one under
+/// a root not there or with no count file. Else `gate: slots failed: {why}` and [`FAILED_STATUS`].
+pub(crate) fn run_taken(work: &str, payload: &Payload, run: (&str, &str), seams: &BoxSeams, console: &mut Console) -> Result<Taken, u32> {
+    let read = drain::session_of(payload, run.0, run.1).and_then(|session| Ok((session, payload.critical()?)));
+    let (session, critical) = read.map_err(|why| slots_failed(&why, console))?;
     let Some(session) = session else {
-        return Ok(false);
+        return Ok(Taken::default());
     };
     let (path, held) = match drain::held_root_of(work) {
         Ok(Some(held)) => held,
-        Ok(None) => return Ok(false),
+        Ok(None) if critical => return claimed(Ok(Decision::Uncounted), payload, console),
+        Ok(None) => return Ok(Taken::default()),
         Err(why) => return Err(slots_failed(&why, console)),
     };
     let root = HeldRoot { held: &held, path: &path };
-    claim_held(session_took(&root, &session, seams, console), payload, console)
+    claimed(session_took(&root, (&session, critical), seams, console), payload, console)
+}
+
+/// Whether a critical claim stands under the root `root` at the time `seams` give, read only, as
+/// [`drain::barrier_stands`] reads the barrier: no lock is taken and nothing is written or removed, so the prune can ask.
+/// A claim stands while its session does ([`drain::session_stands`]) and it is not too old ([`critical_dead`]). Else why
+/// it could not be read.
+pub(super) fn critical_stands(root: &Path, seams: &BoxSeams) -> Result<bool, String> {
+    if !preflight::is_real_folder(root) {
+        return Ok(false);
+    }
+    let Some(held) = preflight::held_folder_at(root).map_err(|error| cannot("open", root, &error))? else {
+        return Ok(false);
+    };
+    let now = now(seams);
+    for text in claims_looked_at(&held, &root.join(SLOTS))? {
+        let claim = text.and_then(|text| Claim::of(&text).ok());
+        if let Some(critical) = claim.as_ref().and_then(Claim::critical)
+            && !critical_dead(critical, now)
+            && drain::session_stands(&held, root, &critical.session, seams)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The text of each claim in `slots\` at `path` beneath the held root `held`, `None` for one that could not be read; none
+/// for a root with no such folder of its own. Else why it could not be read.
+fn claims_looked_at(held: &File, path: &Path) -> Result<Vec<Option<String>>, String> {
+    let unread = |error: io::Error| cannot("read", path, &error);
+    let Some(folder) = drain::existing(held, SLOTS).map_err(unread)? else {
+        return Ok(Vec::new());
+    };
+    if !preflight::is_folder_itself(&folder).map_err(unread)? {
+        return Ok(Vec::new());
+    }
+    Ok(claims_read(&folder, path)?.into_iter().map(|(_, text)| text).collect())
+}
+
+/// A desktop hold's marker, open and shared with no one, removed when it drops, a failure said as
+/// `gate: slot release failed: {why}` on the box's stderr.
+pub(super) struct DesktopMarker {
+    file: File,
+    name: String,
+}
+
+impl Drop for DesktopMarker {
+    fn drop(&mut self) {
+        // One left behind is dead once this process ends, and the next taker removes it.
+        if let Err(error) = gate_win32::delete_opened(&self.file) {
+            unremoved_said(&self.name, &error);
+        }
+    }
+}
+
+/// What a desktop hold's look for its marker found.
+pub(super) enum Marking {
+    /// Its marker, held from now on, so no critical run gets the builder.
+    Marked(DesktopMarker),
+    /// A builder that counts no slots, which takes no critical run and so no marker.
+    Unneeded,
+    /// This critical claim stands: no desktop hold begins beside it.
+    Behind(SessionClaim),
+}
+
+/// One look, under the drain lock, for whether a desktop hold may begin on the builder whose `work` folder is `work`,
+/// its slots beside it. Else why the slots could not be read or the marker made.
+pub(super) fn desktop_marked(work: &Path, seams: &BoxSeams, console: &mut Console) -> Result<Marking, String> {
+    let Some((path, held)) = root_above(work)? else {
+        return Ok(Marking::Unneeded);
+    };
+    let slots = path.join(SLOTS);
+    let there = drain::existing(&held, SLOTS).map_err(|error| cannot("open", &slots, &error))?;
+    if there.is_none() && matches!(count_at(&held, &path), Ok(None)) {
+        return Ok(Marking::Unneeded);
+    }
+    let root = HeldRoot { held: &held, path: &path };
+    drain::under_drain_lock(&root, seams, console, |session_live| {
+        let (folder, security) = slots_folder(&held, &path)?;
+        let judge = Judge {
+            folder: &folder,
+            path: &slots,
+            session_live,
+            now: now(seams),
+        };
+        if let Some(critical) = judge.pool()?.critical() {
+            return Ok(Marking::Behind(critical.clone()));
+        }
+        let name = marker_name(std::process::id());
+        let file = drain::held_share_none(&folder, &name, &security).map_err(|error| cannot("hold", &slots.join(&name), &error))?;
+        Ok(Marking::Marked(DesktopMarker { file, name }))
+    })
+    .map_err(DrainError::into_text)
+}
+
+/// The root whose `work` folder is `work`, held ([`drain::held_root_at`]); `None` for one that is not there or a folder
+/// with none above it. Else why it cannot be held.
+fn root_above(work: &Path) -> Result<Option<(PathBuf, File)>, String> {
+    let Some(root) = work.parent().filter(|root| !root.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    Ok(drain::held_root_at(root)?.map(|held| (root.to_path_buf(), held)))
+}
+
+/// Says that the file `name` of `slots\` could not be removed for `error`, on the box's stderr: a drop is given no
+/// console.
+fn unremoved_said(name: &str, error: &io::Error) {
+    let why = format!("cannot remove {}: {}", escaped(name), escaped(&error.to_string()));
+    stamping::err(&mut Console::new(), &format!("gate: slot release failed: {why}"));
 }
 
 /// The end of a run of a session, or of its preflight that failed: dropped, it removes the session's claim under the
@@ -379,8 +603,7 @@ impl Drop for HeldSlot {
             gate_win32::delete_opened(&self.lock).err().map(|error| (lock_name(self.n), error)),
         ];
         for (name, error) in failures.into_iter().flatten() {
-            let why = format!("cannot remove {}: {}", escaped(&name), escaped(&error.to_string()));
-            stamping::err(&mut Console::new(), &format!("gate: slot release failed: {why}"));
+            unremoved_said(&name, &error);
         }
     }
 }
@@ -391,6 +614,8 @@ enum Looked {
     Slot(HeldSlot),
     /// None: this many slots are held.
     Full(usize),
+    /// None: this critical claim holds the whole builder.
+    Behind(SessionClaim),
 }
 
 /// One look, under the drain lock, for a free slot of the `count` under the root `root` for the hold `hold`.
@@ -404,9 +629,17 @@ fn look(root: &HeldRoot<'_>, count: u32, hold: &HoldRequest, seams: &BoxSeams, c
     drain::under_drain_lock(root, seams, console, |session_live| {
         let (folder, security) = slots_folder(root.held, root.path)?;
         let path = root.path.join(SLOTS);
-        let n = match chosen(&judged(&folder, &path, session_live)?, count, None) {
-            Take::Full { held } => return Ok(Looked::Full(held)),
-            Take::Free(n) | Take::Kept(n) => n,
+        let judge = Judge {
+            folder: &folder,
+            path: &path,
+            session_live,
+            now: now(seams),
+        };
+        let n = match decided(Asker::Hold, &judge.pool()?, Some(count)) {
+            Decision::Free(n) | Decision::Kept(n) => n,
+            Decision::Full { held, .. } => return Ok(Looked::Full(held)),
+            Decision::Critical(claim) => return Ok(Looked::Behind(claim)),
+            decision => return Err(format!("a hold cannot be judged {decision:?}")),
         };
         let (lock_file, name) = (lock_name(n), claim_name(n));
         let lock = drain::held_share_none(&folder, &lock_file, &security).map_err(|error| cannot("hold", &path.join(&lock_file), &error))?;
@@ -454,33 +687,38 @@ pub(super) fn hold(request: &BoxRequest, console: &mut Console) -> u32 {
 }
 
 /// A slot of the `count` under the root `root` for the hold `hold`, looked for until its wait ends, each look
-/// [`HOLD_POLL`] apart (`--test-box-hold-poll-ms`) and the waiting line said every [`HOLD_LINE_POLLS`] looks. Else the
-/// status to exit with, its lines said: the `full` tag and the full line and [`REFUSED_STATUS`] when none came, or
+/// [`HOLD_POLL`] apart (`--test-box-hold-poll-ms`) and the waiting line said every [`HOLD_LINE_POLLS`] looks, naming the
+/// measuring run a critical claim holds the builder for. Else the status to exit with, its lines said: the `full` tag,
+/// then the full line or the critical claim's ([`critical_line`]), and [`REFUSED_STATUS`] when none came, or
 /// `gate: hold failed: {why}` and [`FAILED_STATUS`].
 fn waited(root: &HeldRoot<'_>, count: u32, hold: &HoldRequest, seams: &BoxSeams, console: &mut Console) -> Result<HeldSlot, u32> {
-    let poll = seams.hold_poll_ms.map_or(HOLD_POLL, Duration::from_millis);
     let Some(until) = Instant::now().checked_add(Duration::from_secs(hold.wait)) else {
         return Err(failed(&format!("its wait of {} s cannot be timed", hold.wait), console));
     };
     let mut looks: u64 = 0;
     loop {
-        match look(root, count, hold, seams, console) {
+        let (waiting, refused) = match look(root, count, hold, seams, console) {
             Ok(Looked::Slot(slot)) => return Ok(slot),
-            Ok(Looked::Full(held)) if Instant::now() >= until => {
-                stamping::protocol(console, &refused_line(HOLD_NONCE, Refusal::Full));
-                stamping::protocol(console, &full_line(held, count));
-                return Err(REFUSED_STATUS);
-            }
-            Ok(Looked::Full(held)) => {
-                if looks.is_multiple_of(HOLD_LINE_POLLS) {
-                    stamping::err(console, &waiting_line(held, count));
-                }
-                looks = looks.saturating_add(1);
-                thread::sleep(poll);
-            }
+            Ok(Looked::Full(held)) => (waiting_line(held, count), full_line(held, count)),
+            Ok(Looked::Behind(claim)) => (hold_behind_line(&claim), critical_line(&claim)),
             Err(why) => return Err(failed(&why, console)),
+        };
+        if Instant::now() >= until {
+            stamping::protocol(console, &refused_line(HOLD_NONCE, Refusal::Full));
+            stamping::protocol(console, &refused);
+            return Err(REFUSED_STATUS);
         }
+        if looks.is_multiple_of(HOLD_LINE_POLLS) {
+            stamping::err(console, &waiting);
+        }
+        looks = looks.saturating_add(1);
+        thread::sleep(hold_poll(seams));
     }
+}
+
+/// How long a hold waits between its looks: [`HOLD_POLL`], or `--test-box-hold-poll-ms`.
+pub(super) fn hold_poll(seams: &BoxSeams) -> Duration {
+    seams.hold_poll_ms.map_or(HOLD_POLL, Duration::from_millis)
 }
 
 /// The root `root`, held ([`drain::held_root_at`]), and its slot count; else the status to exit with, its lines said:

@@ -216,8 +216,8 @@ pub(crate) fn run(payload: &Payload, seams: &BoxSeams, console: &mut Console) ->
         }
     };
     // A session whose slot lapsed and was taken takes a free one, else the run is refused as its preflight would be.
-    let claimed = match slots::run_taken(request.work, payload, (&run_command(&request), request.job), seams, console) {
-        Ok(claimed) => claimed,
+    let taken = match slots::run_taken(request.work, payload, (&run_command(&request), request.job), seams, console) {
+        Ok(taken) => taken,
         Err(status) => {
             if status == FAILED_STATUS {
                 no_back_commits(&request, console);
@@ -243,7 +243,7 @@ pub(crate) fn run(payload: &Payload, seams: &BoxSeams, console: &mut Console) ->
     // Made once the lock is held and only when the session holds a claim, so a second call of the session refused busy
     // leaves the live run's slot alone, and dropped at every later end of the run, before its admission and so while
     // its session is held: the session's builder slot is let go.
-    let _slot = claimed.then(|| slots::Release::at_end(request.work, payload));
+    let _slot = taken.holds.then(|| slots::Release::at_end(request.work, payload));
     // A run the console cannot take is refused before the checkout; the stage before the command reads it again.
     if request.desktop.is_some()
         && let Err(status) = desktop_run::console_takes_it(&request, seams, console)
@@ -260,7 +260,7 @@ pub(crate) fn run(payload: &Payload, seams: &BoxSeams, console: &mut Console) ->
             return status;
         }
     };
-    match in_work_folder(&request, &stop, (seams, started), console) {
+    match in_work_folder(&request, &stop, (seams, started, taken.admitted.as_deref()), console) {
         Ok(status) | Err(status) => status,
     }
 }

@@ -243,6 +243,22 @@ fn hold_takes_the_poll_seam_before_its_verb() {
 
 #[cfg(feature = "test-seams")]
 #[test]
+fn a_box_seam_sets_the_critical_limit() {
+    let mut words = vec!["box", "--test-box-critical-limit-ms", "50"];
+    words.extend_from_slice(&hold_words(&["--root", r"C:\x", "--holder", "ci 7", "--ceiling", "60"], &["a"])[1..]);
+    let seams = BoxSeams {
+        critical_limit_ms: Some(50),
+        ..BoxSeams::default()
+    };
+    assert_eq!(invocation(&words), held_with(seams, 0, vec![OsString::from("a")]));
+    words[2] = "0";
+    let refused = problems(&words);
+    assert_eq!(refused.len(), 1, "a limit of 0 is refused: {refused:?}");
+    assert!(refused[0].contains("--test-box-critical-limit-ms"), "{refused:?}");
+}
+
+#[cfg(feature = "test-seams")]
+#[test]
 fn a_box_seam_sets_the_drain_lock_retry() {
     let mut words = vec!["box", "--test-box-drain-lock-ms", "50"];
     words.extend_from_slice(&hold_words(&["--root", r"C:\x", "--holder", "ci 7", "--ceiling", "60"], &["a"])[1..]);

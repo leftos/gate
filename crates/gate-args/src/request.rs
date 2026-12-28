@@ -198,9 +198,12 @@ pub struct BoxSeams {
     /// prune's `gc --auto`) may take, in milliseconds, in place of the built-in 30 minutes; a step `git_limit` names keeps that limit.
     /// `None` without the feature.
     pub git_long_ms: Option<u64>,
-    /// How long `gate box hold` waits between its looks for a free slot, in milliseconds, in place of the built-in
-    /// 5 s; `None` without the feature.
+    /// How long `gate box hold` waits between its looks for a free slot, and `gate box desktop-hold` between its looks
+    /// for the end of a measuring run, in milliseconds, in place of the built-in 5 s; `None` without the feature.
     pub hold_poll_ms: Option<u64>,
+    /// How long a critical run may hold the builder from when it got it, in milliseconds, in place of the built-in
+    /// 600 s; `None` without the feature.
+    pub critical_limit_ms: Option<u64>,
     /// The first and last port a box's data channel may listen on, in place of the built-in range; `None` without the
     /// feature.
     pub channel_ports: Option<(u16, u16)>,

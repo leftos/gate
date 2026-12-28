@@ -1,12 +1,16 @@
 //! The builder's own slot pool, as both boxes judge it: the count file `{root}/slots.json`, the claim each held slot
 //! `{root}/slots/{n}.json` carries, the choice of a slot given how each one is judged, the holder text a hold may
 //! carry, and the lines a full builder and a hold say. Nothing here touches the operating system; each box reads and
-//! writes its own `slots` folder and judges each claim's life (a session claim by the drain's session rule, a hold
-//! claim by its `{n}.lock` held open), then calls these.
+//! writes its own `slots` folder and judges each claim's life (a session claim by the drain's session rule and, for a
+//! critical one, its age ([`critical_dead`]), a hold claim by its `{n}.lock` held open), then calls these.
+//!
+//! A measuring run takes the whole builder with a critical claim: while one is live no other session and no hold gets a
+//! slot, and it gets the builder only once no other claim is live ([`decided`]).
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use jiff::Timestamp;
+use serde_json::{Map, Value, json};
 
 use crate::drain::{MOST_COMMAND_CHARS, MOST_NAME_CHARS};
 use crate::{escaped, is_session_id};
@@ -17,6 +21,18 @@ pub const COUNT_FILE: &str = "slots.json";
 pub const SLOTS: &str = "slots";
 /// The most slots a count file may give.
 pub const MOST_SLOTS: u32 = 64;
+/// The index a critical claim is written at, past every index a count gives, the highest of which is 63.
+pub const CRITICAL_SLOT: usize = 64;
+/// How long a critical run may hold a builder, from when it got it.
+pub const CRITICAL_LIMIT: Duration = Duration::from_mins(10);
+/// How long after it got the builder a critical claim is dead, whether or not its session is live.
+pub const CRITICAL_DEAD: Duration = Duration::from_mins(11);
+/// The most names the going line gives ([`going_line`]).
+const MOST_GOING: usize = 5;
+/// How the going line names a desktop hold.
+const DESKTOP_GOING: &str = "the desktop, held by an agent";
+/// How the going line names a slot whose lock is held and whose claim does not read.
+const UNREAD_GOING: &str = "a hold whose claim does not read";
 /// How long a hold with no free slot waits between its looks.
 pub const HOLD_POLL: Duration = Duration::from_secs(5);
 /// How many of a hold's looks pass between its waiting lines: one line each 30 s at [`HOLD_POLL`].
@@ -81,10 +97,24 @@ pub struct SessionClaim {
     pub command: String,
     /// When it was taken, in UTC.
     pub taken: String,
+    /// Whether it is an ordinary run's or a critical one's.
+    pub kind: SessionKind,
+}
+
+/// What a session claim holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    /// One slot.
+    Ordinary,
+    /// The whole builder, for a measuring run.
+    Critical {
+        /// When it got the builder, in UTC; `None` while it waits for the work still going.
+        admitted: Option<String>,
+    },
 }
 
 impl SessionClaim {
-    /// The claim of `session`, its texts capped as the drain caps a session record's.
+    /// The ordinary claim of `session`, its texts capped as the drain caps a session record's.
     #[must_use]
     pub fn capped(session: &str, pc: &str, repo: &str, command: &str, taken: &str) -> SessionClaim {
         SessionClaim {
@@ -93,8 +123,85 @@ impl SessionClaim {
             repo: capped(repo, MOST_NAME_CHARS),
             command: capped(command, MOST_COMMAND_CHARS),
             taken: taken.to_owned(),
+            kind: SessionKind::Ordinary,
         }
     }
+
+    /// This claim as a critical one that has not got the builder.
+    #[must_use]
+    pub fn critical(self) -> SessionClaim {
+        SessionClaim {
+            kind: SessionKind::Critical { admitted: None },
+            ..self
+        }
+    }
+
+    /// Whether it is a critical one.
+    #[must_use]
+    pub fn is_critical(&self) -> bool {
+        matches!(self.kind, SessionKind::Critical { .. })
+    }
+
+    /// When a critical one got the builder; `None` for one that has not, and for an ordinary one.
+    #[must_use]
+    pub fn admitted(&self) -> Option<&str> {
+        match &self.kind {
+            SessionKind::Critical { admitted } => admitted.as_deref(),
+            SessionKind::Ordinary => None,
+        }
+    }
+
+    /// The session claim the claim file's JSON `value` gives. Else why it is none.
+    fn of(value: &Value) -> Result<SessionClaim, String> {
+        let session = text_of(value, "session")?;
+        if !is_session_id(&session) {
+            return Err("its session is not a session id".to_owned());
+        }
+        Ok(SessionClaim {
+            session,
+            pc: text_of(value, "pc")?,
+            repo: text_of(value, "repo")?,
+            command: text_of(value, "command")?,
+            taken: text_of(value, "taken")?,
+            kind: SessionKind::of(value)?,
+        })
+    }
+
+    /// Adds the fields only a critical claim has to its JSON `fields`: `critical`, and `admitted` once it got the
+    /// builder.
+    fn marked(&self, fields: &mut Map<String, Value>) {
+        if self.is_critical() {
+            fields.insert("critical".to_owned(), json!(true));
+        }
+        if let Some(admitted) = self.admitted() {
+            fields.insert("admitted".to_owned(), json!(admitted));
+        }
+    }
+}
+
+impl SessionKind {
+    /// The kind the session claim's JSON `value` gives: ordinary without `critical` or with a false one. Else why not.
+    fn of(value: &Value) -> Result<SessionKind, String> {
+        match value.get("critical") {
+            None | Some(Value::Bool(false)) => Ok(SessionKind::Ordinary),
+            Some(Value::Bool(true)) => Ok(SessionKind::Critical {
+                admitted: match value.get("admitted") {
+                    None => None,
+                    Some(_) => Some(text_of(value, "admitted")?),
+                },
+            }),
+            Some(_) => Err("its critical is not true or false".to_owned()),
+        }
+    }
+}
+
+/// The text the claim's JSON `value` gives at `key`. Else why not.
+fn text_of(value: &Value, key: &str) -> Result<String, String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("its {key} is not text"))
 }
 
 /// A slot held by `gate box hold`, live while its hold keeps the slot's lock open.
@@ -134,29 +241,10 @@ impl Claim {
         if value.get("v").and_then(Value::as_u64) != Some(1) {
             return Err("its v is not 1".to_owned());
         }
-        let text_of = |key: &str| -> Result<String, String> {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("its {key} is not text"))
-        };
         match value.get("kind").and_then(Value::as_str) {
-            Some("session") => {
-                let session = text_of("session")?;
-                if !is_session_id(&session) {
-                    return Err("its session is not a session id".to_owned());
-                }
-                Ok(Claim::Session(SessionClaim {
-                    session,
-                    pc: text_of("pc")?,
-                    repo: text_of("repo")?,
-                    command: text_of("command")?,
-                    taken: text_of("taken")?,
-                }))
-            }
+            Some("session") => SessionClaim::of(&value).map(Claim::Session),
             Some("hold") => {
-                let holder = text_of("holder")?;
+                let holder = text_of(&value, "holder")?;
                 if let Some(why) = holder_refusal(&holder) {
                     return Err(format!("its holder {why}"));
                 }
@@ -175,7 +263,7 @@ impl Claim {
                     holder,
                     ceiling,
                     pid,
-                    started: text_of("started")?,
+                    started: text_of(&value, "started")?,
                 }))
             }
             _ => Err("its kind is not session or hold".to_owned()),
@@ -185,7 +273,7 @@ impl Claim {
     /// The claim as its file holds it, one compact JSON object.
     #[must_use]
     pub fn text(&self) -> String {
-        match self {
+        let mut value = match self {
             Claim::Session(claim) => json!({
                 "v": 1,
                 "kind": "session",
@@ -203,8 +291,11 @@ impl Claim {
                 "pid": claim.pid,
                 "started": claim.started,
             }),
+        };
+        if let (Claim::Session(claim), Some(fields)) = (self, value.as_object_mut()) {
+            claim.marked(fields);
         }
-        .to_string()
+        value.to_string()
     }
 
     /// The session it names, for a session claim.
@@ -215,6 +306,36 @@ impl Claim {
             Claim::Hold(_) => None,
         }
     }
+
+    /// The session claim it is, for a critical one.
+    #[must_use]
+    pub fn critical(&self) -> Option<&SessionClaim> {
+        match self {
+            Claim::Session(claim) if claim.is_critical() => Some(claim),
+            Claim::Session(_) | Claim::Hold(_) => None,
+        }
+    }
+}
+
+/// Whether the critical claim `claim` is dead at `now` whatever its session: it got the builder more than
+/// [`CRITICAL_DEAD`] before or after `now`, or says no time it got it at. One still waiting for the builder is not.
+#[must_use]
+pub fn critical_dead(claim: &SessionClaim, now: Timestamp) -> bool {
+    claim.admitted().is_some_and(|admitted| {
+        admitted
+            .parse::<Timestamp>()
+            .map_or(true, |admitted| now.duration_since(admitted).unsigned_abs() > CRITICAL_DEAD)
+    })
+}
+
+/// What is left at `now` of the `limit` a critical run that got its builder at `admitted` may hold it: the whole of it
+/// for a time still to come, and none for a text that is no time.
+#[must_use]
+pub fn critical_left(admitted: &str, now: Timestamp, limit: Duration) -> Duration {
+    admitted.parse::<Timestamp>().map_or(Duration::ZERO, |admitted| {
+        let held = Duration::try_from(now.duration_since(admitted)).unwrap_or(Duration::ZERO);
+        limit.saturating_sub(held)
+    })
 }
 
 /// The first `most` characters of `text`.
@@ -288,6 +409,263 @@ pub fn chosen(slots: &[Judged], count: u32, session: Option<&str>) -> Take {
         Some(free) => Take::Free(free),
         None => Take::Full { held },
     }
+}
+
+/// One slot found live: its lock is held, or its claim's session is live and the claim itself not dead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Live {
+    /// The slot's index.
+    pub n: usize,
+    /// Its claim; `None` for a held lock with no live claim that reads.
+    pub claim: Option<Claim>,
+}
+
+impl Live {
+    /// The critical claim it is.
+    fn critical(&self) -> Option<&SessionClaim> {
+        self.claim.as_ref()?.critical()
+    }
+
+    /// The session its claim names.
+    fn session(&self) -> Option<&str> {
+        self.claim.as_ref()?.session()
+    }
+
+    /// How the going line names it.
+    fn name(&self) -> String {
+        match &self.claim {
+            Some(Claim::Session(claim)) => with_command(said(&claim.repo, MOST_NAME_CHARS), claim),
+            Some(Claim::Hold(hold)) => said(&hold.holder, MOST_COMMAND_CHARS),
+            None => UNREAD_GOING.to_owned(),
+        }
+    }
+}
+
+/// What holds a builder, as one judge found it under its lock, every dead claim removed and left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pool {
+    /// Its live slots, by index.
+    pub live: Vec<Live>,
+    /// How many desktop holds are live.
+    pub desktops: usize,
+}
+
+impl Pool {
+    /// The critical claim that stands.
+    #[must_use]
+    pub fn critical(&self) -> Option<&SessionClaim> {
+        self.live.iter().find_map(Live::critical)
+    }
+
+    /// The critical claim of a session other than `session`.
+    fn critical_of_another(&self, session: &str) -> Option<&SessionClaim> {
+        self.live.iter().filter_map(Live::critical).find(|claim| claim.session != session)
+    }
+
+    /// How the going line names all that is still going but the claims of `session`: the slots by index, then the
+    /// desktop holds.
+    fn going(&self, session: &str) -> Vec<String> {
+        self.live
+            .iter()
+            .filter(|slot| slot.session() != Some(session))
+            .map(Live::name)
+            .chain(std::iter::repeat_n(DESKTOP_GOING.to_owned(), self.desktops))
+            .collect()
+    }
+
+    /// The slot [`chosen`] gives a taker of `session` of `count`.
+    fn chosen(&self, count: u32, session: Option<&str>) -> Decision {
+        let judged: Vec<Judged> = self
+            .live
+            .iter()
+            .map(|slot| Judged {
+                n: slot.n,
+                live: true,
+                session: slot.session().map(str::to_owned),
+            })
+            .collect();
+        match chosen(&judged, count, session) {
+            Take::Kept(n) => Decision::Kept(n),
+            Take::Free(n) => Decision::Free(n),
+            Take::Full { held } => Decision::Full { held, count },
+        }
+    }
+}
+
+/// Who asks for a slot, or for the whole builder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asker<'a> {
+    /// An ordinary run's session, by its id.
+    Session(&'a str),
+    /// A critical run's session, by the claim it would make now ([`SessionClaim::critical`]), whose `taken` is the time
+    /// it gets the builder at.
+    Critical(&'a SessionClaim),
+    /// A hold.
+    Hold,
+}
+
+/// What an asker gets ([`decided`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// The session already holds this slot, and keeps it.
+    Kept(usize),
+    /// This slot is free, the lowest one that is.
+    Free(usize),
+    /// Every slot is held, `held` of `count`.
+    Full {
+        /// How many are held.
+        held: usize,
+        /// How many there are.
+        count: u32,
+    },
+    /// The builder counts no slots, so an ordinary asker needs none.
+    Unneeded,
+    /// The critical session has the builder.
+    Admitted {
+        /// Its claim, saying when it got the builder.
+        claim: SessionClaim,
+        /// The slot `claim` is to be written at; `None` when it stands so already.
+        at: Option<usize>,
+    },
+    /// This other session's critical claim holds the builder.
+    Critical(SessionClaim),
+    /// The critical session waits for the work still going.
+    Going {
+        /// How the going line names each ([`going_line`]).
+        names: Vec<String>,
+        /// The slot its own claim, without the builder yet, is to be written at, so no new work starts; `None` when it
+        /// has one, or may write none beside a live desktop hold.
+        at: Option<usize>,
+    },
+    /// The builder has no slot count that reads, so it takes no critical run.
+    Uncounted,
+}
+
+/// What `asker` gets of the builder whose slots are `pool` and whose count is `count`, `None` with none that reads. An
+/// ordinary session keeps a live claim of its own; else another's critical claim refuses it and a hold, whatever the
+/// count; else [`chosen`] says. A critical session needs a count and no other's critical claim, and then gets the
+/// builder once nothing but its own claims is live.
+#[must_use]
+pub fn decided(asker: Asker<'_>, pool: &Pool, count: Option<u32>) -> Decision {
+    let session = match asker {
+        Asker::Critical(fresh) => return critical_decided(fresh, pool, count),
+        Asker::Session(session) => Some(session),
+        Asker::Hold => None,
+    };
+    let own = session.and_then(|session| pool.live.iter().find(|slot| slot.session() == Some(session)));
+    if let Some(own) = own {
+        return Decision::Kept(own.n);
+    }
+    if let Some(critical) = pool.critical() {
+        return Decision::Critical(critical.clone());
+    }
+    match count {
+        Some(count) => pool.chosen(count, session),
+        None => Decision::Unneeded,
+    }
+}
+
+/// [`decided`] for the critical session whose claim made now is `fresh`. A claim of its own that stands keeps the time
+/// it got the builder at, and takes `fresh`'s command when it names none, as a claim its preflight made does.
+fn critical_decided(fresh: &SessionClaim, pool: &Pool, count: Option<u32>) -> Decision {
+    if count.is_none() {
+        return Decision::Uncounted;
+    }
+    if let Some(other) = pool.critical_of_another(&fresh.session) {
+        return Decision::Critical(other.clone());
+    }
+    let own = pool.live.iter().find_map(|slot| Some((slot.n, slot.critical()?)));
+    let names = pool.going(&fresh.session);
+    if !names.is_empty() {
+        let taken = pool.live.iter().any(|slot| slot.n == CRITICAL_SLOT);
+        let writes = own.is_none() && pool.desktops == 0 && !taken;
+        return Decision::Going {
+            names,
+            at: writes.then_some(CRITICAL_SLOT),
+        };
+    }
+    let (n, stood) = own.unwrap_or((CRITICAL_SLOT, fresh));
+    let claim = SessionClaim {
+        command: if stood.command.is_empty() { &fresh.command } else { &stood.command }.clone(),
+        kind: SessionKind::Critical {
+            admitted: Some(stood.admitted().unwrap_or(&fresh.taken).to_owned()),
+        },
+        ..stood.clone()
+    };
+    let stands = own.is_some_and(|(_, own)| *own == claim);
+    Decision::Admitted {
+        claim,
+        at: (!stands).then_some(n),
+    }
+}
+
+/// `text` as a line says it: its first `most` characters, escaped.
+fn said(text: &str, most: usize) -> String {
+    escaped(&capped(text, most))
+}
+
+/// `text`, then `: ` and the command of `claim`; `text` alone for a claim that names none, as one a preflight made.
+fn with_command(text: String, claim: &SessionClaim) -> String {
+    if claim.command.is_empty() {
+        text
+    } else {
+        format!("{text}: {}", said(&claim.command, MOST_COMMAND_CHARS))
+    }
+}
+
+/// The line after a `critical` refusal tag: the critical claim `claim` holds the builder.
+#[must_use]
+pub fn critical_line(claim: &SessionClaim) -> String {
+    let (repo, taken) = (said(&claim.repo, MOST_NAME_CHARS), said(&claim.taken, MOST_NAME_CHARS));
+    with_command(format!("gate: remote builder is held for a measuring run of {repo} since {taken}"), claim)
+}
+
+/// The line after a `going` refusal tag: what is still going, `names` ([`Decision::Going`]), the first [`MOST_GOING`]
+/// of them named.
+#[must_use]
+pub fn going_line(names: &[String]) -> String {
+    let shown = names.get(..MOST_GOING).unwrap_or(names);
+    let more = match names.len() - shown.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!(
+        "gate: waiting for the builder to empty: {} still going: {}{more}",
+        names.len(),
+        shown.join("; ")
+    )
+}
+
+/// The line after an `uncounted` refusal tag.
+pub const UNCOUNTED_LINE: &str = "gate: a critical run needs the builder's slot count; run gate push";
+
+/// The line a hold waiting behind the critical claim `claim` says.
+#[must_use]
+pub fn hold_behind_line(claim: &SessionClaim) -> String {
+    let repo = said(&claim.repo, MOST_NAME_CHARS);
+    format!("gate: waiting for a builder slot: held for a measuring run of {repo}")
+}
+
+/// The line a desktop hold waiting behind the critical claim `claim` says.
+#[must_use]
+pub fn desktop_behind_line(claim: &SessionClaim) -> String {
+    let repo = said(&claim.repo, MOST_NAME_CHARS);
+    format!("gate: desktop hold: waiting for a measuring run of {repo} to end")
+}
+
+/// The line said first of a critical run's command ended because its hold of the builder reached [`CRITICAL_LIMIT`].
+#[must_use]
+pub fn limit_ended_line() -> String {
+    format!("gate: a critical run may hold a builder for {} s; ended", CRITICAL_LIMIT.as_secs())
+}
+
+/// The line of a critical run whose hold of the builder reached [`CRITICAL_LIMIT`] before its command started.
+#[must_use]
+pub fn limit_passed_line() -> String {
+    format!(
+        "gate: a critical run may hold a builder for {} s; they passed before the command started",
+        CRITICAL_LIMIT.as_secs()
+    )
 }
 
 /// The line after a `full` refusal tag: `held` of `slots` slots are held.
@@ -491,9 +869,10 @@ fn count_value(value: &Value) -> Result<u32, String> {
 
 /// The JSON of `holder` in a box slots line: its `slot`, then its claim's fields but `v`, a hold's `pid` as
 /// `builderPid`, its `pc` and `repo` cut to [`MOST_NAME_CHARS`] characters and its `command` or `holder` to
-/// [`MOST_COMMAND_CHARS`], as a claim's writer cuts them.
+/// [`MOST_COMMAND_CHARS`], as a claim's writer cuts them; a critical claim's `critical` and `admitted` as its file has
+/// them.
 fn holder_value(holder: &Holder) -> Value {
-    match &holder.claim {
+    let mut value = match &holder.claim {
         Claim::Session(claim) => json!({
             "slot": holder.slot,
             "kind": "session",
@@ -511,7 +890,11 @@ fn holder_value(holder: &Holder) -> Value {
             "builderPid": claim.pid,
             "started": claim.started,
         }),
+    };
+    if let (Claim::Session(claim), Some(fields)) = (&holder.claim, value.as_object_mut()) {
+        claim.marked(fields);
     }
+    value
 }
 
 /// The holder at `at` in a box slots line's list, `value`, read as its claim would be ([`Claim::of`]) once its `slot`
@@ -544,11 +927,16 @@ fn holder_of(at: usize, value: &Value) -> Result<Holder, String> {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a claim the test wrote that does not read back must fail the test loudly")]
 mod tests {
+    use std::time::Duration;
+
+    use jiff::Timestamp;
     use serde_json::{Value, json};
 
     use super::{
-        BOX_SLOTS_LINE, BoxSlots, Claim, HoldClaim, Holder, Judged, MOST_LINE_BYTES, MOST_SLOTS, SessionClaim, Take, chosen, claim_index, claim_name,
-        count_of, full_line, holder_line, holder_refusal, lock_name, waiting_line,
+        Asker, BOX_SLOTS_LINE, BoxSlots, CRITICAL_LIMIT, CRITICAL_SLOT, Claim, Decision, HoldClaim, Holder, Judged, Live, MOST_LINE_BYTES,
+        MOST_SLOTS, Pool, SessionClaim, SessionKind, Take, UNCOUNTED_LINE, chosen, claim_index, claim_name, count_of, critical_dead, critical_left,
+        critical_line, decided, desktop_behind_line, full_line, going_line, hold_behind_line, holder_line, holder_refusal, limit_ended_line,
+        limit_passed_line, lock_name, waiting_line,
     };
     use crate::drain::{MOST_COMMAND_CHARS, MOST_NAME_CHARS};
 
@@ -776,6 +1164,7 @@ mod tests {
             repo: "repo1".to_owned(),
             command: command.to_owned(),
             taken: "2026-10-27T10:01:00Z".to_owned(),
+            kind: SessionKind::Ordinary,
         })
     }
 
@@ -965,6 +1354,7 @@ mod tests {
             repo: long,
             command: "c".to_owned(),
             taken: "t".to_owned(),
+            kind: SessionKind::Ordinary,
         });
         let slots = BoxSlots::looked(NOW, Ok(Some(1)), vec![(0, Some(claim.text()))]);
         let read = BoxSlots::of_line(&slots.line()).expect("the line reads back");
@@ -990,6 +1380,7 @@ mod tests {
                     repo: heavy(MOST_NAME_CHARS),
                     command: heavy(MOST_COMMAND_CHARS),
                     taken: "t".to_owned(),
+                    kind: SessionKind::Ordinary,
                 });
                 (n, Some(claim.text()))
             })
@@ -1015,5 +1406,386 @@ mod tests {
         assert_eq!(BoxSlots::of_line(&slots.line()), Ok(slots));
         let few = BoxSlots::looked(NOW, Ok(Some(1)), vec![(0, Some(hold("h").text()))]);
         assert!(body(&few.line()).get("more").is_none(), "{}", few.line());
+    }
+
+    const TAKEN: &str = "2026-10-27T10:00:00Z";
+    const LATER: &str = "2026-10-27T10:02:00Z";
+
+    /// The claim the critical session `id` makes at `taken`, its command as a run call names it.
+    fn fresh(id: &str, taken: &str) -> SessionClaim {
+        SessionClaim::capped(id, "pc1", "repo1", "bench", taken).critical()
+    }
+
+    /// The claim of the critical session `id` that got the builder at `admitted`.
+    fn admitted_at(id: &str, admitted: &str) -> SessionClaim {
+        SessionClaim {
+            kind: SessionKind::Critical {
+                admitted: Some(admitted.to_owned()),
+            },
+            ..fresh(id, TAKEN)
+        }
+    }
+
+    fn live(n: usize, claim: Claim) -> Live {
+        Live { n, claim: Some(claim) }
+    }
+
+    /// The live slot 0 of the ordinary session `id`.
+    fn ordinary(id: &str) -> Live {
+        live(0, Claim::Session(SessionClaim::capped(id, "pc1", "repo1", "cargo test", TAKEN)))
+    }
+
+    fn pool(live: &[Live]) -> Pool {
+        Pool {
+            live: live.to_vec(),
+            desktops: 0,
+        }
+    }
+
+    /// The pool with the critical claim `claim` at its index and `others`.
+    fn with_critical(claim: SessionClaim, others: &[Live]) -> Pool {
+        pool(&[others, &[live(CRITICAL_SLOT, Claim::Session(claim))]].concat())
+    }
+
+    fn going(names: &[&str], at: Option<usize>) -> Decision {
+        Decision::Going {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            at,
+        }
+    }
+
+    #[test]
+    fn a_critical_claim_reads_back_with_its_fields_and_an_ordinary_one_has_neither() {
+        let waiting = Claim::Session(fresh("c1", TAKEN));
+        let has = Claim::Session(admitted_at("c1", LATER));
+        for claim in [&waiting, &has] {
+            assert_eq!(Claim::of(&claim.text()).as_ref(), Ok(claim));
+        }
+        assert_eq!(
+            waiting.text(),
+            r#"{"v":1,"kind":"session","session":"c1","pc":"pc1","repo":"repo1","command":"bench","taken":"2026-10-27T10:00:00Z","critical":true}"#
+        );
+        assert!(
+            has.text().ends_with(r#""critical":true,"admitted":"2026-10-27T10:02:00Z"}"#),
+            "{}",
+            has.text()
+        );
+        assert_eq!(
+            Claim::Session(SessionClaim::capped("s1", "pc1", "repo1", "cargo test", TAKEN)).text(),
+            r#"{"v":1,"kind":"session","session":"s1","pc":"pc1","repo":"repo1","command":"cargo test","taken":"2026-10-27T10:00:00Z"}"#
+        );
+    }
+
+    #[test]
+    fn a_critical_or_admitted_of_the_wrong_form_is_refused() {
+        let claim = session_claim();
+        assert_eq!(
+            Claim::of(&with(&claim, "critical", Some(json!("yes")))),
+            Err("its critical is not true or false".to_owned())
+        );
+        assert_eq!(
+            Claim::of(&with(&claim, "critical", Some(json!(false)))).map(|claim| claim.critical().is_some()),
+            Ok(false)
+        );
+        let mut critical = claim;
+        critical["critical"] = json!(true);
+        for admitted in [json!(null), json!(5)] {
+            assert_eq!(
+                Claim::of(&with(&critical, "admitted", Some(admitted))),
+                Err("its admitted is not text".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn the_box_slots_line_carries_a_critical_holder_s_fields() {
+        let claims = vec![
+            (0, Some(session("cargo test").text())),
+            (CRITICAL_SLOT, Some(Claim::Session(admitted_at("c1", LATER)).text())),
+        ];
+        let slots = BoxSlots::looked(NOW, Ok(Some(1)), claims);
+        let said = body(&slots.line());
+        assert_eq!(said["holders"][1]["slot"], json!(64));
+        assert_eq!(said["holders"][1]["critical"], json!(true));
+        assert_eq!(said["holders"][1]["admitted"], json!(LATER));
+        assert!(said["holders"][0].get("critical").is_none(), "{said}");
+        assert_eq!(BoxSlots::of_line(&slots.line()), Ok(slots));
+    }
+
+    #[test]
+    fn a_critical_claim_is_dead_past_660_s_of_its_admission_or_with_no_time() {
+        let now: Timestamp = "2026-10-27T10:11:00Z".parse().expect("a time");
+        for (admitted, dead) in [
+            ("2026-10-27T10:00:00Z", false),
+            ("2026-10-27T09:59:59Z", true),
+            ("2026-10-27T10:22:00Z", false),
+            ("2026-10-27T10:22:01Z", true),
+            ("soon", true),
+            ("", true),
+        ] {
+            assert_eq!(critical_dead(&admitted_at("c1", admitted), now), dead, "{admitted:?}");
+        }
+        assert!(!critical_dead(&fresh("c1", "2020-01-01T00:00:00Z"), now), "one that waits has no age");
+    }
+
+    #[test]
+    fn what_is_left_of_the_limit_counts_from_the_admission() {
+        let left = |admitted: &str, now: &str| critical_left(admitted, now.parse().expect("a time"), CRITICAL_LIMIT);
+        assert_eq!(left(TAKEN, TAKEN), CRITICAL_LIMIT);
+        assert_eq!(left(TAKEN, LATER), Duration::from_secs(480));
+        assert_eq!(left(TAKEN, "2026-10-27T10:10:00Z"), Duration::ZERO);
+        assert_eq!(left(TAKEN, "2026-10-27T11:00:00Z"), Duration::ZERO);
+        assert_eq!(left(LATER, TAKEN), CRITICAL_LIMIT, "a time to come gives no more than the limit");
+        assert_eq!(left("soon", TAKEN), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_critical_session_with_no_claim_and_nothing_going_gets_the_builder_stamped_now() {
+        let fresh = fresh("c1", LATER);
+        let expected = Decision::Admitted {
+            claim: SessionClaim {
+                taken: LATER.to_owned(),
+                ..admitted_at("c1", LATER)
+            },
+            at: Some(CRITICAL_SLOT),
+        };
+        assert_eq!(decided(Asker::Critical(&fresh), &pool(&[]), Some(2)), expected);
+        assert_eq!(
+            decided(Asker::Critical(&fresh), &pool(&[ordinary("c1")]), Some(2)),
+            expected,
+            "an ordinary claim of its own is no other work"
+        );
+    }
+
+    #[test]
+    fn a_critical_session_with_no_claim_and_work_going_waits_with_an_unstamped_claim() {
+        let asked = fresh("c1", LATER);
+        let slots = [ordinary("s1"), live(1, hold("ci run 7")), Live { n: 2, claim: None }];
+        assert_eq!(
+            decided(Asker::Critical(&asked), &pool(&slots), Some(3)),
+            going(
+                &["repo1: cargo test", "ci run 7", "a hold whose claim does not read"],
+                Some(CRITICAL_SLOT)
+            )
+        );
+        let at_64 = Live {
+            n: CRITICAL_SLOT,
+            ..ordinary("s1")
+        };
+        assert_eq!(
+            decided(Asker::Critical(&asked), &pool(&[at_64]), Some(3)),
+            going(&["repo1: cargo test"], None),
+            "another's ordinary claim at the critical index is never written over"
+        );
+    }
+
+    #[test]
+    fn a_critical_session_that_finds_a_desktop_hold_waits_with_no_claim() {
+        let asked = fresh("c1", LATER);
+        let desktop = Pool {
+            desktops: 1,
+            ..pool(&[ordinary("s1")])
+        };
+        assert_eq!(
+            decided(Asker::Critical(&asked), &desktop, Some(3)),
+            going(&["repo1: cargo test", "the desktop, held by an agent"], None)
+        );
+    }
+
+    #[test]
+    fn a_critical_session_s_own_claim_keeps_its_first_stamp_and_gets_one_when_it_had_none() {
+        let asked = fresh("c1", LATER);
+        let stamped = admitted_at("c1", TAKEN);
+        assert_eq!(
+            decided(Asker::Critical(&asked), &with_critical(stamped.clone(), &[]), Some(2)),
+            Decision::Admitted { claim: stamped, at: None }
+        );
+        let elsewhere = pool(&[live(3, Claim::Session(fresh("c1", TAKEN)))]);
+        assert_eq!(
+            decided(Asker::Critical(&asked), &elsewhere, Some(2)),
+            Decision::Admitted {
+                claim: admitted_at("c1", LATER),
+                at: Some(3)
+            },
+            "a claim is critical by its text, whatever its index"
+        );
+    }
+
+    #[test]
+    fn a_critical_session_s_claim_takes_the_command_its_run_call_names() {
+        let nameless = SessionClaim {
+            command: String::new(),
+            ..admitted_at("c1", TAKEN)
+        };
+        assert_eq!(
+            decided(Asker::Critical(&fresh("c1", LATER)), &with_critical(nameless, &[]), Some(2)),
+            Decision::Admitted {
+                claim: admitted_at("c1", TAKEN),
+                at: Some(CRITICAL_SLOT)
+            }
+        );
+    }
+
+    #[test]
+    fn a_critical_session_with_its_own_claim_and_work_going_waits_and_leaves_its_claim() {
+        let asked = fresh("c1", LATER);
+        for own in [fresh("c1", TAKEN), admitted_at("c1", TAKEN)] {
+            assert_eq!(
+                decided(Asker::Critical(&asked), &with_critical(own, &[ordinary("s1")]), Some(2)),
+                going(&["repo1: cargo test"], None)
+            );
+        }
+    }
+
+    #[test]
+    fn a_critical_session_behind_another_s_critical_claim_is_refused_critical() {
+        let asked = fresh("c1", LATER);
+        let other = admitted_at("c2", TAKEN);
+        for others in [vec![], vec![ordinary("s1")]] {
+            assert_eq!(
+                decided(Asker::Critical(&asked), &with_critical(other.clone(), &others), Some(2)),
+                Decision::Critical(other.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_critical_session_on_a_builder_with_no_count_is_refused_uncounted_whatever_stands() {
+        let asked = fresh("c1", LATER);
+        for pool in [
+            pool(&[]),
+            pool(&[ordinary("s1")]),
+            with_critical(admitted_at("c1", TAKEN), &[]),
+            with_critical(admitted_at("c2", TAKEN), &[]),
+        ] {
+            assert_eq!(decided(Asker::Critical(&asked), &pool, None), Decision::Uncounted, "{pool:?}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_session_with_a_live_claim_passes_beside_another_s_critical_claim() {
+        let pool = with_critical(fresh("c1", TAKEN), &[ordinary("s1")]);
+        for count in [Some(1), None] {
+            assert_eq!(decided(Asker::Session("s1"), &pool, count), Decision::Kept(0));
+        }
+    }
+
+    #[test]
+    fn an_ordinary_session_with_no_claim_is_refused_critical_with_or_without_a_count() {
+        for claim in [fresh("c1", TAKEN), admitted_at("c1", TAKEN)] {
+            for count in [Some(4), None] {
+                assert_eq!(
+                    decided(Asker::Session("s1"), &with_critical(claim.clone(), &[]), count),
+                    Decision::Critical(claim.clone())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_critical_claim_an_ordinary_session_and_a_hold_get_what_the_count_gives() {
+        let slots = pool(&[ordinary("s1")]);
+        for asker in [Asker::Session("s2"), Asker::Hold] {
+            assert_eq!(decided(asker, &slots, Some(2)), Decision::Free(1));
+            assert_eq!(decided(asker, &slots, Some(1)), Decision::Full { held: 1, count: 1 });
+            assert_eq!(decided(asker, &slots, None), Decision::Unneeded);
+        }
+        let desktop = Pool { desktops: 1, ..slots };
+        assert_eq!(decided(Asker::Hold, &desktop, Some(2)), Decision::Free(1), "a desktop hold takes no slot");
+        let past = pool(&[Live {
+            n: CRITICAL_SLOT,
+            ..ordinary("s1")
+        }]);
+        assert_eq!(
+            decided(Asker::Session("s2"), &past, Some(1)),
+            Decision::Full { held: 1, count: 1 },
+            "an ordinary claim at the critical index is an ordinary one"
+        );
+    }
+
+    #[test]
+    fn a_hold_behind_a_critical_claim_is_refused_critical() {
+        let claim = fresh("c1", TAKEN);
+        assert_eq!(
+            decided(Asker::Hold, &with_critical(claim.clone(), &[]), Some(4)),
+            Decision::Critical(claim)
+        );
+    }
+
+    #[test]
+    fn a_desktop_hold_waits_for_the_critical_claim_that_stands() {
+        let claim = admitted_at("c1", TAKEN);
+        assert_eq!(with_critical(claim.clone(), &[ordinary("s1")]).critical(), Some(&claim));
+        assert_eq!(pool(&[ordinary("s1"), live(1, hold("h"))]).critical(), None);
+    }
+
+    #[test]
+    fn the_critical_lines() {
+        let claim = admitted_at("c1", LATER);
+        assert_eq!(
+            critical_line(&claim),
+            "gate: remote builder is held for a measuring run of repo1 since 2026-10-27T10:00:00Z: bench"
+        );
+        let nameless = SessionClaim {
+            command: String::new(),
+            ..claim.clone()
+        };
+        assert_eq!(
+            critical_line(&nameless),
+            "gate: remote builder is held for a measuring run of repo1 since 2026-10-27T10:00:00Z"
+        );
+        assert_eq!(UNCOUNTED_LINE, "gate: a critical run needs the builder's slot count; run gate push");
+        assert_eq!(
+            hold_behind_line(&claim),
+            "gate: waiting for a builder slot: held for a measuring run of repo1"
+        );
+        assert_eq!(
+            desktop_behind_line(&claim),
+            "gate: desktop hold: waiting for a measuring run of repo1 to end"
+        );
+        assert_eq!(limit_ended_line(), "gate: a critical run may hold a builder for 600 s; ended");
+        assert_eq!(
+            limit_passed_line(),
+            "gate: a critical run may hold a builder for 600 s; they passed before the command started"
+        );
+    }
+
+    #[test]
+    fn the_going_line_names_at_most_five() {
+        let names: Vec<String> = (1..=7).map(|n| format!("r{n}: c")).collect();
+        assert_eq!(going_line(&names[..1]), "gate: waiting for the builder to empty: 1 still going: r1: c");
+        assert_eq!(
+            going_line(&names[..5]),
+            "gate: waiting for the builder to empty: 5 still going: r1: c; r2: c; r3: c; r4: c; r5: c"
+        );
+        assert_eq!(
+            going_line(&names),
+            "gate: waiting for the builder to empty: 7 still going: r1: c; r2: c; r3: c; r4: c; r5: c and 2 more"
+        );
+    }
+
+    #[test]
+    fn a_claim_s_texts_are_cut_and_escaped_in_the_critical_lines() {
+        let claim = SessionClaim {
+            repo: format!("\u{1b}{}", "r".repeat(MOST_NAME_CHARS)),
+            command: format!("\u{1b}{}", "c".repeat(MOST_COMMAND_CHARS)),
+            ..fresh("c1", TAKEN)
+        };
+        let (repo, command) = ("r".repeat(MOST_NAME_CHARS - 1), "c".repeat(MOST_COMMAND_CHARS - 1));
+        assert_eq!(
+            critical_line(&claim),
+            format!(r"gate: remote builder is held for a measuring run of \u{{1b}}{repo} since {TAKEN}: \u{{1b}}{command}")
+        );
+        let ordinary = SessionClaim {
+            kind: SessionKind::Ordinary,
+            ..claim
+        };
+        let slots = pool(&[live(0, Claim::Session(ordinary))]);
+        let name = format!(r"\u{{1b}}{repo}: \u{{1b}}{command}");
+        assert_eq!(decided(Asker::Critical(&fresh("c1", LATER)), &pool(&[]), None), Decision::Uncounted);
+        assert_eq!(
+            decided(Asker::Critical(&fresh("c2", LATER)), &slots, Some(1)),
+            going(&[&name], Some(CRITICAL_SLOT))
+        );
     }
 }
