@@ -660,7 +660,8 @@ impl RunBuilder {
     }
 
     /// The run request, or every problem: those found while reading, then the test seams that cannot work together,
-    /// then `--alone` with a slot other than critical, then the options a run that can never route cannot take, `--os`
+    /// then `--alone` with a slot other than critical, then what a critical run on a builder needs, then the options
+    /// a run that can never route cannot take, `--os`
     /// ahead of the others and refused beside `--builder` too, then a local or critical run's missing reason, then each missing
     /// input in the order slot, timeout, log, command.
     pub(crate) fn finish_run(mut self, command: Vec<OsString>) -> Result<RunRequest, Vec<Problem>> {
@@ -671,6 +672,7 @@ impl RunBuilder {
         if self.alone && self.slot.is_some_and(|slot| slot != Slot::Critical) {
             self.problems.push(Problem::AloneNeedsCritical(spelling));
         }
+        self.check_critical_on_builder();
         self.check_os();
         self.check_never_routes();
         if !self.given.contains(&RunOption::Value(ValueOption::Reason)) {
@@ -718,6 +720,25 @@ impl RunBuilder {
                 spelling,
             }),
             _ => Err(self.problems),
+        }
+    }
+
+    /// Whether the run asks for the critical slot of a builder: `--slot critical` with `--builder` or `--os`.
+    fn critical_on_builder(&self) -> bool {
+        self.slot == Some(Slot::Critical) && (self.builder.is_some() || self.os.is_some())
+    }
+
+    /// Refuses a critical run on a builder without `--alone`, and one whose ceiling, an `auto:` one's floor, is above
+    /// the most it may hold the builder for. One given `--local` never routes, and is refused for that alone.
+    fn check_critical_on_builder(&mut self) {
+        if self.local || !self.critical_on_builder() {
+            return;
+        }
+        if !self.alone {
+            self.problems.push(Problem::CriticalNeedsAlone);
+        }
+        if self.timeout.is_some_and(|timeout| timeout.floor() > RunRequest::MOST_CRITICAL_SECONDS) {
+            self.problems.push(Problem::CriticalTooLong);
         }
     }
 
@@ -772,10 +793,13 @@ impl RunBuilder {
     }
 
     /// Why the run can never route: it was given `--local`, or a slot other than heavy or light; `None` for one that
-    /// may.
+    /// may, a critical run on a builder ([`Self::critical_on_builder`]) among them.
     fn never_routes(&self) -> Option<String> {
         if self.local {
             return Some("--local keeps it here".to_owned());
+        }
+        if self.critical_on_builder() {
+            return None;
         }
         match self.slot {
             Some(slot @ (Slot::Critical | Slot::None)) => Some(format!("only a heavy or light run routes, and this one is --slot {}", slot.as_str())),

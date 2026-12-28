@@ -220,6 +220,9 @@ pub(crate) struct RunCall<'a> {
     /// see what is staged (`CommitStage: true` and `Head`, sent only for a stage); `None` for every other run. A warm-up
     /// never sends them.
     pub commit_stage_head: Option<&'a str>,
+    /// Whether the run holds the builder with nothing beside it (`Critical: true`, sent only for such a run); a warm-up
+    /// never sends it.
+    pub critical: bool,
 }
 
 /// The step an inputs call asks the box for: which files the work folder needs (`diff`), or installing them (`put`).
@@ -302,9 +305,10 @@ pub(crate) fn location_word(location: &Location) -> String {
 /// The payload word of a preflight that asks the builder to probe tools: the location, the call's `Nonce`, which a
 /// refusal tag names, and `Needs`, an object of each tool's name and the minimum version the run needs of it (empty
 /// for any version), in the order of `needs`, and `UserTools`, the home-relative folders of the user tools whose
-/// builder copy's record the box reads, in the order of `user_tools`. With no needs there is no `Needs`, and with no
-/// user tools no `UserTools`.
-pub(crate) fn preflight_word(location: &Location, needs: &[(String, String)], user_tools: &[String], nonce: &str) -> String {
+/// builder copy's record the box reads, in the order of `user_tools`, and `Critical: true` for a `critical` run, which
+/// asks for the whole builder. With no needs there is no `Needs`, with no user tools no `UserTools`, and for any other
+/// run no `Critical`.
+pub(crate) fn preflight_word(location: &Location, needs: &[(String, String)], user_tools: &[String], nonce: &str, critical: bool) -> String {
     let mut object = location.object();
     object.insert("Nonce".to_owned(), json!(nonce));
     if !needs.is_empty() {
@@ -316,6 +320,9 @@ pub(crate) fn preflight_word(location: &Location, needs: &[(String, String)], us
     }
     if !user_tools.is_empty() {
         object.insert("UserTools".to_owned(), json!(user_tools));
+    }
+    if critical {
+        object.insert("Critical".to_owned(), json!(true));
     }
     word(&object)
 }
@@ -384,8 +391,8 @@ fn desktop_wait(timeout: u64) -> u64 {
 /// those for a hidden run, a session run on a desktop of its own that no one sees, `RunLock` with `RunLockWait`
 /// ([`desktop_wait`], the run's `Timeout`) for a run that holds a `--lock`, `CrossBuild` (`Rid` and `Words`) for
 /// a run with a cross build and output globs, `PreRestore` for a run with a pre-restore, and the repos' default branches
-/// as `Base` and `SiblingBases` when any has one, and `CommitStage: true` with the PC's `Head` for a commit's pre-commit
-/// stage.
+/// as `Base` and `SiblingBases` when any has one, `CommitStage: true` with the PC's `Head` for a commit's pre-commit
+/// stage, and `Critical: true` for a run that holds the builder with nothing beside it.
 pub(crate) fn run_word(location: &Location, run: &RunCall<'_>) -> String {
     let mut object = location.object();
     for (name, value) in [
@@ -442,6 +449,9 @@ pub(crate) fn run_word(location: &Location, run: &RunCall<'_>) -> String {
     if let Some(head) = run.commit_stage_head {
         object.insert("CommitStage".to_owned(), json!(true));
         object.insert("Head".to_owned(), json!(head));
+    }
+    if run.critical {
+        object.insert("Critical".to_owned(), json!(true));
     }
     insert_siblings_and_inputs(&mut object, run);
     word(&object)
@@ -620,7 +630,7 @@ mod tests {
             hash: SHA,
         };
         let words = [
-            ("preflight", preflight_word(&routed, &[], &[], NONCE)),
+            ("preflight", preflight_word(&routed, &[], &[], NONCE, false)),
             ("inputs", inputs_word(&routed, NONCE, InputsStep::Diff, None)),
             ("outputs", outputs_word(&routed, "app.zip", None, None)),
             ("run", run_word(&routed, &warm_run(&[], None))),
@@ -750,6 +760,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -990,6 +1001,21 @@ mod tests {
     }
 
     #[test]
+    fn a_critical_run_says_so_in_its_preflight_and_run_words_and_no_other_run_does() {
+        let run = RunCall {
+            critical: true,
+            ..warm_run(&[], None)
+        };
+        for word in [run_word(&location(), &run), preflight_word(&location(), &[], &[], NONCE, true)] {
+            assert_eq!(decoded(&word)["Critical"], json!(true));
+            assert_eq!(on_the_box(&word).critical(), Ok(true), "the box reads it back");
+        }
+        for word in [run_call(&[]), preflight_word(&location(), &[], &[], NONCE, false)] {
+            assert!(decoded(&word).get("Critical").is_none());
+        }
+    }
+
+    #[test]
     fn a_commit_stage_run_word_sends_commit_stage_and_head() {
         let head = "0123456789abcdef0123456789abcdef01234567";
         let run = RunCall {
@@ -1038,7 +1064,7 @@ mod tests {
         let mut alone = decoded(&location_word(&location()));
         alone["Nonce"] = json!(NONCE);
         assert_eq!(
-            decoded(&preflight_word(&location(), &[], &[], NONCE)),
+            decoded(&preflight_word(&location(), &[], &[], NONCE, false)),
             alone,
             "no needs: the location and the Nonce alone"
         );
@@ -1047,7 +1073,7 @@ mod tests {
             ("cargo-nextest".to_owned(), String::new()),
             ("ffmpeg".to_owned(), "7".to_owned()),
         ];
-        let with_needs = decoded(&preflight_word(&location(), &needs, &[], NONCE));
+        let with_needs = decoded(&preflight_word(&location(), &needs, &[], NONCE, false));
         let mut expected = alone;
         expected["Needs"] = json!({"node": "24.0.0", "cargo-nextest": "", "ffmpeg": "7"});
         assert_eq!(with_needs, expected);
@@ -1059,7 +1085,7 @@ mod tests {
     fn a_preflight_word_names_its_user_tools() {
         let tools = ["~/.claude/tools/mock-three".to_owned(), "~/tools/other".to_owned()];
 
-        let sent = decoded(&preflight_word(&location(), &[], &tools, NONCE));
+        let sent = decoded(&preflight_word(&location(), &[], &tools, NONCE, false));
 
         let mut expected = decoded(&location_word(&location()));
         expected["Nonce"] = json!(NONCE);
@@ -1071,7 +1097,7 @@ mod tests {
     fn a_preflight_word_with_no_user_tools_has_no_user_tools_key() {
         let needs = [("node".to_owned(), "24.0.0".to_owned())];
 
-        let sent = decoded(&preflight_word(&location(), &needs, &[], NONCE));
+        let sent = decoded(&preflight_word(&location(), &needs, &[], NONCE, false));
 
         assert!(sent.get("UserTools").is_none(), "{sent}");
         assert_eq!(sent["Needs"], json!({"node": "24.0.0"}), "{sent}");
@@ -1113,6 +1139,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1168,6 +1195,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: Some("ab"),
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1284,6 +1312,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1332,6 +1361,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1386,6 +1416,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1440,6 +1471,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1498,6 +1530,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1557,6 +1590,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1648,6 +1682,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1699,6 +1734,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1790,6 +1826,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest: None,
             lfs_digest: None,
             sibling_lfs_digests: &[],
@@ -1891,6 +1928,7 @@ mod tests {
             base: None,
             sibling_bases: &[],
             commit_stage_head: None,
+            critical: false,
             inputs_digest,
             lfs_digest: None,
             sibling_lfs_digests: &[],

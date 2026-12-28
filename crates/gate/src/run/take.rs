@@ -306,7 +306,7 @@ impl Run<'_> {
         };
         let parent_pid = self.nesting.uncovering().map(|parent| parent.pid);
         self.routing.parent_pid = parent_pid;
-        let (figures, resolved) = Figures::resolved(self.request.timeout, estimate.as_ref());
+        let (figures, resolved) = Figures::of_take(self.request, estimate.as_ref());
         // A commit's stage runs under what is left of the commit's own ceiling, not one of the builder's.
         let figures = self.staging.map_or(figures, StageClock::left);
         let (mut taker, survey) = self.taker(parent_pid, expected.as_ref(), figures.ceiling);
@@ -316,11 +316,15 @@ impl Run<'_> {
         (Taking::Took(took, figures), index)
     }
 
-    /// Limits `wait` to `left`, when given ([`Wait::limit_to`]), and a commit's stage's also to what its clock lets it
-    /// wait, which no drain marker holds off ([`Wait::stop_at`]).
+    /// Limits `wait` to `left`, when given ([`Wait::limit_to`]), which no drain marker holds off for a run that holds a
+    /// builder ([`Wait::stop_at`]), and a commit's stage's also to what its clock lets it wait, which none holds off
+    /// either.
     fn limit_wait(&self, wait: &mut Wait<'_>, left: Option<Duration>) {
         if let Some(left) = left {
             wait.limit_to(left);
+            if self.request.holds_builder() {
+                wait.stop_at(left);
+            }
         }
         if let Some(stage) = self.staging {
             wait.stop_at(stage.wait(None));

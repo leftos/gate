@@ -1958,6 +1958,7 @@ impl Attempt<'_, '_> {
             base: snapshot.base.as_ref().map(|base| base.name.as_str()),
             sibling_bases: &sibling_bases,
             commit_stage_head: stage_head,
+            critical: self.call.critical,
         };
         self.run_call_started = true;
         let (called, nonce) = self.run_called(&location, &run, &mut sent, withheld)?;
@@ -2337,11 +2338,11 @@ impl Attempt<'_, '_> {
     }
 
     /// The ceiling the run call sends a run whose work tree the preflight found new (`new_tree`), raised from the
-    /// call's ([`watchdog::cold_ceiling`]); `None` for a tree that is not new, and for a warm-up, whose tree is new by
-    /// design.
+    /// call's ([`watchdog::cold_ceiling`]); `None` for a tree that is not new, for a warm-up, whose tree is new by
+    /// design, and for a critical run, which holds the builder for no longer than it asked.
     fn cold_ceiling(&self, new_tree: bool) -> Option<u64> {
         let warm_up = matches!(self.call.warmth, Warmth::WarmUp { .. });
-        (new_tree && !warm_up).then(|| watchdog::cold_ceiling(self.call.timeout))
+        (new_tree && !warm_up && !self.call.critical).then(|| watchdog::cold_ceiling(self.call.timeout))
     }
 
     /// Gives the run call the `raised` ceiling, and the backstop it sets unless the backstop seam gives one, and says
@@ -2815,7 +2816,7 @@ impl Attempt<'_, '_> {
         }
         let started = Instant::now();
         let nonce: Arc<str> = Arc::from(payload::run_nonce());
-        let input = payload::input(&payload::preflight_word(location, needs, user_tools, &nonce), None);
+        let input = payload::input(&payload::preflight_word(location, needs, user_tools, &nonce, self.call.critical), None);
         let sent: Vec<String> = needs.iter().map(|(name, _)| name.clone()).collect();
         let watch = Watch::Setup(self.limits_for("preflight"));
         let raise = self.raises_at("preflight");
@@ -6686,10 +6687,18 @@ pub(crate) fn box_slots_cached(lines: &[String], path: &Path, at: Timestamp) -> 
 }
 
 /// Caches at `path`, read at `at`, the builder's own slots a preflight that ended `ended` said among its `lines`
-/// ([`box_slots_cached`]): for one that passed, or was refused `full` by a builder of this build; for any other, a
-/// version refusal among them, the cache is neither written nor removed. The problems to say, with no prefix.
+/// ([`box_slots_cached`]): for one that passed, or was refused `full`, `critical`, `going` or `uncounted` by a builder of
+/// this build, each of which says its slots; for any other, a version refusal among them, the cache is neither
+/// written nor removed. The problems to say, with no prefix.
 fn box_slots_kept(lines: &[String], ended: &Result<(), (Option<String>, End)>, path: &Path, at: Timestamp) -> Vec<String> {
-    let answered = matches!(ended, Ok(()) | Err((_, End::Refused(FallbackReason::Full))));
+    let answered = match ended {
+        Ok(()) => true,
+        Err((_, End::Refused(reason))) => matches!(
+            reason,
+            FallbackReason::Full | FallbackReason::Critical | FallbackReason::Going | FallbackReason::Uncounted
+        ),
+        Err(_) => false,
+    };
     if !answered || other_build(their_version(lines), &build_version()).is_some() {
         return Vec::new();
     }
@@ -7209,9 +7218,9 @@ impl ProtocolLines {
             (&self.install, Protocol::Refused(FallbackReason::Install)),
             (&self.lfs, Protocol::Refused(FallbackReason::Lfs)),
             (&self.full, Protocol::Refused(FallbackReason::Full)),
-            (&self.critical, Protocol::Refused(FallbackReason::Full)),
-            (&self.going, Protocol::Refused(FallbackReason::Full)),
-            (&self.uncounted, Protocol::Refused(FallbackReason::Full)),
+            (&self.critical, Protocol::Refused(FallbackReason::Critical)),
+            (&self.going, Protocol::Refused(FallbackReason::Going)),
+            (&self.uncounted, Protocol::Refused(FallbackReason::Uncounted)),
             (&self.wedged, Protocol::Refused(FallbackReason::Wedged)),
             (&self.lock, Protocol::Refused(FallbackReason::Lock)),
             (&self.drain, Protocol::Drain),
@@ -7422,6 +7431,7 @@ mod tests {
     fn call(log: &Path) -> RemoteCall<'_> {
         RemoteCall {
             commit_stage: false,
+            critical: false,
             cross_build: None,
             builder: &crate::test_support::HOST,
             key: "app-1a2b3c4d",
@@ -7535,6 +7545,7 @@ mod tests {
     fn pair_call<'a>(run: &'a gate_router::RemoteRun, siblings: Vec<Sibling<'a>>, log: &'a Path) -> RemoteCall<'a> {
         RemoteCall {
             commit_stage: false,
+            critical: false,
             root: &run.root,
             root_id: run.root_id,
             siblings,
@@ -7655,6 +7666,7 @@ mod tests {
         };
         let on_mac = RemoteCall {
             commit_stage: false,
+            critical: false,
             builder: &mac,
             root: &root,
             outputs: &globs,
@@ -7673,6 +7685,7 @@ mod tests {
         outputs::marked(&left).expect("the mac run's marker can be written");
         let on_host = RemoteCall {
             commit_stage: false,
+            critical: false,
             builder: &crate::test_support::HOST,
             ..on_mac
         };
@@ -7714,6 +7727,7 @@ mod tests {
         let log = crate::test_support::temp_dir().join(format!("gate-client-lfs-unlisted-{}.log", std::process::id()));
         let call = RemoteCall {
             commit_stage: false,
+            critical: false,
             interrupt: None,
             ..call(&log)
         };
@@ -7741,6 +7755,7 @@ mod tests {
             let log = crate::test_support::temp_dir().join(format!("gate-client-godot-unlisted-{}-{}.log", listed.len(), std::process::id()));
             let call = RemoteCall {
                 commit_stage: false,
+                critical: false,
                 interrupt: None,
                 godot: Some("4.8.0"),
                 ..call(&log)
@@ -10043,9 +10058,9 @@ mod tests {
         let uncounted = tagged(Refusal::Uncounted, gate_wire::slots::UNCOUNTED_LINE);
         let measuring = tagged(Refusal::Critical, "gate: remote builder is held for a measuring run of repo since now");
         let cases: [(&str, String, String, Option<FallbackReason>); 14] = [
-            ("critical", String::new(), measuring, Some(FallbackReason::Full)),
-            ("going", String::new(), going, Some(FallbackReason::Full)),
-            ("uncounted", String::new(), uncounted, Some(FallbackReason::Full)),
+            ("critical", String::new(), measuring, Some(FallbackReason::Critical)),
+            ("going", String::new(), going, Some(FallbackReason::Going)),
+            ("uncounted", String::new(), uncounted, Some(FallbackReason::Uncounted)),
             ("busy", String::new(), format!("{busy_tag}\n{busy}\n"), Some(FallbackReason::Busy)),
             ("full", String::new(), format!("{full_tag}\n{full}\n"), Some(FallbackReason::Full)),
             (
@@ -11195,6 +11210,7 @@ mod tests {
         let log = Path::new(r"C:\no-such-log.log");
         let call = RemoteCall {
             commit_stage: false,
+            critical: false,
             usual: Some(crate::durations::Usual { p90: 30.0, family: false }),
             ..call(log)
         };
@@ -11213,6 +11229,7 @@ mod tests {
         let log = Path::new(r"C:\no-such-log.log");
         let call = RemoteCall {
             commit_stage: false,
+            critical: false,
             usual: Some(crate::durations::Usual { p90: 30.0, family: false }),
             ..call(log)
         };
@@ -11247,6 +11264,7 @@ mod tests {
         let log = Path::new(r"C:\no-such-log.log");
         let call = RemoteCall {
             commit_stage: false,
+            critical: false,
             usual: Some(crate::durations::Usual { p90: 30.0, family: false }),
             ..call(log)
         };
@@ -11284,6 +11302,7 @@ mod tests {
         let log = Path::new(r"C:\no-such-log.log");
         let call = RemoteCall {
             commit_stage: false,
+            critical: false,
             usual: Some(crate::durations::Usual { p90: 30.0, family: false }),
             ..call(log)
         };
@@ -11392,6 +11411,7 @@ mod tests {
         let warm_up = [vec!["./tool.exe".to_owned()]];
         let warm_call = RemoteCall {
             commit_stage: false,
+            critical: false,
             spare_folders: &[],
             warmth: Warmth::WarmUp {
                 commands: &warm_up,
@@ -11485,6 +11505,7 @@ mod tests {
         let warm_up = [vec!["./tool.exe".to_owned()]];
         let warm_call = RemoteCall {
             commit_stage: false,
+            critical: false,
             spare_folders: &[],
             warmth: Warmth::WarmUp {
                 commands: &warm_up,
@@ -11510,6 +11531,7 @@ mod tests {
         );
         let plain = RemoteCall {
             commit_stage: false,
+            critical: false,
             interrupt: None,
             ..call(&log)
         };
@@ -11523,6 +11545,7 @@ mod tests {
     fn key_call<'a>(log: &'a Path, state: &'a StateRoot, interrupt: Option<Interrupt>) -> RemoteCall<'a> {
         RemoteCall {
             commit_stage: false,
+            critical: false,
             cross_build: None,
             builder: &crate::test_support::HOST,
             key: "app-1a2b3c4d",
@@ -11607,6 +11630,7 @@ mod tests {
         let warm_up = [vec!["./tool.exe".to_owned()]];
         let warm_call = RemoteCall {
             commit_stage: false,
+            critical: false,
             outputs: &globs,
             outputs_withheld: true,
             bins_withheld: false,
@@ -11649,6 +11673,7 @@ mod tests {
         let warm_up = [vec!["./tool.exe".to_owned()]];
         let warm_call = RemoteCall {
             commit_stage: false,
+            critical: false,
             spare_folders: &[],
             warmth: Warmth::WarmUp {
                 commands: &warm_up,
@@ -11683,6 +11708,7 @@ mod tests {
         // The call's interrupt is raised, so the connection's loss ends on it.
         let warm_call = RemoteCall {
             commit_stage: false,
+            critical: false,
             spare_folders: &[],
             warmth: Warmth::WarmUp {
                 commands: &warm_up,
@@ -12097,6 +12123,7 @@ mod tests {
         let log = unwritten_log();
         let call = RemoteCall {
             commit_stage: false,
+            critical: false,
             interrupt: None,
             ..call(&log)
         };
@@ -12118,6 +12145,7 @@ mod tests {
         // No Ctrl+C: one by the end of the stop would end the run there, with no fallback.
         let call = RemoteCall {
             commit_stage: false,
+            critical: false,
             interrupt: None,
             ..call(&log)
         };

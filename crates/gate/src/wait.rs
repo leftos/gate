@@ -38,15 +38,24 @@ const BUSY_RETRY: Duration = Duration::from_millis(100);
 /// How long a routed run waits for a remote slot before it falls back here: one budget its builders share. Also how long
 /// in all a light run waits for its work folder while no claim names the run that holds it.
 pub(crate) const REMOTE_LIMIT: Duration = Duration::from_mins(5);
+/// How long a run that holds a builder ([`RunRequest::holds_builder`]) waits in all: for its work folder's key, for a
+/// remote slot and for the builder to empty.
+pub(crate) const CRITICAL_LIMIT: Duration = Duration::from_mins(30);
+/// How long a run that waits for its builder to empty goes on while the builder is unreachable, busy or wedged with no
+/// other answer between.
+pub(crate) const CRITICAL_UNANSWERED: Duration = Duration::from_mins(2);
 /// How long a commit's stage, or a gate in a commit's hooks, waits for a remote slot before it runs here: shorter than
 /// any other routed run's [`REMOTE_LIMIT`], as the wait spends the commit's own ceiling.
 pub(crate) const STAGE_REMOTE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The whole time a routed run of `request` waits for remote slots, across every builder it tries:
-/// `--test-remote-wait-ms`, else the run's own ceiling for a `desktop`, `--lock` or `--godot` run, which never runs here and
+/// `--test-remote-wait-ms`, else [`CRITICAL_LIMIT`] for a run that holds a builder, whose wait for it to empty counts too,
+/// else the run's own ceiling for a `desktop`, `--lock` or `--godot` run, which never runs here and
 /// so waits for the builder as long as it may run there, else [`REMOTE_LIMIT`].
 pub(crate) fn remote_budget(request: &RunRequest, desktop: bool) -> Duration {
-    let unseamed = if never_runs_here(request, desktop) {
+    let unseamed = if request.holds_builder() {
+        CRITICAL_LIMIT
+    } else if never_runs_here(request, desktop) {
         Duration::from_secs(request.timeout.floor())
     } else {
         REMOTE_LIMIT
@@ -60,10 +69,11 @@ pub(crate) fn stage_budget(request: &RunRequest) -> Duration {
     request.test_seams.remote_wait_ms.map_or(STAGE_REMOTE_LIMIT, Duration::from_millis)
 }
 
-/// Whether a routed run of `request` never runs here once its builders did not run it: a `desktop` run, or one
-/// given an option only a builder can do ([`RunRequest::builder_only`]).
+/// Whether a routed run of `request` never runs here once its builders did not run it, and so waits for them longer: a
+/// `desktop` run, one given an option only a builder can do ([`RunRequest::builder_only`]), or one that holds a builder
+/// ([`RunRequest::holds_builder`]).
 pub(crate) fn never_runs_here(request: &RunRequest, desktop: bool) -> bool {
-    desktop || request.builder_only().is_some()
+    desktop || request.builder_only().is_some() || request.holds_builder()
 }
 
 /// A probe of a pool's slots: for each, whether some gate has it open, `None` for a slot that could not be probed.

@@ -726,6 +726,7 @@ fn call_of<'a>(
     let siblings = remote::carried(&target.place.root, &target.siblings)?;
     Ok(RemoteCall {
         commit_stage: false,
+        critical: false,
         cross_build: None,
         builder: &target.builder,
         key: &target.key,

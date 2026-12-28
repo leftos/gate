@@ -404,6 +404,12 @@ pub enum FallbackReason {
     Lock,
     /// The builder answers, but its work volume does not.
     Wedged,
+    /// Another run holds the builder alone, as a critical run given `--builder` or `--os` does.
+    Critical,
+    /// A critical run waits for the builder's other work to end.
+    Going,
+    /// The builder has no readable slot count, which a critical run needs.
+    Uncounted,
 }
 
 impl FallbackReason {
@@ -430,6 +436,9 @@ impl FallbackReason {
             FallbackReason::Push => "push",
             FallbackReason::Lock => "lock",
             FallbackReason::Wedged => "wedged",
+            FallbackReason::Critical => "critical",
+            FallbackReason::Going => "going",
+            FallbackReason::Uncounted => "uncounted",
         }
     }
 }

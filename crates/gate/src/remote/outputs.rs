@@ -2756,6 +2756,7 @@ mod tests {
         fn call_in<'a>(root: &'a str, state: &'a Path, log: &'a Path) -> RemoteCall<'a> {
             RemoteCall {
                 commit_stage: false,
+                critical: false,
                 builder: &crate::test_support::HOST,
                 key: KEY,
                 lane: None,
@@ -2801,6 +2802,7 @@ mod tests {
         fn on<'a>(builder: &'a Builder, root: &'a str, globs: &'a [String], state: &'a Path, log: &'a Path) -> RemoteCall<'a> {
             RemoteCall {
                 commit_stage: false,
+                critical: false,
                 builder,
                 outputs: globs,
                 ..call_in(root, state, log)
@@ -2871,6 +2873,7 @@ mod tests {
                 let root = root.to_string_lossy().into_owned();
                 let call = RemoteCall {
                     commit_stage: false,
+                    critical: false,
                     bins_withheld: withheld,
                     ..on(&crate::test_support::HOST, &root, &globs, &state, &log)
                 };
@@ -2897,6 +2900,7 @@ mod tests {
                 let root = root.to_string_lossy().into_owned();
                 let call = RemoteCall {
                     commit_stage: false,
+                    critical: false,
                     outputs_withheld: withheld,
                     ..on(&crate::test_support::HOST, &root, &globs, &state, &log)
                 };
@@ -3033,6 +3037,7 @@ mod tests {
             let transport = nowhere();
             let held = RemoteCall {
                 commit_stage: false,
+                critical: false,
                 outputs_withheld: true,
                 bins_withheld: false,
                 pre_restore: None,
@@ -3103,6 +3108,7 @@ mod tests {
             let transport = nowhere();
             let held = RemoteCall {
                 commit_stage: false,
+                critical: false,
                 outputs_withheld: true,
                 bins_withheld: false,
                 pre_restore: None,
@@ -3142,6 +3148,7 @@ mod tests {
             let root = root.to_string_lossy().into_owned();
             let call = RemoteCall {
                 commit_stage: false,
+                critical: false,
                 failure_outputs: &failure,
                 ..call_in(&root, &state, &log)
             };
@@ -3342,6 +3349,7 @@ mod tests {
             let root = root.to_string_lossy().into_owned();
             let call = RemoteCall {
                 commit_stage: false,
+                critical: false,
                 failure_outputs: &failure,
                 ..call_in(&root, &state, &log)
             };

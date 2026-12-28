@@ -2856,6 +2856,7 @@ mod tests {
         fn call_in<'a>(root: &'a str, state: &'a Path, log: &'a Path) -> RemoteCall<'a> {
             RemoteCall {
                 commit_stage: false,
+                critical: false,
                 builder: &crate::test_support::HOST,
                 key: "app-1a2b3c4d",
                 lane: None,

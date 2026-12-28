@@ -244,6 +244,9 @@ pub(super) fn past_bound_line(host: Option<&str>, left: Option<f64>) -> String {
 struct Bound {
     /// How long the wait may last while no marker stands.
     limit: Duration,
+    /// Whether the limit ends the wait whatever marker stands: that of a run that holds a builder, whose one budget
+    /// covers all its waits.
+    firm: bool,
     /// What the marker probe said of a marker it could not read, said once.
     marker_said: drain::ProbeSaid,
     /// What the wait says once a marker holds its bound off: [`KEY_HELD_OFF_LINE`] or [`QUEUE_HELD_OFF_LINE`].
@@ -256,6 +259,7 @@ impl Bound {
     fn new(limit: Duration, held_off: &'static str) -> Bound {
         Bound {
             limit,
+            firm: false,
             marker_said: drain::ProbeSaid::default(),
             held_off,
             held_off_said: false,
@@ -269,7 +273,7 @@ impl Bound {
         if waited < self.limit {
             return false;
         }
-        if !drain::any_marker_stood(state, console, &mut self.marker_said) {
+        if self.firm || !drain::any_marker_stood(state, console, &mut self.marker_said) {
             return true;
         }
         say_once(console, &mut self.held_off_said, self.held_off);
@@ -311,6 +315,9 @@ pub(super) fn slept(period: Duration, interrupt: Option<Interrupt>) -> bool {
 /// What a wait for the worktree's key says once its bound passed and a live drain marker holds that bound off.
 const KEY_HELD_OFF_LINE: &str =
     "gate: still waiting for the worktree's key past its bound: a routed run waits on a builder (its drain or a pending gate push)";
+
+/// What the last line of a run that holds a builder says it waited for when its budget ended waiting for its work folder.
+const KEY_STAYED_HELD: &str = "another run kept this worktree's work folder";
 
 /// Says `line` unless `said` says it was, and marks it said.
 fn say_once(console: &mut Console, said: &mut bool, line: &str) {
@@ -355,6 +362,7 @@ impl Run<'_> {
             commit_stage: self.staging.is_some(),
             lane: None,
         };
+        let firm = self.request.holds_builder();
         let lanes = lane_keys(&remote.key, self.lanes_for(remote));
         let desktop = self.is_desktop(remote);
         let patient = waits_its_ceiling(self.request, desktop, self.staged());
@@ -385,7 +393,11 @@ impl Run<'_> {
             {
                 interrupt.raise();
             }
-            self.waited_key(&call, remote, &mut plan, Bound::new(bound, KEY_HELD_OFF_LINE), console)
+            let bound = Bound {
+                firm,
+                ..Bound::new(bound, KEY_HELD_OFF_LINE)
+            };
+            self.waited_key(&call, remote, &mut plan, bound, console)
         };
         self.key_ended(end, (waited, bound, !lanes.is_empty()), remote, console)
     }
@@ -405,6 +417,10 @@ impl Run<'_> {
         // or a pinned, `--os`, desktop, `--lock` or `--godot` run ends.
         let busy = |run: &mut Run<'_>, console: &mut Console| run.fell_back(remote, FallbackReason::Busy, &RemoteOutcome::default(), console);
         match end {
+            KeyEnd::Busy if self.request.holds_builder() => {
+                let held = RemoteOutcome::refused(FallbackReason::Busy, KEY_STAYED_HELD.to_owned());
+                Err(self.fell_back(remote, FallbackReason::Busy, &held, console))
+            }
             KeyEnd::Held { held, lane } => {
                 if lane > 1
                     && let Some(tag) = self.tag.as_mut()
@@ -569,12 +585,14 @@ impl Run<'_> {
 
     /// Whether the routed run `remote` keeps to the worktree's own work folder: one that pulls its outputs back whole
     /// ([`pulls_outputs`]), carries siblings, uses the builder's desktop, is given an option only a builder can do
-    /// ([`RunRequest::builder_only`]), is a commit's stage, or is a light run a critical request sent here.
+    /// ([`RunRequest::builder_only`]), holds a builder ([`RunRequest::holds_builder`]), is a commit's stage, or is a
+    /// light run a critical request sent here.
     pub(super) fn keeps_one_folder(&self, remote: &RemoteRun) -> bool {
         pulls_outputs(remote)
             || !remote.siblings.is_empty()
             || self.is_desktop(remote)
             || self.request.builder_only().is_some()
+            || self.request.holds_builder()
             || self.staged()
             || self.rerouted_for.is_some()
     }
@@ -903,13 +921,16 @@ fn warm_up_holds(state: &Path, key: &str, console: &mut Console, said: &mut bool
 }
 
 /// How long a routed run of `request` waits for its worktree's work folder while another of its runs holds it
-/// ([`Run::take_key`]): `--test-key-wait-ms`, else the run's own ceiling for a `desktop`, `--lock` or `--godot` run,
+/// ([`Run::take_key`]): `--test-key-wait-ms`, else the whole remote budget ([`wait::remote_budget`]) for a run that holds
+/// a builder, else the run's own ceiling for a `desktop`, `--lock` or `--godot` run,
 /// which never runs here ([`wait::never_runs_here`]) and waits for the folder as long as it may run there, else the longer of
 /// that ceiling and [`KEY_WAIT`] for a run that `patient` waits its ceiling ([`waits_its_ceiling`]), else
 /// [`KEY_WAIT`].
 pub(super) fn key_limit(request: &RunRequest, desktop: bool, patient: bool) -> Duration {
     let ceiling = Duration::from_secs(request.timeout.floor());
-    let unseamed = if wait::never_runs_here(request, desktop) {
+    let unseamed = if request.holds_builder() {
+        wait::remote_budget(request, desktop)
+    } else if wait::never_runs_here(request, desktop) {
         ceiling
     } else if patient {
         ceiling.max(KEY_WAIT)

@@ -250,7 +250,21 @@ fn an_unknown_section_is_refused() {
     let refusal = add(BASE, "nonsense", "gate", &["x"]).expect_err("refused");
     assert_eq!(
         refusal.to_string(),
-        "unknown section nonsense; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, desktopSession, siblings, carriedFolders"
+        "unknown section nonsense; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, \
+         desktopSession, critical, siblings, carriedFolders"
+    );
+}
+
+#[test]
+fn a_critical_pattern_is_added_and_removed_and_a_builder_has_no_such_section() {
+    let edited = add(BASE, "critical", "gate", &["bench *"]).expect("the edit is made");
+    assert_eq!(edited.lines, ["remote: critical.gate: + bench *"]);
+    assert_eq!(value(&edited.text)["critical"]["gate"], serde_json::json!(["bench *"]));
+    let removed = edit(&edited.text, EditVerb::Remove, "critical", None, "gate", &["bench *"]).expect("the edit is made");
+    assert_eq!(removed.lines, ["remote: critical.gate: - bench *"]);
+    assert_eq!(
+        edit(NEW_BUILDER_LIST, EditVerb::Add, "critical", Some("two@example"), "gate", &["bench *"]),
+        Err(EditRefusal::NotABuilderSection("critical".to_owned()))
     );
 }
 
@@ -375,7 +389,7 @@ struct SoftTable {
 }
 
 /// The list tables `gate remote` edits whose problems the soft-problem guard compares.
-const SOFT_TABLES: [SoftTable; 5] = [
+const SOFT_TABLES: [SoftTable; 6] = [
     SoftTable {
         section: "siblings",
         good: "src",
@@ -411,6 +425,15 @@ const SOFT_TABLES: [SoftTable; 5] = [
         planted_bad_json: "3",
         added_bad: "",
         reason: "is not a non-empty string",
+    },
+    SoftTable {
+        section: "critical",
+        good: "bench *",
+        bad: "[a",
+        other_bad_json: r#""[b""#,
+        planted_bad_json: r#""[a""#,
+        added_bad: "[b",
+        reason: "is not a valid wildcard pattern",
     },
     SoftTable {
         section: "noOutputs",

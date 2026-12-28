@@ -124,7 +124,7 @@ fn remote_unknown_verbs_sections_and_options_are_usage_errors() {
         problems(&["remote", "add", "warmup", "gate", "x"]),
         [concat!(
             "gate: remote: unknown section warmup; one of repos, first, outputs, failureOutputs, noOutputs, inputs, ",
-            "desktop, desktopSession, siblings, carriedFolders"
+            "desktop, desktopSession, critical, siblings, carriedFolders"
         )]
     );
     assert_eq!(

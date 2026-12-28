@@ -102,7 +102,7 @@ pub(crate) fn has_remote_tag(event: &Value) -> bool {
 }
 
 /// Whether the gate `pid` has a ticket in the case root.
-fn has_ticket(case: &Case, pid: u32) -> bool {
+pub(crate) fn has_ticket(case: &Case, pid: u32) -> bool {
     fs::read_dir(case.root().join("waiting")).is_ok_and(|entries| {
         entries
             .map(|entry| entry.expect("a ticket entry can be read").file_name().to_string_lossy().into_owned())
@@ -123,7 +123,7 @@ fn remote_holder(case: &Case, log: &str, go: &Path) -> Running {
     running
 }
 
-fn let_go(go: &Path) {
+pub(crate) fn let_go(go: &Path) {
     fs::write(go, "").expect("the go file can be made");
 }
 
@@ -436,7 +436,7 @@ fn queue_and_release_facts(events: &[Value]) -> (Value, Value) {
 /// Asserts a refused gate's journal lines, `own`, are one `refused` line: the `option` that asked for the route, the
 /// refusal's `line` without its `gate: ` and the `notRouted` `token`, each absent for `None`, and no log, builder or
 /// commit flag.
-fn assert_refusal_journaled(own: &[Value], option: Option<&str>, line: &str, token: Option<&str>) {
+pub(crate) fn assert_refusal_journaled(own: &[Value], option: Option<&str>, line: &str, token: Option<&str>) {
     assert_eq!(names(own), ["refused"], "{own:#?}");
     let refused = &own[0];
     let text = |key: &str| refused.get(key).map(|value| value.as_str().expect("the field is text"));
@@ -5725,7 +5725,7 @@ fn a_git_that_does_not_answer_within_the_limit_runs_here_saying_so() {
 }
 
 /// The `builders` entry a two-builder case tries first.
-const MAC: &str = "mac-1";
+pub(crate) const MAC: &str = "mac-1";
 
 /// A [`routed_case`] whose routing file sends its `*tool*` commands to the `builders` entry `mac-1`, a macOS builder,
 /// then to `host`, which alone runs its `*host.exe*` commands; the case holds fake-tool as `host.exe` too.
@@ -5742,17 +5742,17 @@ fn two_builder_case(name: &str) -> Case {
 }
 
 /// The `host` of each journal line, `None` for one without.
-fn hosts(events: &[Value]) -> Vec<Option<&str>> {
+pub(crate) fn hosts(events: &[Value]) -> Vec<Option<&str>> {
     events.iter().map(|event| event["host"].as_str()).collect()
 }
 
 /// Whether `text` holds `line` as one of its lines.
-fn has_line(text: &str, line: &str) -> bool {
+pub(crate) fn has_line(text: &str, line: &str) -> bool {
     text.lines().any(|said| said == line)
 }
 
 /// Whether `text` holds `line` as exactly one of its lines.
-fn has_line_once(text: &str, line: &str) -> bool {
+pub(crate) fn has_line_once(text: &str, line: &str) -> bool {
     text.lines().filter(|said| *said == line).count() == 1
 }
 
@@ -6336,7 +6336,7 @@ fn a_pin_under_a_covering_parent_is_refused_leaving_an_earlier_log_untouched() {
 }
 
 /// The second macOS `builders` entry of an [`os_case`].
-const SECOND_MAC: &str = "mac-2";
+pub(crate) const SECOND_MAC: &str = "mac-2";
 
 /// What a run given `--os` says after its last builder's fallback head when no builder of that OS ran it.
 const OS_NOT_HERE: &str = "; --os given, so not running here";
@@ -7746,7 +7746,7 @@ const SLOT_FIRST: &str = "builder-a";
 
 /// Gives the builder whose root is `root` a slot count of 1 and holds its one slot with a `gate box hold` the case
 /// `case` starts, returned once the hold's claim is there; the hold's command sleeps until the case ends it.
-fn held_builder_slot(case: &Case, root: &Path) -> Running {
+pub(crate) fn held_builder_slot(case: &Case, root: &Path) -> Running {
     fs::create_dir_all(root).expect("the builder root can be made");
     fs::write(root.join("slots.json"), r#"{"v":1,"slots":1}"#).expect("the count file can be written");
     let (stop, held_root) = (shown(&case.folder()), shown(root));
@@ -7795,7 +7795,7 @@ fn builder_slot_run(case: &Case, steps: &Path, budget_ms: &str, extra: &[&str], 
 /// The stand-in's steps for a run the builder refuses `full` and then polls: the refused call and three polls answer at
 /// once, so the wait has slept at least four 20 ms polls, past its 50 ms heartbeat, and said the still-waiting line
 /// whatever the load; the next poll waits until `go` exists; then enough answers for the run's own calls.
-fn polled_until(go: &Path) -> Vec<String> {
+pub(crate) fn polled_until(go: &Path) -> Vec<String> {
     let mut steps = vec!["ok".to_owned(); 4];
     steps.push(format!("hold {}", shown(go)));
     steps.extend(vec!["ok".to_owned(); 10]);

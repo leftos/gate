@@ -15,7 +15,7 @@ use crate::console::Console;
 use crate::installed;
 use crate::remote::drain::Drain;
 use crate::remote::{REFUSED, RemoteCall, RemoteClient, RemoteOutcome};
-use crate::run::builder_wait::{Behind, NotMine, Pending, PushWatch, SlotWait, after_waits, may_wait_for_push, nap};
+use crate::run::builder_wait::{Behind, Emptying, NotMine, Pending, PushWatch, SlotWait, after_waits, box_line, may_wait_for_push, nap};
 use crate::run::commit_stage::StageClock;
 use crate::run::key_wait::Figures;
 use crate::wait::scratch::{Scratch, request};
@@ -67,6 +67,7 @@ fn drained_after_the_run_call() -> RemoteOutcome {
 fn waiting_call<'a>(scratch: &'a Scratch, log: &'a Path, interrupt: Interrupt) -> RemoteCall<'a> {
     RemoteCall {
         commit_stage: false,
+        critical: false,
         cross_build: None,
         builder: &crate::test_support::HOST,
         key: "app-1a2b3c4d",
@@ -128,6 +129,7 @@ fn a_ctrl_c_ending_a_full_or_drain_wait_after_the_run_call_began_still_lists_the
             stage: None,
             run_called: &mut run_called,
             pending: None,
+            emptying: None,
         };
         let mut console = Console::new();
 
@@ -205,6 +207,7 @@ fn waited(test: &str, first: RemoteOutcome, runs: Vec<(RemoteOutcome, bool)>, po
         stage: None,
         run_called: &mut run_called,
         pending: None,
+        emptying: None,
     };
     let behind = after_waits(&mut client, &call, first, wait, &mut Console::new());
     assert!(client.runs.is_empty() && client.polls.is_empty(), "every planned call was made");
@@ -264,12 +267,203 @@ fn a_commit_stage_s_drain_wait_past_its_bound_is_refused_full() {
         stage: Some(stage),
         run_called: &mut run_called,
         pending: None,
+        emptying: None,
     };
 
     let behind = after_waits(&mut client, &call, drained(false), wait, &mut Console::new()).expect("no Ctrl+C ended the wait");
 
     assert_eq!(behind.outcome.fallback(), Some(FallbackReason::Full), "{:?}", behind.outcome);
     assert!(behind.admitted.is_none(), "the builder never admitted it");
+}
+
+/// A refusal of the builder's preflight for `reason`, the box saying `line`.
+fn refused_saying(reason: FallbackReason, line: &str) -> RemoteOutcome {
+    RemoteOutcome {
+        lines: vec!["gate: remote version x".to_owned(), line.to_owned(), "gate: another line".to_owned()],
+        ..refused(reason)
+    }
+}
+
+/// How the wait of a run that holds its builder ended.
+struct Emptied {
+    behind: Option<Behind>,
+    stays: bool,
+}
+
+/// Runs `after_waits` for a run that holds its builder from its `first` outcome, the client answering `runs` and `polls`
+/// in turn, every one of which must be made; what is `left` of its budget, how long it bears a silent builder, and whether
+/// another builder is left (`elsewhere`).
+fn emptied(
+    test: &str,
+    first: RemoteOutcome,
+    (runs, polls): (Vec<RemoteOutcome>, Vec<RemoteOutcome>),
+    (left, silence, elsewhere): (Duration, Duration, bool),
+) -> Emptied {
+    let scratch = Scratch::new(test);
+    let log = scratch.path().join("out.log");
+    let interrupt = Interrupt::install().expect("the console handler is installed");
+    let mut request = request(Slot::Critical);
+    request.test_seams.drain_poll_ms = Some(1);
+    let call = waiting_call(&scratch, &log, interrupt);
+    let quiet = |outcomes: Vec<RemoteOutcome>| outcomes.into_iter().map(|outcome| (outcome, false)).collect();
+    let mut client = Scripted {
+        runs: quiet(runs),
+        polls: quiet(polls),
+        interrupt,
+    };
+    let (mut waited, mut run_called, mut stays) = (Duration::ZERO, false, false);
+    let wait = SlotWait {
+        request: &request,
+        left,
+        waited: &mut waited,
+        stage: None,
+        run_called: &mut run_called,
+        pending: None,
+        emptying: Some(Emptying::new(&request, silence, elsewhere, &mut stays)),
+    };
+    let behind = after_waits(&mut client, &call, first, wait, &mut Console::new());
+    assert!(client.runs.is_empty() && client.polls.is_empty(), "every planned call was made");
+    Emptied { behind, stays }
+}
+
+/// A budget and a silence no machine reaches.
+const LONG: Duration = Duration::from_secs(3600);
+
+/// The reason the wait of `emptied` ended the run with, never admitted.
+fn ended_for(emptied: &Emptied) -> Option<FallbackReason> {
+    let behind = emptied.behind.as_ref().expect("no Ctrl+C ended the wait");
+    assert!(behind.admitted.is_none(), "the builder never admitted it");
+    behind.outcome.fallback()
+}
+
+#[test]
+fn a_critical_run_waits_while_its_builder_is_silent_for_less_than_its_limit() {
+    let polls = vec![
+        refused(FallbackReason::Unreachable),
+        refused(FallbackReason::Busy),
+        refused(FallbackReason::Wedged),
+        refused(FallbackReason::Going),
+        RemoteOutcome::default(),
+        RemoteOutcome::default(),
+    ];
+    // The call after the first passed poll finds the builder silent again before it runs there.
+    let runs = vec![refused(FallbackReason::Unreachable), ran()];
+    let emptied = emptied("critical-silent", refused(FallbackReason::Going), (runs, polls), (LONG, LONG, false));
+
+    let behind = emptied.behind.expect("no Ctrl+C ended the wait");
+    assert_eq!(behind.outcome.fallback(), None, "{:?}", behind.outcome);
+    assert!(behind.admitted.is_some() && behind.outcome.run_called);
+}
+
+#[test]
+fn a_critical_run_ends_as_the_refusal_once_its_builder_is_silent_past_its_limit() {
+    for reason in [FallbackReason::Unreachable, FallbackReason::Busy, FallbackReason::Wedged] {
+        let emptied = emptied(
+            "critical-silent-past",
+            refused(FallbackReason::Going),
+            (Vec::new(), vec![refused(FallbackReason::Going), refused(reason)]),
+            (LONG, Duration::ZERO, true),
+        );
+        assert_eq!(ended_for(&emptied), Some(reason));
+        assert!(emptied.stays, "it goes to no other builder");
+    }
+}
+
+#[test]
+fn a_critical_run_does_not_wait_for_a_builder_that_never_answered_or_was_lost_at_its_run_call() {
+    let never = emptied(
+        "critical-never-answered",
+        refused(FallbackReason::Unreachable),
+        (Vec::new(), Vec::new()),
+        (LONG, LONG, true),
+    );
+    assert_eq!(ended_for(&never), Some(FallbackReason::Unreachable));
+    assert!(!never.stays);
+
+    let lost = RemoteOutcome {
+        run_called: true,
+        ..refused(FallbackReason::Unreachable)
+    };
+    let lost = emptied(
+        "critical-lost-run-call",
+        refused(FallbackReason::Going),
+        (vec![lost], vec![RemoteOutcome::default()]),
+        (LONG, LONG, false),
+    );
+    let behind = lost.behind.expect("no Ctrl+C ended the wait");
+    assert_eq!(
+        behind.outcome.fallback(),
+        Some(FallbackReason::Unreachable),
+        "its command is never sent twice"
+    );
+}
+
+#[test]
+fn a_critical_run_leaves_a_held_builder_only_for_another_and_never_one_that_said_going() {
+    let leaves = |first, polls| emptied("critical-elsewhere", refused(first), (Vec::new(), polls), (LONG, LONG, true));
+    let left = leaves(FallbackReason::Critical, Vec::new());
+    assert_eq!(ended_for(&left), Some(FallbackReason::Critical));
+    assert!(!left.stays);
+    let uncounted = leaves(
+        FallbackReason::Going,
+        vec![
+            refused(FallbackReason::Critical),
+            refused(FallbackReason::Full),
+            refused(FallbackReason::Uncounted),
+        ],
+    );
+    assert_eq!(ended_for(&uncounted), Some(FallbackReason::Uncounted), "it waited on through the others");
+    assert!(uncounted.stays);
+}
+
+#[test]
+fn a_critical_run_with_no_budget_left_ends_with_what_its_builder_said_last() {
+    let line = gate_wire::slots::going_line(&["app: cargo test".to_owned()]);
+    let emptied = emptied(
+        "critical-no-budget",
+        refused_saying(FallbackReason::Going, &line),
+        (Vec::new(), Vec::new()),
+        (Duration::ZERO, LONG, true),
+    );
+    assert_eq!(ended_for(&emptied), Some(FallbackReason::Going));
+    let behind = emptied.behind.expect("no Ctrl+C ended the wait");
+    assert_eq!(box_line(&behind.outcome), Some(line.as_str()));
+}
+
+#[test]
+fn a_critical_run_behind_a_drain_waits_for_the_drain_then_for_the_builder() {
+    let emptied = emptied(
+        "critical-drain",
+        drained(false),
+        (
+            vec![refused(FallbackReason::Going), ran()],
+            vec![RemoteOutcome::default(), drained(false), RemoteOutcome::default()],
+        ),
+        (LONG, LONG, false),
+    );
+    let behind = emptied.behind.expect("no Ctrl+C ended the wait");
+    assert_eq!(behind.outcome.fallback(), None, "{:?}", behind.outcome);
+}
+
+#[test]
+fn the_box_s_line_is_found_among_what_it_said() {
+    let claim = gate_wire::slots::SessionClaim {
+        kind: gate_wire::slots::SessionKind::Ordinary,
+        session: "0123456789abcdef0123456789abcdef".to_owned(),
+        repo: "app".to_owned(),
+        command: "bench".to_owned(),
+        pc: "pc".to_owned(),
+        taken: "2026-10-27T10:00:00Z".to_owned(),
+    };
+    for line in [
+        gate_wire::slots::going_line(&["app: cargo test".to_owned()]),
+        gate_wire::slots::critical_line(&claim),
+        gate_wire::slots::full_line(1, 1),
+        gate_wire::slots::UNCOUNTED_LINE.to_owned(),
+    ] {
+        assert_eq!(box_line(&refused_saying(FallbackReason::Going, &line)), Some(line.as_str()));
+    }
+    assert_eq!(box_line(&refused(FallbackReason::Going)), None);
 }
 
 /// What a push-wait case's client does once it answered a poll, before the wait's next pass.
@@ -422,6 +616,7 @@ fn pushed(test: &str, start: Start, (runs, polls): (Vec<RemoteOutcome>, Vec<(Rem
         stage: None,
         run_called: &mut run_called,
         pending: start.waits.then(|| marker.clone()),
+        emptying: None,
     };
     let mut console = Console::new();
     let behind = after_waits(&mut client, &call, start.first, wait, &mut console);

@@ -322,6 +322,7 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
     let siblings_required = siblings_required(&repo, config);
     let ssh_problem = ssh_problem(config);
     let desktop_session_problem = desktop_session_problem(&repo, config);
+    let critical_problem = critical_problem(&repo, config);
     let no_outputs_problem = no_outputs_problem(&repo, config);
     let cross_build_problems = cross_build_problems(config);
     let (allowed, consent_problem) = match allowed_siblings(&repo, config) {
@@ -356,6 +357,7 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
         siblings_required,
         ssh_problem,
         desktop_session_problem,
+        critical_problem,
         no_outputs_problem,
         cross_build_problems,
         root_problem: None,
@@ -825,6 +827,13 @@ fn desktop_session_problem(repo: &str, config: Option<&Config>) -> Option<String
     config?.allowed_desktop_session(repo).err().map(str::to_owned)
 }
 
+/// Why this PC's routing file's `critical` value cannot be used, if it cannot: the reason the router's
+/// `critical_patterns` gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own
+/// line says it.
+fn critical_problem(repo: &str, config: Option<&Config>) -> Option<String> {
+    config?.critical_patterns(repo).err().map(str::to_owned)
+}
+
 /// Why this PC's routing file's `noOutputs` value cannot be used, if it cannot: the reason the router's `no_outputs`
 /// gives, whatever the repo. A routing file that cannot be read at all is no such problem, as its own line says it.
 fn no_outputs_problem(repo: &str, config: Option<&Config>) -> Option<String> {
@@ -860,8 +869,8 @@ mod tests {
     use gate_router::{Config, SiblingFolder};
 
     use super::{
-        Consent, Declarations, Declared, allowed_siblings, carried_folders_problem, commits_problem, cross_build_problems, declared,
-        desktop_session_problem, hooks_problem, no_outputs_problem, place_call, read_manifest, read_pin, read_siblings, read_siblings_file,
+        Consent, Declarations, Declared, allowed_siblings, carried_folders_problem, commits_problem, critical_problem, cross_build_problems,
+        declared, desktop_session_problem, hooks_problem, no_outputs_problem, place_call, read_manifest, read_pin, read_siblings, read_siblings_file,
         require_siblings_problem, sdk_of, sibling, siblings_required, ssh_problem, user_tools_problem, warmup_consent,
     };
     use crate::check::report::{Found, Sdk, Sibling};
@@ -956,17 +965,19 @@ mod tests {
         assert!(!siblings_required("g", None));
         assert_eq!(ssh_problem(None), None);
         assert_eq!(desktop_session_problem("g", None), None);
+        assert_eq!(critical_problem("g", None), None);
         assert_eq!(no_outputs_problem("g", None), None);
         assert_eq!(cross_build_problems(None), Vec::<String>::new());
         assert_eq!(allowed_siblings("g", None), None);
 
-        let config = Config::parse(r#"{"host": "builder-1", "repos": {}, "hooks": "g", "commits": [""], "noOutputs": []}"#)
+        let config = Config::parse(r#"{"host": "builder-1", "repos": {}, "hooks": "g", "commits": [""], "noOutputs": [], "critical": []}"#)
             .expect("a routing file with unusable soft values is usable");
         assert_eq!(hooks_problem("g", Some(&config)).as_deref(), Some("hooks must be an array of repo names"));
         assert_eq!(
             commits_problem("g", Some(&config)).as_deref(),
             Some("commits[0] is not a non-empty string")
         );
+        assert_eq!(critical_problem("g", Some(&config)).as_deref(), Some("critical must be a JSON object"));
         assert_eq!(no_outputs_problem("g", Some(&config)).as_deref(), Some("noOutputs must be a JSON object"));
     }
 

@@ -59,13 +59,13 @@ run options:
   --tail <lines>       log lines printed at the end, default 20
   --no-markers         the command's status is the verdict
   --local              never route this run to a builder
-  --builder <host>     route this run to the builder <host> alone, never another and never here; heavy and light runs
+  --builder <host>     route this run to the builder <host> alone, never another and never here; heavy and light runs, and critical with --alone
   --os windows|macos   route this run to a builder of that OS, never another OS and never here
   --desktop hidden     run the command on a desktop no one sees: on a builder when a heavy or light run routes by an allowed desktop pattern, else here
   --godot <x.y.z>      run on a builder with its Godot <x.y.z> in place of the repo's pins; a --godot run never runs here
   --lock <name>        hold the builder-wide lock <name> while the command runs on its builder; a --lock run never runs here
   --reason \"<why>\"     why this run is local, critical or alone; required with --local, --slot critical and --alone
-  --alone              with --slot critical: hold the machine alone, every light slot included
+  --alone              with --slot critical: hold the machine alone, every light slot included; with --builder or --os, that builder, at most 600 s
   --state-dir <path>   use another state root (also GATE_STATE_DIR)
   --cd <folder>        run the command in <folder> and route from it
   --bring-tracked <glob>

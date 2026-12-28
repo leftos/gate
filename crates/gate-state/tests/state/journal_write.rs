@@ -551,6 +551,9 @@ fn a_fallback_line_is_the_one_the_fixture_holds() {
 fn a_fallback_line_names_each_reason_by_its_word() {
     let reasons = [
         (FallbackReason::Full, "full"),
+        (FallbackReason::Critical, "critical"),
+        (FallbackReason::Going, "going"),
+        (FallbackReason::Uncounted, "uncounted"),
         (FallbackReason::Busy, "busy"),
         (FallbackReason::Unreachable, "unreachable"),
         (FallbackReason::Parity, "parity"),

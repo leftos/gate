@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::desktop::{HOLDER_MARKS, MOST_HOLDER_CHARS};
 use crate::remote::RemoteProblem;
+use crate::request::RunRequest;
 #[cfg(feature = "test-seams")]
 use crate::request::{DESKTOP_MODES, DESKTOP_SESSIONS};
 #[cfg(feature = "test-seams")]
@@ -170,8 +171,11 @@ pub enum Problem {
     },
     /// `--alone` given with a slot other than critical, in the caller's spelling.
     AloneNeedsCritical(Spelling),
-    /// `--builder <host>` given on a run that can never route, for `why`: `--local`, or a slot other than heavy or
-    /// light.
+    /// A critical run given `--builder` or `--os` without `--alone`.
+    CriticalNeedsAlone,
+    /// A critical run given `--builder` or `--os` whose ceiling is above [`RunRequest::MOST_CRITICAL_SECONDS`].
+    CriticalTooLong,
+    /// `--builder <host>` given on a run that can never route, for `why`: `--local`, or `--slot none`.
     BuilderCannotRoute {
         host: String,
         why: String,
@@ -373,6 +377,14 @@ impl fmt::Display for Problem {
             Problem::SeamNeeds { option, needs } => write!(f, "gate: {option} needs {needs}"),
             Problem::AloneNeedsCritical(Spelling::Cli) => f.write_str("gate: --alone needs --slot critical"),
             Problem::AloneNeedsCritical(Spelling::Compat) => f.write_str("gate: -Alone needs -Slot critical"),
+            Problem::CriticalNeedsAlone => f.write_str("gate: --slot critical on a builder needs --alone"),
+            Problem::CriticalTooLong => {
+                let most = RunRequest::MOST_CRITICAL_SECONDS;
+                write!(
+                    f,
+                    "gate: a critical run holds a builder for at most {most} s; give --timeout {most} or less"
+                )
+            }
             Problem::BuilderCannotRoute { host, why } => write!(f, "gate: --builder {} cannot route this run: {why}", escaped(host)),
             Problem::BadDesktop { option, value } => write!(f, "gate: {option} takes hidden, got '{value}'"),
             Problem::Os(problem) => write!(f, "{problem}"),

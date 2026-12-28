@@ -8,7 +8,7 @@ use std::process::Command;
 
 use std::time::Duration;
 
-use gate_args::Slot;
+use gate_args::{RunRequest, Slot};
 use gate_watchdog::{Cores, Hint};
 
 use super::builder_wait::drain_waiting_line;
@@ -29,8 +29,8 @@ use crate::remote::drain::{Drain, utc_clock};
 use crate::remote::{RemoteOutcome, Split};
 use crate::watch::Watched;
 use gate_router::DEFAULT_OUTPUTS;
-use gate_state::Verdict;
 use gate_state::v1::{Claim, ClaimKind};
+use gate_state::{Estimate, Verdict};
 use jiff::Timestamp;
 use serde_json::{Map, Value};
 
@@ -265,6 +265,62 @@ fn a_godot_option_run_waits_its_ceiling_as_a_lock_run_does() {
     assert!(super::waits_its_ceiling(&request, false, true), "even a light one");
     assert!(super::wait::never_runs_here(&request, false), "it never runs here");
     assert!(super::never_lent(&request), "nor on a parent's slot");
+}
+
+/// A critical, alone run on a named builder under `timeout`.
+fn holding_request(timeout: gate_args::Ceiling) -> RunRequest {
+    let mut request = crate::wait::scratch::request(Slot::Critical);
+    request.timeout = timeout;
+    request.alone = true;
+    request.builder = Some("builder-1".to_owned());
+    request
+}
+
+#[test]
+fn a_critical_run_on_a_builder_has_one_budget_of_30_minutes_for_its_key_slot_and_builder() {
+    let mut request = holding_request(gate_args::Ceiling::Given(60));
+    let budget = Duration::from_mins(30);
+    for desktop in [false, true] {
+        assert_eq!(crate::wait::remote_budget(&request, desktop), budget, "desktop {desktop}");
+        assert_eq!(super::key_limit(&request, desktop, true), budget, "desktop {desktop}");
+    }
+    let walk = super::key_walk(&request, false, Duration::ZERO, Duration::from_mins(10));
+    assert_eq!(super::remote_left(&request, false, false, walk.waited), Duration::from_mins(20));
+    assert!(super::waits_its_ceiling(&request, false, false), "it waits a warm-up out");
+    request.test_seams.remote_wait_ms = Some(250);
+    assert_eq!(
+        super::key_limit(&request, false, true),
+        Duration::from_millis(250),
+        "one budget, one seam"
+    );
+}
+
+#[test]
+fn a_critical_run_s_learned_ceiling_is_held_to_what_the_box_gives_it() {
+    let most = RunRequest::MOST_CRITICAL_SECONDS;
+    assert_eq!(Duration::from_secs(most), gate_wire::slots::CRITICAL_LIMIT);
+    let estimate = Estimate {
+        p50: 500.0,
+        p90: 500.0,
+        p99: 500.0,
+        adjusted_p90: Some(500.0),
+        adjusted_p99: Some(500.0),
+        mean: 500.0,
+        runs: 9,
+        key: "remote:builder-1:crit: | bench".to_owned(),
+        family: false,
+        cold_gap: None,
+    };
+    let resolved = |request: &RunRequest| {
+        let (figures, resolved) = Figures::of_take(request, Some(&estimate));
+        assert_eq!(figures.ceiling, resolved.seconds);
+        (resolved.seconds, resolved.raised)
+    };
+    assert_eq!(resolved(&holding_request(gate_args::Ceiling::Auto(60))), (600, Some((500.0, 60))));
+    assert_eq!(resolved(&holding_request(gate_args::Ceiling::Auto(600))), (600, None));
+    let mut here = holding_request(gate_args::Ceiling::Auto(60));
+    here.builder = None;
+    assert_eq!(resolved(&here).0, 1500, "a critical run here keeps its learned ceiling");
 }
 
 #[test]

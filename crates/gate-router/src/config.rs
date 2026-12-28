@@ -119,6 +119,9 @@ pub struct Config {
     desktop: Result<Vec<(String, Vec<String>)>, String>,
     /// Each repo name's allowed desktop session patterns, or why `desktopSession` cannot be used, which allows none.
     desktop_session: Result<Vec<(String, Vec<String>)>, String>,
+    /// Each repo name's patterns whose commands a critical run may hold a builder for, or why `critical` cannot be used,
+    /// which lists none.
+    critical: Result<RepoTable, String>,
     /// The repo names whose gates started inside a git hook may route, or why `hooks` cannot be used, which consents to
     /// none.
     hooks: Result<Vec<String>, String>,
@@ -180,7 +183,8 @@ impl Config {
     /// [`Config::user_tools`] gives its reason, and a bad `warmup`, consenting to no warm-up, and
     /// [`Config::warmup_consented`] gives its reason, and a bad `desktop`, allowing no desktop pattern, and
     /// [`Config::allowed_desktop`] gives its reason, and a bad `desktopSession`, allowing no session pattern, and
-    /// [`Config::allowed_desktop_session`] gives its reason, and a bad `hooks`, consenting to no hook routing, and
+    /// [`Config::allowed_desktop_session`] gives its reason, and a bad `critical`, letting no critical run hold a builder,
+    /// and [`Config::critical_patterns`] gives its reason, and a bad `hooks`, consenting to no hook routing, and
     /// [`Config::hooks_allowed`] gives its reason, and a bad `commits`, consenting to no commit's hook stage routing, and
     /// [`Config::commits_allowed`] gives its reason, and a bad `requireSiblings`, requiring no sibling, and
     /// [`Config::siblings_required`] gives its reason, and a bad `ssh`, naming no ssh, and [`Config::ssh`] gives its
@@ -239,6 +243,7 @@ impl Config {
             warmup: read_warmup_consent(&data),
             desktop: read_item_table(&data, "desktop", judge_consent_pattern),
             desktop_session: read_item_table(&data, "desktopSession", judge_consent_pattern),
+            critical: read_item_table(&data, "critical", judge_command_pattern),
             hooks: read_hooks_consent(&data),
             commits: read_commits_consent(&data),
             require_siblings: read_names(&data, "requireSiblings"),
@@ -291,6 +296,21 @@ impl Config {
     /// pattern, and the rest of the file is read whatever it holds.
     pub fn allowed_desktop_session(&self, repo: &str) -> Result<&[String], &str> {
         match &self.desktop_session {
+            Err(problem) => Err(problem),
+            Ok(table) => Ok(find(table, repo).unwrap_or(&[])),
+        }
+    }
+
+    /// The patterns `critical` lists for `repo`, its repo name matched in any letter case: none when it does not name the
+    /// repo or there is no such key. A critical run given `--builder` or `--os` holds a builder only for a command one of
+    /// them matches, on the words the `repos` patterns are matched on.
+    ///
+    /// # Errors
+    ///
+    /// Why `critical` cannot be used: not an object of arrays of non-empty valid patterns. Such a value lists none, and
+    /// the rest of the file is read whatever it holds.
+    pub fn critical_patterns(&self, repo: &str) -> Result<&[Pattern], &str> {
+        match &self.critical {
             Err(problem) => Err(problem),
             Ok(table) => Ok(find(table, repo).unwrap_or(&[])),
         }
@@ -1541,7 +1561,7 @@ fn read_declarations(data: &Map<String, Value>) -> Result<Vec<(String, String)>,
         .collect()
 }
 
-/// The `desktop`, `desktopSession` or `noOutputs` table, `key`: each repo name's patterns, in file order, each as
+/// The `desktop`, `desktopSession`, `critical` or `noOutputs` table, `key`: each repo name's patterns, in file order, each as
 /// `judge` reads it; an empty table when the key is missing. A problem writes the repo name quoted and escaped, so no
 /// control character in it reaches the console.
 fn read_item_table<T>(data: &Map<String, Value>, key: &str, judge: fn(&Value) -> Result<T, &'static str>) -> Result<Vec<(String, Vec<T>)>, String> {
@@ -1575,7 +1595,7 @@ fn judge_consent_pattern(item: &Value) -> Result<String, &'static str> {
     }
 }
 
-/// The `noOutputs` pattern `item` gives, or why it cannot be used, judged as a `repos` pattern is ([`read_pattern`]).
+/// The `critical` or `noOutputs` pattern `item` gives, or why it cannot be used, judged as a `repos` pattern is ([`read_pattern`]).
 fn judge_command_pattern(item: &Value) -> Result<Pattern, &'static str> {
     read_pattern("noOutputs", item)
 }
@@ -1640,7 +1660,7 @@ impl SoftProblem {
 }
 
 /// Every problem of the soft tables an edit can change: `siblings`, `carriedFolders`, `desktop`, `desktopSession`,
-/// `noOutputs` and each `builders` entry's `crossBuild`, in that order.
+/// `critical`, `noOutputs` and each `builders` entry's `crossBuild`, in that order.
 pub(crate) fn soft_table_problems(file: &Value) -> Vec<SoftProblem> {
     let Some(data) = file.as_object() else {
         return Vec::new();
@@ -1650,6 +1670,7 @@ pub(crate) fn soft_table_problems(file: &Value) -> Vec<SoftProblem> {
     collect_item_table(data, "carriedFolders", judge_carried_folder, &mut problems);
     collect_item_table(data, "desktop", judge_consent_pattern, &mut problems);
     collect_item_table(data, "desktopSession", judge_consent_pattern, &mut problems);
+    collect_item_table(data, "critical", judge_command_pattern, &mut problems);
     collect_item_table(data, "noOutputs", judge_command_pattern, &mut problems);
     collect_cross_build(data, &mut problems);
     problems

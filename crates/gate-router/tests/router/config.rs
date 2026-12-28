@@ -1257,6 +1257,25 @@ fn a_bad_desktop_session_value_consents_to_none_and_leaves_desktop_alone() {
     }
 }
 
+#[test]
+fn critical_gives_each_repo_s_patterns_and_a_bad_value_lists_none() {
+    let config = Config::parse(r#"{"host": "builder-1", "repos": {}, "critical": {"G": ["bench *", "tool x"]}}"#).expect("usable");
+    let texts: Vec<&str> = config.critical_patterns("g").expect("usable").iter().map(Pattern::as_str).collect();
+    assert_eq!(texts, ["bench *", "tool x"]);
+    assert_eq!(config.critical_patterns("missing").map(<[Pattern]>::len), Ok(0));
+    for (value, problem) in [
+        (r#"["x"]"#, "critical must be a JSON object"),
+        (r#"{"g": "x"}"#, r#"critical."g" is not an array of strings"#),
+        (r#"{"g": ["x", ""]}"#, r#"critical."g"[1] is not a non-empty string"#),
+        (r#"{"g": ["[a"]}"#, r#"critical."g"[0] is not a valid wildcard pattern"#),
+    ] {
+        let config = Config::parse(&format!(r#"{{"host": "builder-1", "repos": {{"g": ["x"]}}, "critical": {value}}}"#))
+            .expect("routing reads the file whatever critical holds");
+        assert_eq!(config.critical_patterns("g").map(<[Pattern]>::len), Err(problem), "{value}");
+        assert_eq!(pattern_texts(&config, "g"), ["x"], "{value}");
+    }
+}
+
 /// The routing file listing `g` with `desktop` holding `value`.
 fn desktop_file(value: &str) -> Config {
     Config::parse(&format!(

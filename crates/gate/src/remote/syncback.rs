@@ -3256,6 +3256,7 @@ mod tests {
         interrupt.raise();
         let call = RemoteCall {
             commit_stage: false,
+            critical: false,
             cross_build: None,
             builder: &crate::test_support::HOST,
             key: "app-1a2b3c4d",
@@ -4282,6 +4283,7 @@ mod tests {
     fn call_in<'a>(root: &'a str, log: &'a Path, state: &'a StateRoot) -> RemoteCall<'a> {
         RemoteCall {
             commit_stage: false,
+            critical: false,
             cross_build: None,
             builder: &crate::test_support::HOST,
             key: KEY,

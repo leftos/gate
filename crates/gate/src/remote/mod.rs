@@ -311,6 +311,9 @@ pub(crate) struct RemoteCall<'a> {
     /// never saved as a bridge for a later run, and its sync-back applies the hooks' fixes to the index and the
     /// worktree ([`syncback::Staged`]).
     pub commit_stage: bool,
+    /// Whether the run holds the builder with nothing beside it ([`gate_args::RunRequest::holds_builder`]): its preflight
+    /// and run words say so, and a new work folder raises no ceiling of it.
+    pub critical: bool,
 }
 
 /// What a routed run that may use its worktree's later work folders carries beside the key of the folder it runs in.
@@ -676,6 +679,7 @@ mod snapshot_only {
         fn call<'a>(root: &'a str, log: &'a Path, interrupt: Option<Interrupt>) -> RemoteCall<'a> {
             RemoteCall {
                 commit_stage: false,
+                critical: false,
                 cross_build: None,
                 builder: &crate::test_support::HOST,
                 key: "app-1a2b3c4d",
@@ -784,8 +788,9 @@ mod snapshot_only {
 /// builder's drain refusal with that place and barrier, and nothing else of such a call runs; `draining-at <call>
 /// <place|none> <raised> <lapses>` so ends the one call of that number, counted from 1; `wait-at <call> <path>` waits
 /// until the path exists at the start of the call of that number, before its drain refusal; `interrupt-at <call>` raises
-/// the call's interrupt at the start of the call of that number, after its `wait-at` steps; `refuse-at <call> <reason>`
-/// ends the call of that number, one no drain step ends, as that refusal, and nothing else of it runs; a drain poll no drain step
+/// the call's interrupt at the start of the call of that number, after its `wait-at` steps; `refuse-at <call> <reason>
+/// [<line>]` ends the call of that number, one no drain step ends, as that refusal, the box saying the line, and nothing
+/// else of it runs; `calls <path>` appends each call to that builder, a run or a drain poll, as one JSON object a line; a drain poll no drain step
 /// ends performs only the `wait`, `interrupt`, `refuse` and `fail-start` steps, and admits the run when none refuses it. `on
 /// <alias>` starts a block of steps that run only for a call to that builder; the steps before the first `on` line run
 /// for every builder without a block of its own, and an alias has one block at most. `lost-after-start` marks the
@@ -813,7 +818,7 @@ mod scripted {
     /// How often `wait` looks for its path and the interrupt.
     const WAIT_STEP: Duration = Duration::from_millis(20);
     /// Every reason a `refuse` step may give.
-    const REASONS: [FallbackReason; 19] = [
+    const REASONS: [FallbackReason; 22] = [
         FallbackReason::Full,
         FallbackReason::Busy,
         FallbackReason::Unreachable,
@@ -833,6 +838,9 @@ mod scripted {
         FallbackReason::Push,
         FallbackReason::Lock,
         FallbackReason::Wedged,
+        FallbackReason::Critical,
+        FallbackReason::Going,
+        FallbackReason::Uncounted,
     ];
 
     #[derive(Debug, Clone, PartialEq)]
@@ -866,8 +874,10 @@ mod scripted {
         WaitAt(usize, PathBuf),
         /// Raises the interrupt at the start of the client's call of this number.
         InterruptAt(usize),
-        /// Ends the client's call of this number as this refusal.
-        RefuseAt(usize, FallbackReason),
+        /// Ends the client's call of this number as this refusal, the box saying the line.
+        RefuseAt(usize, FallbackReason, Option<String>),
+        /// Appends each call to this file as it starts, one JSON object a line.
+        Calls(PathBuf),
         /// Marks the run's call as begun, so a `refuse` step is the builder's own at the run call.
         RunCalled,
         /// Sets the outcome's detail, as a failed push's partial-clone hint does.
@@ -898,13 +908,21 @@ mod scripted {
                 .map_err(cannot)
         }
 
-        /// Counts a call of `call`, performs the `wait-at` and `interrupt-at` steps of its number, and ends it as the builder's drain
+        /// Counts a call of `call`, a `verb` of `run` or `poll`, appends it to the files its `calls` steps name,
+        /// performs the `wait-at` and `interrupt-at` steps of its number, and ends it as the builder's drain
         /// refusal when it is among the first calls the host's `draining` step answers or the one a `draining-at` step
         /// names, else as the refusal a `refuse-at` step names for it; `None` for any other call whose waits came.
-        fn drained(&mut self, call: &RemoteCall<'_>) -> Option<RemoteOutcome> {
+        fn drained(&mut self, verb: &str, call: &RemoteCall<'_>) -> Option<RemoteOutcome> {
             self.calls += 1;
             let calls = self.calls;
             let steps = steps_for(&self.steps, call.host());
+            for step in steps {
+                if let Step::Calls(path) = step
+                    && let Err(why) = counted(verb, call, path)
+                {
+                    return Some(RemoteOutcome::not_started(why));
+                }
+            }
             for step in steps {
                 if let Step::WaitAt(at, path) = step
                     && *at == calls
@@ -934,9 +952,10 @@ mod scripted {
                 })
                 .or_else(|| {
                     steps.iter().find_map(|step| match step {
-                        Step::RefuseAt(at, reason) if *at == calls => Some(RemoteOutcome {
+                        Step::RefuseAt(at, reason, line) if *at == calls => Some(RemoteOutcome {
                             status: REFUSED,
                             reason: Some(*reason),
+                            lines: line.iter().cloned().collect(),
                             ..RemoteOutcome::default()
                         }),
                         _ => None,
@@ -947,7 +966,7 @@ mod scripted {
 
     impl RemoteClient for ScriptedClient {
         fn poll_drain(&mut self, call: &RemoteCall<'_>) -> RemoteOutcome {
-            if let Some(drained) = self.drained(call) {
+            if let Some(drained) = self.drained("poll", call) {
                 return drained;
             }
             let mut outcome = RemoteOutcome::default();
@@ -968,7 +987,7 @@ mod scripted {
         }
 
         fn run(&mut self, call: &RemoteCall<'_>) -> RemoteOutcome {
-            if let Some(drained) = self.drained(call) {
+            if let Some(drained) = self.drained("run", call) {
                 return drained;
             }
             let mut outcome = RemoteOutcome {
@@ -1106,6 +1125,7 @@ mod scripted {
                 .map(Step::InterruptAt)
                 .map_err(|_| format!("interrupt-at takes a call's number, got '{operand}'")),
             "refuse-at" => refuse_at(operand),
+            "calls" => Ok(Step::Calls(PathBuf::from(operand))),
             "spent" => operand
                 .parse()
                 .map(|seconds| Step::Spent(Duration::from_secs(seconds)))
@@ -1116,13 +1136,34 @@ mod scripted {
         }
     }
 
-    /// The `refuse-at` step of `operand`: a call's number, then a reason a `refuse` step may give.
+    /// Appends the call `verb` of `call` to the file at `path`: its builder, session, work-folder key, ceiling and whether
+    /// it is critical.
+    fn counted(verb: &str, call: &RemoteCall<'_>, path: &Path) -> Result<(), String> {
+        let line = json!({
+            "call": verb,
+            "host": call.host(),
+            "session": call.session,
+            "key": call.key,
+            "timeout": call.timeout,
+            "critical": call.critical,
+        });
+        let appended = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| writeln!(file, "{line}"));
+        appended.map_err(|error| format!("cannot write {}: {error}", path.display()))
+    }
+
+    /// The `refuse-at` step of `operand`: a call's number, then a reason a `refuse` step may give, then what the box says,
+    /// when anything follows.
     fn refuse_at(operand: &str) -> Result<Step, String> {
         let wrong = || format!("refuse-at takes a call's number and a reason, got '{operand}'");
-        let (call, word) = operand.split_once(' ').ok_or_else(wrong)?;
+        let (call, rest) = operand.split_once(' ').ok_or_else(wrong)?;
         let call = call.parse().map_err(|_| wrong())?;
+        let (word, line) = rest.split_once(' ').map_or((rest, None), |(word, line)| (word, Some(line.to_owned())));
         let reason = REASONS.into_iter().find(|reason| reason.as_str() == word).ok_or_else(wrong)?;
-        Ok(Step::RefuseAt(call, reason))
+        Ok(Step::RefuseAt(call, reason, line))
     }
 
     /// The `warm-failed` step of `operand`: `commands` or `refused`, then the reason.
@@ -1216,6 +1257,7 @@ mod scripted {
             | Step::WaitAt(..)
             | Step::InterruptAt(_)
             | Step::RefuseAt(..)
+            | Step::Calls(_)
             | Step::Spent(_) => {}
         }
         true
@@ -1394,7 +1436,11 @@ mod scripted {
 
         #[test]
         fn a_refuse_at_step_names_its_call_and_its_reason() {
-            assert_eq!(parse("refuse-at 3 full\n"), Ok(vec![Step::RefuseAt(3, FallbackReason::Full)]));
+            assert_eq!(parse("refuse-at 3 full\n"), Ok(vec![Step::RefuseAt(3, FallbackReason::Full, None)]));
+            assert_eq!(
+                parse("refuse-at 3 going gate: the box's line\n"),
+                Ok(vec![Step::RefuseAt(3, FallbackReason::Going, Some("gate: the box's line".to_owned()))])
+            );
             for wrong in ["3", "x full", "3 tired"] {
                 assert_eq!(
                     parse(&format!("refuse-at {wrong}")),
@@ -1441,6 +1487,7 @@ mod scripted {
             let mut client = ScriptedClient::load(&steps).expect("the client loads");
             let call = RemoteCall {
                 commit_stage: false,
+                critical: false,
                 cross_build: None,
                 builder: &crate::test_support::HOST,
                 key,

@@ -408,22 +408,123 @@ fn a_light_pin_routes() {
 }
 
 #[test]
-fn a_critical_pin_is_refused() {
+fn a_pin_on_no_slot_is_refused() {
     let command = words(&["dotnet", "build"]);
-    for (slot, word) in [(Slot::Critical, "critical"), (Slot::None, "none")] {
-        let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS));
-        let inputs = Inputs {
-            slot,
-            ..pinned_to(&command, "win-2")
-        };
-        assert_eq!(
-            refused(decide(&inputs, &facts)),
-            PinRefusal::CannotRoute {
-                host: "win-2".to_owned(),
-                why: format!("only a heavy or light run routes, and this one is --slot {word}"),
-            },
-            "{slot:?}"
-        );
+    let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS));
+    let inputs = Inputs {
+        slot: Slot::None,
+        ..pinned_to(&command, "win-2")
+    };
+    assert_eq!(
+        refused(decide(&inputs, &facts)),
+        PinRefusal::CannotRoute {
+            host: "win-2".to_owned(),
+            why: "only a heavy or light run routes, and this one is --slot none".to_owned(),
+        }
+    );
+}
+
+/// `inputs` on the critical slot.
+fn critical(inputs: Inputs<'_>) -> Inputs<'_> {
+    Inputs {
+        slot: Slot::Critical,
+        ..inputs
+    }
+}
+
+/// `dotnet *` routed for `yaat` on every builder of `builders`, with `critical` as the routing file's table.
+fn critical_config(table: &str, builders: &str) -> Config {
+    with_builders(&format!(r#"{{"yaat": ["dotnet *"]}}, "critical": {table}"#), builders)
+}
+
+/// The refusal of a critical run the routing file's `critical` table does not list, `problem` said after it.
+fn critical_not_listed(problem: &str) -> String {
+    format!(
+        "gate: not routed: remote.json's critical table has no pattern of yaat for this command{problem}; a critical run given --builder or \
+         --os never runs here"
+    )
+}
+
+#[test]
+fn a_critical_run_the_critical_table_lists_goes_to_its_builder_or_os() {
+    let command = words(&["dotnet", "build"]);
+    let config = critical_config(r#"{"YAAT": ["cargo *", "dotnet build*"]}"#, TWO_WINDOWS);
+    let facts = FakeFacts::with_config(config);
+    let run = routed(decide(&critical(pinned_to(&command, "win-2")), &facts));
+    assert_eq!((run.builder.alias.as_str(), run.pattern.as_str()), ("win-2", "*"));
+    assert!(run.later.is_empty(), "a pin has no next builder");
+    let run = routed(decide(&critical(on_os(&command, BuilderOs::Windows)), &facts));
+    assert_eq!(run.builder.alias, "win-2");
+    assert_eq!(later_aliases(&run), ["win-3", "builder-1"]);
+    let later = later_run(&critical(on_os(&command, BuilderOs::Windows)), &facts, &run.later[0]).expect("the next builder can be tried");
+    assert_eq!(later.builder.alias, "win-3");
+}
+
+#[test]
+fn a_critical_run_the_critical_table_does_not_list_is_refused() {
+    let command = words(&["dotnet", "build"]);
+    for (table, problem) in [
+        ("{}", ""),
+        (r#"{"other": ["*"]}"#, ""),
+        (r#"{"yaat": ["dotnet test*"]}"#, ""),
+        (r#"["*"]"#, " (critical must be a JSON object)"),
+    ] {
+        let facts = FakeFacts::with_config(critical_config(table, TWO_WINDOWS));
+        for inputs in [pinned_to(&command, "win-2"), on_os(&command, BuilderOs::Windows)] {
+            assert_eq!(refused(decide(&critical(inputs), &facts)).line(), critical_not_listed(problem), "{table}");
+            routed(decide(&inputs, &facts));
+        }
+    }
+}
+
+#[test]
+fn a_critical_run_the_critical_table_lists_still_needs_an_ordinary_pattern() {
+    let command = words(&["cargo", "bench"]);
+    let config = critical_config(r#"{"yaat": ["*"]}"#, MAC_BUILD);
+    let facts = FakeFacts::with_config(config);
+    assert_eq!(
+        refused(decide(&critical(pinned_to(&command, "mac-1")), &facts)).line(),
+        "gate: --builder mac-1: this command is not one the repo routes (none of its patterns matches the command)"
+    );
+    assert_eq!(refused(decide(&critical(on_os(&command, BuilderOs::Macos)), &facts)).line(), no_mac());
+}
+
+#[test]
+fn a_critical_run_asking_for_no_builder_stays_here_and_reads_no_routing_file() {
+    let command = words(&["dotnet", "build"]);
+    let facts = FakeFacts::with_config(critical_config(r#"{"yaat": ["*"]}"#, TWO_WINDOWS));
+    assert_eq!(decide(&critical(heavy(&command)), &facts), Route::Local { reason: None });
+}
+
+#[test]
+fn a_later_builder_of_a_critical_run_no_longer_listed_is_skipped() {
+    let command = words(&["dotnet", "build"]);
+    let listed = FakeFacts::with_config(critical_config(r#"{"yaat": ["*"]}"#, TWO_WINDOWS));
+    let inputs = critical(on_os(&command, BuilderOs::Windows));
+    let run = routed(decide(&inputs, &listed));
+    let now = FakeFacts::with_config(critical_config("{}", TWO_WINDOWS));
+    let line = critical_not_listed("");
+    assert_eq!(
+        later_run(&inputs, &now, &run.later[0]).expect_err("it is skipped").as_deref(),
+        line.strip_prefix("gate: ")
+    );
+}
+
+#[test]
+fn a_critical_run_takes_a_hidden_desktop_only() {
+    let command = words(&["tool", "x"]);
+    let consents = Some(r#"{"yaat": ["tool *"]}, "critical": {"yaat": ["tool *"]}"#);
+    let locked = session_facts(consents, None, declaration(&["tool *"], &[]));
+    let session = session_facts(consents, Some(r#"{"yaat": ["tool *"]}"#), declaration(&[], &["tool *"]));
+    for facts in [&locked, &session] {
+        for inputs in [pinned_to(&command, "builder-1"), on_os(&command, BuilderOs::Windows)] {
+            assert_eq!(
+                refused(decide(&critical(inputs), facts)).line(),
+                "gate: not routed: this command matches a desktop pattern of .gate/desktop.toml; a critical run takes a hidden desktop only, \
+                 so give --desktop hidden"
+            );
+            assert_eq!(routed(decide(&hidden_run(critical(inputs)), facts)).desktop, Some(DesktopMode::Hidden));
+        }
     }
 }
 
@@ -6483,13 +6584,6 @@ fn an_os_run_that_may_not_route_at_all_is_refused_before_anything_is_read() {
     let slot = "only a heavy or light run routes, and this one is --slot";
     let covered = "a parent gate's slot covers this gate";
     let cases = [
-        (
-            Inputs {
-                slot: Slot::Critical,
-                ..base
-            },
-            format!("{slot} critical"),
-        ),
         (Inputs { slot: Slot::None, ..base }, format!("{slot} none")),
         (Inputs { local: true, ..base }, "--local keeps it here".to_owned()),
         (

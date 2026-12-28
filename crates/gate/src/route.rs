@@ -821,7 +821,7 @@ pub(crate) fn not_routed(route: &Route, sent: Option<&Sent>) -> Option<String> {
 /// for a run refused in place of being kept here, for a reason or silently. `None` for every other refusal.
 pub(crate) fn refused_token(refusal: &PinRefusal, sent: Option<&Sent>) -> Option<String> {
     match refusal {
-        PinRefusal::NotRouted { .. } | PinRefusal::OsNoCandidate { .. } => Some(NO_PATTERN.to_owned()),
+        PinRefusal::NotRouted { .. } | PinRefusal::OsNoCandidate { .. } | PinRefusal::CriticalNotListed { .. } => Some(NO_PATTERN.to_owned()),
         PinRefusal::LongUnmatched { .. } | PinRefusal::NewUnmatched { .. } => Some(LONG_NO_PATTERN.to_owned()),
         PinRefusal::HiddenUnmatched => Some(NO_DESKTOP_PATTERN.to_owned()),
         PinRefusal::HiddenNotAllowed { .. } => Some(DESKTOP_NOT_ALLOWED.to_owned()),
@@ -835,6 +835,7 @@ pub(crate) fn refused_token(refusal: &PinRefusal, sent: Option<&Sent>) -> Option
         | PinRefusal::OsCannotRoute { .. }
         | PinRefusal::LogInOtherWorktree { .. }
         | PinRefusal::DesktopNotHere { .. }
+        | PinRefusal::CriticalDesktop
         | PinRefusal::BuilderOnlyStage { .. } => None,
     }
 }
@@ -5331,6 +5332,13 @@ mod tests {
                 "no pattern",
             ),
             (PinRefusal::OsNoCandidate { os: BuilderOs::Macos }, "no pattern"),
+            (
+                PinRefusal::CriticalNotListed {
+                    repo: "app".to_owned(),
+                    problem: None,
+                },
+                "no pattern",
+            ),
             (
                 PinRefusal::LongUnmatched {
                     repo: "r".to_owned(),

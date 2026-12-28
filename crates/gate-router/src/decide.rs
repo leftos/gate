@@ -699,6 +699,12 @@ pub enum PinRefusal {
         option: &'static str,
         value: String,
     },
+    /// A critical run given `--builder` or `--os` whose command no pattern the routing file's `critical` table lists for
+    /// its repo `repo` matches; `problem` is why that table cannot be used, when it cannot.
+    CriticalNotListed { repo: String, problem: Option<String> },
+    /// A critical run given `--builder` or `--os` whose command would run on the builder's own desktop, its pattern a
+    /// locked or a session one.
+    CriticalDesktop,
     /// A run no pattern of its repo `repo` matches, whose command usually takes too long here: `usual_tenths` whole
     /// tenths of a second ([`balance::tenths`]).
     LongUnmatched { repo: String, usual_tenths: u64 },
@@ -795,6 +801,15 @@ impl PinRefusal {
             Self::BuilderOnlyStage { option, value } => {
                 format!("gate: {option} {} cannot route this run: {BUILDER_ONLY_STAGE_HERE}", escaped(value))
             }
+            Self::CriticalNotListed { repo, problem } => format!(
+                "gate: not routed: remote.json's critical table has no pattern of {} for this command{}; a critical run given --builder or \
+                 --os never runs here",
+                escaped(repo),
+                problem.as_ref().map_or_else(String::new, |problem| format!(" ({problem})"))
+            ),
+            Self::CriticalDesktop => "gate: not routed: this command matches a desktop pattern of .gate/desktop.toml; a critical run takes a \
+                 hidden desktop only, so give --desktop hidden"
+                .to_owned(),
             Self::LongUnmatched { repo, usual_tenths } => format!(
                 "gate: refused: this command usually takes about {} here, and no pattern of remote.json sends it to a builder; {}",
                 balance::span_text(balance::from_tenths(*usual_tenths)),
@@ -1802,9 +1817,51 @@ fn spelled_as_any<'r>(tree: &Path, mut roots: impl Iterator<Item = &'r str>) -> 
     roots.any(|root| eq_ignoring_case(&folded(root), &tree))
 }
 
-/// Whether a gate of `slot` may route at all: a heavy or light one, never a critical or no-slot one.
-fn routes_on(slot: Slot) -> bool {
-    matches!(slot, Slot::Heavy | Slot::Light)
+/// Whether the gate's slot lets it route at all: a heavy or light one, or a critical one that holds a builder
+/// ([`holds_builder`]); never any other critical or a no-slot one.
+fn slot_routes(inputs: &Inputs<'_>) -> bool {
+    matches!(inputs.slot, Slot::Heavy | Slot::Light) || holds_builder(inputs)
+}
+
+/// Whether the gate is a critical one given `--builder` or `--os`, which holds that builder.
+fn holds_builder(inputs: &Inputs<'_>) -> bool {
+    inputs.slot == Slot::Critical && (inputs.pin.is_some() || inputs.os.is_some())
+}
+
+/// Checks that a run that holds a builder ([`holds_builder`]) runs a command of `repo`, `words`, that the routing file's
+/// `critical` table lists ([`Config::critical_patterns`]); any other run passes.
+///
+/// # Errors
+///
+/// [`PinRefusal::CriticalNotListed`].
+fn critical_listed(config: &Config, inputs: &Inputs<'_>, repo: &str, words: &[String]) -> Result<(), PinRefusal> {
+    if !holds_builder(inputs) {
+        return Ok(());
+    }
+    let (listed, problem) = match config.critical_patterns(repo) {
+        Ok(patterns) => (first_match(patterns, words).is_some(), None),
+        Err(problem) => (false, Some(problem.to_owned())),
+    };
+    if listed {
+        return Ok(());
+    }
+    Err(PinRefusal::CriticalNotListed {
+        repo: repo.to_owned(),
+        problem,
+    })
+}
+
+/// The routed `run`, unless it holds a builder ([`holds_builder`]) and would run on the builder's own desktop.
+///
+/// # Errors
+///
+/// [`PinRefusal::CriticalDesktop`] for a locked or session desktop pattern: such a run takes a hidden desktop only.
+fn critical_windowless(inputs: &Inputs<'_>, run: RemoteRun) -> Result<RemoteRun, PinRefusal> {
+    let shown = matches!(run.desktop, Some(DesktopMode::Locked | DesktopMode::Session));
+    if holds_builder(inputs) && shown {
+        return Err(PinRefusal::CriticalDesktop);
+    }
+    Ok(run)
 }
 
 /// The routing file when the gate may route at all, before any git fact is asked; the file is read only after the
@@ -1819,7 +1876,7 @@ fn eligible(inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Config, Here> {
 /// lends its slot stays here saying only what the desktop check ([`desktop_under_parent`]) says. Any other gate under a
 /// `--local` gate ([`Inputs::local_parent`]), not given `--local` itself, stays here saying that gate's `--reason`.
 fn configured(inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Config, Here> {
-    if !routes_on(inputs.slot) {
+    if !slot_routes(inputs) {
         return Err(None);
     }
     match inputs.parent {
@@ -3179,6 +3236,7 @@ fn opened_and_sent(
 pub fn later_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandidate) -> Result<RemoteRun, Option<String>> {
     let config = eligible(inputs, facts).map_err(|here| Some(why_skipped(here)))?;
     let (opened, drives, sent) = opened_again(&config, inputs, facts)?;
+    critical_listed(&config, inputs, &opened.repo, &sent.words).map_err(|refusal| Some(unprefixed(&refusal)))?;
     let (builder, patterns) = still_listed(&config, inputs.os, &opened.repo, &candidate.alias)?;
     let builder = builder.clone();
     let pattern = first_match(patterns, &sent.words).ok_or_else(|| Some("none of its patterns matches the command now".to_owned()))?;
@@ -3187,14 +3245,20 @@ pub fn later_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandid
         // Read again, as the first pick read it: a hidden run that no longer matches never goes on without the desktop.
         proven = desktop_pattern(&opened.place, &sent.words, facts).map_err(|here| Some(why_skipped(here)))?;
         if let Some(refusal) = hidden_refusal(&config, &opened.repo, proven.as_ref()) {
-            let line = refusal.line();
-            return Err(Some(line.strip_prefix("gate: ").unwrap_or(&line).to_owned()));
+            return Err(Some(unprefixed(&refusal)));
         }
     }
-    kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| match unkept {
+    let run = kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| match unkept {
         Unkept::Here(here) => Some(why_skipped(here)),
         steered_off => inputs.os.map(|_| unkept_why(steered_off)),
-    })
+    })?;
+    critical_windowless(inputs, run).map_err(|refusal| Some(unprefixed(&refusal)))
+}
+
+/// The line of `refusal` without its `gate: `, as a later candidate's skip says it.
+fn unprefixed(refusal: &PinRefusal) -> String {
+    let line = refusal.line();
+    line.strip_prefix("gate: ").unwrap_or(&line).to_owned()
 }
 
 /// The worktree opened again for a later candidate ([`later_run`]), its command rewritten ([`opened_and_sent`]); a run
@@ -3311,7 +3375,8 @@ const PIN_HOOK: &str = "a gate started in a git hook routes only for a repo remo
 /// # Errors
 ///
 /// Every way the decision would keep the run here, silently or saying why, and every steer-off from a macOS builder, as
-/// a refusal: the run is not run here, nor on any other builder.
+/// a refusal: the run is not run here, nor on any other builder. For a critical run also a command the `critical` table
+/// does not list ([`critical_listed`]), and one of the builder's own desktop ([`critical_windowless`]).
 fn pinned(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<RemoteRun, PinRefusal> {
     let cannot = |why: &str| PinRefusal::CannotRoute {
         host: host.to_owned(),
@@ -3323,6 +3388,7 @@ fn pinned(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<RemoteRu
         opened_and_sent(&config, inputs.git_hook, inputs.words, facts, listed).map_err(|unopened| pin_unopened(host, unopened))?;
     // The pin asks for this builder: a build that ran here neither keeps the run here nor sends the PC's build.
     opened.built_here = BuiltHere::default();
+    critical_listed(&config, inputs, &opened.repo, &sent.words)?;
     let pattern = config
         .own_patterns(&builder, &opened.repo)
         .and_then(|patterns| first_match(patterns, &sent.words))
@@ -3332,7 +3398,8 @@ fn pinned(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<RemoteRu
         why: "none of its patterns matches the command".to_owned(),
     })?;
     let proven = proven_hidden(&config, inputs, (&opened, &sent), facts)?;
-    kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| cannot(&unkept_why(unkept)))
+    let run = kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts);
+    critical_windowless(inputs, run.map_err(|unkept| cannot(&unkept_why(unkept)))?)
 }
 
 /// The desktop pattern a pinned `--desktop hidden` run, or one given `--os`, matches and is allowed; `None` for a run not
@@ -3404,7 +3471,8 @@ fn os_config(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result<Co
 /// # Errors
 ///
 /// Every way the decision would keep the run here, silently or saying why, every steer-off from a macOS builder, and no
-/// candidate, as a refusal: the run is not run here, nor on a builder of another OS.
+/// candidate, as a refusal: the run is not run here, nor on a builder of another OS. A critical run is refused as a pinned
+/// one is ([`pinned`]).
 fn picked_by_os(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result<RemoteRun, PinRefusal> {
     let cannot = |why: String| PinRefusal::OsCannotRoute { os, why };
     let no_candidate = || PinRefusal::OsNoCandidate { os };
@@ -3413,6 +3481,7 @@ fn picked_by_os(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result
         .map_err(|unopened| unopened_why(unopened).map_or_else(|_| no_candidate(), cannot))?;
     // The caller chose where the run goes: a build that ran here neither keeps the run here nor sends the PC's build.
     opened.built_here = BuiltHere::default();
+    critical_listed(&config, inputs, &opened.repo, &sent.words)?;
     let mut of_os = matching(&config, &opened.repo, &sent.words);
     of_os.retain(|(builder, _)| builder.os == os);
     facts.matched_against(&sent.words.join(" "), !of_os.is_empty());
@@ -3427,7 +3496,7 @@ fn picked_by_os(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result
     let mut run = kept_run(&config, (opened, drives, sent), chosen, (inputs.words, proven), facts).map_err(|unkept| cannot(unkept_why(unkept)))?;
     run.later = later_candidates(&order, &builder);
     run.balanced = balanced.map(|balanced| picked_first(balanced, &builder));
-    Ok(run)
+    critical_windowless(inputs, run)
 }
 
 /// The routing file and the builder `host` names in it ([`Config::named_builder`]) for a run pinned to it, once the
@@ -3456,10 +3525,10 @@ fn never_routed(inputs: &Inputs<'_>) -> Option<&'static str> {
     }
 }
 
-/// Why a pinned run, or one given `--os`, may not route at all; `None` for a heavy or light gate on no covering parent's
-/// slot, under no `--local` gate ([`Inputs::local_parent`]), without `--local`.
+/// Why a pinned run, or one given `--os`, may not route at all; `None` for a heavy, light or critical gate on no covering
+/// parent's slot, under no `--local` gate ([`Inputs::local_parent`]), without `--local`.
 fn may_not_route(inputs: &Inputs<'_>) -> Option<String> {
-    let why = if !routes_on(inputs.slot) {
+    let why = if !slot_routes(inputs) {
         format!("only a heavy or light run routes, and this one is --slot {}", slot_word(inputs.slot))
     } else if inputs.parent != Nested::None {
         PIN_COVERED.to_owned()

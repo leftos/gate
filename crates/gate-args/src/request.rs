@@ -737,6 +737,16 @@ impl RunRequest {
         self.builder.is_some() || self.os.is_some()
     }
 
+    /// The most whole seconds a run that holds a builder ([`RunRequest::holds_builder`]) may ask for with `--timeout`.
+    pub const MOST_CRITICAL_SECONDS: u64 = 600;
+
+    /// Whether the run holds a builder with nothing else beside it: `--slot critical --alone` given `--builder` or
+    /// `--os`. It takes a remote slot and never this PC's machine; a critical run given neither holds this PC.
+    #[must_use]
+    pub fn holds_builder(&self) -> bool {
+        self.slot == Slot::Critical && self.alone && self.names_builders()
+    }
+
     /// The option that makes the run builder-only, as spelled, and its value: `--lock`, which names the run before
     /// `--godot` does. Only a builder can do what it asks, so such a run never runs here; `None` for a run that may.
     #[must_use]
@@ -1016,7 +1026,7 @@ pub enum RemoteVerb {
 }
 
 /// The sections `gate remote` edits; `first` ranks a builder first for its patterns, edited as `repos` is.
-pub const REMOTE_SECTIONS: [&str; 10] = [
+pub const REMOTE_SECTIONS: [&str; 11] = [
     "repos",
     "first",
     "outputs",
@@ -1025,6 +1035,7 @@ pub const REMOTE_SECTIONS: [&str; 10] = [
     "inputs",
     "desktop",
     "desktopSession",
+    "critical",
     "siblings",
     "carriedFolders",
 ];

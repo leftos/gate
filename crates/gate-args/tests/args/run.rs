@@ -719,7 +719,8 @@ fn run_takes_an_os_in_any_ascii_case() {
     let at = lines.iter().position(|found| *found == line).expect("the usage lists --os");
     assert_eq!(
         lines[at - 1],
-        "  --builder <host>     route this run to the builder <host> alone, never another and never here; heavy and light runs",
+        "  --builder <host>     route this run to the builder <host> alone, never another and never here; \
+         heavy and light runs, and critical with --alone",
         "directly under --builder"
     );
 }
@@ -752,7 +753,7 @@ fn an_os_beside_a_builder_is_refused() {
 }
 
 #[test]
-fn an_os_with_local_or_on_a_critical_or_no_slot_is_refused_and_on_light_is_not() {
+fn an_os_with_local_or_on_no_slot_or_critical_not_alone_is_refused_and_on_light_is_not() {
     assert_eq!(
         problems_with(&["--os", "macos", "--local", "--reason", "trial", "--", "cmd"]),
         ["gate: --os macos cannot route this run: --local keeps it here"]
@@ -782,14 +783,11 @@ fn an_os_with_local_or_on_a_critical_or_no_slot_is_refused_and_on_light_is_not()
             "cmd",
         ])
     };
-    for slot in ["none", "critical"] {
-        assert_eq!(
-            problems_of(on(slot)),
-            [format!(
-                "gate: --os windows cannot route this run: only a heavy or light run routes, and this one is --slot {slot}"
-            )]
-        );
-    }
+    assert_eq!(
+        problems_of(on("none")),
+        ["gate: --os windows cannot route this run: only a heavy or light run routes, and this one is --slot none"]
+    );
+    assert_eq!(problems_of(on("critical")), [CRITICAL_NEEDS_ALONE]);
     assert_eq!(run_of(on("light")).os, Some("windows"), "a light run may name an OS");
 }
 
@@ -900,7 +898,7 @@ fn a_builder_refusal_shows_its_host_escaped() {
 }
 
 #[test]
-fn a_builder_on_a_critical_or_no_slot_is_refused_and_on_light_is_not() {
+fn a_builder_on_no_slot_or_critical_not_alone_is_refused_and_on_light_is_not() {
     let on = |slot: &str| {
         problems(&[
             "run",
@@ -922,10 +920,7 @@ fn a_builder_on_a_critical_or_no_slot_is_refused_and_on_light_is_not() {
         on("none"),
         ["gate: --builder mac-1 cannot route this run: only a heavy or light run routes, and this one is --slot none"]
     );
-    assert_eq!(
-        on("critical"),
-        ["gate: --builder mac-1 cannot route this run: only a heavy or light run routes, and this one is --slot critical"]
-    );
+    assert_eq!(on("critical"), [CRITICAL_NEEDS_ALONE]);
     assert_eq!(
         run_with(&["--builder", "mac-1", "--", "cmd"]).slot,
         Slot::Heavy,
@@ -949,6 +944,86 @@ fn a_builder_on_a_critical_or_no_slot_is_refused_and_on_light_is_not() {
         (Slot::Light, Some("mac-1")),
         "a light run may be pinned"
     );
+}
+
+/// The line of a critical run given a builder or an OS that does not hold it alone.
+const CRITICAL_NEEDS_ALONE: &str = "gate: --slot critical on a builder needs --alone";
+/// The line of a critical run given a builder or an OS whose ceiling is past the most it may hold one.
+const CRITICAL_TOO_LONG: &str = "gate: a critical run holds a builder for at most 600 s; give --timeout 600 or less";
+
+/// The words of a critical run under `timeout` with `extra` before its command.
+fn critical_on<'a>(timeout: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut words = vec!["run", "--slot", "critical", "--timeout", timeout, "--log", "out.log", "--reason", "r"];
+    words.extend(extra);
+    words.extend(["--", "cmd"]);
+    words
+}
+
+#[test]
+fn a_critical_alone_run_takes_a_builder_or_an_os_and_holds_it() {
+    for option in [["--builder", "mac-1"], ["--os", "macos"]] {
+        let request = run_request(&critical_on("600", &["--alone", option[0], option[1]]));
+        assert_eq!((request.slot, request.alone), (Slot::Critical, true), "{option:?}");
+        assert!(request.holds_builder(), "{option:?}");
+    }
+    assert!(
+        !run_request(&critical_on("3600", &["--alone"])).holds_builder(),
+        "with neither it holds this PC, for as long as it asks"
+    );
+    assert!(!run_with(&["--builder", "mac-1", "--", "cmd"]).holds_builder(), "a heavy run holds none");
+    assert_eq!(
+        problems(&critical_on("60", &["--alone", "--builder", "mac-1", "--os", "macos"])),
+        ["gate: --os cannot be given with --builder"]
+    );
+}
+
+#[test]
+fn a_critical_run_on_a_builder_asks_for_at_most_600_s() {
+    for option in [["--builder", "mac-1"], ["--os", "macos"]] {
+        for timeout in ["601", "auto:601"] {
+            assert_eq!(
+                problems(&critical_on(timeout, &["--alone", option[0], option[1]])),
+                [CRITICAL_TOO_LONG],
+                "{timeout} {option:?}"
+            );
+        }
+        assert!(run_request(&critical_on("auto:600", &["--alone", option[0], option[1]])).holds_builder());
+    }
+    assert_eq!(
+        problems(&critical_on("601", &["--builder", "mac-1"])),
+        [CRITICAL_NEEDS_ALONE, CRITICAL_TOO_LONG]
+    );
+}
+
+#[test]
+fn a_critical_run_on_a_builder_is_still_refused_local_lock_and_godot() {
+    let pinned = |extra: &[&str]| {
+        let mut words = vec!["--alone", "--builder", "mac-1"];
+        words.extend(extra);
+        problems(&critical_on("60", &words))
+    };
+    assert_eq!(
+        pinned(&["--local"]),
+        ["gate: --builder mac-1 cannot route this run: --local keeps it here"]
+    );
+    let lock = pinned(&["--lock", "a"]);
+    assert_eq!(lock.len(), 1, "{lock:?}");
+    assert!(lock[0].starts_with("gate: --lock cannot go with --slot critical"), "{lock:?}");
+    let godot = pinned(&["--godot", "4.5.1"]);
+    assert_eq!(godot.len(), 1, "{godot:?}");
+    assert!(godot[0].starts_with("gate: --godot"), "{godot:?}");
+}
+
+#[test]
+fn run_usage_says_a_critical_run_may_hold_a_builder() {
+    for line in [
+        "  --builder <host>     route this run to the builder <host> alone, never another and never here; \
+         heavy and light runs, and critical with --alone",
+        "  --alone              with --slot critical: hold the machine alone, every light slot included; \
+         with --builder or --os, that builder, at most 600 s",
+    ] {
+        assert!(USAGE.lines().any(|said| said == line), "{line}\n{USAGE}");
+    }
 }
 
 #[test]

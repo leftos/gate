@@ -115,6 +115,9 @@ pub(super) struct SlotWait<'w> {
     /// The push-pending marker ([`installed::push_pending_path`]) a run that the builder refused `version` waits on
     /// ([`behind_push`]); `None` for a run that never waits for a push: a commit's stage and a rerouted held-back run.
     pub(super) pending: Option<PathBuf>,
+    /// The wait of a run that holds its builder ([`RunRequest::holds_builder`]), which waits for the builder to empty in
+    /// place of a slot there; `None` for any other run.
+    pub(super) emptying: Option<Emptying<'w>>,
 }
 
 /// Whether a routed run may wait for a pending gate push after its builder refused it `version`: never a commit's
@@ -347,7 +350,8 @@ fn after_push(
 /// The outcome a routed run of `call` goes on with once `first`, the outcome of its call, ended. Each call of the
 /// attempt is judged in turn: one the builder's drain refused waits behind the drain ([`behind_drain`]), unbounded by
 /// the remote budget but for a commit's stage; one the builder refused `full` while some of the budget is `left` waits for a slot there
-/// ([`behind_full`]), whose own time alone counts into the `waited` of `wait`; one the builder refused `version` while
+/// ([`behind_full`]), or, for a run that holds its builder, for the builder to empty ([`Emptying::wait`]), whose own time
+/// alone counts into the `waited` of `wait`; one the builder refused `version` while
 /// the push-pending marker of `wait` is fresh and names this gate's build waits for the push ([`behind_push`]), its time
 /// counted into no budget; any other is the outcome. A slot or push wait a poll ends, or a push wait whose marker stops
 /// being this build's, calls the builder once more, and the builder admitted the run just before the last such call, or
@@ -366,6 +370,7 @@ pub(super) fn after_waits(
         stage,
         run_called,
         pending,
+        mut emptying,
     } = wait;
     let mut watch = pending.map(PushWatch::new);
     let (mut outcome, mut admitted, mut spent) = (first, None, Duration::ZERO);
@@ -383,17 +388,24 @@ pub(super) fn after_waits(
         }
         let rest = left.saturating_sub(spent);
         let rest = stage.map_or(rest, |stage| stage.wait(Some(rest)));
-        if !waits_for_slot(&outcome, rest, call) {
+        let waits = match emptying.as_mut() {
+            Some(emptying) => emptying.waits_on(&outcome, call),
+            None => waits_for_slot(&outcome, rest, call),
+        };
+        if !waits {
             return Some(Behind { outcome, admitted });
         }
         let begun = Instant::now();
-        let ended = behind_full(client, call, outcome, (request, rest), console);
+        let ended = match emptying.as_mut() {
+            Some(emptying) => emptying.wait(client, call, (outcome, rest), console),
+            None => behind_full(client, call, outcome, (request, rest), console),
+        };
         let took = begun.elapsed();
         spent += took;
         *waited += took;
         match ended? {
             // A run that falls back from its wait was never admitted, whatever call an earlier poll admitted.
-            SlotEnd::Spent(refused) => {
+            SlotEnd::Spent(refused) | SlotEnd::Refused(refused) => {
                 return Some(Behind {
                     outcome: refused,
                     admitted: None,
@@ -421,8 +433,167 @@ pub(super) enum SlotEnd {
     Polled,
     /// A poll the builder's drain refused, this one: the run waits behind the drain.
     Drained(RemoteOutcome),
-    /// The budget was spent: the run is refused `full`, with the outcome of the call that started the wait.
+    /// The budget was spent: the run is refused `full`, with the outcome of the call that started the wait, or, for a wait
+    /// for the builder to empty, with the last outcome that said what it waited for.
     Spent(RemoteOutcome),
+    /// A poll of a wait for the builder to empty that ends it with this refusal ([`Emptying::wait`]).
+    Refused(RemoteOutcome),
+}
+
+/// What the lines a box says as it refuses a run that holds the builder start with: what the run waits for, or why it
+/// cannot run there.
+const HELD_LINES: [&str; 4] = [
+    "gate: waiting for the builder to empty: ",
+    "gate: remote builder is held for a measuring run of ",
+    "gate: remote builder is full: ",
+    "gate: a critical run needs the builder's slot count",
+];
+
+/// The box's own line among the lines of `outcome`, the last that says why it did not admit a run that holds the builder
+/// ([`HELD_LINES`]); `None` when it said none.
+pub(super) fn box_line(outcome: &RemoteOutcome) -> Option<&str> {
+    let held = |line: &&String| HELD_LINES.iter().any(|head| line.starts_with(head));
+    outcome.lines.iter().rev().find(held).map(String::as_str)
+}
+
+/// Whether `outcome` is a refusal by its preflight that says nothing of the builder's work: the builder is unreachable,
+/// busy or wedged for now. One at the run call or after it is not, since that call is not made twice for it.
+fn unanswered(outcome: &RemoteOutcome) -> bool {
+    let silent = matches!(
+        outcome.fallback(),
+        Some(FallbackReason::Unreachable | FallbackReason::Busy | FallbackReason::Wedged)
+    );
+    silent && !outcome.run_called
+}
+
+/// The wait of a run that holds its builder ([`RunRequest::holds_builder`]) for that builder to empty, over every call of
+/// one attempt: it polls the builder's preflight alone with the run's one session, so the claim the box holds for it
+/// stands from poll to poll, and says the box's line when it changes and every heartbeat.
+pub(super) struct Emptying<'w> {
+    /// How long each poll of the builder is after the last.
+    poll: Duration,
+    beat: Beat,
+    /// How long the builder may go without an answer ([`unanswered`]) before the wait ends.
+    unanswered: Duration,
+    /// Whether another builder is left for a run refused `critical`, which then goes there rather than wait.
+    elsewhere: bool,
+    /// Set once the builder said it holds the run's claim while its work ends: the run then never leaves it.
+    stays: &'w mut bool,
+    /// The last outcome that said what the run waits for; `None` before the wait starts.
+    last: Option<RemoteOutcome>,
+    /// The line last said; empty before any.
+    said: String,
+    /// When the builder stopped answering; `None` while it answers.
+    silent_since: Option<Instant>,
+}
+
+impl<'w> Emptying<'w> {
+    /// The wait of a run of `request`, whose seams set its poll and heartbeat as [`SlotWait`] says, which gives up on a
+    /// builder silent for `unanswered`; `elsewhere` when another builder is left, and `stays` set once it may no longer go
+    /// there.
+    pub(super) fn new(request: &RunRequest, unanswered: Duration, elsewhere: bool, stays: &'w mut bool) -> Emptying<'w> {
+        let seams = &request.test_seams;
+        Emptying {
+            poll: seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis),
+            beat: Beat::new(seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis)),
+            unanswered,
+            elsewhere,
+            stays,
+            last: None,
+            said: String::new(),
+            silent_since: None,
+        }
+    }
+
+    /// Whether the run of `call` waits after `outcome`: the builder's other work goes on, another run holds the builder and
+    /// no other builder is left, or, once the wait has started, the builder does not answer. Never after a Ctrl+C raised
+    /// during the call, which then ends the run as it would end it.
+    fn waits_on(&mut self, outcome: &RemoteOutcome, call: &RemoteCall<'_>) -> bool {
+        !call.interrupt.is_some_and(Interrupt::is_raised) && (self.held(outcome) || (self.last.is_some() && unanswered(outcome)))
+    }
+
+    /// Whether `outcome` says the run waits for its builder: `going`, or `full` from a box that counts it so, after which it
+    /// never leaves that builder; or `critical` while it may not go elsewhere.
+    fn held(&mut self, outcome: &RemoteOutcome) -> bool {
+        match outcome.fallback() {
+            Some(FallbackReason::Going | FallbackReason::Full) => {
+                *self.stays = true;
+                true
+            }
+            Some(FallbackReason::Critical) => *self.stays || !self.elsewhere,
+            _ => false,
+        }
+    }
+
+    /// Waits for the builder of `call` to empty after `first`, for what is `left` of the run's budget, its remote slot here
+    /// kept: polls every poll. A poll that says the run still waits goes on, and so does one without an answer until the
+    /// builder was silent for its limit; that one, a poll refused `uncounted` and one refused `critical` while another
+    /// builder is left end the wait as [`SlotEnd::Refused`], and any other as [`SlotEnd`] says. `None` for a Ctrl+C.
+    fn wait(
+        &mut self,
+        client: &mut dyn RemoteClient,
+        call: &RemoteCall<'_>,
+        (first, left): (RemoteOutcome, Duration),
+        console: &mut Console,
+    ) -> Option<SlotEnd> {
+        let begun = Instant::now();
+        if let Some(silent) = self.heard(first, &call.builder.alias, console) {
+            return Some(SlotEnd::Refused(silent));
+        }
+        loop {
+            let rest = left.saturating_sub(begun.elapsed());
+            if rest.is_zero() {
+                return Some(SlotEnd::Spent(self.last.take().unwrap_or_default()));
+            }
+            if !slept(self.poll.min(rest), call.interrupt) {
+                return None;
+            }
+            if self.beat.due().is_some() {
+                console.wait(&self.said);
+            }
+            let polled = client.poll_drain(call);
+            if call.interrupt.is_some_and(Interrupt::is_raised) {
+                return None;
+            }
+            if let Some(ended) = self.polled(polled, &call.builder.alias, console) {
+                return Some(ended);
+            }
+        }
+    }
+
+    /// How the poll that ended `polled` ends the wait on the builder `alias`, as [`Emptying::wait`] says; `None` when the
+    /// run waits on.
+    fn polled(&mut self, polled: RemoteOutcome, alias: &str, console: &mut Console) -> Option<SlotEnd> {
+        if self.held(&polled) || unanswered(&polled) {
+            return self.heard(polled, alias, console).map(SlotEnd::Refused);
+        }
+        self.silent_since = None;
+        if polled.draining.is_some() {
+            return Some(SlotEnd::Drained(polled));
+        }
+        match polled.fallback() {
+            Some(FallbackReason::Uncounted | FallbackReason::Critical) => Some(SlotEnd::Refused(polled)),
+            _ => Some(SlotEnd::Polled),
+        }
+    }
+
+    /// Takes in `outcome` of the builder `alias`, one the run waits on after: its line said when it differs from the one
+    /// said last, the builder no longer silent; or one without an answer, which says nothing. `None` when the wait
+    /// goes on; `outcome` back once the builder was silent for its limit, which ends it.
+    fn heard(&mut self, outcome: RemoteOutcome, alias: &str, console: &mut Console) -> Option<RemoteOutcome> {
+        if unanswered(&outcome) {
+            let silent = self.silent_since.get_or_insert_with(Instant::now).elapsed();
+            return (silent >= self.unanswered).then_some(outcome);
+        }
+        self.silent_since = None;
+        let line = box_line(&outcome).map_or_else(|| format!("gate: waiting for the builder {alias} to empty"), str::to_owned);
+        if line != self.said {
+            console.wait(&line);
+            self.said = line;
+        }
+        self.last = Some(outcome);
+        None
+    }
 }
 
 /// Waits for a slot on the builder of `call`, which refused the run `full` in `first`, its own slots all held, for what
@@ -466,9 +637,10 @@ pub(super) fn behind_full(
     }
 }
 
-/// Whether `outcome` is the builder's own `full` refusal: its slots were all held.
+/// Whether `outcome` is the builder's own refusal of a run that finds no room there: `full`, its slots all held, or
+/// `critical`, another run holding the builder alone.
 fn builder_full(outcome: &RemoteOutcome) -> bool {
-    outcome.fallback() == Some(FallbackReason::Full)
+    matches!(outcome.fallback(), Some(FallbackReason::Full | FallbackReason::Critical))
 }
 
 /// How a routed run goes on after its call: the outcome of its last attempt, and when the builder admitted that

@@ -198,6 +198,8 @@ pub(crate) struct Checked {
     pub ssh_problem: Option<String>,
     /// Why this PC's routing file's `desktopSession` value cannot be used, when it cannot.
     pub desktop_session_problem: Option<String>,
+    /// Why this PC's routing file's `critical` value cannot be used, when it cannot; none for a builder.
+    pub critical_problem: Option<String>,
     /// Why this PC's routing file's `noOutputs` value cannot be used, when it cannot; none for a builder.
     pub no_outputs_problem: Option<String>,
     /// Why each `builders` entry's `crossBuild` in this PC's routing file cannot be used, one per such entry in file
@@ -397,6 +399,9 @@ fn items(at: At<'_>, checked: &Checked) -> Vec<Item> {
         items.push(Item::new(format!("remote.json: {}", escaped(problem)), Kind::Missing));
     }
     if let Some(problem) = &checked.desktop_session_problem {
+        items.push(Item::new(format!("remote.json: {}", escaped(problem)), Kind::Missing));
+    }
+    if let Some(problem) = &checked.critical_problem {
         items.push(Item::new(format!("remote.json: {}", escaped(problem)), Kind::Missing));
     }
     if let Some(problem) = &checked.no_outputs_problem {
@@ -874,6 +879,7 @@ mod tests {
             siblings_required: false,
             ssh_problem: None,
             desktop_session_problem: None,
+            critical_problem: None,
             no_outputs_problem: None,
             cross_build_problems: Vec::new(),
             root_problem: None,
@@ -1849,6 +1855,24 @@ mod tests {
             Said {
                 lines: one_item(
                     r"check: here: remote.json: desktopSession must be a JSON object\u{202e}",
+                    "check: here: 1 missing, 0 too old"
+                ),
+                status: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_critical_value_that_cannot_be_used_is_an_escaped_missing_line() {
+        let checked = Checked {
+            critical_problem: Some("critical must be a JSON object\u{202e}".to_owned()),
+            ..checked(Vec::new())
+        };
+        assert_eq!(
+            said(HERE, &checked),
+            Said {
+                lines: one_item(
+                    r"check: here: remote.json: critical must be a JSON object\u{202e}",
                     "check: here: 1 missing, 0 too old"
                 ),
                 status: 1,

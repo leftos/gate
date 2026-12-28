@@ -15,6 +15,7 @@ mod cli;
 mod compat;
 mod cores;
 mod critical;
+mod critical_builder;
 mod csharp_format;
 mod cutover;
 mod desktop_hold;
