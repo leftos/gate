@@ -17,12 +17,12 @@ use crate::support::{
 };
 
 /// The fixed time every call of a case starts from, in Unix seconds.
-const T: u64 = 1_800_000_000;
+pub(super) const T: u64 = 1_800_000_000;
 /// The holder text of every hold of the suite.
 const HOLDER: &str = "github-actions repo ci/test run 7";
 
 /// The case's builder root, `remote` under its folder.
-fn root_of(case: &Case) -> PathBuf {
+pub(super) fn root_of(case: &Case) -> PathBuf {
     case.folder().join("remote")
 }
 
@@ -35,7 +35,7 @@ fn rooted(case: &Case) -> Value {
 }
 
 /// Writes the root's count file giving `slots` slots.
-fn counted(root: &Path, slots: u32) {
+pub(super) fn counted(root: &Path, slots: u32) {
     fs::write(root.join("slots.json"), json!({ "v": 1, "slots": slots }).to_string()).expect("the count file can be written");
 }
 
@@ -56,7 +56,7 @@ fn verb_at(case: &Case, verb: &str, payload: &Value, now: u64, seams: &[&str]) -
 }
 
 /// The JSON of slot `n`'s claim under `root`; `None` when it has none.
-fn claim(root: &Path, n: usize) -> Option<Value> {
+pub(super) fn claim(root: &Path, n: usize) -> Option<Value> {
     let text = fs::read_to_string(root.join("slots").join(format!("{n}.json"))).ok()?;
     Some(serde_json::from_str(&text).expect("a claim is JSON"))
 }
@@ -623,7 +623,7 @@ fn a_hold_on_a_builder_with_no_count_file_exits_2_with_its_line() {
 }
 
 /// `payload` naming the critical drain session `id` of the repository `bench`.
-fn critical(payload: &Value, id: &str) -> Value {
+pub(super) fn critical(payload: &Value, id: &str) -> Value {
     let mut critical = sessioned(payload, id);
     critical["Critical"] = json!(true);
     critical["Repo"] = json!("bench");
@@ -645,7 +645,7 @@ fn utc(second: u64) -> String {
 }
 
 /// A passed preflight of `payload` at `now`.
-fn preflight_passes(case: &Case, payload: &Value, now: u64) {
+pub(super) fn preflight_passes(case: &Case, payload: &Value, now: u64) {
     let passed = verb_at(case, "preflight", payload, now, &[]);
     assert_eq!(passed.code, Some(0), "{passed:?}");
 }
@@ -664,7 +664,7 @@ fn held_line() -> String {
 }
 
 /// Sets when the critical claim under `root` got the builder to the Unix second `second`.
-fn set_admitted(root: &Path, second: u64) {
+pub(super) fn set_admitted(root: &Path, second: u64) {
     let mut held = claim(root, 64).expect("the critical claim");
     held["admitted"] = json!(utc(second));
     fs::write(root.join("slots").join("64.json"), held.to_string()).expect("the claim can be written");
@@ -1104,7 +1104,7 @@ fn a_critical_that_is_not_a_bool_is_a_usage_error() {
 }
 
 /// The kill tag of the run of `payload` its box ended at a ceiling.
-fn timed_out_tag(payload: &Value) -> String {
+pub(super) fn timed_out_tag(payload: &Value) -> String {
     format!("gate-remote-killed: {} timed-out\n", payload["Nonce"].as_str().expect("a nonce"))
 }
 
@@ -1131,7 +1131,7 @@ fn a_critical_run_with_no_timeout_is_ended_at_the_hold_s_limit_and_lets_the_buil
     assert_in_order(
         &ended.stderr,
         &[
-            "started\n",
+            &started_line(&measured),
             "gate: a critical run may hold a builder for 600 s; ended\n",
             "gate: TIMED OUT ",
             &timed_out_tag(&measured),

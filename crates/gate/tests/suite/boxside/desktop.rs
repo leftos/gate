@@ -12,6 +12,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ReadBack;
+use super::slots::{T, claim, counted, critical, preflight_passes, root_of, set_admitted, timed_out_tag};
 use super::{
     BoxCall, ENGINE_ENV_NAME, GIT_BIN_STAND_IN, IN_BOX_LINE, QUIET_CLIENT_GONE_GUARD, STALE_ENGINE_ENV, adjusted_seconds, assert_took_no_slot,
     bare_box_call, box_call, ended_within, engine_env, fake_godot, fake_unreal, field, gate_box, godot_root, inner_gate, let_go, lines_starting,
@@ -19,8 +20,8 @@ use super::{
     started_line, status_said, stopped_line_for, unreal_root,
 };
 use crate::support::{
-    Case, FAKE_TOOL, HeldDesktop, KeptDesktop, Outcome, box_payload, build_version, copy_tool, desktop_payload, desktop_seams, desktop_unique,
-    junction, shown, start_with_stdin, wait_until, wait_until_closed,
+    Case, FAKE_TOOL, HeldDesktop, KeptDesktop, Outcome, UNTIL_KILLED, assert_in_order, box_payload, build_version, copy_tool, desktop_payload,
+    desktop_seams, desktop_unique, junction, shown, start_with_stdin, wait_until, wait_until_closed,
 };
 
 /// The box's prefix of every line refusing a run the builder's desktop cannot take.
@@ -1552,6 +1553,65 @@ fn the_ceiling_kills_a_desktop_command() {
         "the kill tag right after the kill line: {outcome:?}"
     );
     assert!(adjusted_seconds(&outcome, &payload) >= 1.0, "the clock reached the ceiling: {outcome:?}");
+}
+
+/// A desktop command that never ends by itself, its snapshot made and its root counted, held by the critical session
+/// `c1`.
+fn endless_desktop(case: &Case) -> Value {
+    let mut base = desktop_payload(case, "k", &[FAKE_TOOL, "sleep", UNTIL_KILLED], 30);
+    snapshot(case, &mut base, &[("a.txt", "a\n")]);
+    counted(&root_of(case), 1);
+    let measured = critical(&base, "c1");
+    preflight_passes(case, &measured, T);
+    measured
+}
+
+/// `gate box run` of `payload` handed to the stand-in helper, the box's clock standing at [`T`], with the box's
+/// `extra` seams.
+fn measured_call(case: &Case, payload: &Value, extra: &[&str]) -> Outcome {
+    let now = T.to_string();
+    let mut seams = vec!["--test-box-now", &now, "--test-box-drain-readable-only", "true"];
+    seams.extend_from_slice(extra);
+    desktop_call(case, payload, "ok", &seams).finish_read()
+}
+
+#[test]
+fn a_critical_desktop_run_with_no_timeout_is_ended_at_the_hold_s_limit_and_lets_the_builder_go() {
+    let case = Case::new("desktop_critical_limit_kill");
+    let measured = endless_desktop(&case);
+
+    let ended = measured_call(&case, &measured, &["--test-box-critical-limit-ms", "300"]);
+
+    assert_eq!(ended.code, Some(124), "{ended:?}");
+    assert_in_order(
+        &ended.stderr,
+        &[
+            &started_line(&measured),
+            "gate: a critical run may hold a builder for 600 s; ended\n",
+            "gate: TIMED OUT ",
+            &timed_out_tag(&measured),
+        ],
+    );
+    assert_eq!(claim(&root_of(&case), 64), None, "the claim goes as the box run ends");
+}
+
+#[test]
+fn a_critical_desktop_run_whose_limit_passed_before_the_hand_off_starts_nothing_and_fails() {
+    let case = Case::new("desktop_critical_limit_passed");
+    let measured = endless_desktop(&case);
+    set_admitted(&root_of(&case), T - 600);
+
+    let failed = measured_call(&case, &measured, &[]);
+
+    assert_eq!(failed.code, Some(1), "{failed:?}");
+    assert!(
+        failed
+            .stderr
+            .contains("gate: a critical run may hold a builder for 600 s; they passed before the command started\n"),
+        "{failed:?}"
+    );
+    assert!(!failed.stderr.contains(&started_line(&measured)), "no marker says it started: {failed:?}");
+    assert_eq!(claim(&root_of(&case), 64), None, "the builder is let go");
 }
 
 #[test]

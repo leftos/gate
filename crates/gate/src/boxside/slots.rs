@@ -26,9 +26,9 @@ use gate_args::{BoxRequest, BoxSeams, HoldRequest};
 use gate_win32::{Descriptor, Job, Launch, LaunchOutput, Running};
 use gate_wire::drain::{DRAIN, LOCK, LOCK_RETRY};
 use gate_wire::slots::{
-    Asker, BoxSlots, COUNT_FILE, Claim, Decision, HOLD_LINE_POLLS, HOLD_POLL, HoldClaim, Live, NO_COUNT_LINE, Pool, SLOTS, SessionClaim,
-    UNCOUNTED_LINE, ceiling_line, claim_index, claim_name, count_of, critical_dead, critical_line, decided, full_line, going_line, hold_behind_line,
-    holder_line, holder_refusal, lock_name, unread_count_line, waiting_line,
+    Asker, BoxSlots, COUNT_FILE, CRITICAL_SLOT, Claim, Decision, HOLD_LINE_POLLS, HOLD_POLL, HoldClaim, Live, NO_COUNT_LINE, Pool, SLOTS,
+    SessionClaim, UNCOUNTED_LINE, ceiling_line, claim_index, claim_name, count_of, critical_dead, critical_line, decided, full_line, going_line,
+    hold_behind_line, holder_line, holder_refusal, lock_name, unread_count_line, waiting_line,
 };
 use gate_wire::{Payload, Refusal, escaped, refused_line};
 use jiff::Timestamp;
@@ -408,8 +408,8 @@ pub(crate) fn run_taken(work: &str, payload: &Payload, run: (&str, &str), seams:
 
 /// Whether a critical claim stands under the root `root` at the time `seams` give, read only, as
 /// [`drain::barrier_stands`] reads the barrier: no lock is taken and nothing is written or removed, so the prune can ask.
-/// A claim stands while its session does ([`drain::session_stands`]) and it is not too old ([`critical_dead`]). Else why
-/// it could not be read.
+/// A claim stands while its session does ([`drain::session_stands`]) and it is not too old ([`critical_dead`]). A claim
+/// that cannot be read is read again over about a second ([`critical_claim_text`]); else why it could not be read.
 pub(super) fn critical_stands(root: &Path, seams: &BoxSeams) -> Result<bool, String> {
     if !preflight::is_real_folder(root) {
         return Ok(false);
@@ -418,29 +418,42 @@ pub(super) fn critical_stands(root: &Path, seams: &BoxSeams) -> Result<bool, Str
         return Ok(false);
     };
     let now = now(seams);
-    for text in claims_looked_at(&held, &root.join(SLOTS))? {
-        let claim = text.and_then(|text| Claim::of(&text).ok());
-        if let Some(critical) = claim.as_ref().and_then(Claim::critical)
-            && !critical_dead(critical, now)
-            && drain::session_stands(&held, root, &critical.session, seams)?
-        {
-            return Ok(true);
-        }
+    let text = critical_claim_text(&held, &root.join(SLOTS), || thread::sleep(CLAIM_WAIT))?;
+    let claim = text.and_then(|text| Claim::of(&text).ok());
+    match claim.as_ref().and_then(Claim::critical) {
+        Some(critical) if !critical_dead(critical, now) => drain::session_stands(&held, root, &critical.session, seams),
+        _ => Ok(false),
     }
-    Ok(false)
 }
 
-/// The text of each claim in `slots\` at `path` beneath the held root `held`, `None` for one that could not be read; none
-/// for a root with no such folder of its own. Else why it could not be read.
-fn claims_looked_at(held: &File, path: &Path) -> Result<Vec<Option<String>>, String> {
+/// How many times [`critical_claim_text`] reads the critical claim again after a read of it failed.
+const CLAIM_WAITS: u32 = 4;
+/// How long [`critical_stands`] waits before each of those reads.
+const CLAIM_WAIT: Duration = Duration::from_millis(250);
+
+/// The text of the critical claim in `slots\` at `path` beneath the held root `held`, read again after `between` while
+/// it cannot be read, at most [`CLAIM_WAITS`] times; `None` for a claim that is gone, and for a root with no such folder
+/// of its own. Else why it could not be read.
+fn critical_claim_text(held: &File, path: &Path, mut between: impl FnMut()) -> Result<Option<String>, String> {
     let unread = |error: io::Error| cannot("read", path, &error);
     let Some(folder) = drain::existing(held, SLOTS).map_err(unread)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if !preflight::is_folder_itself(&folder).map_err(unread)? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    Ok(claims_read(&folder, path)?.into_iter().map(|(_, text)| text).collect())
+    let name = claim_name(CRITICAL_SLOT);
+    let mut waits = 0;
+    loop {
+        match drain::read_text(&folder, &name) {
+            Ok(read) => return Ok(read.map(|(text, _)| text)),
+            Err(error) if waits >= CLAIM_WAITS => return Err(cannot("read", &path.join(&name), &error)),
+            Err(_) => {
+                between();
+                waits += 1;
+            }
+        }
+    }
 }
 
 /// A desktop hold's marker, open and shared with no one, removed when it drops, a failure said as
@@ -867,7 +880,7 @@ mod tests {
     use gate_wire::PathForm;
     use serde_json::json;
 
-    use super::{HeldRoot, Session, taken};
+    use super::{HeldRoot, Session, critical_claim_text, critical_stands, taken};
     use crate::answer::FAILED_STATUS;
     use crate::boxside::drain::admit;
     use crate::boxside::preflight;
@@ -982,5 +995,43 @@ mod tests {
             notes.iter().any(|line| line.starts_with("gate: slots failed: ")),
             "the slot pool's failure is said: {notes:?}"
         );
+    }
+
+    /// The critical claim of `root`, written and held open shared with no one, as a rewrite of it holds it.
+    fn unread_claim(root: &Path) -> fs::File {
+        let claim = root.join("slots").join("64.json");
+        fs::create_dir_all(root.join("slots")).expect("the slots folder can be made");
+        fs::write(&claim, "a claim").expect("the claim can be written");
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(claim)
+            .expect("the claim can be held")
+    }
+
+    #[test]
+    fn a_critical_claim_that_cannot_be_read_is_an_error() {
+        let (root, held) = counted_root("claim-unread");
+        let _rewriting = unread_claim(&root);
+
+        let stands = critical_stands(&root, &BoxSeams::default());
+        drop(held);
+
+        assert!(
+            stands
+                .as_ref()
+                .is_err_and(|why| why.starts_with("cannot read ") && why.contains("64.json")),
+            "a claim that cannot be read is not no claim: {stands:?}"
+        );
+    }
+
+    #[test]
+    fn a_critical_claim_let_go_between_reads_is_read() {
+        let (root, held) = counted_root("claim-let-go");
+        let mut rewriting = Some(unread_claim(&root));
+
+        let read = critical_claim_text(&held, &root.join("slots"), || drop(rewriting.take()));
+
+        assert_eq!(read, Ok(Some("a claim".to_owned())));
     }
 }
