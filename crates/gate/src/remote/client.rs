@@ -1898,7 +1898,7 @@ impl Attempt<'_, '_> {
         let location = self.location(&mut repos)?;
         let nonce = payload::run_nonce();
         let mut sent = outputs_sent(self)?;
-        let inputs = inputs::sent(self)?;
+        let mut inputs = inputs::sent(self)?;
         let Some((snapshot, siblings)) = snapshots.split_first() else {
             return Err(End::Failed("the snapshot made no commit".to_owned()));
         };
@@ -1916,7 +1916,7 @@ impl Attempt<'_, '_> {
         self.release_run()?;
         // After the push, so a route refused before it sends no input, and before the marker, so one the inputs refuse
         // leaves none.
-        let inputs_landed = self.sent_contents(&location, &nonce, inputs.as_ref(), &lfs)?;
+        let inputs_landed = self.sent_contents(&location, &nonce, &mut inputs, &lfs)?;
         let (sent_digest, withheld) = self
             .sent_build(&location, &mut sent)?
             .map_or((None, None), |landed| (Some(landed.digest), landed.withheld));
@@ -2111,12 +2111,10 @@ impl Attempt<'_, '_> {
 
     /// The run's inputs `inputs` and each repository's LFS content `lfs` sent to `location` for the run of `nonce`, each
     /// when the run has some ([`inputs::send`], [`lfs::send`]), the inputs first: whether the inputs landed, so the run
-    /// call carries their digest, which a run with none never does; else the end a send ended the attempt on.
-    fn sent_contents(&mut self, location: &Location, nonce: &str, inputs: Option<&inputs::Built>, lfs: &[lfs::Sending]) -> Result<bool, End> {
-        let landed = match inputs {
-            Some(built) => inputs::send(self, location, nonce, built)?,
-            None => false,
-        };
+    /// call carries their digest, which a run with none never does; else the end a send ended the attempt on. `inputs`
+    /// then holds the build that was sent, a later one than given when a file changed under the first.
+    fn sent_contents(&mut self, location: &Location, nonce: &str, inputs: &mut Option<inputs::Built>, lfs: &[lfs::Sending]) -> Result<bool, End> {
+        let landed = inputs::send(self, location, nonce, inputs)?;
         lfs::send(self, location, nonce, lfs)?;
         Ok(landed)
     }
@@ -2461,7 +2459,7 @@ impl Attempt<'_, '_> {
     /// takes the worktree locks of the root and of each sibling, in the order of their ids, waiting for one another
     /// routed run holds until the lock wait has passed. A folder that cannot be held or checked, and a lock still held
     /// past the wait, keep the run here naming the repository.
-    fn hold_run(&mut self) -> Result<(), End> {
+    pub(super) fn hold_run(&mut self) -> Result<(), End> {
         self.go_on()?;
         let call = self.call;
         // A single repository's root stays open, so it cannot be moved or replaced, until its lock holds it.
@@ -2510,7 +2508,7 @@ impl Attempt<'_, '_> {
 
     /// Lets the run's folders and locks go once every repository is pushed and saved, after reading every held folder's
     /// path again ([`Attempt::recheck_pair`]).
-    fn release_run(&mut self) -> Result<(), End> {
+    pub(super) fn release_run(&mut self) -> Result<(), End> {
         let rechecked = self.recheck_pair();
         self.places.clear();
         self.held_run = None;

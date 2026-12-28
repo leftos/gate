@@ -617,8 +617,10 @@ pub struct TestSeams {
     pub remote_tamper: Option<String>,
     /// The point the remote client parks at, and the file it waits for there, as `<point>:<file>`
     /// (`--test-remote-park`): it writes `<file>.reached`, then goes on once `<file>` exists. Its points are the send of the
-    /// PC's build once it holds the worktree again for its pack, before the pack (`send-packing`), and an outputs install
-    /// once its first file moved, before the second (`install-moved`), which an install of a single file never reaches.
+    /// PC's build once it holds the worktree again for its pack, before the pack (`send-packing`); the send of the inputs
+    /// before its pack, at its first try (`inputs-packing`) and its second (`inputs-repacking`), and between the two,
+    /// before they are hashed again (`inputs-again`); and an outputs install once its first file moved, before the second
+    /// (`install-moved`), which an install of a single file never reaches.
     pub remote_park: Option<(String, PathBuf)>,
     /// The file a routed run reads Tailscale's status JSON from at its builder call, in place of running `tailscale
     /// status --json`; a file that does not exist stands for a PC without Tailscale (`--test-tailscale-status`).

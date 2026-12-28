@@ -1288,31 +1288,35 @@ fn removed(attempt: &mut Attempt<'_, '_>, path: &Path) {
 fn unsent_why(unsent: &Unsent) -> String {
     match unsent {
         Unsent::Ended(End::Failed(why)) | Unsent::Refused(why) => why.clone(),
+        Unsent::Changed(path) => changed_why(path),
         Unsent::Ended(End::Refused(reason)) => format!("the inputs call ended {}", reason.as_str()),
         Unsent::Ended(other) => format!("the inputs call ended {}", unexpected(other)),
     }
 }
 
-/// Sends `built` to the work folder at `location` for the run of `nonce`: the diff call, then, when the box needs any
-/// file, the put of an archive of exactly those, timed in the run's split; a sibling pair's manifest naming a file
+/// Sends `inputs`, when the run has some, to the work folder at `location` for the run of `nonce`: the diff call,
+/// then, when the box needs any file, the put of an archive of exactly those, timed in the run's split; a sibling pair's manifest naming a file
 /// writes the pair inputs marker first, one that cannot be written refusing the route `inputs` before any call
 /// ([`pair_marked`]); once it landed, the carried marker is kept as `built` says ([`landed`]). Whether it landed, so the run call carries its digest. A Ctrl+C ends the run. Any other
 /// failure of an empty manifest that removes copies, carried ones ([`Marking::Clear`]) or a sibling pair's old ones
 /// ([`Marking::Swept`]), is said in the log and the run goes on without it, its marker kept so a later run sends it
 /// again; of any other manifest, it refuses the route `inputs`, its reason in the log. An end no inputs call returns
 /// fails the run.
-pub(super) fn send(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &str, built: &Built) -> Result<bool, End> {
-    if let Err(why) = pair_marked(attempt, built) {
-        return Err(refused(attempt, &why));
+///
+/// A file that changed between its hash and the pack has the inputs built anew ([`built_anew`]) and sent once more, said
+/// so; `inputs` then holds the new build, or none when there is nothing left to send. A second change refuses the route,
+/// as does the first on a run with siblings, which is not tried again.
+pub(super) fn send(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &str, inputs: &mut Option<Built>) -> Result<bool, End> {
+    if inputs.is_none() {
+        return Ok(false);
     }
     let started = Instant::now();
-    let request = Request {
-        location,
-        nonce,
-        kind: Kind::Inputs,
-    };
-    let ended = sent_to(attempt, &request, built);
+    let ended = tried_twice(attempt, location, nonce, inputs);
     attempt.split.inputs = Some(started.elapsed());
+    let ended = ended?;
+    let Some(built) = inputs.as_ref() else {
+        return Ok(false);
+    };
     match ended {
         Ok(()) => {
             landed(attempt, built);
@@ -1326,6 +1330,7 @@ pub(super) fn send(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &s
             Ok(false)
         }
         Err(Unsent::Ended(End::Failed(why)) | Unsent::Refused(why)) => Err(refused(attempt, &why)),
+        Err(Unsent::Changed(path)) => Err(refused(attempt, &changed_why(&path))),
         // The box refused for its install, its line said: the run falls back for that, not for its inputs.
         Err(Unsent::Ended(End::Refused(FallbackReason::Install))) => Err(End::Refused(FallbackReason::Install)),
         // The builder's drain refused a session no longer live: the run waits behind it, then starts again.
@@ -1336,6 +1341,90 @@ pub(super) fn send(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &s
             unexpected(&other)
         ))),
     }
+}
+
+/// The send of `inputs`, and, when a file of a run of one repository changed between its hash and the pack, one more of
+/// the inputs built anew: how the last try ended, `inputs` holding what it sent. No inputs, at first or once rebuilt,
+/// end as landed with nothing to do; else the end that building them or marking a pair ended the attempt on.
+fn tried_twice(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &str, inputs: &mut Option<Built>) -> Result<Result<(), Unsent>, End> {
+    let ended = tried(attempt, location, nonce, inputs.as_ref(), false)?;
+    let Err(Unsent::Changed(path)) = ended else {
+        return Ok(ended);
+    };
+    // A pair's folders would have to be held and checked anew.
+    if !attempt.call.siblings.is_empty() {
+        return Ok(Err(Unsent::Changed(path)));
+    }
+    attempt.say(format!("gate: remote inputs: {}; sending the inputs once more", changed_why(&path)));
+    #[cfg(feature = "test-seams")]
+    between_tries(attempt)?;
+    built_anew(attempt, inputs, &path)?;
+    tried(attempt, location, nonce, inputs.as_ref(), true)
+}
+
+/// Builds the inputs anew into `inputs` ([`sent`]) under the worktree's lock, as the first build read the worktree
+/// ([`Attempt::hold_run`]), so no other run's install is read half done; the lock is let go on every way out. A lock that
+/// cannot be had refuses the route with what the first try found, the file at `changed`; a Ctrl+C ends the run. A file of
+/// the first build that the new one leaves out though it still stands refuses the route too ([`left_out`]).
+fn built_anew(attempt: &mut Attempt<'_, '_>, inputs: &mut Option<Built>, changed: &str) -> Result<(), End> {
+    match attempt.hold_run() {
+        Ok(()) => {}
+        Err(End::Interrupted) => return Err(End::Interrupted),
+        Err(_) => return Err(refused(attempt, &changed_why(changed))),
+    }
+    let root = Path::new(attempt.call.root);
+    let built = sent(attempt).and_then(|built| match inputs.as_ref().and_then(|first| left_out(root, first, built.as_ref())) {
+        Some(path) => Err(refused(attempt, &format!("{} is no longer an ignored input", escaped(path)))),
+        None => Ok(built),
+    });
+    let released = attempt.release_run();
+    *inputs = built?;
+    released
+}
+
+/// The first path of `first` that `anew` does not name though something may still stand there below `root`: the pushed
+/// snapshot does not hold it either, so the command would run without it. A path with nothing there is left out rightly;
+/// one that cannot be looked at counts as standing.
+fn left_out<'b>(root: &Path, first: &'b Built, anew: Option<&Built>) -> Option<&'b str> {
+    first
+        .manifest
+        .files()
+        .map(|(path, _)| path)
+        .filter(|path| anew.is_none_or(|anew| anew.manifest.get(path).is_none()))
+        .find(|path| !matches!(fs::symlink_metadata(root.join(path)), Err(error) if error.kind() == io::ErrorKind::NotFound))
+}
+
+/// One try of the send of `built`, `again` for the second, a pair's marker written first ([`pair_marked`]).
+fn tried(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &str, built: Option<&Built>, again: bool) -> Result<Result<(), Unsent>, End> {
+    let Some(built) = built else {
+        return Ok(Ok(()));
+    };
+    if let Err(why) = pair_marked(attempt, built) {
+        return Err(refused(attempt, &why));
+    }
+    let request = Request {
+        location,
+        nonce,
+        kind: Kind::Inputs,
+        again,
+    };
+    Ok(sent_to(attempt, &request, built))
+}
+
+/// The seams between the two tries of the inputs: `--test-remote-park inputs-again` parks here, and
+/// `--test-remote-interrupt-at inputs-again` raises the console interrupt, before the inputs are built anew.
+#[cfg(feature = "test-seams")]
+fn between_tries(attempt: &mut Attempt<'_, '_>) -> Result<(), End> {
+    attempt.park_at("inputs-again").map_err(End::Failed)?;
+    if let Some(interrupt) = attempt.call.interrupt.filter(|_| attempt.raises_at("inputs-again")) {
+        interrupt.raise();
+    }
+    Ok(())
+}
+
+/// Why a send whose file at `path` changed between its hash and the pack was not made.
+pub(super) fn changed_why(path: &str) -> String {
+    format!("{} changed after it was hashed", escaped(path))
 }
 
 /// Why the PC's build of a project was not sent, `why`: the log's line, which the dropped line follows on the console.
@@ -1370,6 +1459,7 @@ pub(super) fn sent_build(attempt: &mut Attempt<'_, '_>, location: &Location, bin
         // The builder's drain refused the send: the run waits behind it, then sends again, rather than taking the drop.
         Err(Unsent::Ended(End::Draining(drain))) => return Err(End::Draining(drain)),
         Err(Unsent::Refused(why) | Unsent::Ended(End::Failed(why))) => why,
+        Err(Unsent::Changed(path)) => changed_why(&path),
         Err(Unsent::Ended(other)) => format!("the inputs call ended {}", unexpected(&other)),
     };
     attempt.logged_kept(build_not_sent(&why));
@@ -1390,6 +1480,7 @@ fn build_sent(attempt: &mut Attempt<'_, '_>, location: &Location, bin: &str, loc
         location,
         nonce: &nonce,
         kind: Kind::Build(bin),
+        again: false,
     };
     sent_to(attempt, &request, &built)?;
     Ok(built.digest)
@@ -1478,6 +1569,8 @@ pub(super) fn unexpected(end: &End) -> &'static str {
 pub(super) enum Unsent {
     Ended(End),
     Refused(String),
+    /// The file at this path, as the manifest names it, no longer held what it held when it was hashed.
+    Changed(String),
 }
 
 /// The inputs and LFS calls, as their lines name them.
@@ -1577,6 +1670,9 @@ struct Request<'r> {
     location: &'r Location,
     nonce: &'r str,
     kind: Kind<'r>,
+    /// Whether this is the second try of the inputs, which the test seam's park tells from the first.
+    #[cfg_attr(not(feature = "test-seams"), expect(dead_code, reason = "the test seam's park alone reads it"))]
+    again: bool,
 }
 
 /// The diff, then the put of what it needs ([`send`]), the worktree's `.tmp` held from before the diff's answer is
@@ -1605,6 +1701,11 @@ fn sent_to(attempt: &mut Attempt<'_, '_>, request: &Request<'_>, built: &Built) 
             "the inputs the builder needs hold {bytes} bytes, more than one put carries ({} bytes)",
             attempt.inputs_budget
         )));
+    }
+    #[cfg(feature = "test-seams")]
+    if matches!(kind, Kind::Inputs) {
+        let point = if request.again { "inputs-repacking" } else { "inputs-packing" };
+        attempt.park_at(point).map_err(Unsent::Refused)?;
     }
     let locks = pack_locks(attempt, kind)?;
     // Said as the pack begins, once the diff says there is something to send: a run that sends nothing says nothing new.
@@ -1795,8 +1896,8 @@ pub(super) fn pack_locks(attempt: &mut Attempt<'_, '_>, kind: Kind<'_>) -> Resul
 
 /// Packs `packing`'s files into the open `archive`, shown as `shown`, `go_on` asked before the pack and before each
 /// write into the archive; each packed file is checked to hold what the manifest says it held when it was hashed, and
-/// one that does not is forgotten from the inputs hash cache before the step is refused, so the next run hashes it
-/// again. The archive's compressed size and, when `hashed`, the SHA-256 of those bytes, read back from the file once it
+/// one that does not is forgotten from the inputs hash cache before the step ends [`Unsent::Changed`], so the next build
+/// hashes it again. The archive's compressed size and, when `hashed`, the SHA-256 of those bytes, read back from the file once it
 /// is packed, `go_on` asked before each read; else the interrupt, or why not.
 fn packed(archive: &File, shown: &Path, packing: &Pack<'_>, go_on: &dyn Fn() -> bool, hashed: bool) -> Result<(u64, Option<[u8; 32]>), Unsent> {
     let stopped = Cell::new(false);
@@ -1839,7 +1940,7 @@ fn packed(archive: &File, shown: &Path, packing: &Pack<'_>, go_on: &dyn Fn() -> 
             cache.forget(key);
             cache.save(cache_path);
         }
-        return Err(Unsent::Refused(format!("{} changed after it was hashed", escaped(&entry.path))));
+        return Err(Unsent::Changed(entry.path.clone()));
     }
     let sha256 = if hashed {
         Some(archive_sha256(archive, (shown, packed.compressed), go_on)?)
@@ -2908,10 +3009,7 @@ mod tests {
         let refused = pack_all(&root, &misled, &|| true);
         let healed = build(&root, &[".tmp/**"]).expect("the third build");
 
-        assert!(
-            matches!(&refused, Err(Unsent::Refused(why)) if why == ".tmp/a.txt changed after it was hashed"),
-            "{refused:?}"
-        );
+        assert!(matches!(&refused, Err(Unsent::Changed(path)) if path == ".tmp/a.txt"), "{refused:?}");
         assert_eq!(healed.manifest.get(".tmp/a.txt").expect("the file is listed").sha256, truth);
     }
 
@@ -2925,10 +3023,7 @@ mod tests {
         let refused = pack_all(&root, &hashed, &|| true);
         let sent = pack_all(&root, &build(&root, &[".tmp/**"]).expect("the build again"), &|| true);
 
-        assert!(
-            matches!(&refused, Err(Unsent::Refused(why)) if why == ".tmp/a.txt changed after it was hashed"),
-            "{refused:?}"
-        );
+        assert!(matches!(&refused, Err(Unsent::Changed(path)) if path == ".tmp/a.txt"), "{refused:?}");
         assert!(matches!(sent, Ok((compressed, _)) if compressed > 0), "{sent:?}");
     }
 

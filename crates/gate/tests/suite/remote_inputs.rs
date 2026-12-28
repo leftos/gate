@@ -3,7 +3,8 @@
 //! `inputs` and runs the command here.
 
 use std::fmt::Write;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,13 +14,15 @@ use gate_router::repo_name;
 use regex::Regex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
 use crate::remote_client::{
     CLIENT_IGNORED, HOST, SENT_TEST, Tuned, client_case, client_gate, client_gate_tuned, dotnet_gate, fallbacks, pair_case, sent_build_case,
     sibling_repository, work_folder, write,
 };
 use crate::support::{
-    Case, Go, Outcome, assert_in_order, beside, calls, events, finish, free_channel_port, git, log_texts, shown, ssh_steps, start, write_remote_json,
+    Case, Go, Outcome, Running, assert_in_order, beside, calls, events, finish, free_channel_port, git, log_texts, shown, ssh_steps, start,
+    write_remote_json,
 };
 
 /// The case's one input, `/`-separated as its glob matches it, and as the builder's work folder holds it.
@@ -1894,4 +1897,258 @@ fn a_fallback_put_uses_a_nonce_new_to_the_stage() {
     assert_ne!(first["Nonce"], second["Nonce"]);
     assert_eq!(calls(&steps), ["preflight", "inputs", "inputs", "inputs", "run"]);
     assert_eq!(on_builder(&case).as_deref(), Some("one"));
+}
+
+/// The line a run says before it hashes and sends its inputs once more, the file at `path` changed since its hash.
+fn sending_again(path: &str) -> String {
+    format!("gate: remote inputs: {path} changed after it was hashed; sending the inputs once more")
+}
+
+/// How many lines of `said` are `line`.
+fn times_said(said: &str, line: &str) -> usize {
+    said.lines().filter(|said| *said == line).count()
+}
+
+/// The words that park the run at `point` until `go` is made.
+fn park_at(point: &str, go: &Go) -> [String; 2] {
+    ["--test-remote-park".to_owned(), format!("{point}:{}", shown(go.path()))]
+}
+
+/// Starts the routed run of `case` logging to `out.log` through `steps`, given the options `extra`.
+fn started(case: &Case, steps: &Path, extra: &[String]) -> Running {
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let tuned = Tuned {
+        extra: &extra,
+        ..Tuned::default()
+    };
+    start(client_gate_tuned(case, "out.log", steps, &tuned, &RAN))
+}
+
+/// The go file `name` of the case's stand-in, not yet made.
+fn go_of(case: &Case, name: &str) -> Go {
+    Go(case.folder().join("ssh").join(name))
+}
+
+/// Returns once the run stands at its park whose file is `go`.
+fn parked(run: &Running, go: &Go) {
+    let reached = beside(go.path(), ".reached");
+    run.wait_until("the run's park", || reached.exists());
+}
+
+fn release(go: &Go) {
+    fs::write(go.path(), "").expect("the go file can be made");
+}
+
+#[test]
+fn an_input_changed_once_after_its_hash_is_sent_again_with_its_new_content() {
+    let case = inputs_case("client-inputs-changed-once");
+    let park = go_of(&case, "park");
+    let steps = run_kept(&case, "first", &["ok"; 4]);
+    let run = started(&case, &steps, &park_at("inputs-packing", &park));
+    parked(&run, &park);
+    write(&case, INPUT, "two, and longer");
+    release(&park);
+
+    let outcome = run.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "inputs", "inputs", "inputs", "run"], "{outcome:?}");
+    assert_eq!(times_said(&outcome.stderr, &sending_again(INPUT)), 1, "{outcome:?}");
+    assert_eq!(on_builder(&case).as_deref(), Some("two, and longer"));
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
+    let next = run_kept(&case, "next", &["ok"; 2]);
+    let unchanged = finish(client_gate(&case, "next.log", &next, &RAN));
+    assert_eq!(unchanged.code, Some(0), "{unchanged:?}");
+    let digest = kept_inputs_digest(&steps);
+    assert!(digest.is_some(), "the run call names the inputs that landed");
+    assert_eq!(digest, kept_inputs_digest(&next), "the digest of the new content");
+}
+
+#[test]
+fn an_input_changed_at_both_tries_falls_back_inputs_without_a_third() {
+    let case = inputs_case("client-inputs-changed-twice");
+    let (diff, park) = (go_of(&case, "diff"), go_of(&case, "park"));
+    let held = format!("hold {}", shown(diff.path()));
+    let steps = ssh_steps(&case, "ssh", &["ok", &held, "ok", "ok"]);
+    let run = started(&case, &steps, &park_at("inputs-repacking", &park));
+    run.wait_until("the first diff call", || calls(&steps).len() == 2);
+    write(&case, INPUT, "two, and longer");
+    release(&diff);
+    parked(&run, &park);
+    write(&case, INPUT, "three, and longer still");
+    release(&park);
+
+    let outcome = run.finish();
+
+    assert_eq!(
+        calls(&steps),
+        ["preflight", "inputs", "inputs"],
+        "two tries and no third, nothing put: {outcome:?}"
+    );
+    assert_eq!(times_said(&outcome.stderr, &sending_again(INPUT)), 1, "{outcome:?}");
+    assert_fell_back(&case, &outcome, "out.log", &format!("{INPUT} changed after it was hashed"));
+}
+
+#[test]
+fn an_input_deleted_before_the_second_hash_leaves_the_rest_to_be_sent() {
+    let case = inputs_case("client-inputs-changed-then-deleted");
+    write(&case, "secrets/other.json", "other");
+    let (diff, between) = (go_of(&case, "diff"), go_of(&case, "between"));
+    let held = format!("hold {}", shown(diff.path()));
+    let steps = ssh_steps(&case, "ssh", &["ok", &held, "ok", "ok", "ok"]);
+    let run = started(&case, &steps, &park_at("inputs-again", &between));
+    run.wait_until("the first diff call", || calls(&steps).len() == 2);
+    write(&case, INPUT, "two, and longer");
+    release(&diff);
+    parked(&run, &between);
+    fs::remove_file(case.folder().join(INPUT_ON_DISK)).expect("the input can be removed");
+    release(&between);
+
+    let outcome = run.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "inputs", "inputs", "inputs", "run"], "{outcome:?}");
+    assert_eq!(on_builder(&case), None, "the deleted input was not sent");
+    let other = fs::read_to_string(work_folder(&case).join(r"secrets\other.json"));
+    assert_eq!(other.ok().as_deref(), Some("other"), "the rest were sent: {outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
+}
+
+#[test]
+fn a_ctrl_c_between_the_two_tries_ends_the_run_with_no_fallback() {
+    let case = inputs_case("client-inputs-changed-ctrl-c");
+    let park = go_of(&case, "park");
+    let steps = ssh_steps(&case, "ssh", &["ok"; 4]);
+    let mut extra = park_at("inputs-packing", &park).to_vec();
+    extra.extend(["--test-remote-interrupt-at".to_owned(), "inputs-again".to_owned()]);
+    let run = started(&case, &steps, &extra);
+    parked(&run, &park);
+    write(&case, INPUT, "two, and longer");
+    release(&park);
+
+    let outcome = run.finish();
+
+    assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
+    assert_eq!(times_said(&outcome.stderr, &sending_again(INPUT)), 1, "{outcome:?}");
+    assert!(!outcome.stderr.contains(FELL_BACK), "{outcome:?}");
+    assert!(!outcome.stdout.contains("ran"), "the command ran nowhere: {outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "inputs"], "no second try reached the builder");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
+}
+
+#[test]
+fn a_sibling_run_whose_input_changed_after_its_hash_falls_back_inputs_without_a_second_try() {
+    let (case, _, name, sibling) = pair_inputs_case("client-inputs-changed-pair", &["secrets/**"], &["secrets/**"]);
+    let park = go_of(&case, "park");
+    let steps = ssh_steps(&case, "ssh", &["ok"; 4]);
+    let run = started(&case, &steps, &park_at("inputs-packing", &park));
+    parked(&run, &park);
+    fs::write(sibling.join(SIBLING_INPUT.0.replace('/', "\\")), "changed, and longer").expect("the sibling's input can be written");
+    release(&park);
+
+    let outcome = run.finish();
+    remove_sibling(&sibling);
+
+    assert_eq!(calls(&steps), ["preflight", "inputs"], "one try: {outcome:?}");
+    let path = format!("{name}/{}", SIBLING_INPUT.0);
+    assert_eq!(times_said(&outcome.stderr, &sending_again(&path)), 0, "{outcome:?}");
+    assert_fell_back(&case, &outcome, "out.log", &format!("{path} changed after it was hashed"));
+}
+
+/// The mutex of the case's worktree, the one a routed run holds while it reads the worktree, held until the returned
+/// guard is dropped; it fails at once when another holds it.
+fn hold_worktree_mutex(case: &Case) -> gate_win32::OwnedMutexGuard {
+    let folder = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(case.folder())
+        .expect("the worktree opens");
+    let (volume, file) = gate_win32::file_id(&folder).expect("the worktree has an id");
+    let state = gate_state::StateRoot::new(&shown(&case.root()), None);
+    let name = state.object_name(gate_state::KernelObject::Worktree { volume, file });
+    gate_win32::NamedMutex::open(&name)
+        .expect("the worktree's mutex opens")
+        .acquire_owned(Duration::ZERO)
+        .expect("the worktree's mutex is free")
+}
+
+/// The line of a run that waits for the worktree of `case` while another holds it.
+fn waiting_for_worktree(case: &Case) -> String {
+    let leaf = case.folder();
+    let leaf = leaf.file_name().expect("the case folder has a name").to_string_lossy();
+    format!("gate: remote waiting for the worktree {leaf}: another run holds it")
+}
+
+/// The words that give a run's waits for a key and a worktree `ms` milliseconds.
+fn key_wait(ms: &str) -> [String; 2] {
+    ["--test-key-wait-ms".to_owned(), ms.to_owned()]
+}
+
+#[test]
+fn the_second_hash_waits_for_the_worktree_and_lets_it_go_before_the_builder_is_called() {
+    let case = inputs_case("client-inputs-changed-locked");
+    let (park, diff) = (go_of(&case, "park"), go_of(&case, "diff"));
+    let held = format!("hold {}", shown(diff.path()));
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", &held, "ok", "ok"]);
+    let mut extra = park_at("inputs-packing", &park).to_vec();
+    extra.extend(key_wait("600000"));
+    let run = started(&case, &steps, &extra);
+    parked(&run, &park);
+    write(&case, INPUT, "two, and longer");
+    let other = hold_worktree_mutex(&case);
+    release(&park);
+    run.wait_for_stderr(&waiting_for_worktree(&case));
+    write(&case, INPUT, "what stands once the holder lets go");
+    drop(other);
+    run.wait_until("the second diff call", || calls(&steps).len() == 3);
+    drop(hold_worktree_mutex(&case));
+    release(&diff);
+
+    let outcome = run.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "inputs", "inputs", "inputs", "run"], "{outcome:?}");
+    assert_eq!(on_builder(&case).as_deref(), Some("what stands once the holder lets go"));
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
+}
+
+#[test]
+fn a_worktree_not_had_for_the_second_hash_falls_back_inputs() {
+    let case = inputs_case("client-inputs-changed-busy");
+    let park = go_of(&case, "park");
+    let steps = ssh_steps(&case, "ssh", &["ok"; 4]);
+    let mut extra = park_at("inputs-packing", &park).to_vec();
+    extra.extend(key_wait("100"));
+    let run = started(&case, &steps, &extra);
+    parked(&run, &park);
+    write(&case, INPUT, "two, and longer");
+    let other = hold_worktree_mutex(&case);
+    release(&park);
+
+    let outcome = run.finish();
+    drop(other);
+
+    assert_eq!(calls(&steps), ["preflight", "inputs"], "no second try: {outcome:?}");
+    assert_fell_back(&case, &outcome, "out.log", &format!("{INPUT} changed after it was hashed"));
+}
+
+#[test]
+fn an_input_added_to_the_index_between_the_tries_falls_back_inputs() {
+    let case = inputs_case("client-inputs-changed-then-added");
+    write(&case, "secrets/other.json", "other");
+    let (diff, between) = (go_of(&case, "diff"), go_of(&case, "between"));
+    let held = format!("hold {}", shown(diff.path()));
+    let steps = ssh_steps(&case, "ssh", &["ok", &held, "ok", "ok"]);
+    let run = started(&case, &steps, &park_at("inputs-again", &between));
+    run.wait_until("the first diff call", || calls(&steps).len() == 2);
+    write(&case, INPUT, "two, and longer");
+    release(&diff);
+    parked(&run, &between);
+    git(&case, &["add", "-f", "secrets/other.json"]);
+    release(&between);
+
+    let outcome = run.finish();
+
+    assert_eq!(calls(&steps), ["preflight", "inputs"], "no second try: {outcome:?}");
+    assert_fell_back(&case, &outcome, "out.log", "secrets/other.json is no longer an ignored input");
 }

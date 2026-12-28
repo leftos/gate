@@ -1190,6 +1190,10 @@ The lines of a run that starts its command:
 
   A carried submodule adds `gate: inputs: submodule <path>: <n> file(s) sent as inputs` ([Routing](#routing), Inputs). The reason of an `inputs` fallback is the log line `gate: remote inputs not sent: <reason>` ([Routing](#routing), Inputs).
 
+  When an input changed between its hash and the pack, a run of one repository says `gate: remote inputs: <path> changed after it was hashed; sending the inputs once more`, hashes the inputs again under the worktree's lock and sends them once more. The snapshot is not taken again.
+
+  It falls back `inputs` when one changes again, when the lock is not had in its wait, and when a file of the first send is still there but no longer an ignored input (`<path> is no longer an ignored input`), since the snapshot does not hold it either. A sibling pair's run falls back at the first change, and a send of the PC's build is not tried again.
+
   A remote part the gate cannot start says the second line before it takes a remote slot when ssh is missing, else after it ([Routing](#routing), The remote client's run).
 
   A Ctrl+C while waiting for the remote slot says `gate: interrupted while waiting for a remote slot`. One while the runs for a several-pool wait are built ends with `gate: interrupted before the command started`, no ticket written and nothing to release. One during the client's call, or raised before it, ends the gate with `gate: interrupted before the command started` and no fallback, even when the client refused the run; the remote slot is released.

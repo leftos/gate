@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use super::channel;
 use super::client::{Attempt, End, RawSink, Sent, Watch};
 use super::git::{Call, Git, GitBounds, GitError, OUTPUT_CAP};
-use super::inputs::{Asking, MB, Step, TMP, Unsent, judged, tmp_file, unexpected};
+use super::inputs::{Asking, MB, Step, TMP, Unsent, changed_why, judged, tmp_file, unexpected};
 use super::outputs::{Archive, Unbuilt};
 use super::payload::{self, InputsStep, Location};
 use super::snapshot::{self, Bounded};
@@ -511,6 +511,8 @@ pub(super) fn send(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &s
             Ok(()) => {}
             Err(Unsent::Ended(End::Interrupted)) => return Err(End::Interrupted),
             Err(Unsent::Ended(End::Failed(why)) | Unsent::Refused(why)) => return Err(refused(attempt, &named(&why))),
+            // Only a pack of the inputs or of the PC's build ends this way: an LFS put checks its objects itself.
+            Err(Unsent::Changed(path)) => return Err(refused(attempt, &named(&changed_why(&path)))),
             // The box refused for its install, its line said: the run falls back for that, not for its LFS content.
             Err(Unsent::Ended(End::Refused(FallbackReason::Install))) => return Err(End::Refused(FallbackReason::Install)),
             // The builder's drain refused a session no longer live: the run waits behind it, then starts again.
