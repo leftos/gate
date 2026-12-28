@@ -6,7 +6,7 @@ gate is a Windows tool that queues heavy commands (builds, test suites, formatte
 gate run --slot heavy --timeout 900 --log .tmp/test.log -- cargo test --workspace
 ```
 
-It can also send heavy and light commands to builders, other Windows machines or Macs that this PC reaches over ssh, and bring their results back.
+It can also send heavy and light commands, and a measurement that needs a machine to itself, to builders, other Windows machines or Macs that this PC reaches over ssh, and bring their results back.
 
 ## Status
 

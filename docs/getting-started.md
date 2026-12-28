@@ -49,7 +49,7 @@ Typing `gate` directly suits a person at a terminal. Scripts, git hooks and agen
 - `heavy`: a command that keeps several cores busy, such as a build or a whole test suite.
 - `light`: a command that keeps one or two cores busy, such as a filtered test run or a script.
 - `none`: a command that only dispatches or watches remote work, such as `gh run watch`. It takes no slot and never waits.
-- `critical`: a timing or profiling run that needs the machine to itself. It waits for the gates ahead of it, takes every heavy slot and all but a couple of light ones, and needs `--reason "<why>"`. Never use it for a test run.
+- `critical`: a timing or profiling run that needs the machine to itself. It waits for the gates ahead of it, takes every heavy slot and all but a couple of light ones, and needs `--reason "<why>"`. Never use it for a test run. With `--alone` and `--builder` or `--os` it holds a builder instead of this PC ([agents.md, Measuring on a builder](agents.md#measuring-on-a-builder)).
 
 Each kind has a fixed number of slots: `max(1, floor((logical processors - 1) / threads))`, with 4 threads per heavy slot and 2 per light slot. `%LOCALAPPDATA%\gate\v1\slot-counts.json`, `{"v": 1, "heavy": <n>, "light": <n>}`, overrides either count, each from 1 to 64 ([design.md, Slots](design.md#slots)). At a light count of 3 or more there is one more light slot, for a command with at least 5 recorded runs and a p90 of 60 s or less that finds the others taken.
 

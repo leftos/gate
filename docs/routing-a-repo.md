@@ -424,6 +424,16 @@ For Blender, long headless jobs (`blender -b`) route this way, and an interactiv
 
 The first run sends the whole folder and later runs only what changed. A put past 4 GiB falls back to this PC. Each worktree holding the mirror sends and keeps its own copy, and every routed run from it hashes the mirror, so one worktree should hold it. Every routed command runs as the same builder user, so a copy on a builder is readable by any repo's routed run.
 
+## A repo that measures on a builder
+
+A measurement that needs a machine to itself (a timing or profiling run) can run on a builder, with nothing else of gate's beside it ([agents.md, Measuring on a builder](agents.md#measuring-on-a-builder)). A repo opts in with the top-level `critical` table of `remote.json`, an object of repo names to command patterns, matched as `repos` patterns are:
+
+```
+"critical": { "<repo>": ["<pattern>"] }
+```
+
+Add a pattern with `gate remote add critical <repo> "<pattern>"`; the table has no per-builder form. The command also needs an ordinary pattern of the builder it goes to, so build it there with an ordinary run first, as a critical run's 10 minutes cover its checkout and build. A repo the table leaves out keeps every critical gate on the PC.
+
 ## A repo whose agents run scratch scripts
 
 Agents write throwaway tests, mutation runs and probes under `.tmp/`, which git ignores, so a routed run does not carry them. One folder that travels both ways lets them route without sending the rest of `.tmp/`: `.tmp/routed/<name>/`, as towercab-3d has it.

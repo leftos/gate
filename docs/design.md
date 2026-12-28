@@ -79,18 +79,18 @@ The watchdog samples the command and kills its job on a stall, at the ceiling an
 | Flag | PowerShell option | Meaning | Source |
 |---|---|---|---|
 | `--slot heavy\|light\|critical\|none` | `-Slot` | The slot kind ([Slots](#slots)); `none` takes no slot and is for a command that only dispatches or watches remote work, except for a `git commit`, a commit run, which takes the slot asked (light for `none`; [Commit run](#critical-drain-and-nesting)). | ruling |
-| `--alone` | `-Alone` | With `--slot critical` only: hold the whole machine, the light slots a plain critical gate leaves beside it included ([Critical drain and nesting](#critical-drain-and-nesting), Alone). Any other slot, or a gate's own command, is a usage error (exit 2). Ungated processes keep running: the gate cannot stop them, and the load snapshot it logs is the evidence, not a guarantee. | ruling (GATE-482) |
-| `--timeout <seconds>` | `-TimeoutSeconds` | The ceiling in load-adjusted seconds, a whole number above 0 (W3). `auto:<n>` makes `n` a floor: each take resolves the ceiling to `max(n, ceil(3 x the command's adjusted p99))`, capped at 2147483647, and to `n` with no adjusted p99 ([Output lines](#output-lines), [design/gate-durations.md](design/gate-durations.md), part 4). The new CLI only: `-TimeoutSeconds` refuses it. | ruling |
+| `--alone` | `-Alone` | With `--slot critical` only: hold the whole machine, the light slots a plain critical gate leaves beside it included ([Critical drain and nesting](#critical-drain-and-nesting), Alone), or with `--builder` or `--os` the whole of one builder ([A critical run's hold](#a-critical-runs-hold-of-a-builder)). Any other slot, or a gate's own command, is a usage error (exit 2). Ungated processes keep running: the gate cannot stop them, and the load snapshot it logs is the evidence, not a guarantee. | ruling (GATE-482) |
+| `--timeout <seconds>` | `-TimeoutSeconds` | The ceiling in load-adjusted seconds, a whole number above 0 (W3). `auto:<n>` makes `n` a floor: each take resolves the ceiling to `max(n, ceil(3 x the command's adjusted p99))`, capped at 2147483647, and to `n` with no adjusted p99 ([Output lines](#output-lines), [design/gate-durations.md](design/gate-durations.md), part 4). A critical run given `--builder` or `--os` takes at most 600 (else `gate: a critical run holds a builder for at most 600 s; give --timeout 600 or less`, exit 2, an `auto:` one judged by its floor), and a history-raised `auto:` one is held to 600. The new CLI only: `-TimeoutSeconds` refuses it. | ruling |
 | `--log <path>` | `-Log` | The command's log; a relative path is read once, at start, against the `--cd` folder when one is given, else against the caller's working directory ([Run folder](#run-folder)). | ruling |
 | `--stall <seconds>` | `-StallSeconds` | The stall window, default 120 (W2); the gate passes it as given, and the remote client raises a value under 15 to 15 on a routed run (F2). | kept (C1, F2) |
 | `--tail <lines>` | `-Tail` | Lines of the log printed at the end of a local run, default 20 (V3); a routed run shows its output live instead. | kept (C1, V3) |
 | `--no-markers` | `-NoMarkers` | The command's status is the verdict; the marker scan is off (V2). | ruling |
 | `--local` | `-Local` | Never route this run to a builder (F1). | kept (F1) |
-| `--builder <host>` (or `--builder=<host>`) | none | Route this run to the builder `<host>` alone, never another and never here; heavy and light runs only ([Routing](#routing), Pinned run). | ruling (GATE-677) |
-| `--os windows\|macos` (or `--os=<os>`) | none | Route this run to a builder of that OS, never another OS and never here; heavy and light runs only, not with `--builder` ([Routing](#routing), OS pick). | ruling (GATE-1087) |
+| `--builder <host>` (or `--builder=<host>`) | none | Route this run to the builder `<host>` alone, never another and never here; heavy and light runs, and a critical one with `--alone` (without it, `gate: --slot critical on a builder needs --alone`) ([Routing](#routing), Pinned run). | ruling (GATE-677) |
+| `--os windows\|macos` (or `--os=<os>`) | none | Route this run to a builder of that OS, never another OS and never here; heavy and light runs, and a critical one with `--alone`, not with `--builder` ([Routing](#routing), OS pick). | ruling (GATE-1087) |
 | `--desktop hidden` | none | Run the command on a desktop no one sees, this run only. A heavy or light run whose command matches a consented `.gate/desktop.toml` pattern of any mode routes to a builder as a hidden run, whose command a `macos` builder runs as a plain one; any other command, any run with `--local` and a run under a parent gate runs here on a hidden desktop of its own, on every `--slot`. Refused when it may not run here: with `--builder`, `--os`, `--lock` or `--godot`, with a required sibling absent, or as a consented desktop run kept here ([Routing](#routing), the desktop paragraphs). | ruling (GATE-1039) |
-| `--godot <x.y.z>` | none | Use the builder's Godot `<x.y.z>` install in place of the repo's Godot pins, this run only; a `--godot` run never runs here, so it is refused with `--local` and with `--slot critical` or `none` ([Routing](#routing), the Godot option paragraphs). | ruling |
-| `--lock <name>` | none | Hold the builder-wide lock `<name>` while the command runs on its builder; a `--lock` run never runs here, so it is refused with `--local` and with `--slot critical` or `none`. The macOS box holds it; the Windows box refuses it ([Routing](#routing), the lock paragraphs). | ruling |
+| `--godot <x.y.z>` | none | Use the builder's Godot `<x.y.z>` install in place of the repo's Godot pins, this run only; a `--godot` run never runs here, so it is refused with `--local`, with `--slot none` and with `--slot critical` without `--builder` or `--os` ([Routing](#routing), the Godot option paragraphs). | ruling |
+| `--lock <name>` | none | Hold the builder-wide lock `<name>` while the command runs on its builder; a `--lock` run never runs here, so it is refused with `--local`, with `--slot none` and with `--slot critical` without `--builder` or `--os`. The macOS box holds it; the Windows box refuses it ([Routing](#routing), the lock paragraphs). | ruling |
 | `--reason "<why>"` | `-Reason "<why>"`, `-Reason:<why>` | The free-text reason a run states for itself. Required, and non-blank, when the run is `--local`, `--slot critical` or `--alone`; accepted and recorded on any run. Recorded on its `queue` event, in its claim and in its ticket. | ruling |
 | `--state-dir <path>` | none | Use another [state root](#state-root); a relative path is read against the caller's working directory, before `--cd`. | ruling |
 | `--cd <folder>` | `-Cd` | Run the command in `<folder>` and route from it ([Run folder](#run-folder)). | ruling (GATE-323) |
@@ -98,6 +98,8 @@ The watchdog samples the command and kills its job on a stall, at the ceiling an
 | `--env NAME[=value]` | `-Env` | Sets `NAME` for the command, local or routed ([Command environment](#command-environment)); without `=value`, forwards `NAME`'s value from the gate's own environment, the form for secrets. Repeatable. | ruling (GATE-362) |
 
 A local or critical run without `--reason`, and one whose reason is blank, is a usage error (exit 2) before anything is queued: `gate: --local needs --reason "<why>"`, `gate: --slot critical needs --reason "<why>"`, `gate: --local and --slot critical need --reason "<why>"`, or `gate: --reason must not be empty` (the compatibility layer says `-Local` and `-Slot critical`, and `-Reason`).
+
+A critical run given `--builder` or `--os` is refused the same way without `--alone` (`gate: --slot critical on a builder needs --alone`) and with a ceiling above 600 (`gate: a critical run holds a builder for at most 600 s; give --timeout 600 or less`).
 
 `--alone` needs no separate line: it already requires a critical slot. The reason is required of every caller; the gate cannot tell an agent from a person, and an exemption by environment would be bypassable.
 
@@ -520,7 +522,7 @@ A `carriedFolders` table that cannot be used is said the same way, `check: <wher
 
 A `desktopSession` value of `remote.json` that cannot be used is said the same way, `check: <where>: remote.json: <problem>` counted missing, whatever the repo. So is a `commits` value that cannot be used, right after the `hooks` one.
 
-A `noOutputs` value that cannot be used is said the same way, `check: here: remote.json: <problem>` counted missing, whatever the repo. With `--builder` it is not said.
+A `critical` value that cannot be used is said the same way, `check: here: remote.json: <problem>` counted missing; with `--builder` it is not said. A `noOutputs` value that cannot be used is said the same way, `check: here: remote.json: <problem>` counted missing, whatever the repo. With `--builder` it is not said.
 
 An `ssh` value that cannot be used is said as `check: here: remote.json: <problem>`, and a named ssh that does not exist as `check: here: remote.json: ssh <path> does not exist`, both counted missing.
 
@@ -712,7 +714,7 @@ It works in this order, each step ending the warm-up where it fails.
 
    A key or cap not got in time ends the warm-up `failed`, class `refused`, with the reason `another routed run held the work folder past the wait` or `another warm-up held the warm-up cap past the wait`. A Ctrl+C during either wait deletes the record.
 
-   A client that is not ready ends it `failed`, class `refused`, with the client's line as the reason.
+   A client that is not ready ends it `failed`, class `refused`, with the client's line as the reason. So does a measuring marker of the builder ([A critical run's hold](#a-critical-runs-hold-of-a-builder)): the builder is not called, nor waited for, and the reason is `the builder is held for a measuring run of {repo}`.
 6. The late recheck, in this order: `remote.json` read again, consent, the builder host, the routing entry, the siblings (a sibling that appears or vanishes beside the worktree while the warm-up waits changes them), then the warm-up file read again. The commands, the `WarmHash` and the final record come from this read alone, not from the first.
 
    A recheck that finds one of them gone or changed withdraws the warm-up: the record is deleted, the builder is not called, and the end says its line (quiet with `--background`, except a file problem or a target problem, which say their line).
@@ -886,7 +888,7 @@ The text is taken as it stands, without the path rewrite a run's words get. The 
 
 A missing or unusable `remote.json` prints one `remote: ` line on stderr (the refusal texts below for the file) and exits 1. It takes no `--builder`, `--tag` or `--dry-run`. The local-run watcher asks it in place of a matcher of its own.
 
-`<section>` is one of `repos`, `first`, `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `desktop`, `desktopSession`, `siblings` or `carriedFolders`, and `<repo>` a key of that section.
+`<section>` is one of `repos`, `first`, `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `desktop`, `desktopSession`, `critical`, `siblings` or `carriedFolders`, and `<repo>` a key of that section.
 
 A section's entries are the patterns of a command-matching list, the folder names of `siblings` or the folder globs of `carriedFolders`; the word `<pattern>` stands for any of them.
 
@@ -898,7 +900,7 @@ The file is rewritten as it stood: key order, indent (spaces or tabs), line endi
 
 Before it writes, the command checks that the result passes the router's parse, changes nothing outside the one list and adds no problem the file did not have, then re-reads the file and compares its bytes with what it edited. The write is `gate_state::write_text_replacing_synced`, an atomic replace whose temporary file is flushed to disk first.
 
-A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `noOutputs` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
+A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `critical`, `noOutputs` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
 
 A write that changes the file first makes a backup beside it, `remote.json.bak-[<tag>-]<yyyyMMddTHHmmssZ>` (UTC; `-2` to `-99` is appended when the name is taken), created new before the replace. `--tag` names the backup (1 to 40 of `A-Za-z0-9_-`) and is for `add` only. A no-op or a `--dry-run` makes no backup and writes nothing.
 
@@ -910,7 +912,7 @@ Exit 0 on success, 1 on a refusal and 2 on usage.
 
 Usage errors print their `gate: ` line before the usage: `gate: remote: missing the verb add, remove or match` (likewise a missing section, repo, pattern or, for `match`, `the text`), `unknown verb <v>; add, remove or match`, `<option> is for add and remove only; match changes nothing`, `match takes a repo and one text, and not <word>`.
 
-Others are `unknown section <s>; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, desktopSession, siblings, carriedFolders`, `a builder has no section <s>; with --builder, one of repos, first, outputs, failureOutputs`, `--tag is for add only; remove makes no backup to name` and `--tag must be 1 to 40 ASCII letters, digits, '_' and '-', got '<v>'`.
+Others are `unknown section <s>; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, desktopSession, critical, siblings, carriedFolders`, `a builder has no section <s>; with --builder, one of repos, first, outputs, failureOutputs`, `--tag is for add only; remove makes no backup to name` and `--tag must be 1 to 40 ASCII letters, digits, '_' and '-', got '<v>'`.
 
 The shared `--<opt> is given twice`, `unknown option <w>` and `--<opt> needs a value` are also said (an option word or `--` after `--tag` or `--builder` is never its value).
 
@@ -1137,7 +1139,7 @@ The lines of a run that starts its command:
 
   A run that queues on its pick alone while another builder has room names the pick alone. While the builder itself refuses the run `full`, its own slots all held: `gate: waiting for a slot on the builder <alias> (its slots are all held)` once, then `gate: still waiting for a slot on the builder <alias> (<s> s)` each heartbeat ([Routing](#routing)).
 
-  A run the builder does not take says why and goes on to the next builder or here: `gate: remote <host> <reason>; running here`, with `<reason>` one of `full` (no remote slot, or no slot on the builder itself, within what is left of the run's remote wait: 5 min, 60 s for a commit's stage and a gate in a commit's hooks, or its ceiling for a `--lock` or `--godot` run; or a commit stage's drain wait that ran out, [Commit run](#critical-drain-and-nesting)), `busy`, `unreachable`, `wedged` (a write to the builder's work volume has not returned, begun by an earlier check or by the check after this run's stalled preflight or push), `push` (the snapshot push failed), `parity`, `rebooted`, `tools`, `layout`, `version`, `inputs` (the run's ignored inputs could not be sent, or the builder's work folder no longer held them at the run), `lfs` (the run's Git LFS content could not be sent or listed, or the builder could not hold it or make the run's LFS scratch folder), `desktop` (the builder could not give the run its desktop), `replaced` (the builder's desktop helper runs another gate build than the box, as when a `gate push` landed while the box waited for the desktop), `lock` (a Windows builder, which holds no `--lock` locks, or a macOS builder whose lock stayed held past the run's `RunLockWait`), `install` (the builder's gate is not installed where only administrators can change it) or `root` (the builder's work root is not locked down, or another process holds it open), and `gate: remote <host> client could not start: <detail>; running here` when the remote client cannot start.
+  A run the builder does not take says why and goes on to the next builder or here: `gate: remote <host> <reason>; running here`, with `<reason>` one of `critical` (another run holds the builder alone), `going` or `uncounted` (a critical run's own refusals), `full` (no remote slot, or no slot on the builder itself, within what is left of the run's remote wait: 5 min, 60 s for a commit's stage and a gate in a commit's hooks, its ceiling for a `--lock` or `--godot` run, or 30 min for a critical run; or a commit stage's drain wait that ran out, [Commit run](#critical-drain-and-nesting)), `busy`, `unreachable`, `wedged` (a write to the builder's work volume has not returned, begun by an earlier check or by the check after this run's stalled preflight or push), `push` (the snapshot push failed), `parity`, `rebooted`, `tools`, `layout`, `version`, `inputs` (the run's ignored inputs could not be sent, or the builder's work folder no longer held them at the run), `lfs` (the run's Git LFS content could not be sent or listed, or the builder could not hold it or make the run's LFS scratch folder), `desktop` (the builder could not give the run its desktop), `replaced` (the builder's desktop helper runs another gate build than the box, as when a `gate push` landed while the box waited for the desktop), `lock` (a Windows builder, which holds no `--lock` locks, or a macOS builder whose lock stayed held past the run's `RunLockWait`), `install` (the builder's gate is not installed where only administrators can change it) or `root` (the builder's work root is not locked down, or another process holds it open), and `gate: remote <host> client could not start: <detail>; running here` when the remote client cannot start.
 
   When the fallback is worth another builder and a later builder is left to try ([Routing](#routing), The next builder), the line ends `; trying <next alias>` in place of `; running here`: `gate: remote mac-1 version; trying host`. The last builder says `; running here`. A commit's stage whose ceiling leaves too little for that builder ([Commit run](#critical-drain-and-nesting)) says `gate: remote <host> <reason>; running here, <next> not tried: the hooks here need the time left`.
 
@@ -1166,6 +1168,14 @@ The lines of a run that starts its command:
   A `layout` fallback removes the worktree's warm-up record, but only while it is the `warm` record of the builder the run went to, for the warm-up file on disk, under the remote key; another builder's record and the other fallbacks keep it.
 
   The record is not dropped on `version`, `tools` or `inputs`: that would re-warm every worktree after each `gate push` for nothing, since the preflight's `.warm` check catches a folder that really went cold. A removal that fails says `gate: cannot remove the warm-up record <path>: <error>` before that hint.
+
+  A run kept off a builder by a measuring marker says `gate: not trying <host>: held for a measuring run of <repo>` when it goes to another, with no `; trying` ending; one the box refused says `gate: remote <host> critical; trying <next>`.
+
+  A run that waits for a hold says `gate: waiting for <alias>: held for a measuring run of <repo>` once, then `gate: still waiting for <alias>: held for a measuring run of <repo> (<s> s)` each heartbeat, ` of <repo>` left out when nothing names it. One that waited 90 min behind holds says `gate: not run: the builder was held for measuring runs for 90 minutes` and exits 1.
+
+  A critical run waiting for its builder to empty says the box's own refusal line, or `gate: waiting for the builder <alias> to empty` when the box said none, when it changes and each heartbeat. One whose 30 min end first says `gate: not run: the builder did not empty within 30 minutes: <last>`, `<last>` that line without its `gate: `, or what it waited for on this PC (`this PC's other runs kept its remote slots`, `another run kept this worktree's work folder`).
+
+  A builder with no slot count ends it `gate: not run: <the box's line>`. Each exits 1.
 
   A routed run says its preflight as it starts, `gate: preflighting <builder>`, and once it passed, `gate: preflighted <builder> in <s.s> s`, timed across its exit-255 retries. It says them once per attempt: the first, one admitted after a drain or slot wait, and the one on a later builder. A log-only call, a drain or slot-wait poll, says neither. A refused preflight says its start line and its refusal, with no end line.
 
@@ -1200,7 +1210,7 @@ The lines of a run that starts its command:
 
   The first time it goes past the bound it says `gate: waiting past the work folder wait on <builder>: the run holding it usually ends in about <figure>`, `<figure>` by the gate's figure rule, or `gate: waiting past the work folder wait on <builder>: the run holding it is past its usual time` while the holder is past its usual end but inside the grace.
 
-  A desktop run, a `--lock` run, a `--godot` run and a pinned run never wait past the bound (`Run::not_here`), nor does a run whose holder's claim carries no expected time. A live drain marker's hold-off works as before.
+  A critical run given `--builder` or `--os` waits for its work folder out of its 30 min budget and never past it. A desktop run, a `--lock` run, a `--godot` run and a pinned run never wait past the bound (`Run::not_here`), nor does a run whose holder's claim carries no expected time. A live drain marker's hold-off works as before.
 
   A run writes its claim when it takes its builder slot, so a holder still queued for one has none. A light run waits past its bound for such a holder, up to 5 min in all (`--test-remote-wait-ms`), and says once `gate: waiting past the work folder wait: the run holding it has not started on a builder yet`. When no readable claim names the holder and a claim or a claims folder entry cannot be read, the holder may have one, so the run keeps its bound.
 
@@ -1371,13 +1381,15 @@ A processor count the system will not give is taken as 1, with `gate: cannot rea
 
    It is left out, and the line is as without it, when any busy slot has no live claim carrying `expected` or any slot of the probe could not be probed. A gate held back by a critical request, and a gate with a free slot behind earlier tickets, prints no ETA. Each figure is `<n> s` below 90 s and otherwise whole `<n> min`, never below 1, its unit picked by itself.
 
-   `waitedSeconds` in its `take` counts from its `queue` line; the local `take` of a routed run that fell back counts from the `fallback` line, as the PowerShell gate does, except when the last fallback was `full`, whose local `take` counts from the run's `queue` line (as the PowerShell gate did for it).
+   `waitedSeconds` in its `take` counts from its `queue` line; the local `take` of a routed run that fell back counts from the `fallback` line, as the PowerShell gate does, except when the last fallback was `full` or `critical`, whose local `take` counts from the run's `queue` line (as the PowerShell gate did for it).
 
-   A routed run's remote wait is one budget of 5 min, or its ceiling for a desktop, `--lock` or `--godot` run. A commit's stage, and a gate that routes from inside a commit's hooks, have 60 s unless they never run here (`--test-remote-wait-ms` in a test build replaces each).
+   A routed run's remote wait is one budget of 5 min, or its ceiling for a desktop, `--lock` or `--godot` run, or 30 min for a critical run given `--builder` or `--os`, its waits for the builder to empty included. A commit's stage, and a gate that routes from inside a commit's hooks, have 60 s unless they never run here (`--test-remote-wait-ms` in a test build replaces each).
 
    The budget is shared by every builder it tries ([Routing](#routing), The next builder): each builder's pool waits only for what the earlier attempts left of it, so the run never waits longer for a remote slot than for one builder.
 
    A desktop run's budget is its ceiling, and its wait in the PC's desktop queue (a locked one) and its wait for its work folder's key spend from it before its first slot wait; a `--lock` or `--godot` run's key wait spends from its budget the same way. A run waiting in the queue holds no remote slot, so it takes none from other runs.
+
+   Time behind a [hold](GLOSSARY.md) of a listed builder does not count into the budget, but on a commit's clock and for a critical run; it counts into the run's one 90 min sum behind holds ([A critical run's hold](#a-critical-runs-hold-of-a-builder)).
 
    The wait for a slot on a builder that refused the run `full` ([Routing](#routing)) counts into the same budget. An attempt reached with nothing left takes a free slot and otherwise finds the pool full at once, saying no waiting line.
 
@@ -1387,7 +1399,9 @@ A processor count the system will not give is taken as 1, with `gate: cannot rea
 
    Its first line is `gate: waiting for a remote slot on <alias> or <alias> (<n> busy)`, the aliases in score order, `<n>` the busy slots summed over the pools and the ETA the earliest of their first holders' (left out when any busy slot has no expected time); its heartbeat is `gate: still waiting for a remote slot on <alias> or <alias> (<s> s)`, with the same busy count and ETA while every listed slot is busy.
 
-   A live drain marker of any listed builder holds the budget's end off, as one of the pick does, but not a commit stage's share of its ceiling ([Commit run](#critical-drain-and-nesting)). When the budget runs out, the run falls back `full` once, and every builder it listed counts as tried. A Ctrl+C while the other builders' runs are built, before the wait, ends the gate with `gate: interrupted before the command started` and no ticket.
+   A listed builder another run of this PC holds is not queued for, and a pool with room is listed while a hold stands for the pick ([A critical run's hold](#a-critical-runs-hold-of-a-builder)). A live drain marker of any listed builder holds the budget's end off, as one of the pick does, but not a commit stage's share of its ceiling ([Commit run](#critical-drain-and-nesting)).
+
+   When the budget runs out, the run falls back `full` once, and every builder it listed counts as tried. A Ctrl+C while the other builders' runs are built, before the wait, ends the gate with `gate: interrupted before the command started` and no ticket.
 
    The take follows the builder whose slot came: the run's remote tag, its duration estimate, the claim's `expected`, the ceiling, the claim, the journal's `queue` and `take` lines and the expected-time line are that builder's, and the took line is `gate: took a remote slot on <alias> after <s> s`.
 
@@ -1483,7 +1497,9 @@ For any other root, every kernel object name carries `<h>`, the first 8 lower-ca
 | `remote\warm\<key>.json` | `gate warm` for the work folder `<key>` (`gate-state` has the writer and reader) | `gate check`'s warm-up item, a `layout` fallback's delete | The warm-up record: JSON `{"v":1,"host":"…","state":"…","at":"<ISO>","hash":"…","gate":"…","pid":<n>,"started":"<ISO>"}`, then `failure` and `reason` when, and only when, `state` is `failed`. `state` is `warming`, `warm` or `failed`; `failure` is `commands` (the commands failed or ran out of time) or `refused` (refused before any command ran); `hash` is the 64 lower-case hex digits of the SHA-256 of the raw bytes of the worktree's `.gate/warmup.toml` or, when the worktree has none, of its copy in the repo's declarations folder, a byte order mark included; `gate` is the build id of the PC gate that wrote it; `pid` and `started` are the warming process's, for the lines only. Written whole or not at all like the nothing-back record; a record that breaks a rule of its shape is refused on read and on write. ops-tower does not read it. A routed run reads it only after a `layout` fallback, without following the leaf link, and removes it while it is the `warm` record of the builder the run went to, for the warm-up file on disk. `gate prune --builders` removes it once every builder pruned the key ([`gate prune`](#gate-prune)). |
 | `remote\warm\<key>.log`, `remote\warm\<key>.lock` | `gate warm` | `gate check` and a routed run waiting for its key (the lock) | The warm-up's log, made new for each warm-up, opened without following links and held open without delete sharing, and the lock it holds for its whole life, opened without sharing: a `warming` record counts as live only while the lock is held. A routed run probes the lock opened with full sharing and never takes or creates it. `gate prune --builders` removes it once every builder pruned the key ([`gate prune`](#gate-prune)). |
 | `remote\drain\<builder>\<pid>-<session>` | a routed run waiting behind that builder's drain (`gate-state` has the paths, `drain_dir` and `drain_marker_dir`; `crates/gate/src/remote/drain.rs` holds the marker) | other routed runs' remote-slot and key waits | The drain marker: a file held open sharing nothing for the whole wait, so a file another open finds held is a live wait and one that opens is dead and is removed. `<builder>` is a `builders` entry's 8-hex id, or `host` for `remote.json`'s `host`; the waiter makes the folders. While one stands, the waits it suspends end in no fallback ([Routing](#routing), Builder drain). |
-| `remote\<id>.box-slots` (`remote\host.box-slots` for `host`) | every routed run's preflight that passes or is refused `full` by a box of this build, the full-wait poll included, and `gate check --builder`, last writer wins; the same calls remove it when the line is missing or malformed (`gate-state` has the path, `BoxSlotsRecord`, the writer and `remove_box_slots`) | ops-tower can, through `gate-state` | The box slots cache: the builder's held slots as its last preflight said them, with the PC's read time; a reader shows its age and never hides it ([Builder-side slots](#builder-side-slots), Formats). |
+| `remote\critical\<builder>\<pid>-<session>` | a critical run on that builder, from before its first call to the end of its attempt there | this PC's other runs and `gate warm` | The measuring marker: held open sharing reading alone, one JSON object, `{"repo":…,"command":…}`, so a file that opens for writing is dead and is removed. `<builder>` as for the drain marker. |
+| `remote\critical-waiting\<builder>\<pid>-<session>` | a routed run waiting for a measuring run to let that builder go | this PC's waits that leave a hold's time out | The hold-wait marker: held open sharing nothing, a file that opens is dead. It is no drain marker and keeps no run off a builder. |
+| `remote\<id>.box-slots` (`remote\host.box-slots` for `host`) | every routed run's preflight that passes or is refused `full`, `critical`, `going` or `uncounted` by a box of this build, the full-wait poll included, and `gate check --builder`, last writer wins; the same calls remove it when the line is missing or malformed (`gate-state` has the path, `BoxSlotsRecord`, the writer and `remove_box_slots`) | ops-tower can, through `gate-state` | The box slots cache: the builder's held slots as its last preflight said them, with the PC's read time; a reader shows its age and never hides it ([Builder-side slots](#builder-side-slots), Formats). |
 | `remote\warm.lock` | `gate warm` | other warming processes | The lock that lets one warm-up at a time run on this PC, taken after the key's mutex and waited for up to the warm-up file's ceiling. |
 | `remote\prune-sweep.stamp` | a routed run whose builder call ended, before it starts the background prune sweep, and removed again if the start fails (`gate-state` has the path, `PruneSweepStamp` and the writer) | routed runs alone | The prune sweep stamp: JSON `{"v":1,"at":"<ISO UTC>"}`, `at` when a run started the last background sweep. Written whole or not at all in a single try, like the worktree record. A routed run that finds it missing, unreadable, 6 hours old or more, or more than 5 minutes in the future starts a sweep; it is not written when the caller's job refuses breakaway. Nothing else reads it, and ops-tower does not ([`gate prune`](#gate-prune), The triggers). |
 | `remote\prune-sweep.log` | the background prune sweep's process, as its stdout and stderr | nobody | The output of the last background sweep, replaced at each start. |
@@ -1700,7 +1716,7 @@ The paths below are the Windows box's; the Unix box keeps the same files under `
 
 #### A critical run's hold of a builder
 
-A critical run, which measures, takes the whole builder. Its payload says `Critical` ([The box side](#the-box-side)), and its session claim is written at index 64. Both boxes decide by the pure rules of `gate_wire::slots` (`decided`), all under the drain lock and before the count. Nothing on the PC sends a `Critical` payload.
+A critical run, which measures, takes the whole builder. Its payload says `Critical` ([The box side](#the-box-side)), and its session claim is written at index 64. Both boxes decide by the pure rules of `gate_wire::slots` (`decided`), all under the drain lock and before the count. The PC sends one for `gate run --slot critical --alone` given `--builder` or `--os`, and for no other run (below, from the PC's side).
 
 | Who asks | Outcome |
 |---|---|
@@ -1727,6 +1743,41 @@ Each refusal is exit 75, its tag `gate-remote-refused: {nonce} critical|going|un
 
 A claim's texts are cut as the claim's writer cuts them and escaped. The box ends the run's command 600 s after `admitted` ([The box side](#the-box-side), the ceiling).
 
+**The load lines.** Each box writes the builder's load into a critical run's output, on stderr: the start window just before the command starts and before the start marker, and the end window once the command and what it left have ended. Each window lasts 3 s (`--test-box-load-window-ms`), counts against the 600 s and is worded by `gate_wire::load`, as the block of a local `--alone` run is.
+
+The lines start `gate: load at start` or `gate: load at end`: `… over <s> s: <n> of <m> cores busy outside this gate`, the busiest processes outside the run's own, `…:   unattributed <n> cores`, the GPU's 3D use per adapter (a macOS builder says `…: GPU use is not read on macOS`), and the builder's other slot claims (`…: other gate holds slot <n>: <claim>` or `…: other gates: none`). A figure that cannot be read becomes a line saying so, and fails nothing.
+
+No start window is said when less than its length is left of the 600 s or a stop came, and no end window when no start window was said, the run was stopped or its client is gone. No other run says either.
+
+**The PC's side.** Such a run routes when its command matches the repo's `critical` table of [remote.json](#remotejson) and an ordinary pattern of its builder ([Routing](#routing), Pinned run). It takes a remote slot of that builder's pool and nothing of this PC's machine: no critical request, barrier or claim of kind `critical`. It never runs here.
+
+Its preflight and run call say `Critical: true`. A new work folder raises no ceiling, and the run call's backstop is at least 720 s.
+
+One budget of 30 min covers its work folder's key (the worktree's own folder, never a later lane, a warm-up holding it waited out), its remote slot and the builder. No drain marker holds that budget's end off.
+
+While the builder answers `going` (or `full`) the run stays on that builder, polls its preflight every 5 s with the one session, and keeps its remote slot. Refused `critical` with `--os` and another builder of that OS untried, and never having heard `going`, it goes there; else it waits. `uncounted` ends it. `unreachable`, `busy` and `wedged` answers end it once they have lasted 120 s with no other answer between.
+
+**This PC's other runs.** A critical run holds a measuring marker for its builder ([Files](#files)) from before its first call to the end of its attempt there, but not while it waits behind another's. A run bound for a builder that another's marker stands for makes no call to it. A run the box refuses `critical` (a measurement of another PC) is held back the same way.
+
+A held-back run tries its other untried builders first, in score order, even when the held builder's pool has room. With none left it goes back to the held ones in that order and waits in place, keeping its work folder's key and, when it had one, its remote slot; a pinned run waits on its builder, an `--os` run on builders of that OS. It never runs here because of the hold.
+
+While a marker of this PC stands the waiting run only watches it, every second; with none it polls the builder's preflight every 30 s. It holds a hold-wait marker and no drain marker. A critical run that waited behind another's marker lets 10 s pass after it goes, so the runs waiting there go first. A queued run whose listed builders are all held leaves the pool's queue and waits the same way.
+
+A run that queues for a full pool lists the pools of held builders too, and takes whichever slot frees first. A run that comes to wait at a held builder has the remote budget back that it began its earlier attempts with, once for each time it was refused elsewhere, so it can still wait for a slot there when the hold ends.
+
+A run waits behind holds at most 90 min in all (`--test-hold-wait-ms`), then ends as not run, exit 1. Time a hold stands is left out of the bounds of other waits: the key wait and the desktop queue's (a hold of any builder) and the pool wait (a hold of a listed builder), which goes on from where it was when the hold ends.
+
+A drain wait and a pending gate push wait ask their builder every 30 s, not every 5 s, while a measuring marker of it stands.
+
+The exceptions:
+
+- A commit's stage, and a gate in a commit's hooks that may run here, try another builder if their clock allows, wait at most their usual 60 s, then run here; a hold holds off none of their bounds.
+- A light run a critical request rerouted tries another builder, else goes back to its local wait.
+- A warm-up neither calls a held builder nor waits for it ([`gate warm`](#gate-warm)).
+- A critical run waiting behind another's marker counts that time in its own 30 min.
+
+A marker that cannot be held is said and the run goes on without it: `gate: cannot hold a measuring marker in <folder>: <error>; this PC's other runs may call the builder`, or `gate: cannot hold a hold-wait marker in <folder>: <error>; the run waits without one`.
+
 The preflight of either box says the slots a builder holds on one stdout line, the box slots line `gate: remote box slots {json}` (`gate_wire::slots::BoxSlots`, with `BOX_SLOTS_LINE`, `line` and `of_line`; the PC's client reads it into the box slots cache below).
 
 The JSON is compact, on one line: `{"v":1,"now":<box UTC text>,"count":<n>|null,"countProblem":<why>,"unreadable":<n>,"more":<n>,"holders":[...]}`. `count` is the `slots.json` count, `null` when there is none or it does not read, and `countProblem` is there only when the file is there and does not read. `unreadable` and `more` are there only when not 0.
@@ -1749,7 +1800,7 @@ The box slots cache is the PC's copy of that line, `{state root}\remote\<builder
 
 A holder is `{"kind":"session","slot":<n>,"session":<id>,"pc":<text>,"repo":<text>,"command":<text>,"taken":<text>}` or `{"kind":"hold","slot":<n>,"holder":<text>,"ceiling":<s>,"builderPid":<pid>,"started":<text>}`; a hold's `builderPid` is a process on the builder, never on this PC, and a holder with a field its kind lacks is refused, as is another `v`.
 
-A routed run's preflight that passes or is refused `full` (or `critical`, `going` or `uncounted`, which the PC reads as `full`) by a box of this build (the 5 s full-wait poll included) and every `gate check --builder` overwrite the file whole or not at all, the last writer winning, `at` being the moment the preflight call returned.
+A routed run's preflight that passes or is refused `full`, `critical`, `going` or `uncounted` by a box of this build (the 5 s full-wait poll included) and every `gate check --builder` overwrite the file whole or not at all, the last writer winning, `at` being the moment the preflight call returned.
 
 Such a preflight with no box slots line, or a malformed one, removes the file instead, so a stale copy is never shown. A `full` refusal from a box of another build neither writes nor removes it, and a version refusal or a box that refuses its work root leaves it as it was, in `gate check --builder` too.
 
@@ -1762,6 +1813,8 @@ Every box slots cache problem of a routed run goes to the run's log only, never 
 ### Journal
 
 `events.jsonl` holds one JSON object per line, appended under the journal mutex (`Local\gate-journal`, [Kernel object names](#kernel-object-names)) with a 2 s wait (kept, J1). The events are `queue`, `take`, `release`, `abandon`, `covered`, `parent`, `fallback` and `refused`. `kind` is `heavy`, `light`, `critical` or `none`.
+
+A critical run sent to a builder keeps `critical` with the routed fields below, so its `kind` alone does not say it holds this PC; its claim in this PC's `slots\` is a `remote` one and its ticket a `heavy` one with `remote: true`.
 
 `gate.exe` writes `covered` for a gate running under its parent's slot; `gate.exe` writes `parent` for a gate lent its light parent's slot while a critical request drains. A gate nested in a lent gate is covered by it and writes `covered` with the lent gate as `parentPid`.
 
@@ -1843,17 +1896,17 @@ Fields beyond J1's:
   `transfer-timed-out` is a routed run's fetch after the command cut at its transfer ceiling. `transfer-failed` is a routed command that exited 0 whose transfer after it failed every attempt as a connection fails; the verdict comes from the client's outcome, never from the log line.
 
   A routed run is a kill only when the gate killed it; a command that exits 124 on its own is `failed`.
-- `fallback`: `reason`, one of `full` (no remote slot within the run's remote wait, a commit stage's drain wait that ran out, said once when the wait listed several builders' pools, or the box's `full` refusal tag, from the builder's own slot count, still given once the run has waited out the rest of that wait for a slot there; the box's `critical`, `going` and `uncounted` tags are read as it), `busy`, `unreachable`, `wedged` (the box's `wedged` refusal tag, or the check of the work volume after a stalled preflight or push finding the write stuck), `push` (the snapshot push to a builder that answered its preflight failed), `parity`, `rebooted`, `tools` (T5), `layout` (the box could not clear or lay out its work folder), `version` ([The box side](#the-box-side)), `client` (the remote client could not start, as when it finds no usable ssh), `inputs` (the run's ignored inputs could not be sent, a sibling pair declared inputs, or the box refused the run because its work folder no longer held the inputs sent), `lfs` (the run's Git LFS content could not be listed or sent, or the box refused the run because its store does not hold the content the snapshot's pointers name or it could not make the run's LFS scratch folder), `desktop` (the builder could not give the run its desktop; the client reads the box's `desktop` refusal tag as this reason) `replaced` (the builder's desktop helper runs another gate build than the box; the client reads the box's `replaced` refusal tag as this reason, also in the release line's `fellBack`) `lock` (the builder refused a `--lock` run; the client reads the box's `lock` refusal tag as this reason) `install` (the builder's gate is not installed where only administrators can change it; the client reads the box's install refusal on the preflight, inputs and run calls, and its `install` refusal tag, as this reason) and `root` (the builder's work root is not locked down or is busy; the client reads the box's root lines on the preflight, before the version check, as it reads `install`).
+- `fallback`: `reason`, one of `full` (no remote slot within the run's remote wait, a commit stage's drain wait that ran out, said once when the wait listed several builders' pools, or the box's `full` refusal tag, from the builder's own slot count, still given once the run has waited out the rest of that wait for a slot there; or a critical run's wait for this PC's slot or the builder that ran out), `critical` (the box's tag, or a measuring marker of this PC, when another run holds the builder), `going` and `uncounted` (the box's tags to a critical run), `busy`, `unreachable`, `wedged` (the box's `wedged` refusal tag, or the check of the work volume after a stalled preflight or push finding the write stuck), `push` (the snapshot push to a builder that answered its preflight failed), `parity`, `rebooted`, `tools` (T5), `layout` (the box could not clear or lay out its work folder), `version` ([The box side](#the-box-side)), `client` (the remote client could not start, as when it finds no usable ssh), `inputs` (the run's ignored inputs could not be sent, a sibling pair declared inputs, or the box refused the run because its work folder no longer held the inputs sent), `lfs` (the run's Git LFS content could not be listed or sent, or the box refused the run because its store does not hold the content the snapshot's pointers name or it could not make the run's LFS scratch folder), `desktop` (the builder could not give the run its desktop; the client reads the box's `desktop` refusal tag as this reason) `replaced` (the builder's desktop helper runs another gate build than the box; the client reads the box's `replaced` refusal tag as this reason, also in the release line's `fellBack`) `lock` (the builder refused a `--lock` run; the client reads the box's `lock` refusal tag as this reason) `install` (the builder's gate is not installed where only administrators can change it; the client reads the box's install refusal on the preflight, inputs and run calls, and its `install` refusal tag, as this reason) and `root` (the builder's work root is not locked down or is busy; the client reads the box's root lines on the preflight, before the version check, as it reads `install`).
 
   A desktop run's final end writes no `fallback` line, as a pinned run's does not: it ends failed.
 
   A journal line with the reason `cold` is still read, but no run writes it.
 
-  The `take` after it is the run's local one, untagged, its `waitedSeconds` counted from the `fallback`, except after `full`, where it counts from the run's `queue` line; a Ctrl+C that ends that local wait writes the same figure on its `abandon`.
+  The `take` after it is the run's local one, untagged, its `waitedSeconds` counted from the `fallback`, except after `full` or `critical`, where it counts from the run's `queue` line; a Ctrl+C that ends that local wait writes the same figure on its `abandon`.
 
   A run that tries a second builder writes one `take` and one `fallback` per attempt, each tagged with that attempt's builder, and one `queue` line, tagged with the first candidate. The refusing attempt's `fallback` is written while its slot is held; the slot is then let go, its claim deleted and the waiters woken, before the next attempt waits for its own.
 
-  The local `take` after the last attempt counts from the `queue` line when that attempt's fallback was `full`, else from the last `fallback`.
+  The local `take` after the last attempt counts from the `queue` line when that attempt's fallback was `full` or `critical`, else from the last `fallback`.
 
   A `release` writes `"heldSeconds":0.0` when the run holds no slot at that point: a Ctrl+C ended the walk over the later builders after a builder's refusal let its remote slot go.
 - `take`, `release`, `abandon` and `fallback` of a light run the critical barrier sent to a builder ([Routing](#routing), "What routes"): `"routedFor": "critical"` and `"criticalPid": <pid>` right after `key`, the pid of the critical request's gate. The run's `queue` line is the local, untagged one, and the remote `take`'s `waitedSeconds` counts from that `queue` line. No other run has either field; a run that fell back writes its later local lines untagged.
@@ -1899,7 +1952,7 @@ It also carries, after `slot`, `slots` (the slot names the run took, such as `["
 
 A run a fallback sent back after it took a remote slot (`rebooted`, `unreachable` mid-run, or any other fallback after a remote `take` line) keeps that take as `remoteTake`: `{"started": <ISO>, "waitedSeconds": <number or null>, "fellBackAt": <ISO>}`, the remote `take`'s time and wait and the `fallback` line's time (`RemoteTake` in `gate-state`). A run that tried two builders keeps the last attempt's `fallback` and `remoteTake`.
 
-The key is omitted for every other run: a `full`, key-lock `busy` or `client` fallback before any remote take, and a run that never fell back. A later remote-tagged line of the run (a new routed attempt) clears it.
+The key is omitted for every other run: a `full`, `critical`, key-lock `busy` or `client` fallback before any remote take, and a run that never fell back. A later remote-tagged line of the run (a new routed attempt) clears it.
 
 ops-tower reads the journal of the generation the cutover flag selects ([Common rules](#common-rules)).
 
@@ -1941,7 +1994,7 @@ Two rolls within one second collide on the archive name: the second archive fail
 
 ### remote.json
 
-`remote.json` keeps the PowerShell gate's format (T1), read by `gate-router` as [Routing](#routing) describes: `host`, `slots`, `repos`, the optional `first`, the optional `data`, the optional `ssh`, the optional `hosts`, the optional `builders` and the optional per-repo `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `siblings` and `desktop` and the optional `warmup`, `hooks`, `commits`, `sendBuild` and `declarations`.
+`remote.json` keeps the PowerShell gate's format (T1), read by `gate-router` as [Routing](#routing) describes: `host`, `slots`, `repos`, the optional `first`, the optional `data`, the optional `ssh`, the optional `hosts`, the optional `builders` and the optional per-repo `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `siblings`, `desktop`, `desktopSession` and `critical` and the optional `warmup`, `hooks`, `commits`, `sendBuild` and `declarations`.
 
 The file is read afresh by each routed gate and ignored as a whole with one line when unusable. [`gate remote`](#gate-remote) edits the pattern lists.
 
@@ -1997,6 +2050,8 @@ A bad `crossBuild` is a soft problem, never an unusable file: a value that is no
 `failureOutputs` is an optional object of repo name to an array of globs, beside `outputs`, with the same glob rules (non-empty `-like` patterns, no `[` or `]`) and the same key on a `builders` entry, whose list wins for a run on that builder (an entry that does not name the repo has none). It is absent by default and has no default or derived globs. The files under them come back only from a failed command, and only those that run created or changed (Routing, Outputs).
 
 A bad value makes the file unusable, with the refusals of `outputs`: `failureOutputs must be a JSON object`, `failureOutputs.<repo>[<i>] is not a non-empty string`, `failureOutputs.<repo>[<i>] is not a valid wildcard pattern`, `failureOutputs.<repo>[<i>] is not a valid output glob: '[' and ']' are not allowed`, and the `builders[N].failureOutputs...` forms.
+
+`critical` is an optional object of repo name (matched in any letter case) to an array of patterns, read and judged as `repos` patterns are: the commands a critical run given `--builder` or `--os` may hold a builder for. It is top-level only. A bad value is a soft problem that lists no command for any repo, and `gate check` says why.
 
 `noOutputs` is an optional object of repo name (matched in any letter case) to an array of `-like` patterns for the commands that bring nothing back. It is top-level only, a `builders` entry has none, and it applies on every builder.
 
@@ -2342,6 +2397,7 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 
   Every gate nested in its command is therefore covered by the lend: it journals `covered` with the lent gate as `parentPid`, says `gate: running under the heavy slot of gate <pid>`, and asks for no slot or lend of its own. A critical gate nested there is refused (K7), naming the lent gate. The lent gate journals `parent` with `parentPid` and no `take` or `release`; a gate lent as it waited has its `queue` before the `parent`.
 - **Alone.** `gate run --slot critical --alone` (launcher `-Alone`) is a critical gate that holds the whole machine, the light slots a plain critical gate leaves beside it included, for a timing or profiling run: it waits for every running gate, heavy and light, takes every slot, the short-run slot included, and later gates queue behind it, save a light run that may start ahead of it ("The barrier").
+  Given `--builder` or `--os` it is no critical request of this PC: it holds a builder and takes none of this PC's slots ([A critical run's hold](#a-critical-runs-hold-of-a-builder)), and everything else here does not apply to it.
 
   Its allowance is its own, so it leaves no light gate beside it, and a plain critical request queued ahead of it keeps its two. In every other respect it is critical (High priority, the `crit` durations class, one request at a time). Its ticket says `alone: true` ([Ticket](#ticket)).
 
@@ -2796,7 +2852,7 @@ A period with no beat due flushes instead, and the box's flush probes stderr for
 
 Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: nothing is read and nothing is written.
 
-- **What routes** is kept (T2): a heavy or light gate, not `--local`, under no covering or lending parent and no `--local` parent gate (`GATE_LOCAL_PARENT` set and a live parent gate bearing it out; a covered, lent or box-run gate stays silent as before, the others say `gate: not routed: --local parent: <reason>` and journal `notRouted` `--local` with `reason` `parent: <reason>`, or their own `--reason`) (a commit run's slot is not one for this rule, [Commit run](#critical-drain-and-nesting)), outside a git hook (`GIT_INDEX_FILE` set to a non-empty value) unless `remote.json`'s `hooks` names the repo, whose first word is not `git`, nor `prek` unless the words are a `prek run` naming its files (`--files`, `--files=<path>`, `--all-files` or `-a`) and the gate is in no git hook, in a git worktree of a repo `remote.json` lists, whose words with in-worktree paths rewritten (T3) match one of that repo's patterns.
+- **What routes** is kept (T2): a heavy or light gate (or a critical one given `--builder` or `--os`), not `--local`, under no covering or lending parent and no `--local` parent gate (`GATE_LOCAL_PARENT` set and a live parent gate bearing it out; a covered, lent or box-run gate stays silent as before, the others say `gate: not routed: --local parent: <reason>` and journal `notRouted` `--local` with `reason` `parent: <reason>`, or their own `--reason`) (a commit run's slot is not one for this rule, [Commit run](#critical-drain-and-nesting)), outside a git hook (`GIT_INDEX_FILE` set to a non-empty value) unless `remote.json`'s `hooks` names the repo, whose first word is not `git`, nor `prek` unless the words are a `prek run` naming its files (`--files`, `--files=<path>`, `--all-files` or `-a`) and the gate is in no git hook, in a git worktree of a repo `remote.json` lists, whose words with in-worktree paths rewritten (T3) match one of that repo's patterns.
 
   A light gate routes as a heavy one does, unless its learned local time proves it faster here (**A light gate**, below; a desktop, `--lock` or `--godot` run is never kept here for that); a light gate its start decision kept here is also sent to a builder when the critical barrier holds it back (**A light gate held back**, below). A critical or no-slot gate never routes.
 
@@ -2844,7 +2900,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   The figures of the builders are asked even when one builder matches, and a light run's `gate: balanced to` line still needs two scored builders.
 
-  **Pinned run.** `gate run --builder <host>` routes a heavy or light run to the one builder `<host>` names, which must be `host`, a `hosts` name or a `builders` alias (routed or not), matched ignoring ASCII case as `gate check --builder` matches.
+  **Pinned run.** `gate run --builder <host>` routes a heavy or light run, or a critical `--alone` one, to the one builder `<host>` names, which must be `host`, a `hosts` name or a `builders` alias (routed or not), matched ignoring ASCII case as `gate check --builder` matches.
 
   The pin needs the repo's consent and a command matching one of its patterns: the first match in the pinned builder's own list (its `builders` entry's `repos`, routed or not; the top-level `repos` for `host`), else, when that list has none, is empty or does not name the repo, the first match across the repo's routes: each routed `builders` entry in file order, then the top level.
 
@@ -2854,7 +2910,11 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A pin the decision refuses is a usage error (exit 2) before any slot, journaled as one `refused` line ([Journal](#journal)), and before the log is readied, so an earlier file at `--log` is left as it was and the decision's notes go to stderr.
 
-  It says `gate: --builder <host> cannot route this run: --local keeps it here`, `gate: --builder <host> cannot route this run: its parent gate runs --local`, `... only a heavy or light run routes, and this one is --slot <none|critical>`, `gate: --builder needs a usable remote.json: there is none` (or `<path>: <reason>`, or the `hosts` problem), `gate: --builder <host> is not a builder remote.json lists`, or `gate: --builder <host>: this command is not one the repo routes (none of its patterns matches the command)` (or `(neither <host> nor a routed builder lists repo <repo>)`).
+  It says `gate: --builder <host> cannot route this run: --local keeps it here`, `gate: --builder <host> cannot route this run: its parent gate runs --local`, `... only a heavy or light run routes, and this one is --slot none`, `gate: --builder needs a usable remote.json: there is none` (or `<path>: <reason>`, or the `hosts` problem), `gate: --builder <host> is not a builder remote.json lists`, or `gate: --builder <host>: this command is not one the repo routes (none of its patterns matches the command)` (or `(neither <host> nor a routed builder lists repo <repo>)`).
+
+  A critical run needs the repo's `critical` table to list the command too, and takes a hidden desktop only, else exit 2 with nothing run: `gate: not routed: remote.json's critical table has no pattern of <repo> for this command; a critical run given --builder or --os never runs here` (the table's problem in parentheses after `command` when it cannot be used), or `gate: not routed: this command matches a desktop pattern of .gate/desktop.toml; a critical run takes a hidden desktop only, so give --desktop hidden`.
+
+  An `--os` run is refused the same way.
 
   A routed run whose log lies in another worktree of its repository, neither its root nor a carried sibling's, is refused the same way, before any slot or snapshot, with exit 2: `gate: the log <log> is in the worktree <tree>, but the command runs in <root>; run it with --cd <tree>` ([Routing](#routing)).
 
@@ -2866,13 +2926,13 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   No other builder is tried, nothing runs here and no `fallback` event is journaled: the journal holds `queue`, `take` and a `release` with status 1, and no `take` when the run ended before a slot.
 
-  **OS pick.** `gate run --os windows|macos` (or `--os=<os>`, the value in any ASCII case) routes a heavy or light run to a builder of that OS, never to one of the other OS and never to this PC. It is for one run; a repo's `.gate/windows.toml` is what keeps every affected change off the Mac.
+  **OS pick.** `gate run --os windows|macos` (or `--os=<os>`, the value in any ASCII case) routes a heavy or light run, or a critical `--alone` one, to a builder of that OS, never to one of the other OS and never to this PC. It is for one run; a repo's `.gate/windows.toml` is what keeps every affected change off the Mac.
   The candidates are the routed `builders` entries of that OS whose own `repos.<repo>` patterns match the command, and `host`, a Windows builder, when the top-level patterns match. A `hosts` entry and a not-routed builder are never candidates, and an `--os` run never borrows another builder's pattern as a pinned run does.
   Among them the pick is the ordinary one (**Which builder**, **First builder**, **Sparing the last slots**), with `gate: balanced to`, the several-pool wait and the other candidates of that OS as its later builders.
   It reads the worktree's `.gate/local.toml`, siblings and desktop files as any routed run does, and `--desktop hidden` with it needs the same pattern and consent, `--os macos` included. As a pinned run does, it never asks for a light run's proof of speed, a commit's stage or the built-here record, so a light run keeps its words, `--no-build` included.
   It is never lent a light parent's slot, a critical request never reroutes it, and the flag is never passed to nested gates.
 
-  Parsing refuses these with exit 2: `gate: <option> takes windows or macos, got '<value>'`; `gate: --os cannot be given with --builder`; `gate: --os <os> cannot route this run: --local keeps it here`; and `gate: --os <os> cannot route this run: only a heavy or light run routes, and this one is --slot <none|critical>`.
+  Parsing refuses these with exit 2: `gate: <option> takes windows or macos, got '<value>'`; `gate: --os cannot be given with --builder`; `gate: --os <os> cannot route this run: --local keeps it here`; and `gate: --os <os> cannot route this run: only a heavy or light run routes, and this one is --slot none`.
 
   The decision's refusals are usage errors (exit 2) before any slot, each journaled as one `refused` line ([Journal](#journal)). As for a pin, the log is readied only once routing accepted the run, so a refused run leaves an earlier file at `--log` as it was, and the notes go to stderr. A log in another worktree of the repository is refused as under **Routing**.
 
@@ -2918,7 +2978,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   Every other fallback runs here at once: `client`, `desktop`, a `replaced` past its one retry, an `inputs` or `lfs` from before the run call and a `push` with the partial-clone hint. A cause of this PC (a call it cannot make, a file or LFS object it cannot send, objects its clone lacks) fails the same way on every builder, at the cost of a slot wait, a preflight, a push and a transfer each.
 
-  A work-folder key still held by another run of the worktree past the run's wait for it also runs here (`busy` before any remote slot: the key is the worktree's on every builder), a run that may use a later work folder having waited for any of its lanes (Work folder lanes, below).
+  A builder held by another run is left for the next one the same way (`critical`, [A critical run's hold](#a-critical-runs-hold-of-a-builder)). A work-folder key still held by another run of the worktree past the run's wait for it also runs here (`busy` before any remote slot: the key is the worktree's on every builder), a run that may use a later work folder having waited for any of its lanes (Work folder lanes, below).
 
   A desktop run never runs here: where another run would come here it ends failed instead, as it does when the last candidate refuses, with `a desktop run never runs here` (Output lines).
 
@@ -3234,7 +3294,7 @@ A command that names none of those, whose first positional word is a folder that
   - The PC's full paths now reach the builder: its run log, its `obj` files and its pdbs hold them.
   - The PC side is git's spelling of the root. A user who builds locally through a `subst` drive or a junction gets a local build recording the path they built through, which differs from the word's, and the in-place output rule does not fire there.
   - MSBuild reads a `Directory.Build.rsp` on its own, and a props file can set `PathMap` too; the opt-out sees only the dotnet command's own words, so either can set `PathMap` (or the other two) without the opt-out seeing it, and the gate's word is added regardless.
-- **The decision is `gate-router`'s**, pure, over facts the caller gives it and the decision asks for lazily, in this order. A critical or no-slot gate, or one inside a box run, stays local silently and reads nothing.
+- **The decision is `gate-router`'s**, pure, over facts the caller gives it and the decision asks for lazily, in this order. A no-slot gate, a critical one given neither `--builder` nor `--os`, or one inside a box run, stays local silently and reads nothing.
 
   A gate under a lending parent also stays local, but reads `remote.json`, then asks git for its place only when the file gives some repo `desktop` or `desktopSession` consent, and reads `.gate/desktop.toml` only when its own repo has such consent. It says something only for a desktop command, as the output lines say, and nothing when any of those cannot be read or used.
 
@@ -3589,7 +3649,7 @@ A command that names none of those, whose first positional word is a folder that
 
   Such a run tries lane 1's key, waits one key-wait slice for it, then tries lanes 2 and 3 without waiting; a fourth run waits as before (the same wait and heartbeat lines) and takes whichever folder frees first. A lone run is unchanged.
 
-  A run that brings outputs back, a sibling pair's run, a desktop run, a `--lock` run, a `--godot` run, a commit's stage and a light run a critical request rerouted keep the one folder, and wait for its key as before (`run::take_key`, `key_at_once`, `take_locks`, `RemoteRun::for_lane`).
+  A run that brings outputs back, a sibling pair's run, a desktop run, a `--lock` run, a `--godot` run, a critical run, a commit's stage and a light run a critical request rerouted keep the one folder, and wait for its key as before (`run::take_key`, `key_at_once`, `take_locks`, `RemoteRun::for_lane`).
 
   Every lane-eligible run, lane 1's included, waits for the worktree lock (the pre-run phases, the send of the PC's build and the sync-back) up to its key bound, not the 60 s git limit, on every builder where its run does not keep the one work folder. A warm-up holding the worktree's own work folder keeps every run on that folder, waiting for it.
 
@@ -3602,6 +3662,8 @@ A command that names none of those, whose first positional word is a folder that
   The per-worktree state keeps the base key: the built-here and nothing-back records, `outputs-pending`, `outputs-from`, `outputs-installed` and the warm-up state; `gate warm` warms the base folder only. The records lock guards the built-here and nothing-back records ([Kernel object names](#kernel-object-names)).
 
   A client that runs the command to its end hands back its status, which the gate passes through, and the run releases the slot with the remote tag.
+
+  A call the builder refuses `critical` waits for the run that holds it, or goes elsewhere ([A critical run's hold](#a-critical-runs-hold-of-a-builder)).
 
   A call the builder refuses `full` (its own slots all held, [Builder-side slots](#builder-side-slots)) is no fallback at first: while some of the run's remote budget is left, the run says once `gate: waiting for a slot on the builder <alias> (its slots are all held)`, keeps its remote slot, polls the builder with the preflight alone every 5 s (`--test-drain-poll-ms` in a test build), so a poll neither sends the worktree again nor repeats the run's start lines (each poll's box slots line is read into the box slots cache, [Formats](#builder-side-slots)), and says `gate: still waiting for a slot on the builder <alias> (<s> s)` each heartbeat (`--test-heartbeat-ms`).
 
@@ -3699,7 +3761,11 @@ A command that names none of those, whose first positional word is a folder that
 
     A Ctrl+C there says `gate: interrupted while waiting in this PC's desktop queue behind another locked desktop run` and journals `abandon`, with no ticket or claim to delete.
 
-    The bound is the run's ceiling, which a live drain marker of any builder holds off, said once as `gate: still waiting in this PC's desktop queue past its bound: a builder's drain marker holds the bound off`. Past it the run says `gate: another locked desktop run held this PC's desktop queue for this run's whole ceiling ({n} s); not running here`, then the desktop line `gate: remote <host> desktop; a desktop run never runs here`, and exits 1, with nothing run here.
+    The bound is the run's ceiling, which a live drain marker of any builder holds off, said once as `gate: still waiting in this PC's desktop queue past its bound: a builder's drain marker holds the bound off`.
+
+    While a hold keeps the time from counting it says once `gate: still waiting in this PC's desktop queue: a measuring run holds a builder, so this time does not count`, and the key wait `gate: still waiting for the worktree's key: a measuring run holds a builder, so this time does not count`.
+
+    Past it the run says `gate: another locked desktop run held this PC's desktop queue for this run's whole ceiling ({n} s); not running here`, then the desktop line `gate: remote <host> desktop; a desktop run never runs here`, and exits 1, with nothing run here.
 
     A queue that cannot be opened or taken says `gate: cannot open the mutex <name>: <error>` or `gate: cannot take the mutex <name>: <error>` and ends the run `busy`. The queue wait, the key wait and the remote slot waits spend one budget, the run's ceiling: the key wait's bound is the ceiling less the queue wait.
   - **Lock.** The run takes the routed lock, `Local\gate-[<root hash>-]routed-<16 hex>` ([Kernel object names](#kernel-object-names)), after the desktop queue, if it queues, and before the remote slot, and holds it for the whole remote attempt (for every builder the run tries). A lock held elsewhere is waited for up to 90 s (`--test-key-wait-ms` in a test build; a heavy, desktop, `--lock` or `--godot` run's ceiling; longer while the holder ends soon by its usual, [Output lines](#output-lines)) with no PC slot held; the journal shows the run's remote-tagged `queue` line only.
@@ -3734,7 +3800,7 @@ A command that names none of those, whose first positional word is a folder that
 
     It reads `gate: remote new work tree` the same way, only exactly that line right after that warm line: anything else there, or an older box that never says it, reads as a work tree that is not new.
 
-    A run whose preflight said the work tree new is a cold run, unless it is a warm-up, whose tree is new by design. Its run call's `Timeout`, the client's command limit and the passed line's ceiling become `min(2 x ceiling, ceiling + 1800 s)`, for an explicit `--timeout` and `--timeout auto` alike; the claim's `timeoutSeconds` and the stall window are unchanged, and the client's backstop is 5 x the raised ceiling + 60 s.
+    A run whose preflight said the work tree new is a cold run, unless it is a warm-up, whose tree is new by design, or a critical run, which keeps its ceiling. Its run call's `Timeout`, the client's command limit and the passed line's ceiling become `min(2 x ceiling, ceiling + 1800 s)`, for an explicit `--timeout` and `--timeout auto` alike; the claim's `timeoutSeconds` and the stall window are unchanged, and the client's backstop is 5 x the raised ceiling + 60 s.
 
     Before the run call it says once, on stderr and in the log (a run that falls back here or goes on to the next builder after the raise keeps it out of its log), `gate: remote cold: this worktree's work folder on the builder is new or was cleared; the ceiling is raised from <a> s to <b> s; a .gate/warmup.toml lets gate warm prewarm the next new worktree`. For a repo with warm-up consent and a warm-up file the note ends `; prewarm the next new worktree with gate warm` instead.
 
@@ -4071,7 +4137,7 @@ A command that names none of those, whose first positional word is a folder that
 
     With no line (an older box) ssh's code stands. The lost-connection arm (ssh 255) and the refusal arms are unchanged, so a command whose status has low byte 255 still reads as a lost connection.
 
-    A status 75 is a refusal only when this run's refusal tag came on stderr before any start marker (`busy`, `tools`, `layout`, `inputs`, `lfs`, `desktop`, `replaced`, `install`, `full` or `wedged`, the fallback reason; `critical`, `going` and `uncounted` are read as `full`; `full` is a builder whose own slots are all held, the preflight's tag read as the run's is; `drain` is a refusal the run waits on, never a fallback reason, see Builder drain below); a tag after the marker is ignored, so a command that prints the human busy, tools, layout, inputs, lfs, desktop or install line, or a tag of its own, and exits 75 ends with status 75 and no fallback.
+    A status 75 is a refusal only when this run's refusal tag came on stderr before any start marker (`busy`, `tools`, `layout`, `inputs`, `lfs`, `desktop`, `replaced`, `install`, `full`, `wedged`, `critical`, `going` or `uncounted`, the fallback reason; `full` is a builder whose own slots are all held, the preflight's tag read as the run's is; `drain` is a refusal the run waits on, never a fallback reason, see Builder drain below); a tag after the marker is ignored, so a command that prints the human busy, tools, layout, inputs, lfs, desktop or install line, or a tag of its own, and exits 75 ends with status 75 and no fallback.
 
     The `sent` tag, read the same way, is no fallback: the client makes the run call once more with `--no-build` dropped ([Routing](#routing)).
 
@@ -4102,7 +4168,7 @@ A command that names none of those, whose first positional word is a folder that
 
     A key wait held past its bound says once `gate: still waiting for the worktree's key past its bound: a routed run waits on a builder (its drain or a pending gate push)`; a run that waits for a pending gate push holds the same marker ([A pending gate push](#routing)).
 
-    A wait whose limit is zero is never held off, and a warm-up's own key wait keeps its bound and ends busy. A marker that cannot be held says `gate: cannot hold a drain marker in <folder>: <error>; the run waits without one`, and the run keeps waiting.
+    A wait whose limit is zero is never held off, and a warm-up's own key wait keeps its bound and ends busy. A marker that cannot be held says `gate: cannot hold a drain marker in <folder>: <error>; the run waits without one`, and the run keeps waiting. While a measuring marker of the builder stands, the polls of this wait are 30 s apart ([A critical run's hold](#a-critical-runs-hold-of-a-builder)).
 
     The wait is no part of the run's time: on admission the run's start and its slot's hold restart, so the recorded duration, `--timeout auto` and the hang hint leave it out, and no journal format changes. What stays counted: the slot claim's `started`, which other waiters' holder ETA reads, and a pinned run's `heldSeconds` after a fallback past the lapse.
 
@@ -4640,7 +4706,7 @@ A command that names none of those, whose first positional word is a folder that
 
   The setup (the preflight and the push) is cut at the transfer ceiling, 1800 s whatever `--timeout` says, counted from the attempt's start.
 
-  The ceiling itself is counted by the builder ([The box side](#the-box-side), `run`), in load-adjusted time from the command's start, so a slow push does not use the command's time. The run call is cut only at its backstop, 5 x `--timeout` + 60 s of wall time counted from the run call's own start, for a box that cannot end its run. Each fetch after the run call, the sync-back's and the outputs', is cut at the transfer ceiling counted from its own start.
+  The ceiling itself is counted by the builder ([The box side](#the-box-side), `run`), in load-adjusted time from the command's start, so a slow push does not use the command's time. The run call is cut only at its backstop, 5 x `--timeout` + 60 s of wall time counted from the run call's own start, for a box that cannot end its run; a critical run's is at least 720 s. Each fetch after the run call, the sync-back's and the outputs', is cut at the transfer ceiling counted from its own start.
 
   A `--stall` under 15 s is raised to 15 for a remote run (the box's heartbeats come every 5 s) and says `gate: --stall <n> raised to 15 for a remote run (heartbeats come every 5 s)`. It looks every quarter of the window, at most once a second.
 
@@ -5225,7 +5291,7 @@ Built verbs:
 
   At the load-adjusted ceiling it ends the job and says `gate: TIMED OUT on <host> after <n> s of load-adjusted time (wall <w> s, machine free <p>% on average); killed <command> and its children`; at 5 x the ceiling of wall time it says `gate: BACKSTOP on <host>: <w> s of wall time (5 x <n> s ceiling, load-adjusted <a> s, machine free <p>% on average); killed <command> and its children`, the clause reading `machine load unknown: the sampler failed` after a sampler failure.
 
-  A critical run's command, which measures, is held to wall time: it ends at the earlier of `Timeout`, unadjusted, and 600 s after the builder was got, with or without a `Timeout`, and a stage preparation is left to its own budget.
+  A critical run's command, which measures, is held to wall time: it ends at the earlier of `Timeout`, unadjusted, and 600 s after the builder was got, with or without a `Timeout`, and a stage preparation is left to its own budget. It says its load before and after the command ([A critical run's hold](#a-critical-runs-hold-of-a-builder), the load lines).
 
   Its kill line is `gate: TIMED OUT on <host> after <n> s (wall <w> s, machine free <p>% on average); killed <command> and its children`, preceded by `gate: a critical run may hold a builder for 600 s; ended` when the 600 s ended it, with the tag `timed-out` and exit 124. When the 600 s are over before a command starts, it is not started: `gate: a critical run may hold a builder for 600 s; they passed before the command started`, and the run fails with status 1.
 
@@ -6873,7 +6939,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
     The ceiling reading ([Watchdog](#watchdog)) is `<Work>.ceiling`, text as the Windows box's: written before the spawn, rewritten after each sample by a temporary file renamed over it, without a sync to the disk, and removed once the runner is done with the command. A cross build uses the same path for its commands one after the other. The first failed write or removal is kept for the run's end and said as `gate: cannot write the ceiling reading <path>: <error>` or `gate: cannot remove the ceiling reading <path>: <error>`.
 
-    A critical run's command and cross build are held to wall time and to the run's hold of the builder, with the Windows box's lines ([The box side](#the-box-side), the ceiling).
+    A critical run's command and cross build are held to wall time and to the run's hold of the builder, with the Windows box's lines ([The box side](#the-box-side), the ceiling). It says its load before and after the command ([A critical run's hold](#a-critical-runs-hold-of-a-builder), the load lines).
 
     A command past its ceiling in load-adjusted time is ended through the runner. The run then says, in one write, an optional note (`gate: note: the box's {ceiling|backstop} kill could not end job <job>: <why>` when the group is still there, else `gate: note: after the box's {ceiling|backstop} kill: <why>`), the kill line, `gate-remote-killed: <nonce> timed-out|backstop` and `gate-remote-adjusted: <nonce> <s.sss>`, and exits 124 with the records kept.
 
@@ -7253,7 +7319,9 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   Two seams of `gate box` shape the command's console: `--test-box-console fail-before` makes the UTF-8 console fail before the command starts, and `--test-box-park-launch <path>` parks the launch until `<path>` exists ([The box side](#the-box-side)). `--test-box-token refused` refuses the start with the restricted token, for the fallback to the box's own token. `--test-outputs-budget-bytes <n>` replaces the 50 GiB outputs budget of the box's trim.
 
-`--test-box-critical-limit-ms <n>`, on both boxes, replaces the 600 s a critical run may hold a builder.
+`--test-box-critical-limit-ms <n>`, on both boxes, replaces the 600 s a critical run may hold a builder. `--test-box-load-window-ms <n>`, on both boxes, replaces the 3 s of each load window of a critical run.
+
+`--test-hold-wait-ms <n>`, on `gate run`, replaces the 90 min a routed run waits behind holds; the drain poll seam also sets the 30 s, 1 s and 10 s of a wait behind a hold.
 
   Two more seams make a run end by Ctrl+C without a console: `--test-interrupt-after-samples <n>` raises the interrupt after the n-th sample, and `--test-interrupt-queued` raises it when the waiting line is printed, so once no slot is free for the gate, and at the wait for a routed run's work folder.
 

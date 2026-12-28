@@ -49,7 +49,7 @@ Write a commit's message to a file new to that commit and pass it with `-F`, so 
 - **Light:** the command keeps one or two threads busy for its whole run: a test run filtered to one class with no build, one run of a game engine with no window, a linter on a small project, a script. A light command gate has seen finish quickly (at least 5 recorded runs, p90 of 60 s or less) may take one extra light slot when the others are taken, at light counts of 3 or more, and says `gate: started on the light slot kept for short runs: ...`.
 - **None:** the command only dispatches or watches remote work and keeps no core busy: `gh run watch`, a deploy that polls. It takes no slot and waits on nothing.
 - **When unsure, heavy.** A light command on a heavy slot only wastes capacity; a heavy command on a light slot oversubscribes the machine. A light command kept on heavy holds a slot others wait for, so follow the cores hint. A light run routes as a heavy one does, unless gate has learned that it is faster here.
-- **Critical:** only for a run that load would skew, such as a profiling or timing measurement, never for a test run. See [Critical requests](#critical-requests).
+- **Critical:** only for a run that load would skew, such as a profiling or timing measurement, never for a test run. See [Critical requests](#critical-requests), and [Measuring on a builder](#measuring-on-a-builder) to measure on a builder.
 
 The slot is the caller's judgement of the command's load, not of its importance. The cores hint after a run corrects it ([Reading the result](#reading-the-result)).
 
@@ -160,6 +160,27 @@ A critical gate started inside a heavy or light gate's command is refused with e
 `--alone` (with `--slot critical` and `--reason "<why>"`) also takes the light slots a plain critical gate leaves free: it waits for every running gate, later heavy gates queue behind it, and once it holds its heavy slots it leaves no light slot beside it, though a light command that short may still start ahead of it while a longer light run keeps it waiting. It is for a profiling or timing measurement, never an ordinary test.
 
 It logs a load snapshot before and after the command, since processes outside any gate keep running. It is refused with exit 2 on any other slot (`gate: --alone needs --slot critical`) or from inside a gate's command ([design.md, Critical drain and nesting](https://github.com/leftos/gate/blob/main/docs/design.md#critical-drain-and-nesting)).
+
+A critical gate holds this PC, unless it is given `--builder` or `--os`.
+
+## Measuring on a builder
+
+A measurement can run on a builder that has nothing else of gate's beside it:
+
+```
+pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <at most 600> --slot critical --alone --builder <host> --reason "<why>" -- <command...>
+```
+
+`--os windows|macos` goes in place of `--builder <host>`. `--desktop hidden` works with either; a command that needs a shown desktop is refused.
+
+- It holds the whole builder: it waits for the work running there to end (up to 30 minutes, its other waits on this PC included), then has at most 10 minutes. A `--timeout` above 600 is refused.
+- It never runs on this PC instead. If it cannot run on the builder, it ends as not run.
+- The repo opts in: the command matches a pattern of the top-level `critical` table of `remote.json` **and** an ordinary pattern of that builder. Add one with `gate remote add critical <repo> "<pattern>"`.
+- Build with an ordinary run on that builder first: the 10 minutes cover the checkout and any build.
+- The log says the builder's load just before and just after the command.
+- Meanwhile other runs use another builder or wait for the hold to end, at most 90 minutes in all; a commit's checks wait up to 60 s, then run on this PC.
+
+The full behaviour is [design.md, A critical run's hold of a builder](https://github.com/leftos/gate/blob/main/docs/design.md#a-critical-runs-hold-of-a-builder).
 
 ## Project wrappers
 
