@@ -32,6 +32,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE
 
 use crate::answer::{FAILED_STATUS, USAGE_STATUS, enter};
 use crate::console::Console;
+use crate::remote::drain;
 use crate::remote::{self, KeyWait, RemoteCall, RemoteClient, RemoteOutcome, WarmEnd, Warmth};
 use crate::resolve::{self, Environment, ResolvedRoot};
 use crate::route::{self, Machine, Origin, Source};
@@ -589,13 +590,27 @@ fn attempt(prepared: &Prepared<'_>, seams: &TestSeams, interrupt: Option<Interru
         commands: &late.commands,
         hash: &late.hash,
     };
-    match call_of(prepared, &log, interrupt, ceiling_of(&late.file), warmth) {
+    let call = call_of(prepared, &log, interrupt, ceiling_of(&late.file), warmth);
+    match call.and_then(|call| unmeasured(prepared, call, console)) {
         Ok(call) => {
             let outcome = client.run(&call);
             list_builder(prepared, &outcome, console);
             ending_of(&outcome, &late.hash)
         }
         Err(why) => refused(&late.hash, why),
+    }
+}
+
+/// `call`, unless a critical run of this PC holds its builder: a warm-up neither calls one nor waits for it.
+///
+/// # Errors
+///
+/// What the builder is held for.
+fn unmeasured<'c>(prepared: &Prepared<'_>, call: RemoteCall<'c>, console: &mut Console) -> Result<RemoteCall<'c>, String> {
+    let (state, id) = (&prepared.root.path, call.builder.id.as_deref());
+    match drain::measuring_now(state, id, console, &mut drain::ProbeSaid::default()) {
+        Some(measuring) => Err(format!("the builder is {}", measuring.held_for())),
+        None => Ok(call),
     }
 }
 

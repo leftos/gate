@@ -40,6 +40,7 @@ fn print_request_shows_the_new_cli_request() {
         "diagnosticsFail": false,
         "remoteClient": null,
         "remoteWaitMs": null,
+        "holdWaitMs": null,
         "keyWaitMs": null,
         "gitLimitMs": null,
         "gitDrainMs": null,

@@ -549,7 +549,7 @@ impl RustClient {
             pause: self.pause,
             transfer_pauses: self.transfer_pauses,
             transfer_failed: false,
-            limits: Limits::starting(call.timeout, stall, self.backstop_ms, self.bound),
+            limits: Limits::starting((call.timeout, call.critical), stall, self.backstop_ms, self.bound),
             one_call: one.map(|name| OneCall {
                 name,
                 ceiling: self.timeout_ms.map(Duration::from_millis),
@@ -1200,6 +1200,10 @@ impl Tree {
 /// outputs', each counted from its own start.
 pub(super) const TRANSFER_CEILING: Duration = Duration::from_mins(30);
 
+/// The least backstop of a critical run's run call: a minute past the 660 s after which the box counts its hold as over,
+/// however short the run's own ceiling, as the checkout before its command counts too.
+const CRITICAL_BACKSTOP: Duration = Duration::from_secs(gate_wire::slots::CRITICAL_LIMIT.as_secs() + 60 + 60);
+
 /// The attempt's clock, which the setup's calls count on, and the limits the client's calls are watched by: the stall window; the
 /// command's ceiling, `--timeout`, which the box counts in load-adjusted time and the backstop line names; the run
 /// call's backstop, which only the run call is cut at; the transfer ceiling, which the setup's calls and each fetch
@@ -1219,14 +1223,15 @@ pub(super) struct Limits {
 
 impl Limits {
     /// The limits of an attempt starting now: the stall window `stall`, the command's ceiling of `timeout` seconds, the
-    /// backstop of `backstop_ms` milliseconds when the client's seam gives one, else the ceiling's own, the transfer ceiling and the
-    /// bounded calls' `bound`.
-    fn starting(timeout: u64, stall: Duration, backstop_ms: Option<u64>, bound: Duration) -> Limits {
+    /// backstop of `backstop_ms` milliseconds when the client's seam gives one, else the ceiling's own, for a `critical` run
+    /// no less than [`CRITICAL_BACKSTOP`], the transfer ceiling and the bounded calls' `bound`.
+    fn starting((timeout, critical): (u64, bool), stall: Duration, backstop_ms: Option<u64>, bound: Duration) -> Limits {
+        let least = if critical { CRITICAL_BACKSTOP } else { Duration::ZERO };
         Limits {
             started: Instant::now(),
             stall,
             command: Duration::from_secs(timeout),
-            backstop: backstop_ms.map_or_else(|| watchdog::backstop(timeout), Duration::from_millis),
+            backstop: backstop_ms.map_or_else(|| watchdog::backstop(timeout).max(least), Duration::from_millis),
             transfer: TRANSFER_CEILING,
             bound,
             transfer_from: None,
@@ -7343,6 +7348,16 @@ mod tests {
         let interrupt = Interrupt::install().expect("the console handler is installed");
         interrupt.raise();
         interrupt
+    }
+
+    /// The box counts a critical run's hold as over 660 s after it admitted the run, checkout included, so a shorter
+    /// ceiling's own backstop would end the call before the box does.
+    #[test]
+    fn a_critical_run_s_backstop_outlasts_the_box_s_hold_however_short_its_ceiling() {
+        let backstop = |timeout, critical| Limits::starting((timeout, critical), Duration::ZERO, None, Duration::ZERO).backstop;
+        assert_eq!(backstop(1, true), Duration::from_mins(12), "660 s of the box and a minute");
+        assert_eq!(backstop(600, true), watchdog::backstop(600), "a longer one of its ceiling's own stays");
+        assert_eq!(backstop(1, false), watchdog::backstop(1), "any other run keeps its ceiling's");
     }
 
     /// A Ctrl+C before this PC's SDK list is read starts no dotnet and ends the read as interrupted: the `dotnet.cmd`

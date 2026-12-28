@@ -17,7 +17,7 @@ use crate::durations::{Usual, span_text};
 use crate::remote::drain;
 use crate::remote::{self, KEY_WAIT_SLICE, KeyHold, KeyWait, LaneCall, RemoteCall, RemoteClient, RemoteOutcome};
 use crate::slots::Survey;
-use crate::wait;
+use crate::wait::{self, Uncounted};
 use crate::warm;
 use crate::worktree_record;
 
@@ -58,7 +58,7 @@ impl Lane {
 pub(super) struct KeyTaken {
     /// The key's lock; `None` for a client that takes none.
     pub(super) held: Option<OwnedMutexGuard>,
-    /// How long the run waited for it.
+    /// How long the run waited for it, the time its bound did not count left out ([`Bound::counted`]).
     pub(super) waited: Duration,
 }
 
@@ -241,42 +241,74 @@ pub(super) fn past_bound_line(host: Option<&str>, left: Option<f64>) -> String {
 
 /// The bound of a routed run's wait for its work folder's key or for this PC's desktop queue, which a live drain marker
 /// of any builder holds off ([`Run::take_key`], [`Run::wait_in_desktop_queue`]).
-struct Bound {
+pub(super) struct Bound {
     /// How long the wait may last while no marker stands.
     limit: Duration,
     /// Whether the limit ends the wait whatever marker stands: that of a run that holds a builder, whose one budget
     /// covers all its waits.
     firm: bool,
+    /// Whether the time a hold of any builder stands is not counted ([`drain::any_hold_stood`]), as a run behind it may hold
+    /// what this one waits for: not for a run on a commit's clock, nor for one that holds a builder
+    /// ([`Run::past_holds`]).
+    pub(super) past_holds: bool,
+    /// The time not counted.
+    uncounted: Uncounted,
     /// What the marker probe said of a marker it could not read, said once.
     marker_said: drain::ProbeSaid,
-    /// What the wait says once a marker holds its bound off: [`KEY_HELD_OFF_LINE`] or [`QUEUE_HELD_OFF_LINE`].
-    held_off: &'static str,
-    /// Whether the wait said `held_off`.
-    held_off_said: bool,
+    /// What the wait has yet to say of what keeps it up: [`KEY_LINES`] or [`QUEUE_LINES`].
+    lines: BoundLines,
+}
+
+/// What a bounded wait says, each once, of what keeps it up.
+#[derive(Clone, Copy)]
+pub(super) struct BoundLines {
+    /// A live drain marker holds its bound, which passed, off.
+    held_off: Option<&'static str>,
+    /// A hold keeps the time from counting.
+    uncounted: Option<&'static str>,
 }
 
 impl Bound {
-    fn new(limit: Duration, held_off: &'static str) -> Bound {
+    pub(super) fn new(limit: Duration, lines: BoundLines) -> Bound {
         Bound {
             limit,
             firm: false,
+            past_holds: false,
+            uncounted: Uncounted::default(),
             marker_said: drain::ProbeSaid::default(),
-            held_off,
-            held_off_said: false,
+            lines,
         }
+    }
+
+    /// Looks, `waited` into the wait, whether a hold under `state` keeps the time from counting.
+    fn uncounts(&mut self, waited: Duration, state: &Path, console: &mut Console) -> bool {
+        let stands = self.past_holds && drain::any_hold_stood(state, console, &mut self.marker_said);
+        self.uncounted.look(waited, stands);
+        stands
+    }
+
+    /// The part of a wait that took `waited` in all that counts, after a last look.
+    pub(super) fn counted(&mut self, waited: Duration, state: &Path, console: &mut Console) -> Duration {
+        self.uncounts(waited, state, console);
+        self.uncounted.counted(waited)
     }
 
     /// Whether a wait of `waited` is past the bound with no live drain marker under `state` holding it off: a run
     /// waiting behind a builder's drain may hold what this one waits for. A marker that holds the bound off is said
-    /// once, in the bound's own held-off line.
-    fn spent(&mut self, waited: Duration, state: &Path, console: &mut Console) -> bool {
-        if waited < self.limit {
+    /// once, in the bound's own held-off line. While a hold keeps the time from counting ([`Bound::past_holds`]) no wait is
+    /// past its bound, which is said once too.
+    pub(super) fn spent(&mut self, waited: Duration, state: &Path, console: &mut Console) -> bool {
+        if self.uncounts(waited, state, console) {
+            say_left(console, &mut self.lines.uncounted);
+            return false;
+        }
+        if self.uncounted.counted(waited) < self.limit {
             return false;
         }
         if self.firm || !drain::any_marker_stood(state, console, &mut self.marker_said) {
             return true;
         }
-        say_once(console, &mut self.held_off_said, self.held_off);
+        say_left(console, &mut self.lines.held_off);
         false
     }
 }
@@ -284,8 +316,11 @@ impl Bound {
 /// What a locked desktop run says as it starts to wait in this PC's desktop queue ([`Run::take_desktop_queue`]).
 const DESKTOP_QUEUE_WAITING_LINE: &str = "gate: waiting in this PC's desktop queue behind another locked desktop run";
 
-/// What a wait in this PC's desktop queue says once its bound passed and a live drain marker holds that bound off.
-const QUEUE_HELD_OFF_LINE: &str = "gate: still waiting in this PC's desktop queue past its bound: a builder's drain marker holds the bound off";
+/// What a wait in this PC's desktop queue says of what keeps it up.
+const QUEUE_LINES: BoundLines = BoundLines {
+    held_off: Some("gate: still waiting in this PC's desktop queue past its bound: a builder's drain marker holds the bound off"),
+    uncounted: Some("gate: still waiting in this PC's desktop queue: a measuring run holds a builder, so this time does not count"),
+};
 
 /// The locks a routed run holds for its whole remote attempt ([`Run::take_locks`]). Fields drop in declaration order:
 /// the work folder's key is let go first, then this PC's desktop queue, the reverse of their take.
@@ -312,12 +347,21 @@ pub(super) fn slept(period: Duration, interrupt: Option<Interrupt>) -> bool {
     }
 }
 
-/// What a wait for the worktree's key says once its bound passed and a live drain marker holds that bound off.
-const KEY_HELD_OFF_LINE: &str =
-    "gate: still waiting for the worktree's key past its bound: a routed run waits on a builder (its drain or a pending gate push)";
+/// What a wait for the worktree's key says of what keeps it up.
+pub(super) const KEY_LINES: BoundLines = BoundLines {
+    held_off: Some("gate: still waiting for the worktree's key past its bound: a routed run waits on a builder (its drain or a pending gate push)"),
+    uncounted: Some("gate: still waiting for the worktree's key: a measuring run holds a builder, so this time does not count"),
+};
 
 /// What the last line of a run that holds a builder says it waited for when its budget ended waiting for its work folder.
 const KEY_STAYED_HELD: &str = "another run kept this worktree's work folder";
+
+/// Says `line`, if it is still to say, which it then no longer is.
+fn say_left(console: &mut Console, line: &mut Option<&'static str>) {
+    if let Some(line) = line.take() {
+        console.wait(line);
+    }
+}
 
 /// Says `line` unless `said` says it was, and marks it said.
 fn say_once(console: &mut Console, said: &mut bool, line: &str) {
@@ -382,8 +426,8 @@ impl Run<'_> {
         {
             interrupt.raise();
         }
-        let (end, waited) = if let Some(end) = self.key_at_once(&call, remote, &mut plan, console) {
-            (end, Duration::ZERO)
+        let (end, waited, counted) = if let Some(end) = self.key_at_once(&call, remote, &mut plan, console) {
+            (end, Duration::ZERO, Duration::ZERO)
         } else {
             let line = key_waiting(&mut self.survey, &self.root.path, call.key, console);
             console.wait(&line);
@@ -393,13 +437,16 @@ impl Run<'_> {
             {
                 interrupt.raise();
             }
-            let bound = Bound {
+            let mut bound = Bound {
                 firm,
-                ..Bound::new(bound, KEY_HELD_OFF_LINE)
+                past_holds: self.past_holds(desktop),
+                ..Bound::new(bound, KEY_LINES)
             };
-            self.waited_key(&call, remote, &mut plan, bound, console)
+            let (end, waited) = self.waited_key(&call, remote, &mut plan, &mut bound, console);
+            (end, waited, bound.counted(waited, &self.root.path, console))
         };
         self.key_ended(end, (waited, bound, !lanes.is_empty()), remote, console)
+            .map(|taken| KeyTaken { waited: counted, ..taken })
     }
 
     /// How the routed run `remote` goes on once its take of a work folder ended as `end`, after `waited`, its key-wait
@@ -497,7 +544,7 @@ impl Run<'_> {
         call: &RemoteCall<'k>,
         remote: &RemoteRun,
         plan: &mut KeyPlan<'k>,
-        mut bound: Bound,
+        bound: &mut Bound,
         console: &mut Console,
     ) -> (KeyEnd, Duration) {
         let mut beat = Beat::new(self.request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
@@ -512,7 +559,7 @@ impl Run<'_> {
             }
             // A run of the worktree waiting behind a builder's drain may hold the key, which is the worktree's on every
             // builder: a live marker of any of them holds the bound off.
-            if self.key_wait_over(beat.waited(), (&mut bound, &mut past), console) {
+            if self.key_wait_over(beat.waited(), (&mut *bound, &mut past), console) {
                 return (KeyEnd::Busy, beat.waited());
             }
             if let Some(waited) = beat.due() {
@@ -534,10 +581,11 @@ impl Run<'_> {
     }
 
     /// Whether a wait of `waited` for the work folder ends busy: past its `bound` with nothing holding it off or lengthening
-    /// it (`past`), or, for a commit's stage, once its clock lets it wait no longer, whatever does.
+    /// it (`past`, which reads the counted part of the wait too), or, for a commit's stage, once its clock lets it wait no
+    /// longer, whatever does.
     fn key_wait_over(&self, waited: Duration, (bound, past): (&mut Bound, &mut PastBound<'_>), console: &mut Console) -> bool {
         self.staging.is_some_and(|stage| stage.wait(None).is_zero())
-            || (bound.spent(waited, &self.root.path, console) && !past.waits_on(waited, &self.root.path, console))
+            || (bound.spent(waited, &self.root.path, console) && !past.waits_on(bound.uncounted.counted(waited), &self.root.path, console))
     }
 
     /// What the wait for the work folder of `key` of the routed run `remote`, whose bound is `limit`, reads of the key's
@@ -602,6 +650,18 @@ impl Run<'_> {
         self.staging.is_some() || self.nesting.hook_of_commit()
     }
 
+    /// Whether a commit's clock bounds the waits of the run, a `desktop` run or not: a commit's stage, or a gate in a commit's
+    /// hooks that may run here. No hold keeps the time from counting for it.
+    pub(super) fn on_commit_clock(&self, desktop: bool) -> bool {
+        self.staged() && !wait::never_runs_here(self.request, desktop)
+    }
+
+    /// Whether the run's bounded waits do not count the time a hold stands ([`Bound::past_holds`]): not on a commit's clock,
+    /// nor for a run that holds a builder, whose one budget covers all its waits.
+    fn past_holds(&self, desktop: bool) -> bool {
+        !self.request.holds_builder() && !self.on_commit_clock(desktop)
+    }
+
     /// Takes this PC's desktop queue for the routed run `remote` when it is a locked desktop run
     /// ([`locked_desktop_run`]), before its work folder's key and any remote slot, so a run waiting for the builder's
     /// desktop holds neither: `Ok` with the queue's guard, `None` for any other run, and how long the run waited for it.
@@ -633,7 +693,8 @@ impl Run<'_> {
 
     /// Waits for this PC's desktop queue, the mutex `name`, for the locked desktop run `remote` in slices of
     /// [`KEY_WAIT_SLICE`], the console interrupt looked at between them, saying it still waits every heartbeat: `Ok`
-    /// with the queue's guard and how long the wait took. The bound is the run's ceiling ([`key_limit`]), which a live
+    /// with the queue's guard and how long the wait took, the time beside a hold left out.
+    /// The bound is the run's ceiling ([`key_limit`]), which a live
     /// drain marker holds off as for the key; past it the run ends as the builder's own desktop wait ends it, `desktop`,
     /// having said so. A queue that cannot be opened or taken ends it `busy`; a Ctrl+C ends it as an interrupted wait.
     fn wait_in_desktop_queue(
@@ -642,11 +703,17 @@ impl Run<'_> {
         name: &str,
         console: &mut Console,
     ) -> Result<(Option<OwnedMutexGuard>, Duration), Remotely> {
-        let mut bound = Bound::new(key_limit(self.request, true, true), QUEUE_HELD_OFF_LINE);
+        let mut bound = Bound {
+            past_holds: self.past_holds(true),
+            ..Bound::new(key_limit(self.request, true, true), QUEUE_LINES)
+        };
         let mut beat = Beat::new(self.request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
         loop {
             match remote::hold_mutex_waiting(name, self.host.interrupt, KEY_WAIT_SLICE) {
-                Ok(KeyHold::Held(held)) => return Ok((Some(held), beat.waited())),
+                Ok(KeyHold::Held(held)) => {
+                    let counted = bound.counted(beat.waited(), &self.root.path, console);
+                    return Ok((Some(held), counted));
+                }
                 Ok(KeyHold::Interrupted) => return Err(self.interrupted_queue_wait(beat.waited(), console)),
                 Ok(KeyHold::Busy) => {}
                 Err(line) => return Err(self.queue_failed(remote, &line, console)),

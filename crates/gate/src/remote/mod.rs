@@ -790,7 +790,8 @@ mod snapshot_only {
 /// until the path exists at the start of the call of that number, before its drain refusal; `interrupt-at <call>` raises
 /// the call's interrupt at the start of the call of that number, after its `wait-at` steps; `refuse-at <call> <reason>
 /// [<line>]` ends the call of that number, one no drain step ends, as that refusal, the box saying the line, and nothing
-/// else of it runs; `calls <path>` appends each call to that builder, a run or a drain poll, as one JSON object a line; a drain poll no drain step
+/// else of it runs; `run-called-at <call>` marks that refusal as the box's own at its run call; `calls <path>` appends
+/// each call to that builder, a run or a drain poll, as one JSON object a line; a drain poll no drain step
 /// ends performs only the `wait`, `interrupt`, `refuse` and `fail-start` steps, and admits the run when none refuses it. `on
 /// <alias>` starts a block of steps that run only for a call to that builder; the steps before the first `on` line run
 /// for every builder without a block of its own, and an alias has one block at most. `lost-after-start` marks the
@@ -876,6 +877,8 @@ mod scripted {
         InterruptAt(usize),
         /// Ends the client's call of this number as this refusal, the box saying the line.
         RefuseAt(usize, FallbackReason, Option<String>),
+        /// Marks the run call of the client's call of this number as begun when its `refuse-at` step refuses it.
+        RunCalledAt(usize),
         /// Appends each call to this file as it starts, one JSON object a line.
         Calls(PathBuf),
         /// Marks the run's call as begun, so a `refuse` step is the builder's own at the run call.
@@ -956,6 +959,7 @@ mod scripted {
                             status: REFUSED,
                             reason: Some(*reason),
                             lines: line.iter().cloned().collect(),
+                            run_called: steps.contains(&Step::RunCalledAt(calls)),
                             ..RemoteOutcome::default()
                         }),
                         _ => None,
@@ -1125,6 +1129,10 @@ mod scripted {
                 .map(Step::InterruptAt)
                 .map_err(|_| format!("interrupt-at takes a call's number, got '{operand}'")),
             "refuse-at" => refuse_at(operand),
+            "run-called-at" => operand
+                .parse()
+                .map(Step::RunCalledAt)
+                .map_err(|_| format!("run-called-at takes a call's number, got '{operand}'")),
             "calls" => Ok(Step::Calls(PathBuf::from(operand))),
             "spent" => operand
                 .parse()
@@ -1257,6 +1265,7 @@ mod scripted {
             | Step::WaitAt(..)
             | Step::InterruptAt(_)
             | Step::RefuseAt(..)
+            | Step::RunCalledAt(_)
             | Step::Calls(_)
             | Step::Spent(_) => {}
         }

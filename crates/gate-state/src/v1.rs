@@ -153,6 +153,37 @@ pub fn drain_marker_dir(root: &Path, id: Option<&str>) -> PathBuf {
     drain_dir(root).join(id.unwrap_or(HOST_POOL))
 }
 
+/// The folder of the measuring markers, `<root>\remote\critical`: one folder a builder ([`measuring_marker_dir`]).
+#[must_use]
+pub fn measuring_dir(root: &Path) -> PathBuf {
+    remote_dir(root).join("critical")
+}
+
+/// The folder of the measuring markers of the builder whose id is `id`, `<root>\remote\critical\<id>`, or
+/// `<root>\remote\critical\host` for `host`, which has none. A critical run holds one file of it, `<pid>-<session>`, open
+/// sharing reading alone from before it first calls that builder to the end of its attempt there, so a file that opens
+/// for writing is dead. The file is one JSON object, the run's `repo` and `command`.
+#[must_use]
+pub fn measuring_marker_dir(root: &Path, id: Option<&str>) -> PathBuf {
+    debug_assert_builder_id(id);
+    measuring_dir(root).join(id.unwrap_or(HOST_POOL))
+}
+
+/// The folder of the hold-wait markers, `<root>\remote\critical-waiting`: one folder a builder ([`hold_wait_marker_dir`]).
+#[must_use]
+pub fn hold_wait_dir(root: &Path) -> PathBuf {
+    remote_dir(root).join("critical-waiting")
+}
+
+/// The folder of the hold-wait markers of the builder whose id is `id`, `<root>\remote\critical-waiting\<id>`, or
+/// `<root>\remote\critical-waiting\host` for `host`, which has none. A run that waits for a critical run to let that
+/// builder go holds one file of it, `<pid>-<session>`, open sharing nothing, so a file that opens is dead.
+#[must_use]
+pub fn hold_wait_marker_dir(root: &Path, id: Option<&str>) -> PathBuf {
+    debug_assert_builder_id(id);
+    hold_wait_dir(root).join(id.unwrap_or(HOST_POOL))
+}
+
 /// The pending marker of the work folder `key`, `<root>\remote\<key>.outputs-pending`, whichever builder the run went
 /// to, since it says the PC's outputs may be wrong: written before a routed run with output globs makes its run call
 /// and removed once its outputs step completes, so the next routed run of that worktree, on any builder, asks for every

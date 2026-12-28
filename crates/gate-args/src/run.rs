@@ -71,6 +71,8 @@ pub(crate) enum ValueOption {
     #[cfg(feature = "test-seams")]
     RemoteWaitMs,
     #[cfg(feature = "test-seams")]
+    HoldWaitMs,
+    #[cfg(feature = "test-seams")]
     KeyWaitMs,
     #[cfg(feature = "test-seams")]
     Lanes,
@@ -419,6 +421,7 @@ impl RunBuilder {
             | ValueOption::InterruptAfterSamples
             | ValueOption::RemoteClient
             | ValueOption::RemoteWaitMs
+            | ValueOption::HoldWaitMs
             | ValueOption::KeyWaitMs
             | ValueOption::Lanes
             | ValueOption::GitLimitMs
@@ -489,6 +492,7 @@ impl RunBuilder {
             ValueOption::InterruptAfterSamples => seams.interrupt_after_samples = Some(values::above_zero(spelled, value)?),
             ValueOption::RemoteClient => seams.remote_client = Some(PathBuf::from(value)),
             ValueOption::RemoteWaitMs => seams.remote_wait_ms = Some(values::above_zero(spelled, value)?),
+            ValueOption::HoldWaitMs => seams.hold_wait_ms = Some(values::above_zero(spelled, value)?),
             ValueOption::KeyWaitMs => seams.key_wait_ms = Some(values::above_zero(spelled, value)?),
             ValueOption::Lanes => seams.lanes = Some(values::in_range(spelled, value, 1, 3)?),
             ValueOption::GitLimitMs => seams.git_limit_ms = Some(values::above_zero(spelled, value)?),

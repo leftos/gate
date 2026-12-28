@@ -16107,6 +16107,11 @@ const TWO_BUILDER_CEILING: u64 = 7200;
 /// hooks here. Asserts the commit was made with them; its outcome, and the ceiling the second builder was sent, `None`
 /// when it was never called.
 fn two_builder_stage(name: &str, first: &[&str]) -> (Outcome, Option<u64>) {
+    two_builder_stage_on(name, first, ("60000", |_| ()))
+}
+
+/// [`two_builder_stage`] with the stage's budget for remote waits `wait_ms`, once `before` readied the case.
+fn two_builder_stage_on(name: &str, first: &[&str], (wait_ms, before): (&str, impl FnOnce(&Case))) -> (Outcome, Option<u64>) {
     let case = stage_case(name, &["write", "a.txt", "fixed"]);
     let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
     let routing = json!({
@@ -16125,10 +16130,12 @@ fn two_builder_stage(name: &str, first: &[&str]) -> (Outcome, Option<u64>) {
     fs::write(&steps, script.join("\n")).expect("the step file can be written");
     let steps = shown(&steps);
     let ceiling = TWO_BUILDER_CEILING.to_string();
-    let mut words = routed_words("out.log", &steps, &[], &STAGE_COMMIT);
+    let extra = ["--test-remote-wait-ms", wait_ms, "--test-drain-poll-ms", "20"];
+    let mut words = routed_words("out.log", &steps, &extra, &STAGE_COMMIT);
     assert_eq!(words[3], "--timeout", "the ceiling's value follows it");
     words[4] = &ceiling;
     let base = git_out(&case, &[], &["rev-parse", "HEAD"]);
+    before(&case);
 
     let outcome = finish(with_prek(&case, case.gate(&words)));
 
@@ -16176,6 +16183,96 @@ fn a_commit_stage_sends_the_next_builder_the_ceiling_that_is_left() {
         sent <= TWO_BUILDER_CEILING - 600 && sent > TWO_BUILDER_CEILING / 2,
         "it is sent the ceiling less the time spent: {sent}"
     );
+}
+
+/// Holds `host` in the case's state root as a critical run's measuring marker does, until the file is dropped.
+fn measured(case: &Case, host: &str) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let id = if host == HOST {
+        "host".to_owned()
+    } else {
+        gate_router::builder_id(host)
+    };
+    let folder = case.root().join("remote").join("critical").join(id);
+    fs::create_dir_all(&folder).expect("the marker folder can be made");
+    let path = folder.join("1-0123456789abcdef0123456789abcdef");
+    fs::write(&path, r#"{"repo":"measured","command":"bench"}"#).expect("the marker can be written");
+    // FILE_SHARE_READ
+    let held = fs::OpenOptions::new().read(true).write(true).share_mode(1).open(&path);
+    held.expect("the marker can be held")
+}
+
+/// A commit's stage whose first builder a measuring run holds goes to the next; with both held it waits its short budget
+/// and runs its hooks here.
+#[test]
+fn a_critical_hold_sends_a_commit_stage_to_the_next_builder_then_here() {
+    for (name, held) in [
+        ("client-stage-held-elsewhere", &[STAGE_FIRST][..]),
+        ("client-stage-held-here", &[STAGE_FIRST, HOST]),
+    ] {
+        let mut markers = Vec::new();
+        let (outcome, sent) = two_builder_stage_on(name, &[], ("200", |case| markers.extend(held.iter().map(|host| measured(case, host)))));
+        drop(markers);
+
+        let passed = "gate: not trying win-2: held for a measuring run of measured";
+        assert!(outcome.stderr.lines().any(|line| line == passed), "{outcome:?}");
+        assert_eq!(sent.is_some(), held.len() == 1, "{outcome:?}");
+        let waits = lines_holding(&outcome.stderr, "gate: waiting for win-2: held for a measuring run of measured");
+        assert!(waits >= 1 && !outcome.stderr.contains("not run"), "{outcome:?}");
+    }
+}
+
+/// A commit's stage keeps its own bounds beside a hold: the run that holds the work folder waits behind a measuring run, and
+/// the stage's bound ends its wait for it, so the commit runs its hooks here.
+#[test]
+fn a_commit_stage_behind_the_work_folder_of_a_held_back_run_keeps_its_bound() {
+    let case = stage_case("client-stage-held-key", &["write", "a.txt", "fixed"]);
+    let marker = measured(&case, HOST);
+    let first_steps = ssh_steps(&case, "first", &["ok", "ok"]);
+    let first = start(client_gate(&case, "first.log", &first_steps, &[r".\tool.exe", "out", "ran there"]));
+    first.wait_for_stderr("gate: waiting for builder: held for a measuring run of measured");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "100", "--test-remote-wait-ms", "3600000"],
+        ..Tuned::default()
+    };
+
+    let outcome = finish(stage_gate_tuned(&case, &steps, &tuned));
+    first.kill();
+    drop(marker);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(&outcome.stderr, &[STAGE_START, BUSY_LINE]);
+    assert!(!outcome.stderr.contains("this time does not count"), "{outcome:?}");
+    assert!(local_hooks_ran(&case), "the commit ran its hooks here: {outcome:?}");
+    assert_eq!(calls(&steps), Vec::<String>::new(), "the stage made no ssh call: {outcome:?}");
+}
+
+/// Both builders' pools are full of runs that wait for a measuring run: the stage waits its short budget for a slot, and the
+/// commit runs its hooks here.
+#[test]
+fn a_commit_stage_behind_pools_full_of_held_back_runs_keeps_its_bound() {
+    let mut waiters = Vec::new();
+    let (outcome, sent) = two_builder_stage_on(
+        "client-stage-held-pool",
+        &[],
+        ("200", |case| {
+            for host in [STAGE_FIRST, HOST] {
+                let steps = shown(&crate::routing::stub(case, &["refuse critical"]));
+                let log = format!("{host}.log");
+                let waiter = case.start(&routed_words(&log, &steps, &["--builder", host], &[r".\tool.exe", "out", "hi"]));
+                waiter.wait_for_stderr(&format!("gate: waiting for {host}: held for a measuring run"));
+                waiters.push(waiter);
+            }
+        }),
+    );
+    for waiter in waiters {
+        waiter.kill();
+    }
+
+    assert_eq!(sent, None, "{outcome:?}");
+    assert!(outcome.stderr.contains(" full; running here"), "{outcome:?}");
 }
 
 /// The box refuses the stage `tools` after its checkout, the repo's stage preparation failed, before the command starts:
@@ -16801,6 +16898,103 @@ fn a_desktop_queue_wait_past_the_ceiling_ends_the_run_and_never_runs_here() {
     assert!(!marker.exists(), "the command never ran here: {outcome:?}");
     let events = own(&case, pid);
     assert!(named(&events, "take").iter().all(|take| take["remote"] != true), "{events:#?}");
+}
+
+/// Holds the hold-wait marker of `host`'s builder in the case's state root, as a run waiting for a measuring run does, until
+/// the file is dropped.
+fn hold_waited(case: &Case) -> fs::File {
+    let folder = case.root().join("remote").join("critical-waiting").join("host");
+    fs::create_dir_all(&folder).expect("the marker folder can be made");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true).share_mode(0);
+    options
+        .open(folder.join("1-0123456789abcdef0123456789abcdef"))
+        .expect("the marker can be held")
+}
+
+/// A run that never runs here has one budget for its waits on this PC and for a remote slot. The time beside a hold spends
+/// none of it: past a wait longer than the whole budget the run still waits for a slot, which one with nothing left would not.
+#[test]
+fn a_locked_desktop_run_has_its_whole_budget_left_after_a_hold_in_the_desktop_queue() {
+    let case = desktop_case("client-desktop-queue-held", false);
+    let go = case.folder().join("go");
+    let steps = shown(&crate::routing::stub(&case, &[&format!("wait {}", shown(&go))]));
+    let holder = case.start(&routed_words("holder.log", &steps, &[], &[r".\tool.exe", "out", "hi"]));
+    holder.wait_for_journal_event("take");
+    let (queue, hold) = (hold_desktop_queue(&case), hold_waited(&case));
+    let extra = [
+        "--test-key-wait-ms",
+        "100",
+        "--test-remote-wait-ms",
+        "100",
+        "--test-heartbeat-ms",
+        "200",
+        "--test-poll-ms",
+        "20",
+    ];
+    let (running, marker) = start_marking(&case, "out.log", &["out ran there", "status 0"], &extra, "3600");
+    running.wait_for_stderr(DESKTOP_STILL_QUEUED);
+    drop(queue);
+    running.wait_for_stderr(REMOTE_WAITING);
+    let_file_go(&go);
+    assert_eq!(holder.finish().code, Some(0));
+    let outcome = running.finish();
+    drop(hold);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(outcome.stdout.contains("ran there") && !marker.exists(), "{outcome:?}");
+    let line = "gate: still waiting in this PC's desktop queue: a measuring run holds a builder, so this time does not count";
+    assert_eq!(outcome.stderr.lines().filter(|said| *said == line).count(), 1, "{outcome:?}");
+}
+
+/// Makes the file `go` a scripted client waits for.
+fn let_file_go(go: &Path) {
+    fs::write(go, "").expect("the go file can be made");
+}
+
+/// As for the desktop queue, for the work folder of a run given an option only a builder can do.
+#[test]
+fn a_run_only_a_builder_can_do_has_its_whole_budget_left_after_a_hold_in_its_key_wait() {
+    for (name, option, value) in [
+        ("client-key-held-lock", "--lock", "mac-signing"),
+        ("client-key-held-godot", "--godot", "4.8.0"),
+    ] {
+        let case = client_case_of(name, 1);
+        let go = case.folder().join("go.log");
+        let steps = shown(&crate::routing::stub(&case, &[&format!("wait {}", shown(&go))]));
+        let holder = case.start(&routed_words("holder.log", &steps, &[], &[r".\tool.exe", "out", "hi"]));
+        holder.wait_for_journal_event("take");
+        let (key, hold) = (hold_folder_mutex(&case, &base_key(&case)), hold_waited(&case));
+        let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+        let extra = [
+            "--test-key-wait-ms",
+            "100",
+            "--test-remote-wait-ms",
+            "100",
+            "--test-heartbeat-ms",
+            "200",
+            option,
+            value,
+        ];
+        let tuned = Tuned {
+            extra: &extra,
+            ..Tuned::default()
+        };
+        let running = start(client_gate_tuned(
+            &case,
+            "second.log",
+            &steps,
+            &tuned,
+            &[r".\tool.exe", "out", "ran there"],
+        ));
+        running.wait_for_stderr("gate: still waiting for this worktree's work folder");
+        drop(key);
+        running.wait_for_stderr(REMOTE_WAITING);
+        running.kill();
+        let_file_go(&go);
+        assert_eq!(holder.finish().code, Some(0));
+        drop(hold);
+    }
 }
 
 /// The line a desktop run says when its builder's helper was replaced, before it tries that builder once more.

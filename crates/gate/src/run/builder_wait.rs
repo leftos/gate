@@ -1,7 +1,8 @@
-//! The waits on a builder before or between calls: its drain, a pending push, a full pool.
+//! The waits on a builder before or between calls: its drain, a pending push, a full pool, a critical run that holds it.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use gate_wire::build_version;
@@ -13,28 +14,31 @@ use jiff::Timestamp;
 
 use crate::console::Console;
 use crate::installed;
-use crate::remote::drain::{self, Drain, utc_clock};
+use crate::remote::drain::{self, Drain, HELD_FOR, MarkerKind, Measuring, utc_clock};
 use crate::remote::{RemoteCall, RemoteClient, RemoteOutcome};
 use crate::wait;
 
 use super::commit_stage::StageClock;
 use super::key_wait::{Beat, slept};
+use super::remote_call::Kept;
 
 /// The outcome a routed run of `request` goes on with once `first`, the outcome of its `call`, ended: `first` itself,
 /// unless the builder's drain refused it. Then the run waits behind the drain, its key and remote slot kept: it says
 /// the waiting line and the still-waiting line every heartbeat, and polls the builder ([`RemoteClient::poll_drain`])
-/// every drain poll, each poll's barrier the last one seen. An unreachable poll is still waiting, said in the log only,
+/// every drain poll, more slowly while a critical run of this PC holds the builder ([`Asks`]), each poll's barrier the
+/// last one seen. An unreachable poll is still waiting, said in the log only,
 /// until that barrier lapses, and is the outcome after. Any other poll the drain does not refuse starts a fresh attempt,
 /// whose outcome it is, unless the drain refused that attempt too, which says the waiting line again and waits again
 /// from the poll; a poll whose preflight passed is the builder's admission, and says the run's admitted line first.
 /// While it waits it holds its drain marker ([`drain::Marker`]), let go once the wait ends. `run_called` is set once
 /// `first` or any attempt of the wait began its run call, a wait a Ctrl+C ends included. `None` for a Ctrl+C during
-/// the wait. A commit's `stage` waits no longer than its clock lets it, and is then refused `full`.
-pub(super) fn behind_drain(
+/// the wait. A commit's `stage` waits no longer than its clock lets it, and is then refused `full`. `measures` is whether
+/// the run is itself the critical run that holds the builder.
+fn behind_drain(
     client: &mut dyn RemoteClient,
     call: &RemoteCall<'_>,
     first: RemoteOutcome,
-    (request, run_called, stage): (&RunRequest, &mut bool, Option<StageClock>),
+    (request, run_called, stage, measures): (&RunRequest, &mut bool, Option<StageClock>, bool),
     console: &mut Console,
 ) -> Option<Behind> {
     *run_called |= first.run_called;
@@ -45,14 +49,14 @@ pub(super) fn behind_drain(
         });
     };
     let mut wait = DrainWait {
-        poll: request.test_seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis),
+        asks: Asks::of(request, measures),
         beat: Beat::new(request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis)),
         stage,
         noted: HashSet::new(),
     };
     loop {
         console.wait(&drain_waiting_line(drain));
-        let marker = held_marker(call, console);
+        let marker = held_marker(HoldSite::of(call), MarkerKind::Drain, console);
         let waited = waited_out(client, call, drain, &mut wait, console);
         end_marker(marker, console);
         let passed = match waited? {
@@ -107,6 +111,9 @@ fn call_again(client: &mut dyn RemoteClient, call: &RemoteCall<'_>, stage: Optio
 pub(super) struct SlotWait<'w> {
     pub(super) request: &'w RunRequest,
     pub(super) left: Duration,
+    /// The budget the run kept for a hold ([`Kept`]), and what is left with it, given back as a wait behind one begins; `None`
+    /// for a run that kept none, or gets none back.
+    pub(super) kept: Option<(Duration, &'w mut Kept)>,
     pub(super) waited: &'w mut Duration,
     /// The clock of a commit's stage, which bounds its slot and drain waits; `None` for any other run.
     pub(super) stage: Option<StageClock>,
@@ -118,6 +125,8 @@ pub(super) struct SlotWait<'w> {
     /// The wait of a run that holds its builder ([`RunRequest::holds_builder`]), which waits for the builder to empty in
     /// place of a slot there; `None` for any other run.
     pub(super) emptying: Option<Emptying<'w>>,
+    /// The waits of the attempt behind critical runs that hold the builder.
+    pub(super) holds: Holds<'w>,
 }
 
 /// Whether a routed run may wait for a pending gate push after its builder refused it `version`: never a commit's
@@ -258,16 +267,17 @@ impl PushWatch {
 
 /// Waits for the pending gate push to bring the builder of `call`, which refused the run `version`, to this gate's own
 /// build, its key and remote slot kept and its drain marker ([`drain::Marker`]) held throughout, so runs queued behind
-/// it hold their bounds off; the poll and heartbeat read from the seams of `request` as [`SlotWait`] says. It says the
+/// it hold their bounds off; the poll and heartbeat read from the seams of `request` as [`SlotWait`] says, the poll slower
+/// while a critical run of this PC, other than this one when it `measures`, holds the builder ([`Asks`]). It says the
 /// waiting line, and each pass sleeps a drain poll, never past the marker's deadline, says the still-waiting line when
 /// a heartbeat is due, judges the marker of `watch` and, while it is still this build's and fresh, polls the builder's
 /// preflight alone ([`RemoteClient::poll_drain`]). A poll refused `version` keeps waiting; a poll the drain refused is
 /// [`PushEnd::Drained`]; any other poll, or a marker no longer this build's and fresh, said, is [`PushEnd::Recall`],
 /// and the run calls the builder again. Its time counts into no remote budget. `None` for a Ctrl+C during the wait.
-pub(super) fn behind_push(
+fn behind_push(
     client: &mut dyn RemoteClient,
     call: &RemoteCall<'_>,
-    (request, watch): (&RunRequest, &mut PushWatch),
+    (request, watch, measures): (&RunRequest, &mut PushWatch, bool),
     console: &mut Console,
 ) -> Option<PushEnd> {
     let alias = &call.builder.alias;
@@ -275,8 +285,8 @@ pub(super) fn behind_push(
     console.wait(&format!(
         "gate: waiting for the pending gate push to bring the builder {alias} to gate {own}"
     ));
-    let marker = held_marker(call, console);
-    let ended = pushed_out(client, call, (request, watch), console);
+    let marker = held_marker(HoldSite::of(call), MarkerKind::Drain, console);
+    let ended = pushed_out(client, call, (request, watch, measures), console);
     end_marker(marker, console);
     ended
 }
@@ -285,14 +295,15 @@ pub(super) fn behind_push(
 fn pushed_out(
     client: &mut dyn RemoteClient,
     call: &RemoteCall<'_>,
-    (request, watch): (&RunRequest, &mut PushWatch),
+    (request, watch, measures): (&RunRequest, &mut PushWatch, bool),
     console: &mut Console,
 ) -> Option<PushEnd> {
     let alias = &call.builder.alias;
     let own = build_version();
-    let poll = request.test_seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis);
+    let mut asks = Asks::of(request, measures);
     let mut beat = Beat::new(request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
     loop {
+        let poll = asks.pause(HoldSite::of(call), console);
         if !slept(nap(poll, watch.deadline(), Instant::now()), call.interrupt) {
             return None;
         }
@@ -319,6 +330,40 @@ fn pushed_out(
     }
 }
 
+/// How often a wait for the builder's drain or for a pending push asks the builder.
+pub(super) struct Asks {
+    /// The drain poll.
+    pub(super) every: Duration,
+    /// The pause while a critical run of this PC measures there, which each ask disturbs: well within the time the box keeps
+    /// a waiter's place in line after its last ask.
+    pub(super) held: Duration,
+    /// Whether the run is itself that critical run, which disturbs nobody.
+    measures: bool,
+    said: drain::ProbeSaid,
+}
+
+impl Asks {
+    /// The pauses of a run of `request`, both `--test-drain-poll-ms` where it is given.
+    pub(super) fn of(request: &RunRequest, measures: bool) -> Asks {
+        let seam = request.test_seams.drain_poll_ms.map(Duration::from_millis);
+        Asks {
+            every: seam.unwrap_or(wait::DRAIN_POLL),
+            held: seam.unwrap_or(wait::HOLD_POLL),
+            measures,
+            said: drain::ProbeSaid::default(),
+        }
+    }
+
+    /// The pause before the next ask of the builder at `site`.
+    pub(super) fn pause(&mut self, site: HoldSite<'_>, console: &mut Console) -> Duration {
+        if !self.measures && drain::measuring_now(site.state, site.id, console, &mut self.said).is_some() {
+            self.held
+        } else {
+            self.every
+        }
+    }
+}
+
 /// How a routed run's wait for a pending gate push ([`behind_push`]) ended, when no Ctrl+C ended it.
 pub(super) enum PushEnd {
     /// A poll that was no `version` refusal, or a marker no longer the run's: the run calls the builder again.
@@ -333,10 +378,11 @@ pub(super) enum PushEnd {
 fn after_push(
     client: &mut dyn RemoteClient,
     call: &RemoteCall<'_>,
-    (request, watch, run_called): (&RunRequest, &mut PushWatch, &mut bool),
+    (request, watch, measures): (&RunRequest, &mut PushWatch, bool),
+    run_called: &mut bool,
     console: &mut Console,
 ) -> Option<(RemoteOutcome, Option<Instant>)> {
-    match behind_push(client, call, (request, watch), console)? {
+    match behind_push(client, call, (request, watch, measures), console)? {
         PushEnd::Drained(polled) => Some((*polled, None)),
         PushEnd::Recall => {
             let admitted = Instant::now();
@@ -351,7 +397,9 @@ fn after_push(
 /// attempt is judged in turn: one the builder's drain refused waits behind the drain ([`behind_drain`]), unbounded by
 /// the remote budget but for a commit's stage; one the builder refused `full` while some of the budget is `left` waits for a slot there
 /// ([`behind_full`]), or, for a run that holds its builder, for the builder to empty ([`Emptying::wait`]), whose own time
-/// alone counts into the `waited` of `wait`; one the builder refused `version` while
+/// alone counts into the `waited` of `wait`; one refused `critical` waits for the run that holds the builder to end
+/// ([`Holds::wait`]) unless the run goes elsewhere ([`Holds::waits_on`]), with the budget it `kept` left after;
+/// one the builder refused `version` while
 /// the push-pending marker of `wait` is fresh and names this gate's build waits for the push ([`behind_push`]), its time
 /// counted into no budget; any other is the outcome. A slot or push wait a poll ends, or a push wait whose marker stops
 /// being this build's, calls the builder once more, and the builder admitted the run just before the last such call, or
@@ -365,74 +413,152 @@ pub(super) fn after_waits(
 ) -> Option<Behind> {
     let SlotWait {
         request,
-        left,
+        mut left,
+        mut kept,
         waited,
         stage,
         run_called,
         pending,
-        mut emptying,
+        emptying,
+        holds,
     } = wait;
     let mut watch = pending.map(PushWatch::new);
+    let mut waits = BuilderWaits {
+        request,
+        stage,
+        emptying,
+        holds,
+    };
     let (mut outcome, mut admitted, mut spent) = (first, None, Duration::ZERO);
-    loop {
-        let behind = behind_drain(client, call, outcome, (request, &mut *run_called, stage), console)?;
+    let behind = loop {
+        let measures = waits.holds.own.is_some();
+        let behind = behind_drain(client, call, outcome, (request, &mut *run_called, stage, measures), console)?;
         admitted = behind.admitted.or(admitted);
         outcome = behind.outcome;
         if let Some(watch) = watch.as_mut()
             && watch.waits_on(&outcome, call, console)
         {
-            let (next, at) = after_push(client, call, (request, watch, &mut *run_called), console)?;
+            let (next, at) = after_push(client, call, (request, watch, measures), &mut *run_called, console)?;
             outcome = next;
             admitted = at.or(admitted);
             continue;
         }
         let rest = left.saturating_sub(spent);
         let rest = stage.map_or(rest, |stage| stage.wait(Some(rest)));
-        let waits = match emptying.as_mut() {
+        if waits.hold_bound(&outcome, rest, call).is_some()
+            && let Some((whole, value)) = kept.take().and_then(|(whole, kept)| Some((whole, kept.give_back()?)))
+        {
+            (left, spent, *waited) = (whole, Duration::ZERO, value);
+        }
+        let (went, took) = waits.go_on((client, call), (outcome, rest), &mut *run_called, console)?;
+        spent += took;
+        *waited += took;
+        match went {
+            Went::NoWait(outcome) => break Behind { outcome, admitted },
+            // A run that falls back from its wait was never admitted, whatever call an earlier poll admitted.
+            Went::Ended(outcome) => break Behind { outcome, admitted: None },
+            Went::On { outcome: next, admitted: at } => {
+                outcome = next;
+                admitted = at.or(admitted);
+            }
+        }
+    };
+    waits.holds.let_go(console);
+    Some(behind)
+}
+
+/// The waits of one attempt for its builder's slot, for it to empty, and for a critical run that holds it to end.
+struct BuilderWaits<'w> {
+    request: &'w RunRequest,
+    stage: Option<StageClock>,
+    emptying: Option<Emptying<'w>>,
+    holds: Holds<'w>,
+}
+
+/// How a run goes on after an outcome one of [`BuilderWaits`] may be for.
+enum Went {
+    /// None of them is: the outcome is the attempt's.
+    NoWait(RemoteOutcome),
+    /// The wait ended the attempt with this refusal.
+    Ended(RemoteOutcome),
+    /// The outcome the run is judged by next, a poll's or that of the call it made, and when the builder admitted that call.
+    On { outcome: RemoteOutcome, admitted: Option<Instant> },
+}
+
+impl BuilderWaits<'_> {
+    /// How long the run waits behind a hold after `outcome`, `rest` being left of the remote budget ([`Holds::waits_on`]).
+    fn hold_bound(&self, outcome: &RemoteOutcome, rest: Duration, call: &RemoteCall<'_>) -> Option<Duration> {
+        let stays = self.emptying.as_ref().is_some_and(|emptying| *emptying.stays);
+        self.holds.waits_on(outcome, (stays, rest), call)
+    }
+
+    /// Waits after `outcome` as [`after_waits`] says, `rest` being left of the remote budget: how the run goes on, and the
+    /// time that counts into that budget; `run_called` is set once a call made here began its run call. `None` for a Ctrl+C.
+    fn go_on(
+        &mut self,
+        (client, call): (&mut dyn RemoteClient, &RemoteCall<'_>),
+        (outcome, rest): (RemoteOutcome, Duration),
+        run_called: &mut bool,
+        console: &mut Console,
+    ) -> Option<(Went, Duration)> {
+        let begun = Instant::now();
+        if let Some(bound) = self.hold_bound(&outcome, rest, call) {
+            let ended = self.holds.wait(Some((client, call)), outcome, bound, console);
+            let counted = self.holds.count(begun.elapsed());
+            let went = self.holds.after((client, call), ended?, (self.stage, run_called), console);
+            return Some((went, counted));
+        }
+        self.slot_waited((client, call), (outcome, rest), run_called, console)
+    }
+
+    /// [`BuilderWaits::go_on`] for a slot of the builder, or for it to empty, all of whose time counts; the time of the call
+    /// it makes once the wait ended is no wait.
+    fn slot_waited(
+        &mut self,
+        (client, call): (&mut dyn RemoteClient, &RemoteCall<'_>),
+        (outcome, rest): (RemoteOutcome, Duration),
+        run_called: &mut bool,
+        console: &mut Console,
+    ) -> Option<(Went, Duration)> {
+        let waits = match self.emptying.as_mut() {
             Some(emptying) => emptying.waits_on(&outcome, call),
             None => waits_for_slot(&outcome, rest, call),
         };
         if !waits {
-            return Some(Behind { outcome, admitted });
+            return Some((Went::NoWait(outcome), Duration::ZERO));
         }
         let begun = Instant::now();
-        let ended = match emptying.as_mut() {
+        let ended = match self.emptying.as_mut() {
             Some(emptying) => emptying.wait(client, call, (outcome, rest), console),
-            None => behind_full(client, call, outcome, (request, rest), console),
+            None => behind_full(client, (call, &mut self.holds), outcome, (self.request, rest), console),
         };
         let took = begun.elapsed();
-        spent += took;
-        *waited += took;
-        match ended? {
-            // A run that falls back from its wait was never admitted, whatever call an earlier poll admitted.
-            SlotEnd::Spent(refused) | SlotEnd::Refused(refused) => {
-                return Some(Behind {
-                    outcome: refused,
-                    admitted: None,
-                });
-            }
-            SlotEnd::Drained(polled) => outcome = polled,
+        let went = match ended? {
+            SlotEnd::Spent(refused) | SlotEnd::Refused(refused) => Went::Ended(refused),
+            SlotEnd::Again(outcome) => Went::On { outcome, admitted: None },
             SlotEnd::Polled => {
-                admitted = Some(Instant::now());
-                outcome = call_again(client, call, stage);
+                let admitted = Some(Instant::now());
+                let outcome = call_again(client, call, self.stage);
                 *run_called |= outcome.run_called;
+                Went::On { outcome, admitted }
             }
-        }
+        };
+        Some((went, took))
     }
 }
 
 /// Whether the run of `call` waits for a slot on its builder after `outcome`: the builder refused it `full`, some of the
 /// run's remote budget is `left`, and no Ctrl+C was raised during the call, which then ends the run as it would end it.
 fn waits_for_slot(outcome: &RemoteOutcome, left: Duration, call: &RemoteCall<'_>) -> bool {
-    builder_full(outcome) && !left.is_zero() && !call.interrupt.is_some_and(Interrupt::is_raised)
+    outcome.fallback() == Some(FallbackReason::Full) && !left.is_zero() && !call.interrupt.is_some_and(Interrupt::is_raised)
 }
 
 /// How a routed run's wait for a slot on its builder ([`behind_full`]) ended, when no Ctrl+C ended it.
 pub(super) enum SlotEnd {
     /// A poll neither the builder's pool nor its drain refused: the run calls the builder again.
     Polled,
-    /// A poll the builder's drain refused, this one: the run waits behind the drain.
-    Drained(RemoteOutcome),
+    /// A poll the builder's drain or a run that holds the builder refused, this one: the run waits behind that.
+    Again(RemoteOutcome),
     /// The budget was spent: the run is refused `full`, with the outcome of the call that started the wait, or, for a wait
     /// for the builder to empty, with the last outcome that said what it waited for.
     Spent(RemoteOutcome),
@@ -475,8 +601,6 @@ pub(super) struct Emptying<'w> {
     beat: Beat,
     /// How long the builder may go without an answer ([`unanswered`]) before the wait ends.
     unanswered: Duration,
-    /// Whether another builder is left for a run refused `critical`, which then goes there rather than wait.
-    elsewhere: bool,
     /// Set once the builder said it holds the run's claim while its work ends: the run then never leaves it.
     stays: &'w mut bool,
     /// The last outcome that said what the run waits for; `None` before the wait starts.
@@ -489,15 +613,13 @@ pub(super) struct Emptying<'w> {
 
 impl<'w> Emptying<'w> {
     /// The wait of a run of `request`, whose seams set its poll and heartbeat as [`SlotWait`] says, which gives up on a
-    /// builder silent for `unanswered`; `elsewhere` when another builder is left, and `stays` set once it may no longer go
-    /// there.
-    pub(super) fn new(request: &RunRequest, unanswered: Duration, elsewhere: bool, stays: &'w mut bool) -> Emptying<'w> {
+    /// builder silent for `unanswered`; `stays` set once it may no longer go to another builder.
+    pub(super) fn new(request: &RunRequest, unanswered: Duration, stays: &'w mut bool) -> Emptying<'w> {
         let seams = &request.test_seams;
         Emptying {
             poll: seams.drain_poll_ms.map_or(wait::DRAIN_POLL, Duration::from_millis),
             beat: Beat::new(seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis)),
             unanswered,
-            elsewhere,
             stays,
             last: None,
             said: String::new(),
@@ -505,30 +627,29 @@ impl<'w> Emptying<'w> {
         }
     }
 
-    /// Whether the run of `call` waits after `outcome`: the builder's other work goes on, another run holds the builder and
-    /// no other builder is left, or, once the wait has started, the builder does not answer. Never after a Ctrl+C raised
+    /// Whether the run of `call` waits after `outcome`: the builder's other work goes on, or, once the wait has started, the
+    /// builder does not answer. Never after a Ctrl+C raised
     /// during the call, which then ends the run as it would end it.
     fn waits_on(&mut self, outcome: &RemoteOutcome, call: &RemoteCall<'_>) -> bool {
         !call.interrupt.is_some_and(Interrupt::is_raised) && (self.held(outcome) || (self.last.is_some() && unanswered(outcome)))
     }
 
     /// Whether `outcome` says the run waits for its builder: `going`, or `full` from a box that counts it so, after which it
-    /// never leaves that builder; or `critical` while it may not go elsewhere.
+    /// never leaves that builder.
     fn held(&mut self, outcome: &RemoteOutcome) -> bool {
         match outcome.fallback() {
             Some(FallbackReason::Going | FallbackReason::Full) => {
                 *self.stays = true;
                 true
             }
-            Some(FallbackReason::Critical) => *self.stays || !self.elsewhere,
             _ => false,
         }
     }
 
     /// Waits for the builder of `call` to empty after `first`, for what is `left` of the run's budget, its remote slot here
     /// kept: polls every poll. A poll that says the run still waits goes on, and so does one without an answer until the
-    /// builder was silent for its limit; that one, a poll refused `uncounted` and one refused `critical` while another
-    /// builder is left end the wait as [`SlotEnd::Refused`], and any other as [`SlotEnd`] says. `None` for a Ctrl+C.
+    /// builder was silent for its limit; that one and a poll refused `uncounted` end the wait as [`SlotEnd::Refused`], and
+    /// any other as [`SlotEnd`] says. `None` for a Ctrl+C.
     fn wait(
         &mut self,
         client: &mut dyn RemoteClient,
@@ -568,11 +689,11 @@ impl<'w> Emptying<'w> {
             return self.heard(polled, alias, console).map(SlotEnd::Refused);
         }
         self.silent_since = None;
-        if polled.draining.is_some() {
-            return Some(SlotEnd::Drained(polled));
+        if polled.draining.is_some() || polled.fallback() == Some(FallbackReason::Critical) {
+            return Some(SlotEnd::Again(polled));
         }
         match polled.fallback() {
-            Some(FallbackReason::Uncounted | FallbackReason::Critical) => Some(SlotEnd::Refused(polled)),
+            Some(FallbackReason::Uncounted) => Some(SlotEnd::Refused(polled)),
             _ => Some(SlotEnd::Polled),
         }
     }
@@ -600,10 +721,11 @@ impl<'w> Emptying<'w> {
 /// is `left` of the run's remote budget, its remote slot here kept, the poll and the heartbeat read from the seams of
 /// `request` as [`SlotWait`] says. It says the waiting line, polls the builder's preflight alone
 /// ([`RemoteClient::poll_drain`]) every drain poll, and says the still-waiting line every heartbeat. A poll refused
-/// `full` keeps waiting; any other ends the wait as [`SlotEnd`] says. `None` for a Ctrl+C during the wait.
-pub(super) fn behind_full(
+/// `full` keeps waiting; any other ends the wait as [`SlotEnd`] says, and so does a critical run of this PC that took the
+/// builder meanwhile (`holds`), before any poll of it. `None` for a Ctrl+C during the wait.
+fn behind_full(
     client: &mut dyn RemoteClient,
-    call: &RemoteCall<'_>,
+    (call, holds): (&RemoteCall<'_>, &mut Holds<'_>),
     first: RemoteOutcome,
     (request, left): (&RunRequest, Duration),
     console: &mut Console,
@@ -624,23 +746,408 @@ pub(super) fn behind_full(
         if let Some(waited) = beat.due() {
             console.wait(&format!("gate: still waiting for a slot on the builder {alias} ({} s)", waited.as_secs()));
         }
-        let polled = client.poll_drain(call);
-        if call.interrupt.is_some_and(Interrupt::is_raised) {
-            return None;
-        }
-        if polled.draining.is_some() {
-            return Some(SlotEnd::Drained(polled));
-        }
-        if !builder_full(&polled) {
-            return Some(SlotEnd::Polled);
+        if let ControlFlow::Break(ended) = slot_asked(client, (call, holds), console) {
+            return ended;
         }
     }
 }
 
-/// Whether `outcome` is the builder's own refusal of a run that finds no room there: `full`, its slots all held, or
-/// `critical`, another run holding the builder alone.
-fn builder_full(outcome: &RemoteOutcome) -> bool {
-    matches!(outcome.fallback(), Some(FallbackReason::Full | FallbackReason::Critical))
+/// One ask of [`behind_full`] once its poll is due, none while a critical run of this PC holds the builder. Breaks with how
+/// the wait ended, `None` for a Ctrl+C.
+fn slot_asked(
+    client: &mut dyn RemoteClient,
+    (call, holds): (&RemoteCall<'_>, &mut Holds<'_>),
+    console: &mut Console,
+) -> ControlFlow<Option<SlotEnd>> {
+    if let Some(measuring) = holds.standing(console) {
+        return ControlFlow::Break(Some(SlotEnd::Again(kept_off(&measuring))));
+    }
+    let polled = client.poll_drain(call);
+    if call.interrupt.is_some_and(Interrupt::is_raised) {
+        return ControlFlow::Break(None);
+    }
+    if polled.draining.is_some() {
+        return ControlFlow::Break(Some(SlotEnd::Again(polled)));
+    }
+    match polled.fallback() {
+        Some(FallbackReason::Full) => ControlFlow::Continue(()),
+        Some(FallbackReason::Critical) => ControlFlow::Break(Some(SlotEnd::Again(polled))),
+        _ => ControlFlow::Break(Some(SlotEnd::Polled)),
+    }
+}
+
+/// The refusal `critical` of a run that never called its builder, as the marker of `measuring` stands there; its detail
+/// says what the builder is held for.
+pub(super) fn kept_off(measuring: &Measuring) -> RemoteOutcome {
+    RemoteOutcome::refused(FallbackReason::Critical, measuring.held_for())
+}
+
+/// Whether `detail`, a refusal's, is that of a run a marker of this PC kept off its builder ([`kept_off`]).
+pub(super) fn never_called(reason: FallbackReason, detail: Option<&str>) -> bool {
+    reason == FallbackReason::Critical && detail.is_some_and(|detail| detail.starts_with(HELD_FOR))
+}
+
+/// What the refusal `critical` of `outcome` says the builder is held for: its detail for a run that never called it, else
+/// the repo the box's own line names.
+fn held_text(outcome: &RemoteOutcome) -> String {
+    if let Some(detail) = outcome.detail.as_deref().filter(|detail| detail.starts_with(HELD_FOR)) {
+        return detail.to_owned();
+    }
+    let repo = box_line(outcome).and_then(|line| line.strip_prefix(HELD_LINES[1])?.split_once(" since "));
+    let repo = repo.map(|(repo, _)| repo.to_owned());
+    Measuring { repo }.held_for()
+}
+
+/// The builder a wait stands on and the run that waits.
+#[derive(Clone, Copy)]
+pub(super) struct HoldSite<'s> {
+    /// The state root.
+    pub(super) state: &'s Path,
+    /// The builder's id, `None` for `host`, and its alias.
+    pub(super) id: Option<&'s str>,
+    pub(super) alias: &'s str,
+    pub(super) session: &'s str,
+    pub(super) interrupt: Option<Interrupt>,
+}
+
+impl<'s> HoldSite<'s> {
+    /// The site of `call`.
+    pub(super) fn of(call: &RemoteCall<'s>) -> HoldSite<'s> {
+        HoldSite {
+            state: call.state_dir,
+            id: call.builder.id.as_deref(),
+            alias: &call.builder.alias,
+            session: call.session,
+            interrupt: call.interrupt,
+        }
+    }
+}
+
+/// How often and how long a wait behind a run that holds a builder does each of its steps.
+#[derive(Clone, Copy)]
+pub(super) struct HoldTimes {
+    /// How often it looks at the measuring markers.
+    pub(super) watch: Duration,
+    /// How often it asks a builder no marker stands for.
+    pub(super) poll: Duration,
+    /// What a critical run lets pass once the marker it waited behind is gone ([`wait::HOLD_TURN`]).
+    pub(super) turn: Duration,
+    pub(super) heartbeat: Duration,
+    /// How long the builder may go without an answer ([`unanswered`]) before the wait ends.
+    pub(super) unanswered: Duration,
+}
+
+impl HoldTimes {
+    /// The times of a run of `request`: its drain poll and heartbeat seams where they are given.
+    pub(super) fn of(request: &RunRequest) -> HoldTimes {
+        let seam = request.test_seams.drain_poll_ms.map(Duration::from_millis);
+        HoldTimes {
+            watch: seam.unwrap_or(wait::HOLD_WATCH),
+            poll: seam.unwrap_or(wait::HOLD_POLL),
+            turn: seam.unwrap_or(wait::HOLD_TURN),
+            heartbeat: request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis),
+            unanswered: wait::CRITICAL_UNANSWERED,
+        }
+    }
+}
+
+/// The waits of a routed run on one builder behind the critical runs that hold it, and, for a run that is one itself
+/// (`critical`), its own measuring marker. The marker is held from before the run's first call to the end of its
+/// attempt, but for its waits behind another's: a run that waits holds none, so the runs behind it see only a run that
+/// measures.
+pub(super) struct Holds<'w> {
+    pub(super) site: HoldSite<'w>,
+    pub(super) times: HoldTimes,
+    pub(super) critical: bool,
+    /// Whether the run goes to another builder rather than wait on this one.
+    pub(super) elsewhere: bool,
+    /// The most the run waits behind holds in all; `None` for a run whose waits count into its remote budget, which then
+    /// bounds them.
+    pub(super) limit: Option<Duration>,
+    /// The time the run waited behind holds so far, on every builder.
+    pub(super) behind: &'w mut Duration,
+    pub(super) own: Option<drain::Marker>,
+    pub(super) said: drain::ProbeSaid,
+}
+
+/// How a wait behind a run that holds a builder ended, when no Ctrl+C ended it.
+pub(super) enum HoldEnd {
+    /// The marker the run watched is gone: the run calls the builder.
+    Gone,
+    /// The builder's preflight passed, or refused the run for what no wait is for: the run calls the builder at once.
+    Polled,
+    /// A poll refused for another wait's reason, this one.
+    Again(RemoteOutcome),
+    /// The bound was spent, with the last refusal `critical`.
+    Spent(RemoteOutcome),
+    /// The builder did not answer for as long as the wait bears, this being the last poll.
+    Refused(RemoteOutcome),
+}
+
+/// How an attempt on a builder starts ([`Holds::first`]).
+pub(super) enum Starts {
+    /// It calls the builder, unless a marker keeps it off.
+    Calls,
+    /// It calls the builder once more, which admitted its preflight already ([`Holds::first`]).
+    CallsAgain,
+    /// It goes on from this refusal, with no call for it.
+    Refused(Box<RemoteOutcome>),
+}
+
+/// What one wait behind a hold has seen so far.
+struct HoldSeen {
+    /// The last refusal `critical`.
+    last: RemoteOutcome,
+    /// Whether a marker of this PC stood.
+    marker: bool,
+    /// When the builder was last asked.
+    asked: Instant,
+    /// When the builder stopped answering; `None` while it answers.
+    silent_since: Option<Instant>,
+}
+
+impl Holds<'_> {
+    /// The outcome the attempt of `call` starts from, as `starts` says. A retry looks at no marker ([`Holds::begin`]): the
+    /// builder holds its claim, which a run kept off now would leave there while it waits.
+    pub(super) fn first(
+        &mut self,
+        starts: Starts,
+        (client, call): (&mut dyn RemoteClient, &RemoteCall<'_>),
+        stage: Option<StageClock>,
+        console: &mut Console,
+    ) -> RemoteOutcome {
+        match starts {
+            Starts::Calls => self.begin(client, call, stage, console),
+            Starts::CallsAgain => {
+                self.hold_own(call, console);
+                call_again(client, call, stage)
+            }
+            Starts::Refused(outcome) => *outcome,
+        }
+    }
+
+    /// The critical run of this PC whose marker stands for the builder.
+    fn standing(&mut self, console: &mut Console) -> Option<Measuring> {
+        drain::measuring_now(self.site.state, self.site.id, console, &mut self.said)
+    }
+
+    /// Calls the builder of `call` for the first time, or once a marker is gone, unless another run's marker stands, which
+    /// keeps the run off it with no call ([`kept_off`]). A critical run takes its own marker first. A commit's `stage` is
+    /// sent what is left of its ceiling.
+    pub(super) fn begin(
+        &mut self,
+        client: &mut dyn RemoteClient,
+        call: &RemoteCall<'_>,
+        stage: Option<StageClock>,
+        console: &mut Console,
+    ) -> RemoteOutcome {
+        if self.own.is_none()
+            && let Some(measuring) = self.standing(console)
+        {
+            return kept_off(&measuring);
+        }
+        self.hold_own(call, console);
+        call_again(client, call, stage)
+    }
+
+    /// Holds the measuring marker of the critical run of `call`, which goes on without one, said, when it cannot be held;
+    /// nothing for any other run, or one that holds its marker.
+    fn hold_own(&mut self, call: &RemoteCall<'_>, console: &mut Console) {
+        if !self.critical || self.own.is_some() {
+            return;
+        }
+        let (site, command) = (self.site, call.words.join(" "));
+        match drain::Marker::measuring(site.state, site.id, site.session, (call.repo, &command)) {
+            Ok(marker) => self.own = Some(marker),
+            Err(error) => {
+                let folder = v1::measuring_marker_dir(site.state, site.id);
+                console.wait(&format!(
+                    "gate: cannot hold a measuring marker in {}: {}; this PC's other runs may call the builder",
+                    gate_router::escaped(&folder.to_string_lossy()),
+                    gate_router::escaped(&error.to_string())
+                ));
+            }
+        }
+    }
+
+    /// Lets the run's own measuring marker go.
+    pub(super) fn let_go(&mut self, console: &mut Console) {
+        end_marker(self.own.take(), console);
+    }
+
+    /// How long the run of `call` may wait behind the hold `outcome` says, `rest` being left of its remote budget; `None` when
+    /// it does not wait: another refusal, a Ctrl+C raised during the call, no time left, or another builder to go to,
+    /// which a run that `stays` never does.
+    fn waits_on(&self, outcome: &RemoteOutcome, (stays, rest): (bool, Duration), call: &RemoteCall<'_>) -> Option<Duration> {
+        let goes = self.elsewhere && !stays;
+        if outcome.fallback() != Some(FallbackReason::Critical) || goes || call.interrupt.is_some_and(Interrupt::is_raised) {
+            return None;
+        }
+        let bound = self.limit.map_or(rest, |limit| limit.saturating_sub(*self.behind));
+        (!bound.is_zero()).then_some(bound)
+    }
+
+    /// Counts `took`, the time of one wait: into the time behind holds, or, for a run whose waits its remote budget bounds,
+    /// back to be counted into that.
+    pub(super) fn count(&mut self, took: Duration) -> Duration {
+        if self.limit.is_none() {
+            return took;
+        }
+        *self.behind += took;
+        Duration::ZERO
+    }
+
+    /// Waits for the run that holds the builder, which refused this one in `first`, to end, for up to `left`, holding a
+    /// hold-wait marker, so the runs behind this one do not count the time, and no measuring marker of its own. It says the
+    /// waiting line, and the still-waiting line every heartbeat. While a marker of this PC stands it only watches that;
+    /// with none it asks the builder's preflight every poll through `asks`, `None` for a run with no remote slot, which
+    /// waits behind a marker alone. `None` for a Ctrl+C.
+    pub(super) fn wait(
+        &mut self,
+        mut asks: Option<(&mut dyn RemoteClient, &RemoteCall<'_>)>,
+        first: RemoteOutcome,
+        left: Duration,
+        console: &mut Console,
+    ) -> Option<HoldEnd> {
+        self.let_go(console);
+        let marker = held_marker(self.site, MarkerKind::HoldWait, console);
+        console.wait(&format!("gate: waiting for {}: {}", self.site.alias, held_text(&first)));
+        let mut beat = Beat::new(self.times.heartbeat);
+        let begun = Instant::now();
+        let mut seen = HoldSeen {
+            marker: never_called(FallbackReason::Critical, first.detail.as_deref()),
+            last: first,
+            asked: begun,
+            silent_since: None,
+        };
+        let ended = loop {
+            let rest = left.saturating_sub(begun.elapsed());
+            if rest.is_zero() {
+                break Some(HoldEnd::Spent(seen.last));
+            }
+            if let ControlFlow::Break(ended) = self.looked(&mut asks, &mut seen, rest, console) {
+                break ended;
+            }
+            if !slept(self.times.watch.min(rest), self.site.interrupt) {
+                break None;
+            }
+            if let Some(waited) = beat.due() {
+                console.wait(&format!(
+                    "gate: still waiting for {}: {} ({} s)",
+                    self.site.alias,
+                    held_text(&seen.last),
+                    waited.as_secs()
+                ));
+            }
+        };
+        end_marker(marker, console);
+        // A Ctrl+C that came as the hold ended makes no call.
+        ended.filter(|_| !self.site.interrupt.is_some_and(Interrupt::is_raised))
+    }
+
+    /// One look of [`Holds::wait`], with `rest` of its bound left: at the marker, and, when none stood, at the builder once
+    /// its poll is due. Breaks with how the wait ended, `None` for a Ctrl+C.
+    fn looked(
+        &mut self,
+        asks: &mut Option<(&mut dyn RemoteClient, &RemoteCall<'_>)>,
+        seen: &mut HoldSeen,
+        rest: Duration,
+        console: &mut Console,
+    ) -> ControlFlow<Option<HoldEnd>> {
+        if let Some(measuring) = self.standing(console) {
+            seen.marker = true;
+            seen.silent_since = None;
+            if measuring.repo.is_some() {
+                seen.last = kept_off(&measuring);
+            }
+            return ControlFlow::Continue(());
+        }
+        if seen.marker {
+            return self.gone(rest, console);
+        }
+        let Some((client, call)) = asks else {
+            return ControlFlow::Break(Some(HoldEnd::Gone));
+        };
+        if seen.asked.elapsed() < self.times.poll {
+            return ControlFlow::Continue(());
+        }
+        let polled = client.poll_drain(call);
+        seen.asked = Instant::now();
+        if self.site.interrupt.is_some_and(Interrupt::is_raised) {
+            return ControlFlow::Break(None);
+        }
+        seen.answered(polled, self.times.unanswered)
+    }
+
+    /// The marker the wait stood behind is gone, `rest` of its bound left: a critical run lets its turn pass first and waits
+    /// on when another marker came meanwhile or the bound ended it.
+    fn gone(&mut self, rest: Duration, console: &mut Console) -> ControlFlow<Option<HoldEnd>> {
+        if !self.critical {
+            return ControlFlow::Break(Some(HoldEnd::Gone));
+        }
+        if !slept(self.times.turn.min(rest), self.site.interrupt) {
+            return ControlFlow::Break(None);
+        }
+        if rest <= self.times.turn || self.standing(console).is_some() {
+            return ControlFlow::Continue(());
+        }
+        ControlFlow::Break(Some(HoldEnd::Gone))
+    }
+
+    /// How the run of `call` goes on once a wait behind a hold ended as `ended`: it calls the builder of `client` again once
+    /// the marker is gone or a poll passed, a poll's admission used at once; `run_called` is set once that call began its
+    /// run call. A critical run holds its own marker again before it calls, and before it goes on into another wait on the
+    /// builder, which has its claim by then.
+    fn after(
+        &mut self,
+        (client, call): (&mut dyn RemoteClient, &RemoteCall<'_>),
+        ended: HoldEnd,
+        (stage, run_called): (Option<StageClock>, &mut bool),
+        console: &mut Console,
+    ) -> Went {
+        let admitted = Some(Instant::now());
+        let outcome = match ended {
+            HoldEnd::Spent(refused) | HoldEnd::Refused(refused) => return Went::Ended(refused),
+            HoldEnd::Again(outcome) => {
+                self.hold_own(call, console);
+                return Went::On { outcome, admitted: None };
+            }
+            HoldEnd::Gone => self.begin(client, call, stage, console),
+            HoldEnd::Polled => {
+                self.hold_own(call, console);
+                call_again(client, call, stage)
+            }
+        };
+        *run_called |= outcome.run_called;
+        Went::On { outcome, admitted }
+    }
+}
+
+impl HoldSeen {
+    /// Takes in the poll that ended `polled` of a builder no marker stands for, which may go `limit` without an answer:
+    /// `critical` waits on, and so does no answer until then.
+    fn answered(&mut self, polled: RemoteOutcome, limit: Duration) -> ControlFlow<Option<HoldEnd>> {
+        if unanswered(&polled) {
+            let silent = self.silent_since.get_or_insert_with(Instant::now).elapsed();
+            return if silent >= limit {
+                ControlFlow::Break(Some(HoldEnd::Refused(polled)))
+            } else {
+                ControlFlow::Continue(())
+            };
+        }
+        self.silent_since = None;
+        if polled.draining.is_some() {
+            return ControlFlow::Break(Some(HoldEnd::Again(polled)));
+        }
+        match polled.fallback() {
+            Some(FallbackReason::Critical) => {
+                self.last = polled;
+                ControlFlow::Continue(())
+            }
+            Some(FallbackReason::Full | FallbackReason::Going | FallbackReason::Uncounted) => ControlFlow::Break(Some(HoldEnd::Again(polled))),
+            _ => ControlFlow::Break(Some(HoldEnd::Polled)),
+        }
+    }
 }
 
 /// How a routed run goes on after its call: the outcome of its last attempt, and when the builder admitted that
@@ -654,7 +1161,7 @@ pub(super) struct Behind {
 /// What a whole wait behind the builder drain goes by, every stretch of it ([`behind_drain`]).
 struct DrainWait {
     /// How long each poll of the builder is after the last.
-    poll: Duration,
+    asks: Asks,
     beat: Beat,
     /// The clock of a commit's stage, `None` for any other run.
     stage: Option<StageClock>,
@@ -682,7 +1189,8 @@ fn waited_out(
     console: &mut Console,
 ) -> Option<WaitEnd> {
     loop {
-        let nap = wait.stage.map_or(wait.poll, |stage| stage.wait(Some(wait.poll)));
+        let poll = wait.asks.pause(HoldSite::of(call), console);
+        let nap = wait.stage.map_or(poll, |stage| stage.wait(Some(poll)));
         if !slept(nap, call.interrupt) {
             return None;
         }
@@ -701,15 +1209,15 @@ fn waited_out(
     }
 }
 
-/// The drain marker of the wait of `call` behind its builder's drain, held; `None`, said, when it cannot be, and the
-/// run waits without one.
-fn held_marker(call: &RemoteCall<'_>, console: &mut Console) -> Option<drain::Marker> {
-    match drain::Marker::hold(call.state_dir, call.builder.id.as_deref(), call.session) {
+/// The marker of `kind` of a wait at `site`, held; `None`, said, when it cannot be, and the run waits without one.
+fn held_marker(site: HoldSite<'_>, kind: MarkerKind, console: &mut Console) -> Option<drain::Marker> {
+    match drain::Marker::hold(site.state, (kind, site.id), site.session) {
         Ok(marker) => Some(marker),
         Err(error) => {
-            let folder = v1::drain_marker_dir(call.state_dir, call.builder.id.as_deref());
+            let folder = kind.folder(site.state, site.id);
             console.wait(&format!(
-                "gate: cannot hold a drain marker in {}: {}; the run waits without one",
+                "gate: cannot hold a {} in {}: {}; the run waits without one",
+                kind.name(),
                 gate_router::escaped(&folder.to_string_lossy()),
                 gate_router::escaped(&error.to_string())
             ));
@@ -718,7 +1226,7 @@ fn held_marker(call: &RemoteCall<'_>, console: &mut Console) -> Option<drain::Ma
     }
 }
 
-/// Lets the drain marker `marker` go, saying why its file could not be removed.
+/// Lets `marker` go, saying why its file could not be removed.
 fn end_marker(marker: Option<drain::Marker>, console: &mut Console) {
     let Some(marker) = marker else {
         return;
@@ -726,7 +1234,7 @@ fn end_marker(marker: Option<drain::Marker>, console: &mut Console) {
     let path = marker.path().to_owned();
     if let Err(error) = marker.end() {
         console.wait(&format!(
-            "gate: cannot remove the drain marker {}: {}",
+            "gate: cannot remove the marker {}: {}",
             gate_router::escaped(&path.to_string_lossy()),
             gate_router::escaped(&error.to_string())
         ));

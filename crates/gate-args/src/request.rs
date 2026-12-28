@@ -502,6 +502,9 @@ pub struct TestSeams {
     pub remote_client: Option<PathBuf>,
     /// How long a routed run waits for a remote slot before it falls back with reason `full`.
     pub remote_wait_ms: Option<u64>,
+    /// How long in all a routed run waits behind critical runs that hold a builder before it ends as not run
+    /// (`--test-hold-wait-ms`).
+    pub hold_wait_ms: Option<u64>,
     /// How long a routed run waits for its work folder's key, held by another run of the same worktree, before it falls
     /// back with reason `busy`; also the bounds a passing build here takes the key with to write its built-here record:
     /// its brief retry and its wait to remove the outputs-from record.

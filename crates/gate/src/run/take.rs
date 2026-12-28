@@ -109,6 +109,25 @@ pub(super) enum Taking {
     HeldBack { by: u32, queued: Instant },
 }
 
+/// Why a run left its wait for a remote slot for a hold.
+pub(super) enum LeftHeld {
+    /// A critical run of this PC holds every builder it listed ([`Waited::Held`]).
+    All,
+    /// It waited beside holds for as long as it may ([`Waited::HeldOut`]).
+    Out,
+}
+
+/// How long a take waits for its slot ([`Run::take_listed`]).
+#[derive(Default)]
+pub(super) struct TakeBounds {
+    /// What is left of the run's remote budget; `None` for the whole budget.
+    pub(super) left: Option<Duration>,
+    /// What is left of the time the run may wait beside holds, which `left` does not count; `None` when it does.
+    pub(super) hold_left: Option<Duration>,
+    /// How much of the wait `left` did not count, set once the wait ended.
+    pub(super) uncounted: Duration,
+}
+
 /// How one builder's attempt of a routed run ended ([`Run::attempt`]).
 pub(super) enum Attempt {
     /// The run ends as this says.
@@ -199,7 +218,14 @@ impl Run<'_> {
         held: &mut Option<Taken>,
         console: &mut Console,
     ) -> Taking {
-        self.take_listed((pool, &[]), since, left, held, console).0
+        let mut bounds = TakeBounds {
+            left,
+            ..TakeBounds::default()
+        };
+        match self.take_listed((pool, &[]), since, &mut bounds, held, console) {
+            Ok((taking, _)) => taking,
+            Err(_) => unreachable!("only a remote wait leaves a held builder"),
+        }
     }
 
     /// [`Run::take`] of a slot of `pool`, or, with `also` the other listed builders' pools in score order each with its
@@ -207,14 +233,18 @@ impl Run<'_> {
     /// pools of the one it took, 0 for `pool`. The ticket is deleted straight after the take; then everything of the
     /// take follows the builder taken: the run's remote tag names it, and its estimate, re-read for it, gives the
     /// claim's `expected`, the ceiling and the expected-time line.
+    ///
+    /// # Errors
+    ///
+    /// Why the run left the wait for a hold ([`LeftHeld`]), the ticket deleted and the waiters woken.
     pub(super) fn take_listed(
         &mut self,
         (pool, also): (Pool, &[&RemoteRun]),
         since: Option<Instant>,
-        left: Option<Duration>,
+        bounds: &mut TakeBounds,
         held: &mut Option<Taken>,
         console: &mut Console,
-    ) -> (Taking, usize) {
+    ) -> Result<(Taking, usize), LeftHeld> {
         let queued = since.unwrap_or_else(Instant::now);
         let estimate = self.estimate(console);
         let expected = estimate.as_ref().map(expected_field);
@@ -225,20 +255,7 @@ impl Run<'_> {
             arrived: self.arrived,
             builder: self.tag.as_ref().map(|tag| tag.host.as_str()),
             after_fallback: since.is_some(),
-            under: match self.nesting {
-                Nesting::Under(parent) => Some(UnderParent {
-                    pid: parent.pid,
-                    start_ms: parent.start_ms,
-                    lends: true,
-                }),
-                // A parent that holds no slot has none to lend: it names only the pause marker the gate keeps.
-                Nesting::Beside(parent) => Some(UnderParent {
-                    pid: parent.pid,
-                    start_ms: parent.start_ms,
-                    lends: false,
-                }),
-                _ => None,
-            },
+            under: self.under_parent(),
             expected: expected.as_ref(),
         };
         let others: Vec<(BuilderPool, &str)> = also
@@ -246,7 +263,7 @@ impl Run<'_> {
             .map(|run| (BuilderPool::of(&run.builder), run.builder.alias.as_str()))
             .collect();
         let mut wait = Wait::queue_listed(self.root, (pool, &others), arrival, self.host, console);
-        self.limit_wait(&mut wait, left);
+        self.limit_wait(&mut wait, bounds);
         // Only a light run its start decision kept here may be sent to a builder by a critical request; one that routed
         // and fell back here is never rerouted ([`Run::may_reroute`]).
         if matches!(pool, Pool::Local(gate_state::SlotKind::Light)) && self.would.is_some() && self.may_reroute && !self.request.names_builders() {
@@ -256,7 +273,9 @@ impl Run<'_> {
             wait.keep_spare();
         }
         let (taken, index) = loop {
-            match wait.until_taken(&mut self.survey, console) {
+            let ended = wait.until_taken(&mut self.survey, console);
+            bounds.uncounted = wait.uncounted();
+            match ended {
                 Waited::Taken { taken, pool } => break (held.insert(taken), pool),
                 Waited::Lent(beside) => {
                     let Some(figures) = self.lent_as_it_waits(beside, estimate.as_ref(), expected.as_ref(), console) else {
@@ -265,21 +284,16 @@ impl Run<'_> {
                     };
                     wait.end(console);
                     slots::wake_waiters(self.root, &mut self.survey, console);
-                    return (Taking::Lent(figures), 0);
+                    return Ok((Taking::Lent(figures), 0));
                 }
                 Waited::Interrupted => {
                     self.abandon(wait, pool, queued, console);
-                    return (Taking::Interrupted, 0);
+                    return Ok((Taking::Interrupted, 0));
                 }
-                Waited::TimedOut => {
+                left @ (Waited::TimedOut | Waited::Held | Waited::HeldOut | Waited::HeldBack(_)) => {
                     wait.end(console);
                     slots::wake_waiters(self.root, &mut self.survey, console);
-                    return (Taking::Full, 0);
-                }
-                Waited::HeldBack(by) => {
-                    wait.end(console);
-                    slots::wake_waiters(self.root, &mut self.survey, console);
-                    return (Taking::HeldBack { by, queued }, 0);
+                    return left_with(&left, queued).map(|taking| (taking, 0));
                 }
             }
         };
@@ -313,14 +327,32 @@ impl Run<'_> {
         taker.took(taken, pool, waited, survey, console);
         say_took(took_line.as_deref(), &short_lines, console);
         say_expected(estimate.as_ref(), resolved, console);
-        (Taking::Took(took, figures), index)
+        Ok((Taking::Took(took, figures), index))
     }
 
-    /// Limits `wait` to `left`, when given ([`Wait::limit_to`]), which no drain marker holds off for a run that holds a
+    /// The parent whose slot the run waits under, for its take ([`Arrival::under`]).
+    fn under_parent(&self) -> Option<UnderParent> {
+        let (parent, lends) = match self.nesting {
+            Nesting::Under(parent) => (parent, true),
+            // A parent that holds no slot has none to lend: it names only the pause marker the gate keeps.
+            Nesting::Beside(parent) => (parent, false),
+            _ => return None,
+        };
+        Some(UnderParent {
+            pid: parent.pid,
+            start_ms: parent.start_ms,
+            lends,
+        })
+    }
+
+    /// Limits `wait` to the `left` of `bounds`, when given ([`Wait::limit_to`]), which no drain marker holds off for a run that holds a
     /// builder ([`Wait::stop_at`]), and a commit's stage's also to what its clock lets it wait, which none holds off
-    /// either.
-    fn limit_wait(&self, wait: &mut Wait<'_>, left: Option<Duration>) {
-        if let Some(left) = left {
+    /// either. A wait given a `hold_left` keeps the time beside a hold from its limit ([`Wait::uncount_holds`]).
+    fn limit_wait(&self, wait: &mut Wait<'_>, bounds: &TakeBounds) {
+        if let Some(left) = bounds.hold_left {
+            wait.uncount_holds(left);
+        }
+        if let Some(left) = bounds.left {
             wait.limit_to(left);
             if self.request.holds_builder() {
                 wait.stop_at(left);
@@ -453,6 +485,21 @@ impl Run<'_> {
         if self.staging.is_none() {
             self.journal.write(&JournalEvent::Abandon { waited_seconds }, self.tag.as_ref(), console);
         }
+    }
+}
+
+/// What a wait that `left` the queue with no slot, neither taken, lent nor interrupted, comes to, its run `queued` since then.
+///
+/// # Errors
+///
+/// The hold it was left for.
+fn left_with(left: &Waited, queued: Instant) -> Result<Taking, LeftHeld> {
+    match left {
+        Waited::Held => Err(LeftHeld::All),
+        Waited::HeldOut => Err(LeftHeld::Out),
+        Waited::HeldBack(by) => Ok(Taking::HeldBack { by: *by, queued }),
+        Waited::TimedOut => Ok(Taking::Full),
+        Waited::Taken { .. } | Waited::Lent(_) | Waited::Interrupted => unreachable!("each is acted on as the wait ends so"),
     }
 }
 

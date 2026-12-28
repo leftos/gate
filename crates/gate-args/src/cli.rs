@@ -413,6 +413,7 @@ fn seam_option(name: &str) -> Option<RunOption> {
         "test-prune-sweep" => Some(RunOption::Switch(SwitchOption::PruneSweep)),
         "test-remote-client" => Some(RunOption::Value(ValueOption::RemoteClient)),
         "test-remote-wait-ms" => Some(RunOption::Value(ValueOption::RemoteWaitMs)),
+        "test-hold-wait-ms" => Some(RunOption::Value(ValueOption::HoldWaitMs)),
         "test-key-wait-ms" => Some(RunOption::Value(ValueOption::KeyWaitMs)),
         "test-lanes" => Some(RunOption::Value(ValueOption::Lanes)),
         "test-git-limit-ms" => Some(RunOption::Value(ValueOption::GitLimitMs)),

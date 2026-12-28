@@ -240,6 +240,12 @@ fn remote_seams_need_a_value_once() {
         problems(&refs(&with(&RUN, &["--test-remote-wait-ms", "0", "--", "cmd"]))),
         ["gate: --test-remote-wait-ms must be a whole number above 0, got '0'"]
     );
+    let held = crate::support::run_request(&refs(&with(&RUN, &["--test-hold-wait-ms", "92", "--", "cmd"])));
+    assert_eq!((held.test_seams.hold_wait_ms, held.test_seams.remote_wait_ms), (Some(92), None));
+    assert_eq!(
+        problems(&refs(&with(&RUN, &["--test-hold-wait-ms", "0", "--", "cmd"]))),
+        ["gate: --test-hold-wait-ms must be a whole number above 0, got '0'"]
+    );
     assert_eq!(
         problems(&refs(&with(
             &RUN,

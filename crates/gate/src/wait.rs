@@ -30,7 +30,7 @@ const POLL: Duration = Duration::from_secs(2);
 /// How often a waiter says it still waits, a routed run's wait for its work folder's key among them.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(30);
 /// How often a routed run waiting behind the builder drain, for a slot there or for a pending gate push polls the
-/// builder's preflight.
+/// builder's preflight; behind the drain or a push it is [`HOLD_POLL`] while a critical run of this PC holds the builder.
 pub(crate) const DRAIN_POLL: Duration = Duration::from_secs(5);
 /// The longest a waiter sleeps after a pass that found the beside mutex held by another gate: that gate wakes the
 /// waiters only once it took or lent something, so a pass that found no room for this reason alone looks again soon.
@@ -44,6 +44,16 @@ pub(crate) const CRITICAL_LIMIT: Duration = Duration::from_mins(30);
 /// How long a run that waits for its builder to empty goes on while the builder is unreachable, busy or wedged with no
 /// other answer between.
 pub(crate) const CRITICAL_UNANSWERED: Duration = Duration::from_mins(2);
+/// How long a routed run waits in all behind critical runs that hold a builder, before it ends as not run.
+pub(crate) const HOLD_LIMIT: Duration = Duration::from_mins(90);
+/// How often a run waiting behind a critical run of this PC looks at that run's measuring marker.
+pub(crate) const HOLD_WATCH: Duration = Duration::from_secs(1);
+/// How often a run waiting behind a critical run of another PC, which leaves no marker here, asks the builder's preflight;
+/// and one waiting behind the drain or a push of a builder a critical run of this PC holds.
+pub(crate) const HOLD_POLL: Duration = Duration::from_secs(30);
+/// How long a critical run that waited behind another's measuring marker lets pass once it is gone, so the runs waiting
+/// there go first.
+pub(crate) const HOLD_TURN: Duration = Duration::from_secs(10);
 /// How long a commit's stage, or a gate in a commit's hooks, waits for a remote slot before it runs here: shorter than
 /// any other routed run's [`REMOTE_LIMIT`], as the wait spends the commit's own ceiling.
 pub(crate) const STAGE_REMOTE_LIMIT: Duration = Duration::from_secs(60);
@@ -63,6 +73,12 @@ pub(crate) fn remote_budget(request: &RunRequest, desktop: bool) -> Duration {
     request.test_seams.remote_wait_ms.map_or(unseamed, Duration::from_millis)
 }
 
+/// How long a routed run of `request` that no commit bounds waits in all behind critical runs that hold a builder:
+/// `--test-hold-wait-ms`, else [`HOLD_LIMIT`].
+pub(crate) fn hold_limit(request: &RunRequest) -> Duration {
+    request.test_seams.hold_wait_ms.map_or(HOLD_LIMIT, Duration::from_millis)
+}
+
 /// How long a commit's stage, or a gate in a commit's hooks, waits for remote slots across every builder it tries: `--test-remote-wait-ms`, else
 /// [`STAGE_REMOTE_LIMIT`].
 pub(crate) fn stage_budget(request: &RunRequest) -> Duration {
@@ -74,6 +90,33 @@ pub(crate) fn stage_budget(request: &RunRequest) -> Duration {
 /// ([`RunRequest::holds_builder`]).
 pub(crate) fn never_runs_here(request: &RunRequest, desktop: bool) -> bool {
     desktop || request.builder_only().is_some() || request.holds_builder()
+}
+
+/// The part of a bounded wait its bound does not count: the time a hold stands, told from the wait's looks. The stretch
+/// before a look is not counted when a hold stood at either end of it, so no bound ends the instant a hold does.
+#[derive(Default)]
+pub(crate) struct Uncounted {
+    /// How long the wait was at its last look, and whether a hold stood then.
+    looked: Duration,
+    stands: bool,
+    /// How much of the wait is not counted.
+    time: Duration,
+}
+
+impl Uncounted {
+    /// Takes in a look `waited` into the wait, at which a hold `stands` or not.
+    pub(crate) fn look(&mut self, waited: Duration, stands: bool) {
+        if stands || self.stands {
+            self.time += waited.saturating_sub(self.looked);
+        }
+        self.looked = waited;
+        self.stands = stands;
+    }
+
+    /// The part of a wait of `waited` that counts.
+    pub(crate) fn counted(&self, waited: Duration) -> Duration {
+        waited.saturating_sub(self.time)
+    }
 }
 
 /// A probe of a pool's slots: for each, whether some gate has it open, `None` for a slot that could not be probed.
@@ -292,10 +335,15 @@ pub(crate) struct Wait<'a> {
     may_route: bool,
     /// Whether a remote wait takes a slot only when another stays free after it ([`Wait::keep_spare`]).
     spare: bool,
-    /// Whether the last pass past the limit found a live drain marker of the pool's builder ([`drain::marker_stands`]),
-    /// which holds the limit off: the wait goes on without it until a pass finds none.
+    /// Whether the last pass found the limit held off: by a live drain marker of the pool's builder past it
+    /// ([`drain::marker_stands`]), or by a hold ([`Wait::uncount_holds`]). The wait goes on without it until a pass finds none.
     held_off: bool,
-    /// What the drain-marker probes of this wait have said.
+    /// How long in all a remote wait may last beside a hold on a builder it lists, which its limit does not count; `None`
+    /// for a wait whose limit counts it.
+    hold_left: Option<Duration>,
+    /// The time of the wait beside a hold; none without a [`Wait::hold_left`].
+    uncounted: Uncounted,
+    /// What the marker probes of this wait have said.
     said_marker: drain::ProbeSaid,
     /// The pools a remote wait waits on ([`Wait::queue_listed`]): its own `pool` first, then any other listed pool in
     /// score order, each with the place a take of that pool names; empty for a local wait.
@@ -352,6 +400,10 @@ pub(crate) enum Waited {
     Interrupted,
     /// The wait's limit passed with no slot taken.
     TimedOut,
+    /// A critical run of this PC holds the builder of every pool a remote wait lists ([`drain::measuring_now`]).
+    Held,
+    /// The wait lasted beside a hold for as long as it may ([`Wait::uncount_holds`]).
+    HeldOut,
     /// A critical request, its gate's pid, holds this light gate back with no place beside it left, and the gate may
     /// leave its wait to route ([`Wait::may_route`]).
     HeldBack(u32),
@@ -445,6 +497,8 @@ impl<'a> Wait<'a> {
             may_route: false,
             spare: false,
             held_off: false,
+            hold_left: None,
+            uncounted: Uncounted::default(),
             said_marker: drain::ProbeSaid::default(),
             listed,
         }
@@ -470,6 +524,17 @@ impl<'a> Wait<'a> {
         }
     }
 
+    /// Keeps the time a hold stands for a builder a remote wait lists ([`drain::hold_stood`]) from its limit, up to `left` in
+    /// all, which then ends it ([`Waited::HeldOut`]).
+    pub(crate) fn uncount_holds(&mut self, left: Duration) {
+        self.hold_left = Some(left);
+    }
+
+    /// How much of the wait so far its limit did not count.
+    pub(crate) fn uncounted(&self) -> Duration {
+        self.uncounted.time
+    }
+
     /// Ends the wait `stop` after it queued though a live drain marker holds its limit off.
     pub(crate) fn stop_at(&mut self, stop: Duration) {
         self.stop = Some(stop);
@@ -483,7 +548,8 @@ impl<'a> Wait<'a> {
             if let Some(waited) = self.pass(survey, console) {
                 return waited;
             }
-            self.waiter.sleep(self.limit.filter(|_| !self.held_off).or(self.stop), console);
+            let limit = self.limit.map(|limit| limit + self.uncounted.time);
+            self.waiter.sleep(limit.filter(|_| !self.held_off).or(self.stop), console);
             if self.waiter.interrupted() {
                 return Waited::Interrupted;
             }
@@ -532,7 +598,7 @@ impl<'a> Wait<'a> {
         if self.first_line_due(busy) {
             self.say_waiting(probe, survey, console);
         }
-        self.pass_ended(console)
+        self.pass_ended(self.waiter.queued.elapsed(), console)
     }
 
     /// Whether a local wait's first line is due after a pass that took no slot: it was not said yet, and the gate is
@@ -617,10 +683,15 @@ impl<'a> Wait<'a> {
     /// ahead of the gate than it has free slots ([`may_take`]), and ends on the first slot taken, so it never takes a
     /// second; says the gate waits the first time no listed pool has a free slot. A wait that keeps a spare probes all
     /// of the pool it took from with that slot held ([`spare_left`]), and lets the slot go on untaken when none stays
-    /// free. No critical request holds a remote wait back.
+    /// free. No critical request holds a remote wait back, but a pool whose builder a critical run of this PC holds is
+    /// passed over, and the wait ends ([`Waited::Held`]) once every listed one is.
     fn remote_pass(&mut self, survey: &mut Survey, console: &mut Console) -> Option<Waited> {
+        self.look_for_holds(self.waiter.queued.elapsed(), console);
+        let (indexes, pools) = self.unheld_pools(console);
+        if pools.is_empty() {
+            return Some(Waited::Held);
+        }
         let others = live_others(self.root, survey, console);
-        let pools: Vec<BuilderPool> = self.listed.iter().map(|(listed, _)| *listed).collect();
         let any_ahead = pools
             .iter()
             .any(|listed| others.iter().any(|ticket| queued_ahead(ticket, Pool::Remote(*listed), self.order)));
@@ -630,7 +701,7 @@ impl<'a> Wait<'a> {
             HashSet::new()
         };
         let mut probes = Vec::with_capacity(pools.len());
-        for (index, listed) in pools.iter().enumerate() {
+        for (index, listed) in indexes.into_iter().zip(&pools) {
             let pool = Pool::Remote(*listed);
             let ahead = unheld_ahead(&others, pool, self.order, &holders);
             let probe = (ahead != 0).then(|| probe_pool(&self.root.root, pool, 0..listed.slots, survey, console));
@@ -648,7 +719,42 @@ impl<'a> Wait<'a> {
                 .collect();
             self.say_remote_waiting(&pools, &probes, survey, console);
         }
-        self.pass_ended(console)
+        self.pass_ended(self.waiter.queued.elapsed(), console)
+    }
+
+    /// The listed pools whose builders no critical run of this PC holds, in score order, each with its index in
+    /// [`Wait::listed`]. Measuring markers alone say it: a waiter's own marker outlives the hold by a moment, in which the
+    /// run would leave the queue only to come back.
+    fn unheld_pools(&mut self, console: &mut Console) -> (Vec<usize>, Vec<BuilderPool>) {
+        let (state, said) = (&self.root.path, &mut self.said_marker);
+        let pools = self.listed.iter().map(|(listed, _)| *listed).enumerate();
+        pools
+            .filter(|(_, listed)| {
+                let id = listed.id.map(|id| id.to_string());
+                drain::measuring_now(state, id.as_deref(), console, said).is_none()
+            })
+            .unzip()
+    }
+
+    /// Looks, `waited` into the wait, whether a hold stands for a listed builder, for a wait whose limit does not count it
+    /// ([`Wait::uncount_holds`]).
+    fn look_for_holds(&mut self, waited: Duration, console: &mut Console) {
+        if self.hold_left.is_none() {
+            return;
+        }
+        let (state, said) = (&self.root.path, &mut self.said_marker);
+        let stands = self.listed.iter().any(|(listed, _)| {
+            let id = listed.id.map(|id| id.to_string());
+            drain::hold_stood(state, id.as_deref(), console, said)
+        });
+        self.uncounted.look(waited, stands);
+    }
+
+    /// What a hold that stands on this pass leaves of the time a remote wait may last beside one, in which no limit ends it.
+    /// `None` when none stands, and for a wait whose limit is zero, which never waits.
+    fn beside_hold(&self) -> Option<Duration> {
+        let left = self.hold_left.filter(|_| self.uncounted.stands && self.limit != Some(Duration::ZERO))?;
+        Some(left.saturating_sub(self.uncounted.time))
     }
 
     /// Tries the remote pool `listed` when `may_try` allows it, returning the slot taken. A wait that keeps a spare
@@ -760,21 +866,27 @@ impl<'a> Wait<'a> {
         started.into_iter().chain(self.passes.map(|pid| passed_line(pid, estimate))).collect()
     }
 
-    /// Whether this pass ended the wait, and how. The console is read first, so a Ctrl+C raised by this pass's own
+    /// Whether this pass, `waited` into the wait, ended it, and how. The console is read first, so a Ctrl+C raised by this pass's own
     /// still-waiting line is the interrupt, and never a remote pool read as full at the wait's limit. A pass past a
     /// limit above zero that finds a live drain marker of the builder of any listed pool
     /// ([`drain::marker_stands`]), ends nothing: a run waiting behind that builder's drain, or for a pending gate push
     /// to reach it, holds a slot, and this wait goes on without its limit while the marker stands. A wait whose limit
-    /// is zero never waits, marker or not, and one with a stop ([`Wait::stop_at`]) ends there, marker or not.
-    fn pass_ended(&mut self, console: &mut Console) -> Option<Waited> {
+    /// is zero never waits, marker or not, and one with a stop ([`Wait::stop_at`]) ends there, marker or not. The time beside
+    /// a hold counts into no limit of a wait that says so ([`Wait::beside_hold`]).
+    fn pass_ended(&mut self, waited: Duration, console: &mut Console) -> Option<Waited> {
         if self.waiter.interrupted() {
             return Some(Waited::Interrupted);
         }
-        let waited = self.waiter.queued.elapsed();
         if self.stop.is_some_and(|stop| waited >= stop) {
             return Some(Waited::TimedOut);
         }
-        let limit = self.limit.filter(|limit| waited >= *limit)?;
+        let beside = self.beside_hold();
+        self.held_off = beside.is_some();
+        if let Some(left) = beside {
+            return left.is_zero().then_some(Waited::HeldOut);
+        }
+        let counted = self.uncounted.counted(waited);
+        let limit = self.limit.filter(|limit| counted >= *limit)?;
         let builders: Vec<Option<String>> = self.listed.iter().map(|(listed, _)| listed.id.map(|id| id.to_string())).collect();
         self.held_off = !limit.is_zero()
             && builders
@@ -1892,6 +2004,7 @@ mod tests {
         queued_ahead, slot_range, spare_left, took_line,
     };
     use crate::console::Console;
+    use crate::remote::drain::{Marker, MarkerKind};
     use crate::slots::BesideTry;
     use crate::slots::{self, BuilderPool, Pool, Survey, ThisGate};
 
@@ -2160,6 +2273,82 @@ mod tests {
         );
         drop(holder);
         waiting.end(&mut console);
+    }
+
+    /// How `wait` goes on after a look and the end of a pass `minutes` into it, its pool still full.
+    fn ended_at(wait: &mut Wait<'_>, minutes: u64, console: &mut Console) -> Option<Waited> {
+        let waited = Duration::from_mins(minutes);
+        wait.look_for_holds(waited, console);
+        wait.pass_ended(waited, console)
+    }
+
+    #[test]
+    fn a_remote_wait_past_its_limit_beside_a_hold_goes_on_with_what_it_had_left() {
+        const MAC: &str = "1f0efc62";
+        let scratch = Scratch::new("hold-pool");
+        let mut request = request(Slot::Heavy);
+        request.test_seams.remote_wait_ms = Some(300_000);
+        let gate = ThisGate::read(&request).expect("this process's start can be read");
+        let (mut survey, mut console) = (Survey::new(&gate), Console::new());
+        let arrival = Arrival {
+            gate: &gate,
+            request: &request,
+            queued: Instant::now(),
+            arrived: gate.start_ms,
+            builder: Some("mac-1"),
+            after_fallback: false,
+            under: None,
+            expected: None,
+        };
+        let host = Host {
+            processors: 4,
+            interrupt: None,
+        };
+        let id = Some(PoolId::parse(MAC).expect("8 lower-case hex digits are a pool id"));
+        let pool = Pool::Remote(BuilderPool { slots: 1, id });
+        let marker = |kind| Marker::hold(&scratch.root.path, (kind, Some(MAC)), "a").expect("a marker can be held");
+        // Whether the slot frees once the hold ended, or how the wait ends with a time beside holds of 8 minutes, or with
+        // a limit that counts it.
+        for (hold_left, frees) in [(Some(90), true), (Some(90), false), (Some(8), false), (None, false)] {
+            let holder = Holder::take(scratch.name(pool.object(0)));
+            let mut wait = Wait::queue(&scratch.root, pool, arrival, host, &mut console);
+            if let Some(left) = hold_left {
+                wait.uncount_holds(Duration::from_mins(left));
+            }
+            let hold = marker(MarkerKind::HoldWait);
+            assert!(wait.pass(&mut survey, &mut console).is_none(), "the pool is full");
+            let ended = ended_at(&mut wait, 10, &mut console);
+            hold.end().expect("the marker is let go");
+            match hold_left {
+                Some(90) => assert!(ended.is_none(), "ten minutes beside a hold spend none of its five"),
+                Some(_) => assert!(matches!(ended, Some(Waited::HeldOut)), "its time beside holds is spent"),
+                None => assert!(matches!(ended, Some(Waited::TimedOut)), "a commit's clock counts it"),
+            }
+            if ended.is_none() {
+                assert!(ended_at(&mut wait, 10, &mut console).is_none(), "it does not end as the hold does");
+                assert!(ended_at(&mut wait, 14, &mut console).is_none(), "its limit goes on from where it was");
+                assert_eq!(wait.uncounted(), Duration::from_mins(10), "the time goes to the run's sum");
+                if frees {
+                    drop(holder);
+                    let ended = wait.pass(&mut survey, &mut console);
+                    assert!(matches!(ended, Some(Waited::Taken { pool: 0, .. })), "it is still queued");
+                } else {
+                    let ended = ended_at(&mut wait, 15, &mut console);
+                    assert!(matches!(ended, Some(Waited::TimedOut)), "and ends the wait");
+                }
+            }
+            wait.end(&mut console);
+        }
+        let holder = Holder::take(scratch.name(pool.object(0)));
+        let mut wait = Wait::queue(&scratch.root, pool, arrival, host, &mut console);
+        let (drain, hold) = (marker(MarkerKind::Drain), marker(MarkerKind::HoldWait));
+        let ended = ended_at(&mut wait, 10, &mut console);
+        assert!(ended.is_none(), "a drain holds a commit's limit off as ever");
+        for marker in [drain, hold] {
+            marker.end().expect("the marker is let go");
+        }
+        drop(holder);
+        wait.end(&mut console);
     }
 
     #[test]

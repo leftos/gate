@@ -296,6 +296,21 @@ fn a_critical_run_on_a_builder_has_one_budget_of_30_minutes_for_its_key_slot_and
 }
 
 #[test]
+fn a_slot_wait_s_time_beside_a_hold_goes_to_the_run_s_sum_behind_holds_and_the_rest_to_its_budget() {
+    let request = crate::wait::scratch::request(Slot::Heavy);
+    let minutes = Duration::from_mins;
+    let mut walk = super::key_walk(&request, false, Duration::ZERO, Duration::ZERO);
+    for (took, uncounted) in [(40, 38), (3, 0), (10, 10)] {
+        let bounds = super::take::TakeBounds {
+            uncounted: minutes(uncounted),
+            ..super::take::TakeBounds::default()
+        };
+        walk.count_take(minutes(took), &bounds);
+    }
+    assert_eq!((walk.waited, walk.behind), (minutes(5), minutes(48)));
+}
+
+#[test]
 fn a_critical_run_s_learned_ceiling_is_held_to_what_the_box_gives_it() {
     let most = RunRequest::MOST_CRITICAL_SECONDS;
     assert_eq!(Duration::from_secs(most), gate_wire::slots::CRITICAL_LIMIT);
