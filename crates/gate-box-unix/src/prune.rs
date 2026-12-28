@@ -129,6 +129,7 @@ const REFS_STEP: &str = "update-ref";
 /// run having the builder, is read beside the barrier each time and holds the prune back the same way ([`barred`]).
 pub fn prune(root: &Path, keys: &[String], now: SystemTime, drain_seams: &BoxSeams, console: &mut Console) -> u8 {
     let tmp = tmp_root();
+    let clock = || Clock::of(drain_seams);
     let seams = Seams {
         before_rename: &no_rename_seen,
         after_rename: &no_rename_seen,
@@ -136,7 +137,7 @@ pub fn prune(root: &Path, keys: &[String], now: SystemTime, drain_seams: &BoxSea
         space: &space_read,
         size: &size_read,
         tmp: &tmp,
-        clock: Clock::of(drain_seams),
+        clock: &clock,
     };
     pruned_with(root, keys, now, &seams, console)
 }
@@ -234,7 +235,8 @@ pub(crate) struct Space {
 /// What a prune is given besides its words, which a test replaces: what it calls with each work folder just before
 /// renaming it aside and with its new name just after, the folder the volumes are mounted in, the reader of the space
 /// of the volume holding a folder, the reader of the size of a key's work folder, given the key and the folder, the
-/// folder runs make their temp folders in, and the clock the drain barrier is judged at.
+/// folder runs make their temp folders in, and the clock the drain barrier and a critical claim are judged at, read anew
+/// at each look ([`barred`]).
 struct Seams<'a> {
     before_rename: &'a dyn Fn(&Path),
     after_rename: &'a dyn Fn(&Path),
@@ -242,7 +244,7 @@ struct Seams<'a> {
     space: &'a dyn Fn(&Path) -> io::Result<Space>,
     size: &'a dyn Fn(&str, &Path) -> io::Result<u64>,
     tmp: &'a Path,
-    clock: Clock,
+    clock: &'a dyn Fn() -> Clock,
 }
 
 /// What the age prune says, before it removes anything, when another age prune holds the root's prune lock.
@@ -255,10 +257,12 @@ pub(crate) const PRUNE_LOCK: &str = "prune.lock";
 /// repositories at a time, and one that does keeps no other prune from sweeping.
 const GC_LOCK: &str = "prune-gc.lock";
 
-/// Why no prune may touch the root `root` at the clock `clock`: a drain barrier stands ([`barrier_stands`]), or a measuring
-/// run has the builder ([`critical_stands`]); `None` when it may. Both are only read. Else the line saying the prune failed
-/// for why one could not be.
-fn barred(root: &str, clock: Clock) -> Result<Option<&'static str>, String> {
+/// Why no prune may touch the root `root` at the time `clock` reads now: a drain barrier stands ([`barrier_stands`]), or a
+/// measuring run has the builder ([`critical_stands`]); `None` when it may. Both are only read, and judged at the one time.
+/// Else the line saying the prune failed for why one could not be. The clock is read at each call, since a critical claim
+/// stamped too far after the time it is judged at counts as dead.
+fn barred(root: &str, clock: &dyn Fn() -> Clock) -> Result<Option<&'static str>, String> {
+    let clock = clock();
     let root = Path::new(root);
     let failed = |why: String| format!("gate: remote prune failed: {why}");
     if barrier_stands(root, clock).map_err(failed)? {
@@ -1104,13 +1108,14 @@ fn ref_deleted(git: &Git<'_>, safety: &[&str], git_dir: &str, reference: &str) -
 }
 
 /// Runs `git gc --auto` in each bare repository of the root `root` ([`bare_collected`]), one at a time in name order
-/// and each only while neither the drain barrier nor a critical claim stands at `clock` ([`barred`]): the preflight
+/// and each only while neither the drain barrier nor a critical claim stands at the time `clock` reads before it
+/// ([`barred`]): the preflight
 /// has turned off the gc a push to one would start. A gc that fails, a bare another account may write in and a root
 /// that cannot be listed are each a line on stdout, and the next bare goes on; either standing is a line that ends the
 /// gc. A root that is not there has none. The pass holds the root's gc lock ([`GC_LOCK`]), taken without waiting:
 /// while another pass holds it, this one collects nothing and says nothing, and a lock that cannot be taken is a line
 /// on stdout and no gc. Else the line saying why one could not be read.
-fn bares_collected(root: &str, clock: Clock, console: &mut Console) -> Result<(), String> {
+fn bares_collected(root: &str, clock: &dyn Fn() -> Clock, console: &mut Console) -> Result<(), String> {
     let names = match bare_names(Path::new(root)) {
         Ok(names) if names.is_empty() => return Ok(()),
         Ok(names) => names,
@@ -1133,7 +1138,7 @@ fn bares_collected(root: &str, clock: Clock, console: &mut Console) -> Result<()
 
 /// Collects each bare repository of `names` in the root `root`, in order ([`bare_collected`]), as [`bares_collected`]
 /// does under the gc lock its caller holds.
-fn each_collected(root: &str, names: &[String], clock: Clock, console: &mut Console) -> Result<(), String> {
+fn each_collected(root: &str, names: &[String], clock: &dyn Fn() -> Clock, console: &mut Console) -> Result<(), String> {
     for name in names {
         if let Some(why) = barred(root, clock)? {
             console.out(&format!("gate: remote prune gc stopped: {why}"));
@@ -1421,7 +1426,7 @@ mod tests {
     use gate_args::BoxSeams;
     use gate_wire::ROOT_UNSAFE;
     use gate_wire::drain::Clock;
-    use gate_wire::slots::{Claim, SessionClaim};
+    use gate_wire::slots::{Claim, SessionClaim, SessionKind};
 
     use super::{
         GIB, IDLE_AGE, PRUNE_LOCK, RECORDS_BEFORE, Seams, Space, folder_bytes, idle_for, key_file_stem, no_rename_seen, prune, pruned_with,
@@ -1442,6 +1447,32 @@ mod tests {
         root: PathBuf,
         tmp: PathBuf,
         now: SystemTime,
+    }
+
+    /// The clock a case's prune reads: the machine's, with the default lease and lapse.
+    fn real_clock() -> Clock {
+        Clock::of(&BoxSeams::default())
+    }
+
+    /// The clock of a prune that began at the Unix second 1800000000, which reads 700 s later once `claim` is there:
+    /// more than a critical claim may be stamped ahead of the time it is judged at.
+    fn moved_once_there(claim: &Path) -> Clock {
+        let now = if claim.exists() { 1_800_000_700 } else { 1_800_000_000 };
+        Clock::of(&BoxSeams {
+            now: Some(now),
+            ..BoxSeams::default()
+        })
+    }
+
+    /// The text of a critical claim that got the builder at the later time of [`moved_once_there`], its session `c1`.
+    fn claim_got_later() -> String {
+        let claim = SessionClaim {
+            kind: SessionKind::Critical {
+                admitted: Some("2027-01-15T08:11:40Z".to_owned()),
+            },
+            ..SessionClaim::capped("c1", "pc1", "bench", "bench", "2027-01-15T08:11:40Z")
+        };
+        Claim::Session(claim).text()
     }
 
     /// Free space no floor pass acts on.
@@ -1548,7 +1579,7 @@ mod tests {
                 space,
                 size: &size_read,
                 tmp: &self.tmp,
-                clock: Clock::of(&BoxSeams::default()),
+                clock: &real_clock,
             }
         }
 
@@ -2390,24 +2421,28 @@ mod tests {
         assert_eq!(loose_objects(&next), "count: 2", "no further gc starts");
     }
 
-    #[test]
-    fn a_critical_claim_made_during_a_gc_stops_the_next_bare_s() {
-        let case = Case::new("gc-critical");
-        let [first, next] = ["a.git", "b.git"].map(|name| bare_due_gc(&case, &case.root.join(name)));
+    /// Has `git`'s first gc in the case's root make the critical claim `claim`, its session called.
+    fn claimed_during_gc(case: &Case, claim: &str) {
         let shim = case.base.join("git-shim");
-        let claim = SessionClaim::capped("c1", "pc1", "bench", "bench", "2027-01-15T08:00:00Z").critical();
         let script = format!(
             "#!/bin/sh\ncase \" $* \" in\n\
              *\" gc \"*) mkdir -m 700 '{root}/slots' '{root}/drain' '{root}/drain/sessions' \
              && echo '{{\"Called\":99999999999}}' > '{root}/drain/sessions/c1' \
              && echo '{claim}' > '{root}/slots/64.json';;\nesac\nexec '{git}' \"$@\"\n",
             root = case.root.display(),
-            claim = Claim::Session(claim).text(),
             git = crate::git::test_program::real_git().display()
         );
         fs::write(&shim, script).expect("the shim is written");
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).expect("the shim is made runnable");
         crate::git::test_program::set(&shim);
+    }
+
+    #[test]
+    fn a_critical_claim_made_during_a_gc_stops_the_next_bare_s() {
+        let case = Case::new("gc-critical");
+        let [first, next] = ["a.git", "b.git"].map(|name| bare_due_gc(&case, &case.root.join(name)));
+        let claim = SessionClaim::capped("c1", "pc1", "bench", "bench", "2027-01-15T08:00:00Z").critical();
+        claimed_during_gc(&case, &Claim::Session(claim).text());
 
         let (status, console) = case.sweep();
 
@@ -2421,6 +2456,66 @@ mod tests {
         );
         assert_eq!(loose_objects(&first), "count: 0", "the gc under way ends");
         assert_eq!(loose_objects(&next), "count: 2", "no further gc starts");
+    }
+
+    #[test]
+    fn a_critical_claim_got_long_after_the_prune_began_stops_the_next_bare_s_gc() {
+        let case = Case::new("gc-critical-later");
+        let [first, next] = ["a.git", "b.git"].map(|name| bare_due_gc(&case, &case.root.join(name)));
+        claimed_during_gc(&case, &claim_got_later());
+        let claim = case.root.join("slots/64.json");
+        let clock = || moved_once_there(&claim);
+        let seams = Seams {
+            clock: &clock,
+            ..case.seams(&|_| {}, &plenty, Path::new("/Volumes"))
+        };
+
+        let (status, console) = case.ran(&case.root, &[], &seams);
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(
+            console.out,
+            [
+                summary(0, 0),
+                "gate: remote prune gc stopped: the builder is held for a measuring run".to_owned()
+            ]
+        );
+        assert_eq!(loose_objects(&first), "count: 0", "the gc under way ends");
+        assert_eq!(loose_objects(&next), "count: 2", "no further gc starts");
+    }
+
+    #[test]
+    fn a_critical_claim_got_long_after_the_prune_began_keeps_the_keys_not_begun() {
+        let case = Case::new("keyed-critical-later");
+        let other = "repo-4567cdef";
+        case.folder(TWO_DAYS);
+        let kept = case.folder_of(other, TWO_DAYS);
+        let claim = case.root.join("slots/64.json");
+        let claimed = |_: &Path| {
+            // Once: a prune that wrongly goes on to the next key renames again.
+            if claim.exists() {
+                return;
+            }
+            for folder in ["slots", "drain", "drain/sessions"] {
+                DirBuilder::new().mode(0o700).create(case.root.join(folder)).expect("the folder is made");
+            }
+            fs::write(case.root.join("drain/sessions/c1"), r#"{"Called":99999999999}"#).expect("the session is written");
+            fs::write(&claim, claim_got_later()).expect("the claim is written");
+        };
+        let clock = || moved_once_there(&claim);
+        let seams = Seams {
+            clock: &clock,
+            ..case.seams(&claimed, &plenty, Path::new("/Volumes"))
+        };
+
+        let (status, console) = case.ran(&case.root, &[KEY.to_owned(), other.to_owned()], &seams);
+
+        assert_eq!(status, 0, "{:?}", console.err);
+        assert_eq!(
+            console.out,
+            [gone(KEY), format!("gate: remote kept {other}: the builder is held for a measuring run")]
+        );
+        assert!(kept.is_dir(), "the key not begun stays");
     }
 
     /// Makes the file at its path when dropped, so a stand-in that waits for it is let go though the case fails.

@@ -1153,6 +1153,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use gate_watchdog::{CpuSource, Kill, Pump};
+    use gate_wire::slots::limit_ended_line;
     use gate_wire::stamp::{is_process_line, unstamped};
     use gate_wire::{BoxKill, adjusted_line, adjusted_prefix, killed_line, started_line};
 
@@ -1861,6 +1862,25 @@ mod tests {
         assert_eq!(over, (CrossEnd::Ended(1), vec![line.to_owned()], false));
         assert!(matches!(within, CrossEnd::Passed(_)), "{within:?}");
         assert!(started, "within its hold it runs");
+    }
+
+    #[test]
+    fn a_critical_run_s_cross_build_is_ended_when_its_hold_runs_out() {
+        let case = Case::new("cross-hold-ends");
+        // Long enough to be ended, and short enough that a build the hold did not end passes rather than hangs.
+        let words = ["/bin/sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()];
+        let output = recording();
+        let launch = Launch {
+            hold: Some(hold_with(1)),
+            ..case.launch(&words, &unwatched())
+        };
+
+        let end = run_cross(&launch, &words, &output);
+
+        let err = said(&output, Stream::Err);
+        assert_eq!(end, CrossEnd::Killed, "{err:?}");
+        assert!(err.contains(&limit_ended_line()), "{err:?}");
+        assert!(err.contains(&killed_line(NONCE, BoxKill::TimedOut)), "{err:?}");
     }
 
     #[test]
