@@ -14,7 +14,9 @@ builder, and such a shape reads ``matched=unasked``.
 A shape is pending until it is marked ``local`` or ``booked``, and an unmarked shape
 stays in every report with the lines it last had; a shape marked ``routed`` that ran
 here again after the fix is pending, flagged as still local after it, and stays in
-every report until it is marked again. One decision may cover several shapes. The
+every report until it is marked again. One decision may cover several shapes. A
+``--local`` reason settled for its repo keeps every later unmarked shape run only with
+that reason out of the pending ones; the report counts them instead. The
 decisions and the cursor live in a state file under ``.tmp/``, whose loss only means a
 shape is looked at again.
 """
@@ -573,22 +575,76 @@ def entry_pending(entry: dict[str, Any], group: Group) -> bool:
     return any(run.started > fixed_at for run in group.runs)
 
 
+def reason_key(repo: str, reason: str) -> str:
+    """The state's key of a repo's settled reason, the repo in lower case."""
+    return f"{repo.lower()}\n{reason}"
+
+
+def entry_reasons(entry: dict[str, Any]) -> list[str]:
+    """The reasons a shape's state entry keeps, none when it has no list of them."""
+    reasons = entry.get("reasons")
+    return [str(reason) for reason in reasons] if isinstance(reasons, list) else []
+
+
+def local_reasons(group: Group, entry: dict[str, Any]) -> list[str]:
+    """The ``--local`` reasons a shape gave, an empty one for a run that gave none.
+
+    Those of its runs, and those its entry keeps while the shape has no verdict, so a
+    reason nobody decided is not forgotten when the shape runs again with another.
+    """
+    found = set(entry_reasons(entry)) if entry.get("verdict") is None else set()
+    for run in group.runs:
+        said = "" if group.prefix else reason_of(run.event)
+        local = said.startswith(LOCAL_REASON)
+        found.add(said.removeprefix(LOCAL_REASON) if local else "")
+    return sorted(found)
+
+
+def reasons_settled(state: dict[str, Any], repo: str, reasons: list[str]) -> bool:
+    """Whether a shape gave reasons and each was settled for its repo (``settle_reason``)."""
+    settled = state.get("reasons")
+    if not reasons or not isinstance(settled, dict):
+        return False
+    return all(reason_key(repo, reason) in settled for reason in reasons)
+
+
+def settled_of(groups: list[Group], state: dict[str, Any]) -> list[Group]:
+    """The groups with no verdict of their own that a settled reason keeps out of the pending ones."""
+    return [
+        group
+        for group in groups
+        if (entry := entry_for(state, group.id)).get("verdict") is None
+        and reasons_settled(state, group.repo, local_reasons(group, entry))
+    ]
+
+
 def pending_of(groups: list[Group], state: dict[str, Any]) -> list[Group]:
     """The groups still pending."""
+    settled = {group.id for group in settled_of(groups, state)}
     return [
-        group for group in groups if entry_pending(entry_for(state, group.id), group)
+        group
+        for group in groups
+        if group.id not in settled and entry_pending(entry_for(state, group.id), group)
     ]
 
 
 def stale_blocks(state: dict[str, Any], groups: list[Group]) -> list[list[str]]:
-    """The kept report blocks of shapes with no verdict or flagged, and no run in this report."""
+    """The kept report blocks of shapes with no verdict or flagged, and no run in this report.
+
+    A shape with no verdict whose reasons are all settled is left out.
+    """
     shown = {group.id for group in groups}
     shapes = state.get("shapes")
     if not isinstance(shapes, dict):
         return []
     blocks: list[list[str]] = []
     for key in sorted(shapes):
-        block = kept_block(shapes[key], key in shown)
+        entry = entry_for(state, key)
+        if entry.get("verdict") is None and reasons_settled(
+            state, str(entry.get("repo") or ""), entry_reasons(entry)
+        ):
+            continue
+        block = kept_block(entry, key in shown)
         if block:
             blocks.append(block)
     return blocks
@@ -608,13 +664,17 @@ def kept_block(entry: object, shown: bool) -> list[str]:
 
 def has_pending(state: dict[str, Any], groups: list[Group]) -> bool:
     """Whether any shape is pending, with a run in this report or only in the state."""
-    return bool(pending_of(groups, state)) or bool(stale_blocks(state, groups))
+    pending = pending_of(groups, state)
+    return bool(pending) or bool(stale_blocks(state, pending))
 
 
 def remember(
     state: dict[str, Any], groups: list[Group], blocks: dict[str, list[str]]
 ) -> dict[str, Any]:
-    """The state with each pending shape's entry, its report lines kept for a later report.
+    """The state with each given shape's entry, its report lines kept for a later report.
+
+    The shapes are the pending ones and those a settled reason hides, which are reported
+    again once the reason is no longer settled.
 
     A pending shape marked ``routed`` is a failed fix, flagged so that it stays pending
     once its runs are behind the cursor.
@@ -624,6 +684,7 @@ def remember(
         entry = dict(shapes.get(group.id) or {})
         entry["repo"] = group.repo
         entry["shape"] = group.shape
+        entry["reasons"] = local_reasons(group, entry)
         entry["lines"] = blocks[group.id]
         if entry.get("verdict") == "routed":
             entry["flagged"] = True
@@ -771,6 +832,10 @@ def match_state(event: dict[str, Any], repo: str, ask: Ask) -> str:
 # ---------------------------------------------------------------- facts
 
 
+# What a ``--local`` run's reason starts with in a report.
+LOCAL_REASON = "--local: "
+
+
 def reason_of(event: dict[str, Any]) -> str:
     """A run's ``notRouted`` token, with a ``--local`` run's own reason after it.
 
@@ -781,7 +846,7 @@ def reason_of(event: dict[str, Any]) -> str:
         return "none"
     text = event.get("reason")
     if token == "--local" and isinstance(text, str) and text:
-        return f"--local: {text}"
+        return f"{LOCAL_REASON}{text}"
     return token
 
 
@@ -934,17 +999,32 @@ def report_lines(
     return lines
 
 
+def settled_lines(groups: list[Group], state: dict[str, Any]) -> list[str]:
+    """One line per repo and its settled reasons: how many shapes they kept here, and their seconds."""
+    kept: dict[tuple[str, str], list[Group]] = {}
+    for group in groups:
+        reasons = "; ".join(local_reasons(group, entry_for(state, group.id)))
+        kept.setdefault((group.repo, reasons), []).append(group)
+    return [
+        f"local-runs: {len(found)} shape(s) of {repo} stayed here by a settled reason, "
+        f"{sum(group.seconds for group in found)} s: {reason}"
+        for (repo, reason), found in kept.items()
+    ]
+
+
 def report(options: Options, view: View, cursor: datetime) -> list[str]:
     """Prints the pending report, then merges its entries and cursor into the state."""
     state = load_state(options.state)
     pending = pending_of(view.groups, state)
-    patterns = load_patterns(options.remote) if pending else {}
+    settled = settled_of(view.groups, state)
+    shown = [*pending, *settled]
+    patterns = load_patterns(options.remote) if shown else {}
     counter = (
         routed_counter(view.events, census.RepoNamer(load_siblings(options.remote)))
-        if pending
+        if shown
         else Counter()
     )
-    routable = routable_index(view.events) if pending else {}
+    routable = routable_index(view.events) if shown else {}
     blocks = {
         group.id: block_of(
             group,
@@ -954,12 +1034,13 @@ def report(options: Options, view: View, cursor: datetime) -> list[str]:
             ask=options.ask,
             state=state,
         )
-        for group in pending
+        for group in shown
     }
     stale = stale_blocks(state, pending)
     lines = report_lines(pending, blocks, stale)
+    lines.extend(settled_lines(settled, state))
     print("\n".join(lines))
-    merged = remember(load_state(options.state), pending, blocks)
+    merged = remember(load_state(options.state), shown, blocks)
     merged["cursor"] = stamp(
         max(cursor, view.latest) if view.latest is not None else cursor
     )
@@ -1081,7 +1162,8 @@ def mark(
     """Sets one verdict and note on every id, returns 0, or 2 for an unknown id.
 
     Every id is checked before any is written, so one unknown id writes nothing and
-    is said on its own line.
+    is said on its own line. A shape marked other than ``local`` takes back its reasons'
+    settling, so the shapes they hid are reported again.
     """
     saved = load_state(state)
     shapes = saved["shapes"]
@@ -1097,9 +1179,45 @@ def mark(
         entry["note"] = note
         entry["at"] = at
         entry.pop("flagged", None)
+        if verdict != "local" and isinstance(saved.get("reasons"), dict):
+            for reason in entry_reasons(entry):
+                repo = str(entry.get("repo") or "")
+                saved["reasons"].pop(reason_key(repo, reason), None)
     save_state(state, saved)
     for key in keys:
         print(f"local-runs: {key} {verdict}")
+    return 0
+
+
+def settle_reason(key: str, note: str, state: Path) -> int:
+    """Marks a shape ``local`` and settles its ``--local`` reason for its repo, returns 0.
+
+    Returns 2 and writes nothing for an unknown id, a shape whose runs did not all give
+    one ``--local`` reason, or one the census could name no repo for, since unrelated
+    folders share that name.
+    """
+    saved = load_state(state)
+    entry = entry_for(saved, key)
+    if not entry:
+        print(f"local-runs: no shape {key}")
+        return 2
+    repo = str(entry.get("repo") or "")
+    if repo in (census.GONE, census.NO_REPO):
+        print(f"local-runs: {key} is of {repo}, which is not one repo; mark it alone")
+        return 2
+    reasons = entry_reasons(entry)
+    if len(reasons) != 1 or not reasons[0]:
+        print(f"local-runs: {key} has no one --local reason")
+        return 2
+    reason = reasons[0]
+    at = stamp(utcnow())
+    entry.update(verdict="local", note=note, at=at)
+    entry.pop("flagged", None)
+    if not isinstance(saved.get("reasons"), dict):
+        saved["reasons"] = {}
+    saved["reasons"][reason_key(repo, reason)] = {"note": note, "at": at}
+    save_state(state, saved)
+    print(f"local-runs: {key} local, and every shape of {repo} with its reason")
     return 0
 
 
@@ -1146,10 +1264,18 @@ def main(argv: list[str] | None = None) -> int:
     marking.add_argument("--verdict", required=True, choices=VERDICTS)
     marking.add_argument("--note", required=True)
     marking.add_argument("--state", type=Path, default=default_state())
+    settling = commands.add_parser(
+        "reason", help="mark a shape local and settle its --local reason for its repo"
+    )
+    settling.add_argument("id")
+    settling.add_argument("--note", required=True)
+    settling.add_argument("--state", type=Path, default=default_state())
     args = parser.parse_args(argv)
     try:
         if args.command == "mark":
             return mark(args.id, args.verdict, args.note, args.state)
+        if args.command == "reason":
+            return settle_reason(args.id, args.note, args.state)
         options = Options(
             journal=args.journal,
             remote=args.remote,

@@ -25,6 +25,8 @@ uv run --no-project python -I .claude/skills/route-local-runs/watch_local.py wat
 
 A session that has only the `REPL` tool runs the same command there with a short timeout, which moves it to the background. A shell command can be ended after 2 hours, so it adds `--hours 1.9`, reads `scan` before it arms again, and arms again on exit 1.
 
+A shape whose every run gave a `--local` reason already settled for its repo ("Settle a reason once") is not pending and does not end the watch; a report counts such shapes and their seconds on a line of its own.
+
 It exits 0 with a report when something is pending, and 1 after 8 hours with nothing pending; re-arm it after either, once the report is handled. A shape stays in every report until it is marked, so decide them all before re-arming. `scan` takes the same options and reports at once without waiting. State is `.tmp/local-runs-state.json`; losing it only means shapes are looked at again.
 
 ## Decide each pending shape
@@ -45,7 +47,7 @@ Take the first row that holds, then record the decision with `watch_local.py mar
 | 2 | `matched=since` | Covered now. Mark `routed`, note `pattern added since`. |
 | 3 | `fellBack=` | A route failed and fell back. Book it with the reason, mark `booked`. `fellBack=push` with `promisor remote` in the run's log is a partial clone missing objects, not a down builder: the run's repo can run `git backfill`, or the gate now routes it without history refs. |
 | 4 | `reason=declared local` | The repo keeps it here in `.gate/local.toml`. Mark `local`, its reason there as the note. When the block also has a `routable inside:` line, book the caller as in row 5r too (mark `booked`). |
-| 5 | `reason=--local: <text>` where the text names something no work can move off this PC | Mark `local`, the reason as the note. |
+| 5 | `reason=--local: <text>` where the text names something no work can move off this PC | Mark `local`, the reason as the note. When the repo gives the same reason for other commands too, settle it once instead ("Settle a reason once"). |
 | 4a | `reason=gitignored folder` | The run's folder is gitignored, so the snapshot cannot send it: scratch work. Mark `local`, note `gitignored folder`. |
 | 5r | `reason=routable under parent` | A caller wrapped a command that gates its own steps in an outer gate, and those steps match routing patterns: the caller should run it bare. Inbox request to the caller repo naming the family and the `routable inside:` patterns; mark `booked`. Take row 6 instead when the outer command's other steps need this PC, such as an engine run in a window, and the routable step only builds for them: run bare, the engine would start outside the gate and its build would leave the PC that loads it. |
 | 5a | `reason=` any other value: `--local` with a removable reason, `sibling absent`, `gitignored input`, `another worktree`, `nothing sent`, `outside path`, `built here` | The gate said why it stayed. Book that cause, mark `booked`. |
@@ -64,6 +66,12 @@ A `--local` reason is a claim, not a verdict. It holds when it names something n
 It does not hold when it names a state of the files or a habit: "untracked files", "on this PC only", "small", "faster here", "scratch", "gate has no pattern yet". Untracked files travel from `.tmp/routed/<name>/` or through an `inputs` glob, and gate judges by itself what is faster here. Such a shape is row 5a: one inbox request to the repo, quoting the reason and saying what carries the files. A repo that gives the same weak reason again after that request is named to the owner in the batch's report.
 
 A reason work can remove never makes a shape `local` (census, "Sort every heavy family with local runs").
+
+### Settle a reason once
+
+A repo that runs a family of scripts with one reason that holds for all of them (a source file that may not leave this PC) would end the watch for each new script. `watch_local.py reason <id> --note "<why>"` marks the shape `local` and settles its reason's exact text for its repo, so later shapes with only that reason are counted, not reported.
+
+Settle only a reason that holds whatever the command is, best one the repo's own docs state as a rule. "scratch" or "short" says nothing of the next command, so such a shape is marked alone, and so is one of `(no repo)` or `(gone)`, which stand for many folders. Marking a shape of that reason `booked` or `routed` takes the settling back.
 
 **Book by where the work sits.** A change in the caller repo (a tracked wrapper script, an `inputs` or `.gate/stage.toml` declaration) is a repo inbox request to that repo. A change in the gate or a builder is a High GATE issue. One booking covers every shape with the same cause: mark them all with it.
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import watch_local
+from watch_local import census
 
 WT = r"X:\dev\rustling-tulip.wt\rt-763"
 OTHER_WT = r"X:\dev\rustling-tulip.wt\rt-764"
@@ -1088,6 +1089,207 @@ class MarkTests(Case):
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual(state["shapes"][first]["note"], "one decision")
         self.assertEqual(state["shapes"][second]["note"], "one decision")
+
+
+class ReasonTests(Case):
+    """A ``--local`` reason settled once for a repo."""
+
+    CUT = "uv run python cut_a.py"
+    REASON = "the source file may not leave this PC"
+
+    def local(
+        self, command: str, reason: str = REASON, cwd: str = WT, **fields: object
+    ) -> dict[str, object]:
+        return release(
+            1,
+            START,
+            command=command,
+            cwd=cwd,
+            notRouted="--local",
+            reason=reason,
+            **fields,
+        )
+
+    def settle(self, key: str, note: str = "a rule of the repo") -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            status = watch_local.settle_reason(key, note, self.state)
+        return status, out.getvalue().strip()
+
+    def key(self, command: str) -> str:
+        return watch_local.shape_id("rustling-tulip", command)
+
+    def settled_first(self) -> None:
+        """Reports the first cut with no state and settles its reason for the repo."""
+        self.state.unlink(missing_ok=True)
+        self.write_events(self.local(self.CUT))
+        self.scan(since=START - timedelta(minutes=1))
+        self.assertEqual(self.settle(self.key(self.CUT))[0], 0)
+
+    def rescan(self, *events: dict[str, object]) -> str:
+        self.write_events(*events)
+        return self.scan(since=START - timedelta(minutes=1))[1]
+
+    def test_settling_marks_the_shape_local(self) -> None:
+        self.settled_first()
+        entry = json.loads(self.state.read_text(encoding="utf-8"))["shapes"][
+            self.key(self.CUT)
+        ]
+        self.assertEqual(entry["verdict"], "local")
+        self.assertEqual(entry["note"], "a rule of the repo")
+
+    def test_another_shape_with_the_reason_is_counted_and_not_pending(self) -> None:
+        self.settled_first()
+        text = self.rescan(
+            self.local("uv run python cut_b.py", wall=90.0),
+            self.local("uv run python cut_c.py", wall=100.0),
+        )
+        self.assertEqual(
+            text.strip().splitlines(),
+            [
+                "local-runs: nothing pending",
+                "local-runs: 2 shape(s) of rustling-tulip stayed here by a settled reason, 190 s: "
+                + self.REASON,
+            ],
+        )
+
+    def test_a_shape_reported_before_the_reason_was_settled_leaves_the_report(
+        self,
+    ) -> None:
+        self.write_events(self.local(self.CUT), self.local("uv run python cut_b.py"))
+        self.scan(since=START - timedelta(minutes=1))
+        self.settle(self.key(self.CUT))
+        self.assertEqual(self.rescan().strip(), "local-runs: nothing pending")
+
+    def test_another_reason_or_repo_or_no_reason_is_pending(self) -> None:
+        self.settled_first()
+        for event in (
+            self.local("uv run python b.py", reason="scratch"),
+            self.local("uv run python b.py", cwd=OTHER_REPO),
+            release(1, START, command="uv run python b.py"),
+            refused(1, START, command="uv run python b.py", reason=self.REASON),
+        ):
+            with self.subTest(event=event):
+                self.assertIn("local-runs: 1 pending", self.rescan(event))
+                self.settled_first()
+
+    def test_a_shape_with_one_run_of_another_reason_is_pending(self) -> None:
+        self.settled_first()
+        text = self.rescan(
+            self.local("uv run python b.py"),
+            self.local("uv run python b.py", reason="scratch"),
+        )
+        self.assertIn("local-runs: 1 pending", text)
+
+    def test_a_shape_marked_routed_is_still_flagged(self) -> None:
+        self.settled_first()
+        self.rescan(self.local("uv run python b.py", reason="scratch"))
+        key = self.key("uv run python b.py")
+        with redirect_stdout(io.StringIO()):
+            watch_local.mark(
+                [key], "routed", "added", self.state, now=START - timedelta(hours=1)
+            )
+        self.assertIn(
+            "STILL-LOCAL-AFTER-FIX", self.rescan(self.local("uv run python b.py"))
+        )
+
+    def test_marking_a_shape_of_the_reason_booked_unsettles_it(self) -> None:
+        self.settled_first()
+        with redirect_stdout(io.StringIO()):
+            watch_local.mark([self.key(self.CUT)], "booked", "it can move", self.state)
+        self.assertIn(
+            "local-runs: 1 pending", self.rescan(self.local("uv run python b.py"))
+        )
+
+    def test_a_shape_with_no_reason_or_an_unknown_one_settles_nothing(self) -> None:
+        self.write_events(release(1, START))
+        self.scan(since=START - timedelta(minutes=1))
+        before = self.state.read_text(encoding="utf-8")
+        key = self.key("cargo build --workspace")
+        self.assertEqual(
+            self.settle(key), (2, f"local-runs: {key} has no one --local reason")
+        )
+        self.assertEqual(self.settle("deadbeef"), (2, "local-runs: no shape deadbeef"))
+        self.assertEqual(self.state.read_text(encoding="utf-8"), before)
+
+    def test_a_shape_of_two_settled_reasons_is_not_pending(self) -> None:
+        self.settled_first()
+        self.rescan(self.local("uv run python b.py", reason="reads the owner's screen"))
+        self.settle(self.key("uv run python b.py"))
+        text = self.rescan(
+            self.local("uv run python c.py"),
+            self.local("uv run python c.py", reason="reads the owner's screen"),
+        )
+        self.assertEqual(text.splitlines()[0], "local-runs: nothing pending")
+        self.assertIn(f"reads the owner's screen; {self.REASON}", text.splitlines()[1])
+
+    def test_a_shape_keeps_an_undecided_reason_over_a_later_settled_one(self) -> None:
+        self.settled_first()
+        self.rescan(self.local("uv run python b.py", reason="scratch"))
+        self.assertIn(
+            "local-runs: 1 pending", self.rescan(self.local("uv run python b.py"))
+        )
+        self.assertIn("local-runs: 1 pending", self.rescan())
+
+    def test_the_watch_reports_what_a_scan_would(self) -> None:
+        self.settled_first()
+        self.rescan(self.local("uv run python b.py", reason="scratch"))
+        self.write_events(self.local("uv run python b.py"))
+        clock = Clock(START)
+        status, text = self.watch(
+            clock,
+            clock.sleep,
+            since=START - timedelta(minutes=1),
+            settle=60.0,
+            poll=30.0,
+            hours=0.05,
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("local-runs: 1 pending", text)
+
+    def test_unsettling_a_reason_brings_back_the_shapes_it_hid(self) -> None:
+        self.settled_first()
+        self.rescan(self.local("uv run python cut_b.py"))
+        with redirect_stdout(io.StringIO()):
+            watch_local.mark([self.key(self.CUT)], "booked", "it can move", self.state)
+        text = self.rescan()
+        self.assertIn("local-runs: 1 pending", text)
+        self.assertIn("shape: uv run python cut_b.py", text)
+
+    def test_a_reason_of_no_one_repo_is_not_settled(self) -> None:
+        for repo in (census.GONE, census.NO_REPO):
+            with self.subTest(repo=repo):
+                self.write_state(
+                    {
+                        "v": 1,
+                        "cursor": None,
+                        "shapes": {
+                            "0a": {"repo": repo, "shape": "a", "reasons": [self.REASON]}
+                        },
+                    }
+                )
+                self.assertEqual(
+                    self.settle("0a"),
+                    (
+                        2,
+                        f"local-runs: 0a is of {repo}, which is not one repo; mark it alone",
+                    ),
+                )
+
+    def test_a_settled_reason_does_not_wake_the_watch(self) -> None:
+        self.settled_first()
+        self.write_events(self.local("uv run python cut_b.py"))
+        clock = Clock(START)
+        status, text = self.watch(
+            clock,
+            clock.sleep,
+            since=START - timedelta(minutes=1),
+            settle=60.0,
+            poll=30.0,
+            hours=0.05,
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("with nothing pending", text)
 
 
 class JournalTests(Case):
