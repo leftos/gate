@@ -114,6 +114,7 @@ Cargo config
 Gate work root
 Playwright 1.65.1 Chromium
 Playwright 1.60.0 Chromium
+Playwright 1.66.1 Chromium
 System'
 
 case_list() {

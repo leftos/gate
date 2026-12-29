@@ -315,6 +315,8 @@ step_pnpm() { "$prefix/node/bin/npm" install -g --prefix "$prefix/node" pnpm@12.
 step_playwright_1651() { "$prefix/bin/uv" tool run --from playwright==1.65.1 playwright install chromium; }
 # zoa-reference-cli's pytest browser tests pin Python playwright 1.60.0 and skip, never fail, without its Chromium.
 step_playwright_1600() { "$prefix/bin/uv" tool run --from playwright==1.60.0 playwright install chromium; }
+# zoa-reference-cli's next pin; its branches cut before the move still pin 1.60.0.
+step_playwright_1661() { "$prefix/bin/uv" tool run --from playwright==1.66.1 playwright install chromium; }
 
 step_uv_prek() {
     mkdir -p "$prefix/bin"
@@ -971,6 +973,7 @@ step 'Cargo config' step_cargo_config
 step 'Gate work root' step_gate_root
 step 'Playwright 1.65.1 Chromium' step_playwright_1651
 step 'Playwright 1.60.0 Chromium' step_playwright_1600
+step 'Playwright 1.66.1 Chromium' step_playwright_1661
 step 'System' step_system
 
 if [ "$list" = 1 ]; then
