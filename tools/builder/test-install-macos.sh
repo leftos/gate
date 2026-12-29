@@ -113,6 +113,7 @@ Git config
 Cargo config
 Gate work root
 Playwright 1.65.1 Chromium
+Playwright 1.60.0 Chromium
 System'
 
 case_list() {
