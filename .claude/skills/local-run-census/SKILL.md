@@ -17,7 +17,9 @@ A `git commit` is one of those families only when no gate is nested in it: a com
 uv run --no-project python -I .claude/skills/local-run-census/census.py [--days N | --since ISO] [--journal DIR] [--remote FILE] [--json OUT]
 ```
 
-Run it through the launcher (`-Slot light -TimeoutSeconds 600`) and always pass `--json`: the gate prints only the tail of a long report.
+Run it through the launcher (`run --slot light --timeout 120`) and always pass `--json`: the gate prints only the tail of a long report. A longer timeout is refused, since no pattern routes it.
+
+Read the JSON only after the run passed: a refused run leaves the last census's file in place.
 
 Rebuild the Markdown from the JSON with `uv run --no-project python -I -c "import json, pathlib, sys; sys.path.insert(0, '.claude/skills/local-run-census'); import census; pathlib.Path('.tmp/census.md').write_text(census.render(json.loads(pathlib.Path('.tmp/census.json').read_text(encoding='utf-8'))), encoding='utf-8', newline='\n')"` from the repo root.
 
