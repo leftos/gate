@@ -496,6 +496,21 @@ case_pwsh_profile_no_pwsh() {
     expect rc_is 1 && expect has "$prefix/bin/pwsh is missing: run the PowerShell step first"
 }
 
+# zoa-reference-cli points Playwright at ~/.zoa-ref/browsers itself, so a Chromium in Playwright's default folder leaves its
+# browser tests skipped. The stub uv writes the folder and the version each step hands it.
+case_playwright_zoa_folder() {
+    local p="$scratch/p-zoa" v
+    mkdir -p "$p/bin"
+    # The summary calls uv too, with --version.
+    printf '#!/bin/sh\n[ "$1" = tool ] || exit 0\nprintf "%%s|%%s\\n" "$PLAYWRIGHT_BROWSERS_PATH" "$4" >>"%s"\n' "$scratch/uv-calls" >"$p/bin/uv"
+    chmod +x "$p/bin/uv"
+    for v in 1.60.0 1.66.1; do
+        rm -f "$scratch/uv-calls"
+        PLAYWRIGHT_BROWSERS_PATH='' run --prefix "$p" --only "Playwright $v Chromium"
+        expect rc_is 0 && expect [ "$(cat "$scratch/uv-calls")" = "$home/.zoa-ref/browsers|playwright==$v" ] || return 1
+    done
+}
+
 case_root_refused() {
     run_as 0 --prefix "$scratch/p-root" --only cargo-nextest
     expect rc_is 2 && expect has "running as root: the toolchain steps must land in the builder user's home" &&
@@ -629,6 +644,7 @@ check 'a home that is a link is refused' case_private_home_refuses_a_link
 check 'the PowerShell startup profile step installs the profile read-only, and again on rerun' case_pwsh_profile
 check 'a pwsh that writes no startup profile fails the step and leaves the old one' case_pwsh_profile_not_written
 check 'the PowerShell startup profile step without pwsh fails' case_pwsh_profile_no_pwsh
+check "zoa-reference-cli's Playwright steps install into its own browser folder" case_playwright_zoa_folder
 check 'a toolchain step as root is refused' case_root_refused
 check 'a toolchain step beside System under --system as root is refused' case_root_step_beside_system_refused
 

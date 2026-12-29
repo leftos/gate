@@ -313,10 +313,13 @@ step_pnpm() { "$prefix/node/bin/npm" install -g --prefix "$prefix/node" pnpm@12.
 # Chromium it pins, into Playwright's default ~/Library/Caches/ms-playwright, where a routed run of the builder user finds
 # it. uv is the one the uv step put in <prefix>/bin.
 step_playwright_1651() { "$prefix/bin/uv" tool run --from playwright==1.65.1 playwright install chromium; }
-# zoa-reference-cli's pytest browser tests pin Python playwright 1.60.0 and skip, never fail, without its Chromium.
-step_playwright_1600() { "$prefix/bin/uv" tool run --from playwright==1.60.0 playwright install chromium; }
-# zoa-reference-cli's next pin; its branches cut before the move still pin 1.60.0.
-step_playwright_1661() { "$prefix/bin/uv" tool run --from playwright==1.66.1 playwright install chromium; }
+# zoa-reference-cli's pytest browser tests skip, never fail, without the Chromium of the Python playwright they pin, and
+# look for it in the app's own folder, never in Playwright's default one. Its branches pin 1.60.0 or 1.66.1.
+zoa_playwright() {
+    PLAYWRIGHT_BROWSERS_PATH="$HOME/.zoa-ref/browsers" "$prefix/bin/uv" tool run --from "playwright==$1" playwright install chromium
+}
+step_playwright_1600() { zoa_playwright 1.60.0; }
+step_playwright_1661() { zoa_playwright 1.66.1; }
 
 step_uv_prek() {
     mkdir -p "$prefix/bin"
