@@ -1808,7 +1808,8 @@ fn check_builder_makes_no_probe_after_a_box_refused_its_work_root() {
 }
 
 /// A probe call that does not end within its bound is ended at it and the channel said closed. The stand-in holds the
-/// probe on a file no one makes, so only the bound ends the call, and nothing here asserts how long it took.
+/// probe on a file no one makes, so only the bound ends the call, and nothing here asserts how long it took. The bound
+/// may end the stand-in before it logs its call, so the channel line is what shows the probe was made.
 #[test]
 fn check_builder_says_a_probe_call_past_its_bound() {
     let case = data_channel_case("check_builder_channel_bound");
@@ -1823,7 +1824,6 @@ fn check_builder_says_a_probe_call_past_its_bound() {
         "{outcome:?}"
     );
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
-    assert_eq!(calls(&steps), ["preflight", "channel-check"], "the probe is a second call");
 }
 
 /// A builder with a slot count says its held slots in the check's report, one line a holder after the count, and the
