@@ -3117,6 +3117,8 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   Nor may the project's build files name one of those properties as text: the project file named (each project file of the folder `--project` names), and every `Directory.Build.props` and `Directory.Build.targets` from the project's folder up to the worktree root.
 
+  `Platform` counts there only as a whole word, as do `PlatformName` and `Platforms`, so `UseMicrosoftTestingPlatformRunner` and `PlatformTarget` do not count; the other properties count inside a longer name too.
+
   Such a file that cannot be read counts as naming one, and the log says `gate: not sending the PC's build: cannot read <path>: <error>`. Such a route carries both word sets, and says no dropped line at route time. A `dotnet run --no-build` and every other `--no-build` run the listed rule does not send keep the drop, unless the built-here record sends it (below).
 
   **The send from the built-here record.** A routed dotnet `test` or `run --no-build`, of a repo `sendBuild` lists or not, whose last build ran here sends the PC's build in the same way, the listed rule asked first. Its last build ran here when the worktree's built-here record ([State root](#files)) has an entry of each project the words build, under the `-c`, `-f` and `-r` the words set (letter case ignored, an absent word equal to an absent one).

@@ -584,7 +584,7 @@ fn is_test_project(text: &str) -> bool {
 
 /// Whether `text` holds `word` with no ASCII letter, digit, `_` or `.` just before it and no ASCII letter, digit or `_`
 /// just after it: a package's name may go on with `.` (`xunit.v3`), but never runs into a longer name.
-fn has_word(text: &str, word: &str) -> bool {
+pub(crate) fn has_word(text: &str, word: &str) -> bool {
     let joins = |letter: char| letter.is_ascii_alphanumeric() || letter == '_';
     text.match_indices(word).any(|(at, _)| {
         let before = text[..at].chars().next_back();

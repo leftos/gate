@@ -16,6 +16,7 @@ use gate_router::{
 use gate_state::{StateRoot, v1};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
+use crate::dotnet_projects::has_word;
 use crate::remote::{git, hold_records};
 use crate::run::{is_within, resolved};
 use crate::worktree_record::read_regular_within;
@@ -47,6 +48,12 @@ const MOVING_PROPERTIES: [&str; 4] = [
     "BaseIntermediateOutputPath",
     "MSBuildProjectExtensionsPath",
 ];
+/// The output property ([`OUTPUT_PROPERTIES`]) whose name also stands inside names that move nothing, such as
+/// `UseMicrosoftTestingPlatformRunner` and `PlatformTarget`.
+const PLATFORM: &str = "Platform";
+/// The words that count as naming [`PLATFORM`]: itself, the name the SDK makes the output folder of, and the list of a
+/// project's platforms, whose build by a solution may be of one of them.
+const PLATFORM_WORDS: [&str; 3] = ["platform", "platformname", "platforms"];
 /// What git says of a folder in no repository.
 const NOT_A_REPOSITORY: &str = "not a git repository";
 /// How a git that cannot be found or started fails ([`git::Git::find`], [`git::Git::run`]).
@@ -609,7 +616,8 @@ pub(crate) fn below_root(root: &Path, folder: &str) -> PathBuf {
 
 /// Whether a build file of the project in `folder` below the worktree root `root` (`/`-separated and `/`-ended, empty at
 /// the root) names one of the properties that move a project's build output ([`OUTPUT_PROPERTIES`]), ignoring letter
-/// case, as text anywhere in it (`IntermediateOutputPath` names `OutputPath` too), or, when `default_configuration`
+/// case, as text anywhere in it (`IntermediateOutputPath` names `OutputPath` too) but for `Platform`, named only by a
+/// whole word ([`PLATFORM_WORDS`]), or, when `default_configuration`
 /// (the command sets no configuration, so it builds `Debug`), sets the `Configuration` property
 /// ([`CONFIGURATION_ELEMENTS`]): the project file `file`, or each project file `folder` holds when none is named, then
 /// each folder's [`BUILD_FILES`] from `folder` up to `root`. The PC's build of the project may then stand outside its
@@ -672,21 +680,31 @@ fn files_ending(folder: &Path, extensions: &[&str]) -> io::Result<Vec<PathBuf>> 
     Ok(files)
 }
 
-/// Whether the file at `path` holds one of `properties` as text, ignoring letter case: `false` when it is missing; else
-/// why it cannot be read ([`read_regular`]).
+/// Whether the file at `path` names one of `properties` ([`names`]): `false` when it is missing; else why it cannot be
+/// read ([`read_regular`]).
 fn names_any(path: &Path, properties: &[&str]) -> io::Result<bool> {
     match read_regular(path) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes).to_lowercase();
-            Ok(properties.iter().any(|property| text.contains(&property.to_lowercase())))
+            Ok(properties.iter().any(|property| names(&text, property)))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-/// Whether either of the folder `root`'s [`BUILD_FILES`] holds one of `properties` as text, ignoring letter case;
-/// else, for such a file that is there but cannot be read, why not.
+/// Whether the lower-cased `text` names `property`: [`PLATFORM`] by one of [`PLATFORM_WORDS`] as a whole word
+/// ([`has_word`]), every other property as text anywhere in it.
+fn names(text: &str, property: &str) -> bool {
+    if property == PLATFORM {
+        PLATFORM_WORDS.iter().any(|word| has_word(text, word))
+    } else {
+        text.contains(&property.to_lowercase())
+    }
+}
+
+/// Whether either of the folder `root`'s [`BUILD_FILES`] names one of `properties` ([`names`]); else, for such a file
+/// that is there but cannot be read, why not.
 fn build_files_name(root: &Path, properties: &[&str]) -> Result<bool, String> {
     for name in BUILD_FILES {
         let path = root.join(name);
@@ -1732,6 +1750,30 @@ mod tests {
         );
         assert_eq!(moved(&root), (Ok(true), Ok(true)));
         fs::remove_dir_all(&root).expect("the folder can be removed");
+    }
+
+    #[test]
+    fn a_platform_moves_the_output_only_as_a_whole_word() {
+        let project = "tests/App/App.csproj";
+        let root = output_case("output-platform", project, "<Project />");
+        let moves = |properties: &str| {
+            let text = format!("<Project><PropertyGroup>{properties}</PropertyGroup></Project>");
+            fs::write(root.join(project), text).expect("the project can be rewritten");
+            moved(&root).0
+        };
+        let read = [
+            "<UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>",
+            "<TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>",
+            "<PlatformTarget>x64</PlatformTarget>",
+            "<platform>x64</platform>",
+            "<PlatformName>x64</PlatformName>",
+            "<Platforms>x64;ARM64</Platforms>",
+            "<DebugType Condition=\"'$(Platform)' == 'x64'\">full</DebugType>",
+        ]
+        .map(moves);
+        fs::remove_dir_all(&root).expect("the folder can be removed");
+
+        assert_eq!(read, [Ok(false), Ok(false), Ok(false), Ok(true), Ok(true), Ok(true), Ok(true)]);
     }
 
     #[test]
