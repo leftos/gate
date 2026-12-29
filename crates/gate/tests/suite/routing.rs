@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use crate::launch::{HIDDEN_LINE, hidden_desktop_named};
 use crate::nesting::{LOOK_OFTEN, commit_with_hook_gate, end_parent, first_event, marked, orphaned_as, spawned, test_marker, wait_for_line_of};
 
-use crate::remote_client::{PREK_SHIM, STAGE_COMMIT, Tuned, client_case, client_gate, client_gate_tuned, fallbacks};
+use crate::remote_client::{PREK_SHIM, STAGE_COMMIT, Tuned, client_case, client_gate, client_gate_tuned, fallbacks, trying_the_folder_once};
 use crate::support::{
     Case, DenyEntry, FAKE_TOOL, GATE, Go, Junction, LOCAL_REASON, Outcome, Running, UNTIL_KILLED, assert_in_order, beside, calls, copy_tool,
     critical_words, events, finish, git, git_init, heavy_words, hold_folder_mutex, latest_run_of, log_texts, none_words, nothing_back,
@@ -6893,7 +6893,8 @@ fn refused_in_a_later_work_folder(name: &str, word: &str, no_outputs: &[&str]) -
         ..Tuned::default()
     };
 
-    let outcome = finish(client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", word]));
+    let gate = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", word]);
+    let outcome = finish(trying_the_folder_once(gate));
 
     drop(held);
     drop(box_lock);

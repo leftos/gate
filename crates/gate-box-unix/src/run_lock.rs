@@ -8,12 +8,14 @@
 //! taker that finds the `.pgid` beside the record's work path still naming the record's job and judged current keeps the
 //! `flock` and waits on, so no two runs' groups under one name are alive at once. The holder removes its record before
 //! it lets the lock go, unless its own group is still there.
+//!
+//! A work folder's lock another call holds is waited for here too ([`work_lock`]), with no holder record.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gate_wire::escaped;
+use gate_wire::{escaped, work_folder_took_line, work_folder_waiting_line};
 use serde_json::{Value, json};
 
 use crate::console::{GAT, LineSink, Output, Stamp, Stream};
@@ -24,6 +26,11 @@ use crate::prune::group_current;
 
 /// The folder beneath the work root holding the run locks and their holder records.
 pub const LOCKS: &str = "locks";
+/// How long a call waits for the work folder's lock another run holds ([`work_lock`]): a killed run's box takes some
+/// seconds to see its client gone, end the command and let the folder go.
+const WORK_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// The identity of the work folder's holder, which no record names: one for the whole of a wait.
+const WORK_HOLDER: &str = "work folder";
 /// The longest one turn of a lock wait pauses.
 const STEP: Duration = Duration::from_millis(100);
 /// How long a waiter goes before naming the same holder again.
@@ -131,12 +138,12 @@ impl Said {
     }
 }
 
-/// Waits for the lock `name` within `bound`, through `wait`. Each turn probes the client first, then looks at the
+/// Waits for a lock within `bound`, through `wait`. Each turn probes the client first, then looks at the
 /// lock; a lock still held at the bound's end runs out, else the holder is named ([`Said::named`]), the wait beats
 /// itself when it has no pump, and it pauses for at most [`STEP`], never past the bound. A lock taken after a waiting
-/// line was said is said taken ([`took_line`]).
+/// line was said is said taken, as `took` words it for the time waited.
 #[must_use]
-pub fn waited<T>(name: &str, bound: Bound, wait: &mut impl Waiting<T>) -> Waited<T> {
+pub fn waited<T>(took: impl Fn(Duration) -> String, bound: Bound, wait: &mut impl Waiting<T>) -> Waited<T> {
     let mut said = Said::default();
     loop {
         if wait.gone() {
@@ -145,7 +152,7 @@ pub fn waited<T>(name: &str, bound: Bound, wait: &mut impl Waiting<T>) -> Waited
         let holder = match wait.look() {
             Ok(Look::Taken(taken)) => {
                 if said.named.is_some() {
-                    wait.say(&took_line(name, wait.elapsed()));
+                    wait.say(&took(wait.elapsed()));
                 }
                 return Waited::Took(taken);
             }
@@ -484,7 +491,7 @@ pub fn held<S: LineSink>(asked: &Asked<'_>, output: &Output<S>, bound: Bound) ->
         record: record.clone(),
         held: None,
     };
-    match waited(asked.name, bound, &mut wait) {
+    match waited(|after| took_line(asked.name, after), bound, &mut wait) {
         Waited::Took(held) => Waited::Took(RunLock {
             record,
             pgid: asked.own.group_record(),
@@ -495,6 +502,104 @@ pub fn held<S: LineSink>(asked: &Asked<'_>, output: &Output<S>, bound: Bound) ->
         Waited::Gone => Waited::Gone,
         Waited::RanOut => Waited::RanOut,
         Waited::Failed(why) => Waited::Failed(why),
+    }
+}
+
+/// The bound of a call's wait for the work folder's lock ([`work_lock`]): [`WORK_LOCK_WAIT`], or `asked`, the
+/// `--test-box-lock-wait-ms` seam, in its place, the wait beating itself every `period`.
+#[must_use]
+pub(crate) fn work_bound(asked: Option<Duration>, period: Duration) -> Bound {
+    Bound {
+        total: asked.unwrap_or(WORK_LOCK_WAIT),
+        beat: Some(period),
+    }
+}
+
+/// What taking the work folder's lock came to ([`work_lock`]).
+#[derive(Debug)]
+pub(crate) enum WorkLock {
+    /// The lock is held.
+    Held(HeldLock),
+    /// Another still held it once the wait's total had passed.
+    Busy,
+    /// The client went during the wait: nothing was taken.
+    Gone,
+    /// It could not be opened or locked: why.
+    Untaken(io::Error),
+}
+
+/// A call's wait for the work folder's lock ([`work_lock`]).
+struct WorkWait<'w, S: LineSink> {
+    lock: &'w Path,
+    key: &'w str,
+    output: &'w Output<S>,
+    /// How the waiting and took lines are stamped.
+    stamp: Stamp,
+    began: Instant,
+    /// Whether the lock could not be looked at, so no took line is said.
+    failed: bool,
+}
+
+impl<S: LineSink> Waiting<io::Result<HeldLock>> for WorkWait<'_, S> {
+    fn elapsed(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    fn pause(&mut self, step: Duration) {
+        std::thread::sleep(step);
+    }
+
+    fn gone(&self) -> bool {
+        self.output.client_gone() || self.output.client_gone_probe()
+    }
+
+    fn look(&mut self) -> Result<Look<io::Result<HeldLock>>, String> {
+        Ok(match files::take_lock(self.lock) {
+            Ok(Locked::Held(held)) => Look::Taken(Ok(held)),
+            Ok(Locked::Busy) => Look::Held(Holder {
+                id: WORK_HOLDER.to_owned(),
+                line: work_folder_waiting_line(self.key),
+            }),
+            Err(error) => {
+                self.failed = true;
+                Look::Taken(Err(error))
+            }
+        })
+    }
+
+    fn say(&self, line: &str) {
+        if !self.failed {
+            // A note: the wait goes on, and a client gone ends it at the next turn.
+            let _ = self.output.say(Stream::Err, self.stamp, line);
+        }
+    }
+
+    fn beat(&self) {
+        // A client gone ends the wait at the next turn.
+        let _ = self.output.say(Stream::Err, Stamp::Bare, BEAT_LINE);
+    }
+}
+
+/// Takes the lock `lock` of the work folder `key` ([`files::take_lock`]), waiting within `bound` ([`waited`]) while
+/// another run holds it: the waiting line, said again every [`SAY_AGAIN`], and the took line through `output`, stamped
+/// as `stamp` says, and a heartbeat every period between them, bare. A bound of zero is one try, which says nothing. Each try first looks
+/// whether the client is still there, so a call nobody waits for never takes the folder.
+#[must_use]
+pub(crate) fn work_lock<S: LineSink>(lock: &Path, key: &str, bound: Bound, output: &Output<S>, stamp: Stamp) -> WorkLock {
+    let mut wait = WorkWait {
+        lock,
+        key,
+        output,
+        stamp,
+        began: Instant::now(),
+        failed: false,
+    };
+    match waited(|after| work_folder_took_line(key, after.as_secs()), bound, &mut wait) {
+        Waited::Took(Ok(held)) => WorkLock::Held(held),
+        Waited::Took(Err(error)) => WorkLock::Untaken(error),
+        Waited::RanOut => WorkLock::Busy,
+        Waited::Gone => WorkLock::Gone,
+        Waited::Failed(why) => WorkLock::Untaken(io::Error::other(why)),
     }
 }
 
@@ -586,6 +691,10 @@ mod tests {
         })
     }
 
+    fn signing(after: Duration) -> String {
+        took_line("signing", after)
+    }
+
     fn bound(total_ms: u64) -> Bound {
         Bound {
             total: Duration::from_millis(total_ms),
@@ -596,7 +705,7 @@ mod tests {
     #[test]
     fn a_zero_lock_wait_is_one_try() {
         let mut fake = Fake::new(vec![holder("a")]);
-        let waited = waited("signing", bound(0), &mut fake);
+        let waited = waited(signing, bound(0), &mut fake);
         assert!(matches!(waited, Waited::RanOut), "{waited:?}");
         assert_eq!(fake.looked.get(), 1, "one look");
         assert!(fake.said.borrow().is_empty(), "no waiting line: {:?}", fake.said.borrow());
@@ -606,7 +715,7 @@ mod tests {
     #[test]
     fn a_lock_wait_never_runs_past_its_total() {
         let mut fake = Fake::new(vec![holder("a")]);
-        let waited = waited("signing", bound(1_050), &mut fake);
+        let waited = waited(signing, bound(1_050), &mut fake);
         assert!(matches!(waited, Waited::RanOut), "{waited:?}");
         assert_eq!(fake.now.get(), Duration::from_millis(1_050), "the wait ends at its total");
         assert!(
@@ -628,7 +737,7 @@ mod tests {
         looks.extend((0..310).map(|_| holder("a")));
         looks.push(Look::Taken(()));
         let mut fake = Fake::new(looks);
-        let waited = waited("signing", bound(3_600_000), &mut fake);
+        let waited = waited(signing, bound(3_600_000), &mut fake);
         assert!(matches!(waited, Waited::Took(())), "{waited:?}");
         assert_eq!(
             *fake.said.borrow(),
@@ -654,11 +763,11 @@ mod tests {
             total: Duration::from_secs(16),
             beat: Some(Duration::from_secs(5)),
         };
-        assert!(matches!(waited("signing", bound, &mut fake), Waited::RanOut));
+        assert!(matches!(waited(signing, bound, &mut fake), Waited::RanOut));
         assert_eq!(fake.beats.get(), 3, "a beat at 5, 10 and 15 s");
         let mut pumped = Fake::new(vec![holder("a")]);
         assert!(matches!(
-            waited("signing", super::Bound { beat: None, ..bound }, &mut pumped),
+            waited(signing, super::Bound { beat: None, ..bound }, &mut pumped),
             Waited::RanOut
         ));
         assert_eq!(pumped.beats.get(), 0, "the pump beats instead");

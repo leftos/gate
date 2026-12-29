@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gate_wire::{Refusal, busy_line, refused_line};
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use crate::lines::{Login, absolute_login, login_path_line};
 use crate::probe::tests::fake_godot;
 use crate::run::readying::{login_read, prepare};
 use crate::run::temp::{temp_made, test_template};
-use crate::run::{REFUSED_STATUS, run_along};
+use crate::run::{REFUSED_STATUS, Watches, run_along};
 
 use super::{
     Case, KEY, NONCE, after_checkout, decoded, err_of, free_watches, git, identity, own_path, quiet_periods, ran, stderr_of, tmp_cleared,
@@ -249,7 +250,11 @@ fn a_busy_run_reads_no_login_path_and_says_no_path_line() {
     assert!(matches!(held, Ok(Locked::Held(_))), "the case holds the work lock");
     let payload = decoded(&case.json(&commit, &json!({})));
     let output = Arc::new(Output::new(RecordingSink::default()));
-    let status = run_along(&payload, &output, &free_watches(), counted_login);
+    let one_try = Watches {
+        lock_wait: Some(Duration::ZERO),
+        ..free_watches()
+    };
+    let status = run_along(&payload, &output, &one_try, counted_login);
     assert_eq!(status, REFUSED_STATUS);
     assert!(!LOGIN_READ.load(std::sync::atomic::Ordering::SeqCst), "no login shell was asked for");
     let err = err_of(&output);

@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use proc_table::{ProcessTable, Win32ProcessTable};
 use serde_json::{Value, json};
 
-use super::{ReadBack, bare_box_command, box_call, let_go, payload, refused_line, renamed, snapshot, started_line};
+use super::{NO_LOCK_WAIT, ReadBack, bare_box_command, box_call, let_go, payload, refused_line, renamed, snapshot, started_line};
 use crate::support::{
     Case, FAKE_TOOL, Outcome, UNTIL_KILLED, assert_in_order, box_payload, build_version, desktop_unique, shown, start_with_stdin, wait_until,
 };
@@ -419,7 +419,7 @@ fn a_second_run_call_of_a_session_refused_busy_leaves_the_live_run_s_claim() {
     let held = claim(&root, 0);
 
     let again = renamed(&live, 1);
-    let second = verb_at(&case, "run", &again, T + 2, &[]);
+    let second = verb_at(&case, "run", &again, T + 2, &NO_LOCK_WAIT);
     let after = claim(&root, 0);
     let_go(&go);
     let outcome = running.finish_read();
@@ -820,7 +820,7 @@ fn a_critical_run_call_whose_claim_lapsed_gets_the_builder_anew() {
     running.wait_for_stderr("started");
     let held = claim(&root, 64).expect("the run takes the critical claim");
     let again = renamed(&critical(&base, "c1"), 1);
-    let busy = verb_at(&case, "run", &again, T + 10, &[]);
+    let busy = verb_at(&case, "run", &again, T + 10, &NO_LOCK_WAIT);
     let after_busy = claim(&root, 64);
     let_go(&go);
     let ran = running.finish_read();

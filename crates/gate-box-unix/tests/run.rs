@@ -33,11 +33,15 @@ mod unix {
     use gate_inputs::pack::Packer;
     use gate_wire::LFS_NO_SCRATCH;
     use gate_wire::stamp::{Tag, unstamped};
-    use gate_wire::{BoxKill, Refusal, adjusted_prefix, back_none_line, busy_line, escaped, killed_line, refused_line, started_line};
+    use gate_wire::{
+        BoxKill, Refusal, adjusted_prefix, back_none_line, busy_line, escaped, killed_line, refused_line, started_line, work_folder_waiting_line,
+    };
     use serde_json::{Value, json};
 
     const KEY: &str = "repo-0123abcd";
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
+    /// The seam that makes a box try the work folder's lock once.
+    const ONE_TRY: [&str; 2] = ["--test-box-lock-wait-ms", "0"];
     const SAMPLER_FAILED: &str = "gate: sampler failed: ";
     /// The program of a Godot install, inside its version's folder, where the box runs it from.
     const GODOT_PROGRAM: &str = "Godot.app/Contents/MacOS/Godot";
@@ -1586,7 +1590,8 @@ mod unix {
         // SAFETY: `held` stays open, and its lock held, until the case ends.
         let locked = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(locked, 0, "the case holds the work lock");
-        let ended = ran(&[], &case.request(&commit, &json!({})), Reading::All, &case.base.join("beaten"));
+        let request = case.request(&commit, &json!({}));
+        let ended = ran(&ONE_TRY, &request, Reading::All, &case.base.join("beaten"));
         assert_eq!(ended.status, Some(75), "{:?}", ended.err);
         assert!(ended.out.is_empty(), "nothing ran: {:?}", ended.out);
         assert!(!ended.err_has(&started_line(NONCE)), "no start marker: {:?}", ended.err);
@@ -4324,7 +4329,7 @@ mod unix {
     fn session_ran(case: &Case, commit: &str, id: &str) -> Ended {
         let now = DRAIN_NOW.to_string();
         ran(
-            &["--test-box-now", &now],
+            &["--test-box-now", &now, "--test-box-lock-wait-ms", "0"],
             &case.request(commit, &session_keys(id)),
             Reading::All,
             &case.base.join("beaten"),
@@ -4770,7 +4775,7 @@ mod unix {
         assert!(started.exists(), "the live run's command started");
 
         let held = claim(&root, 64);
-        let busy = run_at(&case, &commit, DRAIN_NOW + 10, &[], &critical_keys("c1"));
+        let busy = run_at(&case, &commit, DRAIN_NOW + 10, &ONE_TRY, &critical_keys("c1"));
         let after_busy = claim(&root, 64);
         fs::write(&go, "").expect("the go marker is made");
         let ended = live.join().expect("the live run's reader ends");
@@ -5515,6 +5520,22 @@ mod unix {
             PathBuf::from(format!("{}/locks/{name}.holder.json", self.root()))
         }
 
+        /// The work lock, made and held exclusively, as the box of a run that is still going holds it.
+        fn work_lock_held_here(&self) -> fs::File {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(self.lock())
+                .expect("the lock file opens");
+            // SAFETY: `file` stays open, and its lock held, until the case lets it go.
+            let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(locked, 0, "the case holds the work lock");
+            file
+        }
+
         /// The builder-wide lock `name`, made and held by this case as another box holds it, with no holder record.
         fn run_lock_held_here(&self, name: &str) -> fs::File {
             let locks = format!("{}/locks", self.root());
@@ -5574,10 +5595,16 @@ mod unix {
             .stderr(Stdio::piped())
             .spawn()
             .expect("gate-box starts");
-        let pid = child.id();
         let mut stdin = child.stdin.take().expect("stdin is piped");
         stdin.write_all(format!("{request}\n").as_bytes()).expect("the request is written");
         drop(stdin);
+        followed(child, marks, close)
+    }
+
+    /// The box `child`, its stdin written and closed, read in the background as [`lock_run`] says of its marks and
+    /// `close`.
+    fn followed(mut child: Child, marks: Vec<(&'static str, PathBuf)>, close: bool) -> Background {
+        let pid = child.id();
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         let ended = thread::spawn(move || {
@@ -6047,6 +6074,129 @@ mod unix {
         assert_eq!(ended.status, Some(255), "{:?}", ended.err);
         assert!(!marker.exists(), "the command never ran");
         assert!(!case.holder_record(LOCK_NAME).exists(), "no holder record is written");
+        assert!(case.lock_free(), "the work lock is free");
+    }
+
+    /// The start of every line a call waiting for the work folder says.
+    const WAITING_FOR_WORK: &str = "gate: remote waiting for work folder ";
+    /// The heartbeat a waiting call beats itself, its pump not started.
+    const WAITING_BEAT: &str = "gate-remote-heartbeat: 0";
+
+    /// Starts `gate-box box --test-heartbeat-ms 50 inputs --stdin` for `step` of the work folder of `case`, the request,
+    /// the manifest of `files` and, for a put, their archive on its stdin, followed as [`lock_run`] follows a run.
+    fn inputs_run(case: &Case, step: &str, files: &[(&str, &[u8])], marks: Vec<(&'static str, PathBuf)>, close: bool) -> Background {
+        let mut input = format!("{}\n{}", case.inputs_request_with(step, &json!({})), manifest_of(files).line()).into_bytes();
+        if step == "put" {
+            input.extend(archive_of(files));
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gate-box"))
+            .args(["box", "--test-heartbeat-ms", "50", "inputs", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("gate-box starts");
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        stdin.write_all(&input).expect("the request is written");
+        drop(stdin);
+        followed(child, marks, close)
+    }
+
+    /// The marks of a waiting line and then a beat, the second also returned to wait on.
+    fn waiting_then_beat(case: &Case) -> (Vec<(&'static str, PathBuf)>, PathBuf) {
+        let beaten = case.base.join("beaten-waiting");
+        let marks = vec![(WAITING_FOR_WORK, case.base.join("waiting")), (WAITING_BEAT, beaten.clone())];
+        (marks, beaten)
+    }
+
+    /// Checks `ended` said the waiting line, then a bare beat, then that it took the work folder; where the took line is.
+    fn assert_waited_then_took(ended: &Ended) -> usize {
+        let texts = ended.err_texts();
+        let waiting = work_folder_waiting_line(KEY);
+        let waited = texts.iter().position(|line| *line == waiting);
+        let beat = ended.err.iter().position(|line| line == WAITING_BEAT);
+        let took = texts
+            .iter()
+            .position(|line| line.starts_with(&format!("gate: remote took work folder {KEY} after ")));
+        assert!(
+            matches!((waited, beat, took), (Some(waited), Some(beat), Some(took)) if waited < beat && beat < took),
+            "waiting, a bare beat, then took: {:?}",
+            ended.err
+        );
+        took.unwrap_or_default()
+    }
+
+    #[test]
+    fn a_run_behind_a_held_work_lock_waits_then_runs() {
+        let case = Case::new("work-wait");
+        let commit = case.snapshot();
+        let held = case.work_lock_held_here();
+        let (marks, beaten) = waiting_then_beat(&case);
+        let run = lock_run(&[], &case.request(&commit, &json!({})), marks, false, None);
+        until(|| beaten.exists() || run.ended.is_finished(), "a heartbeat after the waiting line");
+        drop(held);
+        let ended = run.ended();
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        let took = assert_waited_then_took(&ended);
+        let started = ended.err_texts().iter().position(|line| *line == started_line(NONCE));
+        assert!(started.is_some_and(|started| took < started), "took, then started: {:?}", ended.err);
+    }
+
+    #[test]
+    fn a_client_gone_while_waiting_for_the_work_folder_starts_nothing() {
+        let case = Case::new("work-wait-gone");
+        let commit = case.snapshot();
+        let held = case.work_lock_held_here();
+        let marker = case.base.join("ran");
+        let script = format!(": > '{}'", marker.display());
+        let request = case.request(&commit, &json!({ "Command": ["/bin/sh", "-c", script] }));
+        let run = lock_run(&[], &request, vec![(WAITING_FOR_WORK, case.base.join("waiting"))], true, None);
+        let ended = run.ended();
+        drop(held);
+
+        assert_eq!(ended.status, Some(255), "{:?}", ended.err);
+        assert!(!marker.exists(), "the command never ran");
+        assert!(!Path::new(&case.work()).exists(), "nothing is laid out");
+        assert!(case.lock_free(), "the work lock is free");
+    }
+
+    #[test]
+    fn an_inputs_diff_behind_a_held_work_lock_waits_then_answers() {
+        let case = Case::new("diff-wait");
+        case.snapshot();
+        let held = case.work_lock_held_here();
+        let (marks, beaten) = waiting_then_beat(&case);
+        let diff = inputs_run(&case, "diff", &INPUTS, marks, false);
+        until(|| beaten.exists() || diff.ended.is_finished(), "a heartbeat after the waiting line");
+        drop(held);
+        let ended = diff.ended();
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        assert_eq!(
+            ended.out,
+            [
+                "gate-remote-inputs: need 2",
+                "gate-remote-inputs: path cache/x.bin",
+                "gate-remote-inputs: path in.txt"
+            ]
+        );
+        assert_waited_then_took(&ended);
+    }
+
+    #[test]
+    fn a_put_whose_client_goes_while_it_waits_installs_nothing_and_removes_its_stage() {
+        let case = Case::new("put-wait-gone");
+        case.snapshot();
+        let held = case.work_lock_held_here();
+        let marks = vec![(WAITING_FOR_WORK, case.base.join("waiting"))];
+        let ended = inputs_run(&case, "put", &INPUTS, marks, true).ended();
+        drop(held);
+
+        assert_eq!(ended.status, Some(255), "{:?}", ended.err);
+        assert!(!Path::new(&case.work()).exists(), "nothing is laid out or installed");
+        let stages = fs::read_dir(format!("{}/inputs-stage", case.root())).expect("the stages folder is made");
+        assert_eq!(stages.count(), 0, "the put removes its stage");
         assert!(case.lock_free(), "the work lock is free");
     }
 

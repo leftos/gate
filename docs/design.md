@@ -968,7 +968,7 @@ Further modes arrive as subcommands of the same binary, each designed with its i
 | 2 | Usage: a missing, unknown or invalid input; a `.cmd` or `.bat` word the gate refuses (C5); a `--log` inside the state root; a critical gate under a heavy or light slot marker (K7); `--alone` with a slot other than critical, or inside a gate's command; a `--local` or `--slot critical` run without `--reason`, or with a blank one; a gate whose script lost its caller (below); a `--builder`, `--os`, `--lock` or `--godot` run the route would keep here; a long run that no pattern of its repo matches ([Routing](#routing)). Nothing is queued. `gate box` also uses 2 for a refused payload and for a refused subfolder or batch word ([The box side](#the-box-side)). |
 | 124 | The watchdog killed the command: STALLED, TIMED OUT or BACKSTOP (X2), for a routed run by the builder (TIMED OUT, BACKSTOP) or the client (STALLED, BACKSTOP); or a routed run's fetch outlived its transfer ceiling: TRANSFER TIMED OUT. |
 | 127 | The command could not be started (C7); the slot is released at once. `gate box run` uses it for the same failure. |
-| 75 | A builder refused a routed run (`gate box`): busy (`gate box run` finding its work folder's lock held), unreachable, wedged (`gate box preflight` beside a stuck write to the work volume), parity, rebooted, tools, layout (the box could not clear or lay out its work folder), inputs, lfs, desktop (the box could not give the run the builder's desktop), install (the builder's gate or its desktop helper is not installed where only administrators can change it), version. The PC side reads the refusal and falls back to a local run, so a caller sees 75 only as a command's own status, or as a refusal that carried no reason (T5). `gate box volume` uses it while another check's write is stuck ([The box side](#the-box-side), `volume`). |
+| 75 | A builder refused a routed run (`gate box`): busy (`gate box run` finding its work folder's lock still held once its wait for it is over), unreachable, wedged (`gate box preflight` beside a stuck write to the work volume), parity, rebooted, tools, layout (the box could not clear or lay out its work folder), inputs, lfs, desktop (the box could not give the run the builder's desktop), install (the builder's gate or its desktop helper is not installed where only administrators can change it), version. The PC side reads the refusal and falls back to a local run, so a caller sees 75 only as a command's own status, or as a refusal that carried no reason (T5). `gate box volume` uses it while another check's write is stuck ([The box side](#the-box-side), `volume`). |
 | 74 | A routed command exited 0, but a transfer after it (the sync-back's `ls-remote` or `fetch`, or the outputs pull) failed as a connection fails on every attempt, so its changes or outputs were not brought back: TRANSFER FAILED, journal verdict `transfer-failed`. A command that itself exits 74 reads the same by status alone; the last line and the verdict tell them apart. |
 
 A gate with no live parent gate (no marker, a malformed one, one whose parent ended, or one that does not bind) walks its ancestors at start, right after admission and before any slot, log or plan.
@@ -1180,6 +1180,10 @@ The lines of a run that starts its command:
   A routed run says its preflight as it starts, `gate: preflighting <builder>`, and once it passed, `gate: preflighted <builder> in <s.s> s`, timed across its exit-255 retries. It says them once per attempt: the first, one admitted after a drain or slot wait, and the one on a later builder. A log-only call, a drain or slot-wait poll, says neither. A refused preflight says its start line and its refusal, with no end line.
 
   A routed run says its snapshot push as it starts, once and before the push call, outside its retry: `gate: pushing snapshot <8 hex> to <builder>`, or `gate: pushing snapshots to <builder>` once for a pair, before both `gate: remote pushed snapshot` lines. The end lines are `gate: pushed snapshot` and `gate: remote pushed snapshot` ([Routing](#routing), Push).
+
+  A builder whose work folder another run still holds says `gate: remote waiting for work folder <key>: another run still holds it` on stderr while the run, `inputs` or `lfs` call waits for it, a macOS builder again every 30 s. The console shows it for all three, though the `inputs` and `lfs` calls' other lines are only logged.
+
+  After a wait the box says `gate: remote took work folder <key> after <n> s`, on the console for the run call and in the log alone for the `inputs` and `lfs` calls ([The box side](#the-box-side), `run`, Waiting for the work folder).
 
   A routed run whose repo declares `inputs` says `gate: sending inputs to <builder>: <n> file(s)` after the diff and before the pack, only when the diff named a file, and `gate: inputs: <n> file(s), <X.X> MB (<Y.Y> MB compressed) in <Z.Z> s` once a put has sent files. A sent PC build says `gate: sending the PC's build to <builder>: <n> file(s)` in the same place.
 
@@ -5040,7 +5044,9 @@ The box seams go in any order before the verb, each also as `--<seam>=<value>`. 
 
 `--test-box-park-launch <path>` parks the launch after the donor is in the job and before the output lock, writes the empty file `<path>.parked`, and goes on once `<path>` exists (at most 600 s).
 
-`--test-box-lock-wait-ms <n>` (above 0, test-seams builds) replaces how long a run waits for a lock another run holds, in milliseconds: the Unix box's `RunLockWait`, and on both boxes the tool restore lock's 300 s. `--test-box-park-pack <path>` parks a passing Unix run just before its pack, after its cross build, writing `<path>.parked` and going on once `<path>` exists, as the launch park does.
+`--test-box-lock-wait-ms <n>` (0 or above, test-seams builds; 0 is one try) replaces, in milliseconds, how long a box waits for a lock another run holds: on both boxes the work folder's 60 s and the tool restore lock's 300 s, and the Unix box's `RunLockWait`.
+
+`--test-box-park-pack <path>` parks a passing Unix run just before its pack, after its cross build, writing `<path>.parked` and going on once `<path>` exists, as the launch park does.
 
 `--test-box-park-outputs <path>` parks the run just before it decides what to pack, and `--test-box-park-back-paths <path>` just before it reads its back commit's paths (`diff-tree`); each writes `<path>.parked` and goes on once `<path>` exists, as the launch park does. `--test-box-pack-delay-ms <n>` (whole milliseconds above 0) makes the pack sleep after its archive file is created and before its first byte. The Unix box reads `--test-box-pack-delay-ms` (the sleep falls between the archive's shared lock and its first byte) and `--test-box-park-outputs`, which on the Unix box parks right after the command ends, before its back commit and every pack decision (the Windows box parks after its back commit; GATE-1160 tracks aligning it).
 
@@ -5123,7 +5129,7 @@ Built verbs:
 
   A preflight that fails after its take lets the slot go before it returns, as a run's end does (`gate: slot release failed: {why}` on stderr when the claim could not be removed); one that passes keeps it for the run. A preflight with no `Session`, or on a root with no `slots.json`, takes nothing.
 
-  The preflight reads `.layout`, `.warm`, `.ran` and `.command` without the lock, so a lock another process holds, or one that cannot be opened, changes nothing it says: the run that follows is refused `busy`, or says why it cannot open the lock.
+  The preflight reads `.layout`, `.warm`, `.ran` and `.command` without the lock, so a lock another process holds, or one that cannot be opened, changes nothing it says: the run that follows waits for a held lock and is refused `busy` only if it stays held (Waiting for the work folder, under `run`), or says why it cannot open the lock.
 
   With a `Pair` in the payload the preflight makes the folder above `Work` and one bare repo per repo, `Bare` for the main checkout and `{root}\{stem}.git` for each sibling (`{root}` is `Bare`'s folder, `{stem}` the sibling's name with every character but an ASCII letter, digit, `-` and `_` made `-`).
 
@@ -5395,7 +5401,13 @@ Built verbs:
 
   `Key` is `[A-Za-z0-9_-]+` and is the last name of `Work`; `Job` is `Local\gate-remote-<Key>-<12 hex digits>`. `run`, `stop` and `preflight` check the key; `run` and `stop` check the job.
 
-  The lock `<Work>.lock` is opened with no sharing and without following links, must be a plain disk file, and is held for the run's life; a held lock prints `gate-remote-refused: <nonce> busy` then `gate: remote work folder <key> is busy` and exits 75. A lock that cannot be opened prints `gate: remote could not open the work folder lock <path>: <error>` and exits 1.
+  The lock `<Work>.lock` is opened with no sharing and without following links, must be a plain disk file, and is held for the run's life; a lock still held once the wait for it (below) is over prints `gate-remote-refused: <nonce> busy` then `gate: remote work folder <key> is busy` and exits 75. A lock that cannot be opened prints `gate: remote could not open the work folder lock <path>: <error>` and exits 1.
+
+  **Waiting for the work folder.** `run`, `inputs` and `lfs` take the lock with one wait (`take_work_lock`): while another run holds it they try it again every 200 ms for up to 60 s, since a killed run's box takes some seconds to see its client gone, end the command and let the folder go.
+
+  The wait says `gate: remote waiting for work folder <key>: another run still holds it` once on stderr, then a bare `gate-remote-heartbeat: 0` every heartbeat period, so the PC's stall watch does not cut the call. A lock taken after that line says `gate: remote took work folder <key> after <n> s`, `<n>` whole seconds. One try (the seam's 0) says neither.
+
+  Each try first looks whether the client is still there: a call whose client has gone ends 255, having taken and run nothing.
 
   A run, `inputs` and `lfs` set the lock file's last-write time to now when they take it and again when they let it go, so the prune reads the last take or release as use; a stamp that fails at the take prints `gate: remote could not stamp the work folder lock <path>: <error>` and the run goes on. The preflight does not take it.
 
@@ -5559,7 +5571,7 @@ Built verbs:
 
   Its stdout and stderr are forwarded into the run's output line by line under the box's output lock, as the command's are, so they never split a heartbeat line.
 
-  It has no time limit: a hung restore holds the work-folder lock, so every routed run of that worktree falls back `busy` meanwhile and every other run on the builder whose restore is due waits for the restore lock, and the run's stall watch does not see it, since the box heartbeat goes on outside the command (whether to cap it is GATE-159, which decides the package restore's cap too).
+  It has no time limit: a hung restore holds the work-folder lock, so every routed run of that worktree waits for the folder and then falls back `busy` meanwhile and every other run on the builder whose restore is due waits for the restore lock, and the run's stall watch does not see it, since the box heartbeat goes on outside the command (whether to cap it is GATE-159, which decides the package restore's cap too).
 
   A stop already set when the restore would start runs none: status 1, `gate: the gate failed while running the command: the job {job} was stopped before the command started`. A stop during the restore ends its job (dotnet and anything it started) and gives the same line naming `{job}-tools`.
 
@@ -5952,7 +5964,7 @@ Built verbs:
 
   For each `{Root}\work\*.lock` (any case) it opens the file for reading with read, write and delete sharing. A sharing violation means a routed run, or an `inputs` or `lfs` verb, holds it, since they and the PowerShell wrapper open the lock share-none.
 
-  A preflight takes no work-folder lock, so it does not count its key. The probe's handle closes at once, so a run that starts after the probe can take the lock, while a run whose open lands during the probe is refused busy (exit 75) and its PC falls back locally.
+  A preflight takes no work-folder lock, so it does not count its key. The probe's handle closes at once, so a run that starts after the probe can take the lock, while a run whose open lands during the probe waits and takes it on a later try.
 
   It prints `gate: remote in flight <n>`, then `gate: remote in flight <key>` for each held lock, the keys escaped and sorted, and exits 0. A missing `Root` or work folder counts 0. A lock it cannot open for another reason counts as held and reads `gate: remote in flight <key> (cannot read: <error>)`.
 
@@ -5974,7 +5986,7 @@ Built verbs:
 
   A manifest that cannot be read fails the step: `gate: remote inputs <diff|put> failed: <why>` and exit 1, before any lock.
 
-  Both steps take the work folder's lock as `run` does (a held lock prints `gate-remote-refused: <nonce> busy` and the busy line, exit 75) and lay the work folder out as `run` does, so a later run finds the layout unchanged and clears nothing.
+  Both steps take the work folder's lock as `run` does, its wait included (one still held prints `gate-remote-refused: <nonce> busy` and the busy line, exit 75; a client gone meanwhile ends 255, a put's stage removed), and lay the work folder out as `run` does, so a later run finds the layout unchanged and clears nothing.
 
   The diff prints `gate-remote-inputs: need <n>` then `gate-remote-inputs: path <path>` per file (escaped, manifest order) whose copy is missing or differs; a diff that needs nothing finishes the install as a put of nothing would. The put prints `gate-remote-inputs: installed <n>`.
 
@@ -6055,7 +6067,7 @@ Built verbs:
 
   Stdin is the request line, then the PC's LFS manifest as one line (space-separated `<oid> <size>` entries, each oid 64 lower-case hex digits, no oid twice, at most 50,000 entries and 64 MiB), then for `put` the archive of exactly the objects the diff named, in the outputs archive's format, each member named by its oid, to the end of stdin.
 
-  A manifest that cannot be read, an unelevated box and any failure of the store refuse the step with `gate-remote-refused: <nonce> lfs` then `gate: remote lfs <diff|put> failed: <why>` and exit 1; a work folder that cannot be locked or laid out is refused the same way, and a busy one prints `gate-remote-refused: <nonce> busy` and the busy line, exit 75, as `inputs` does.
+  A manifest that cannot be read, an unelevated box and any failure of the store refuse the step with `gate-remote-refused: <nonce> lfs` then `gate: remote lfs <diff|put> failed: <why>` and exit 1; a work folder that cannot be locked or laid out is refused the same way, and one still held after the wait for it (`run`, Waiting for the work folder) prints `gate-remote-refused: <nonce> busy` and the busy line, exit 75, as `inputs` does.
 
   The diff takes the work folder's lock as `run` does and readies the store under it. The put readies the store once before it makes its stage, outside the work folder's lock, and again under that lock when it installs. Readying the store takes its lock `<Bare>\lfs.lock` shared, opens the bare repository as itself and holds it without delete sharing, then makes `lfs`, `objects` and each `<aa>\<bb>` folder with the box's protected security or adopts it only when it holds exactly that.
 
@@ -6562,7 +6574,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A wait that runs out says `gate-remote-refused: <nonce> lock` then `gate: remote lock <name> stayed held past <n> s; nothing ran`, status 75. A locks folder or file failure says `gate: remote could not take lock <name>: <why>` and ends 1; a client gone during the wait ends 255 having started nothing.
 
-  It has no install tripwire, no desktop helper and no MSYS keeper. Its `test-seams` feature passes `gate-args`' hidden `--test-*` seams through, given before the verb; `--test-heartbeat-ms`, `--test-box-sample-ms`, `--test-box-sampler-fail`, `--test-box-free-percent`, `--test-box-lock-wait-ms` and `--test-box-park-pack` reach `box run`.
+  It has no install tripwire, no desktop helper and no MSYS keeper. Its `test-seams` feature passes `gate-args`' hidden `--test-*` seams through, given before the verb; `--test-heartbeat-ms`, `--test-box-sample-ms`, `--test-box-sampler-fail`, `--test-box-free-percent`, `--test-box-lock-wait-ms` and `--test-box-park-pack` reach `box run`, and `--test-heartbeat-ms` and `--test-box-lock-wait-ms` reach `box inputs` and `box lfs` too.
 - **`boot`** reads `kern.boottime` and prints the same line, with the same format.
 - **`prune`** (`prune.rs`) is the Windows box's prune ([The box side](#the-box-side)) on plain `std::fs` calls: `gate-box box prune --root <folder>` is the age prune and `--keys <key>...` the keyed prune. It reads no request and never reads stdin. The keys follow the Windows rules (1 to 50, a repeat pruned once), and a word that is no key exits 2 as there.
 
@@ -6729,7 +6741,9 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   The walk goes beneath the work folder's descriptors one component at a time: a link is never followed or listed, only a plain file is listed (a fifo, socket or device is not), and a hard-linked file is packed. The stamp is the size and the last write in nanoseconds, compared box against box only, and a file last written before 1970 fails the pack (`<path> was last written before 1970`).
 
-  The work root, `<root>/work` and the bare repository are judged as a run judges them, before the lock, and a refusal says the run's line and status. Both steps take `<Work>.lock` as `run` does (a held lock is `busy`, 75) and lay the work folder out as a run of one repo does, so a later run finds the layout unchanged and clears nothing. An earlier run's group record still naming a live group refuses `busy` (75) before anything is laid out, as it refuses a run.
+  The work root, `<root>/work` and the bare repository are judged as a run judges them, before the lock, and a refusal says the run's line and status. Both steps take `<Work>.lock` as `run` does, its wait included (one still held is `busy`, 75; a client gone meanwhile ends 255, a put's stage removed), and lay the work folder out as a run of one repo does, so a later run finds the layout unchanged and clears nothing.
+
+  An earlier run's group record still naming a live group refuses `busy` (75) before anything is laid out, as it refuses a run.
 
   Every name below the work folder or a stage is reached beneath its folder's descriptor, one name at a time, a link never followed (`beneath.rs`, with `inputs.rs`'s walk). The work folder is itself reached beneath its judged root and `<root>/work`. A file below the work folder arrives by a rename over its name and leaves by an unlink, never written through.
 
@@ -6806,7 +6820,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   Git's own clean-up is then turned off in each bare as on the Windows box ([The box side](#the-box-side), `preflight`): `receive.autogc` false in each bare's own config, `gc.auto` left as it is, read first and written only when it differs, under the bare's lock.
 
   A value that cannot be set says `gate: remote bare <repo>: cannot turn off git's own clean-up: <why>` on stderr and the preflight goes on; the lock wait that ends this way is 150 s here.
-- **Laying a tree out.** `inputs`, `lfs` and `run` lay the work folder out under the work lock. An earlier run's live group refuses `busy` first; then, before the first git step, they remove the lock files a git step the box ended can leave.
+- **Laying a tree out.** `inputs`, `lfs` and `run` lay the work folder out under the work lock. An earlier run's live group refuses `busy` first, at once; then, before the first git step, they remove the lock files a git step the box ended can leave.
 
   Those are `<Work>.index.lock`; each tree's `.git/index.lock`, `.git/HEAD.lock` and `.git/config.lock`; and in each repo's bare repository the key's `refs/gate-back/<key>.lock`. A folder on the way that is a link, not a folder or missing has none of its locks looked at; a link, a folder or anything but a file at a lock's name refuses `layout`.
 
@@ -6848,6 +6862,10 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A leftover temp of this process's pid is replaced. Only a missing path or a plain file is replaced, else `gate: remote could not write <path>: it is not a plain file`. A folder sync that fails after the rename leaves the new text in place and counts as a failed write of that record.
 - **The work lock.** The work-folder lock `<Work>.lock` is an exclusive, non-blocking `flock` on a plain file made with mode 0600 and opened `O_NOFOLLOW`; a lock another holds is busy, any other failure an error.
+
+  `run`, `inputs` and `lfs` wait for a busy one (`work_lock`), trying every 100 ms for up to 60 s before they refuse `busy` (75), with the lines, the heartbeat and the client-gone end of the Windows box's wait ([The box side](#the-box-side), `run`, Waiting for the work folder).
+
+  The waiting line is said again every 30 s. The prune, and the refusal for an earlier run's live group, do not wait.
 
   The locked file is checked, by device and inode, to be still what the name names, else it is let go and locked again, up to 3 more times; a file with no name left when it is looked at (link count 0, removed between its open and its look, as a hold's end removes `{n}.lock`) counts as removed, and the lock is made again the same way.
 
@@ -7098,7 +7116,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
     A step whose member stays past the 10 s wait after `SIGKILL` fails as `gate: remote <step> failed: its process group <G> was still there 10 s after SIGKILL` and keeps the record, so the next run refuses `busy`.
 
     A step whose exit cannot be read or whose group fails to end fails as `gate: remote <step> failed: its exit could not be read: <error>` and keeps the record: the leader is not reaped and the next run refuses `busy`. A run whose work lock is no longer held fails the step as `gate: remote <step> failed: the work folder lock <Lock> is no longer held` with status 1 and leaves the record.
-  - **Stale-record rules.** A run that finds `<Work>.pgid` removes it under the work lock when stale, else refuses `busy` (75, before any start marker), never signalling the group and never sweeping git's lock files.
+  - **Stale-record rules.** A run that finds `<Work>.pgid` removes it under the work lock when stale, else refuses `busy` at once (75, before any start marker), never signalling the group and never sweeping git's lock files.
 
     A record is stale when `killpg(group, 0)` gives `ESRCH` or `EPERM`; or its mtime is before the boot time; or a process has the group's id but is another user's or started more than 1 s after the record's mtime (a reused pid). The mtime checks (against the boot and the 1 s slack) apply only to a record without a start.
 

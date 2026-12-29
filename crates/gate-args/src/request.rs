@@ -122,8 +122,9 @@ pub struct BoxSeams {
     /// How long, in milliseconds, a call waits for the drain lock another call holds, in place of 10 s; `None` without
     /// the feature.
     pub drain_lock_ms: Option<u64>,
-    /// How long, in milliseconds, a run waits for a lock another run holds: its `--lock`, in place of its `RunLockWait`,
-    /// and on both boxes the builder's dotnet tool restore lock, in place of its 300 s; `None` without the feature.
+    /// How long, in milliseconds, a box waits for a lock another run holds: its `--lock`, in place of its
+    /// `RunLockWait`; on both boxes the builder's dotnet tool restore lock, in place of its 300 s, and the work folder's
+    /// lock, in place of its 60 s, 0 being one try; `None` without the feature.
     pub lock_wait_ms: Option<u64>,
     /// The time, in whole seconds since the Unix epoch, the drain's barrier, tickets and sessions are judged at, in
     /// place of the clock's; `None` without the feature.

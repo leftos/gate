@@ -188,7 +188,7 @@ pub(super) fn lfs(payload: &Payload, seams: &BoxSeams, console: &mut Console) ->
         Err(why) => return refused(&asked, &why, console),
     };
     match asked.step {
-        Step::Diff => diff(&asked, &wanted, console),
+        Step::Diff => diff(&asked, &wanted, seams, console),
         Step::Put => put(&asked, &wanted, seams, console),
     }
 }
@@ -384,8 +384,8 @@ fn opened_bare(bare: &str) -> Result<File, String> {
 /// The diff, under the work folder's lock and the store's: `gate-remote-lfs: need <n>`, then `gate-remote-lfs: oid
 /// <oid>` for each object of the manifest the store lacks or holds at another size, in the manifest's order; 0. Else
 /// the status, its lines said.
-fn diff(asked: &Asked<'_>, wanted: &[Wanted], console: &mut Console) -> u32 {
-    let lacking = locked(&asked.work_lock(), console, |_, console| {
+fn diff(asked: &Asked<'_>, wanted: &[Wanted], seams: &BoxSeams, console: &mut Console) -> u32 {
+    let lacking = locked(&asked.work_lock(), seams, console, |_, console| {
         let store = Store::opened(asked.store(), console)?;
         store
             .lacking(wanted)
@@ -510,7 +510,7 @@ fn staged(asked: &Asked<'_>, wanted: &[Wanted], seams: &BoxSeams, stage: &Stage,
         Ok(files) => files,
         Err(why) => return Ok(Err(why)),
     };
-    locked(&asked.work_lock(), console, |_, console| {
+    locked(&asked.work_lock(), seams, console, |_, console| {
         installed(asked.store(), &files, &entries, console)
     })
     .map_err(Unstaged::Said)

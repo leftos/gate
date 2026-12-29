@@ -292,8 +292,8 @@ enum Seam {
     DrainLapseMs,
     /// `--test-box-drain-lock-ms <n>`: how long a call waits for the drain lock another call holds.
     DrainLockMs,
-    /// `--test-box-lock-wait-ms <n>`: how long a run waits for a lock another run holds: its `--lock`, or the builder's
-    /// dotnet tool restore lock.
+    /// `--test-box-lock-wait-ms <n>`: how long a call waits for a lock another run holds: the work folder's, a run's
+    /// `--lock`, or the builder's dotnet tool restore lock; 0 is one try.
     LockWaitMs,
     /// `--test-box-now <unix s>`: the fixed time the drain judges its barrier, tickets and sessions at.
     Now,
@@ -560,7 +560,7 @@ fn set_seam(seams: &mut BoxSeams, seam: Seam, value: Result<Option<String>, Prob
         Seam::DrainLeaseMs => seams.drain_lease_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::DrainLapseMs => seams.drain_lapse_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::DrainLockMs => seams.drain_lock_ms = Some(crate::values::above_zero(name, &value)?),
-        Seam::LockWaitMs => seams.lock_wait_ms = Some(crate::values::above_zero(name, &value)?),
+        Seam::LockWaitMs => seams.lock_wait_ms = Some(crate::values::zero_or_above(name, &value)?),
         Seam::HoldPollMs => seams.hold_poll_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::CriticalLimitMs => seams.critical_limit_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::Now => seams.now = Some(crate::values::above_zero(name, &value)?),

@@ -10,8 +10,8 @@
 //! first, one at a time, until the free space is at the high mark. The keyed prune removes the keys it is given,
 //! whatever their last use, and no other: the PC names the keys of worktrees it found gone.
 //! Either way a key's work folder `<root>\work\<key>` goes only with its lock `<root>\work\<key>.lock` held, so no run
-//! is using it and none can start in it meanwhile (one that tries is refused busy, status 75, and its PC runs the
-//! command itself); a key whose lock is held is kept.
+//! is using it and none can start in it meanwhile (one that tries waits for the lock, and is refused
+//! busy, status 75, only when it is still held once the wait is over); a key whose lock is held is kept.
 //! The folder's layout record is marked changing and its other records removed first, then the folder is renamed into
 //! `<root>\pruned` under the lock, so no run ever sees it half removed, and its layout and index records go once it is
 //! there; a rename that fails leaves the layout marked changing, so the next run clears the folder whole. The folder is

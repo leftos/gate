@@ -17,9 +17,9 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_G
 use super::ReadBack;
 use super::channel_pc::{BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, listening, not_completed, pc_connected, proved, with_windows};
 use super::{
-    Does, after_checkout, after_checkout_start, back_none_said, box_call, field, gate_box, git, has_ref, lines, pair_payload, pair_snapshot,
-    pair_tree, passed, path_for_run, payload, peak_left_out, refused_line, renamed, run_box, run_box_with_env, run_box_with_path, sibling_bare,
-    snapshot, started_line, status_said, stub_git_doing,
+    Does, NO_LOCK_WAIT, after_checkout, after_checkout_start, back_none_said, box_call, field, gate_box, git, has_ref, held_work_lock, lines,
+    pair_payload, pair_snapshot, pair_tree, passed, path_for_run, payload, peak_left_out, refused_line, renamed, run_box, run_box_with_env,
+    run_box_with_path, sibling_bare, snapshot, started_line, status_said, stub_git_doing,
 };
 use crate::support::{Case, FAKE_TOOL, Outcome, Running, box_payload, free_channel_port, shown};
 
@@ -179,6 +179,25 @@ fn a_diff_names_each_object_the_store_lacks() {
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(outcome.stdout, needs(&[A, B]), "{outcome:?}");
+}
+
+#[test]
+fn an_lfs_diff_on_a_held_lock_is_refused_busy() {
+    let case = Case::new("box_lfs_busy");
+    let payload = lfs_payload(&case);
+    let held = held_work_lock(&payload);
+
+    let outcome = lfs_call_with(&case, &stepped(&payload, "diff"), &NO_LOCK_WAIT, &[], (&manifest_line(&[A]), &[]));
+
+    drop(held);
+    assert_eq!(outcome.code, Some(75), "{outcome:?}");
+    let tag = refused_line(&payload, "busy");
+    assert_eq!(
+        lines(&outcome.stderr),
+        [tag.as_str(), "gate: remote work folder k is busy"],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stdout, "", "{outcome:?}");
 }
 
 #[test]

@@ -275,17 +275,19 @@ fn a_box_seam_sets_the_drain_lock_retry() {
 
 #[cfg(feature = "test-seams")]
 #[test]
-fn the_box_lock_wait_seam_parses_above_zero() {
+fn the_box_lock_wait_seam_parses_from_zero() {
     let mut words = vec!["box", "--test-box-lock-wait-ms", "50"];
     words.extend_from_slice(&hold_words(&["--root", r"C:\x", "--holder", "ci 7", "--ceiling", "60"], &["a"])[1..]);
-    let seams = BoxSeams {
-        lock_wait_ms: Some(50),
+    let seams = |ms| BoxSeams {
+        lock_wait_ms: Some(ms),
         ..BoxSeams::default()
     };
-    assert_eq!(invocation(&words), held_with(seams, 0, vec![OsString::from("a")]));
+    assert_eq!(invocation(&words), held_with(seams(50), 0, vec![OsString::from("a")]));
     words[2] = "0";
+    assert_eq!(invocation(&words), held_with(seams(0), 0, vec![OsString::from("a")]), "0 is one try");
+    words[2] = "soon";
     let refused = problems(&words);
-    assert_eq!(refused.len(), 1, "a wait of 0 is refused: {refused:?}");
+    assert_eq!(refused.len(), 1, "a wait that is no whole number is refused: {refused:?}");
     assert!(refused[0].contains("--test-box-lock-wait-ms"), "{refused:?}");
 }
 

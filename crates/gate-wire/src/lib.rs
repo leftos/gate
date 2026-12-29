@@ -1909,6 +1909,28 @@ pub fn busy_line(key: &str) -> String {
     format!("gate: remote work folder {key} is busy")
 }
 
+/// How the line of [`work_folder_waiting_line`] begins, before the work folder's key.
+const WORK_FOLDER_WAITING: &str = "gate: remote waiting for work folder ";
+
+/// The line the box says when it starts to wait for the work folder `key` another run still holds.
+#[must_use]
+pub fn work_folder_waiting_line(key: &str) -> String {
+    format!("{WORK_FOLDER_WAITING}{key}: another run still holds it")
+}
+
+/// Whether `text`, a line without its stamp, is the box's [`work_folder_waiting_line`] of any work folder.
+#[must_use]
+pub fn is_work_folder_waiting_line(text: &str) -> bool {
+    text.starts_with(WORK_FOLDER_WAITING)
+}
+
+/// The line the box says when it takes the work folder `key` after it said [`work_folder_waiting_line`], `seconds`
+/// whole seconds later.
+#[must_use]
+pub fn work_folder_took_line(key: &str, seconds: u64) -> String {
+    format!("gate: remote took work folder {key} after {seconds} s")
+}
+
 /// Why the box refused a run, as its refusal tag names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {

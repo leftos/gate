@@ -2,8 +2,8 @@
 //! open with no sharing at all (`gate box run`, and the PowerShell wrapper's `Invoke-Run`), and an inputs or LFS verb
 //! holds the same lock for its own work, so a probe that opens each
 //! lock for reading, sharing everything, is refused exactly while one of them holds it. Each handle is closed at once, so a
-//! run that starts just after the probe can still take its lock; one whose own open lands while the probe holds it is
-//! refused busy (status 75), and its PC runs the command here instead.
+//! run that starts just after the probe can still take its lock; one whose own open lands while the probe holds it
+//! waits and takes it on a later try.
 
 use std::fs::{self, DirEntry, OpenOptions};
 use std::io::{self, ErrorKind};

@@ -2,8 +2,9 @@
 //! answers them, line for line. The request names the `Step`: `diff` reads the PC's inputs manifest and says which
 //! files the work folder lacks or holds otherwise, and `put` reads the manifest and then an archive of those files, in
 //! the outputs archive's format, to the end of stdin, and installs them. A put unpacks its archive into a stage of its
-//! own before it takes any lock; then both take the work folder's lock as a run does, refuse `busy` while an earlier
-//! run's recorded group still runs, and lay the work folder out as a run of its repos does, one repo or a sibling pair,
+//! own before it takes any lock; then both take the work folder's lock as a run does, waiting while another run holds
+//! it, refuse `busy` while an earlier run's recorded group still runs, and lay the work folder out as a run of its
+//! repos does, one repo or a sibling pair,
 //! so a later run finds the layout unchanged and clears nothing. A pair's manifest names the pair's layout and prefixes
 //! each path with its tree's folder name, the leaf's or a sibling's, byte for byte; each tree keeps its own exclude.
 //!
@@ -31,7 +32,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gate_args::BoxSeams;
 use gate_inputs::archive::{
@@ -46,14 +47,16 @@ use gate_wire::{
 use serde_json::{Map, Value, json};
 
 use crate::beneath::{self, Folder, NOT_PRIVATE};
-use crate::console::Console;
+use crate::console::{Console, Output, StdioSink};
 use crate::drain;
-use crate::files::{self, HeldLock, Locked};
+use crate::files::{self, HeldLock};
 use crate::git::Git;
-use crate::lines::{FAILED_STATUS, USAGE_STATUS, channel_refusal};
+use crate::heartbeat;
+use crate::lines::{FAILED_STATUS, GONE_STATUS, USAGE_STATUS, channel_refusal};
 use crate::preflight::checked_root;
 use crate::request::{Unread, bounded_line};
 use crate::run::{self, Laying, NotLaidOut, REFUSED_STATUS, Unbuilt};
+use crate::run_lock::{self, WorkLock};
 use crate::stop::{records_folder, unusable_refusal};
 
 /// The bytes in one gibibyte.
@@ -229,9 +232,9 @@ fn read_manifest(input: &mut impl BufRead) -> Result<Sent, String> {
 /// the drain ([`drain::passed`]), refused `drain` (75) for a session the drain does not admit; then the manifest from
 /// stdin, before any lock is taken, so a client that stalls holds nothing; then the step. A payload refused is a usage
 /// error (2), as is a manifest whose layout or tree prefix the request does not take ([`Asked::convention_refused`]),
-/// nothing laid out or staged; a `SentBin` the builder does not take, a held lock, a live earlier group or a layout refusal is refused
-/// (75), a manifest that cannot be read fails the step (1), and a root or folder the box does not use says the run's
-/// line and status.
+/// nothing laid out or staged; a `SentBin` the builder does not take, a lock still held past the wait, a live earlier
+/// group or a layout refusal is refused (75), a client gone while it waits ends the call 255, a manifest that cannot be
+/// read fails the step (1), and a root or folder the box does not use says the run's line and status.
 #[must_use]
 pub fn inputs(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> u8 {
     answered(payload, seams, &mut io::stdin().lock(), console)
@@ -288,7 +291,7 @@ fn answered(payload: &Payload, seams: &BoxSeams, input: &mut impl BufRead, conso
         return USAGE_STATUS;
     }
     match asked.step {
-        Step::Diff => match locked(&asked, console, |work, lock, console| diff(&asked, &sent, work, lock, console)) {
+        Step::Diff => match locked(&asked, seams, console, |work, lock, console| diff(&asked, &sent, work, lock, console)) {
             Ok(Ok(())) => 0,
             Ok(Err(why)) => failed(&asked, &why, console),
             Err(status) => status,
@@ -323,18 +326,24 @@ fn busy(asked: &Asked<'_>, console: &mut Console) -> u8 {
     REFUSED_STATUS
 }
 
-/// `step` run on the work folder, held, under its lock: the lock taken as a run takes it, a held lock refused `busy`
-/// (75), and the work folder laid out as a run of its repos lays it out ([`laid_out`]) and held through the step. `Err`
+/// `step` run on the work folder, held, under its lock: the lock taken as a run takes it, waited for while another run
+/// holds it, one still held refused `busy` (75) and a client gone meanwhile 255, and the work folder laid out as a run
+/// of its repos lays it out ([`laid_out`]) and held through the step. `Err`
 /// with the status to answer when the step never ran, its lines said.
 pub(crate) fn locked<T>(
     asked: &Asked<'_>,
+    seams: &BoxSeams,
     console: &mut Console,
     step: impl FnOnce(&Work, &HeldLock, &mut Console) -> Result<T, String>,
 ) -> Result<Result<T, String>, u8> {
-    let lock = match files::take_lock(Path::new(asked.lock)) {
-        Ok(Locked::Held(lock)) => lock,
-        Ok(Locked::Busy) => return Err(busy(asked, console)),
-        Err(error) => return Err(not_laid_out(asked, run::lock_untaken(&error, asked.lock), console)),
+    let period = seams.heartbeat_ms.map_or(heartbeat::PERIOD, Duration::from_millis);
+    let bound = run_lock::work_bound(seams.lock_wait_ms.map(Duration::from_millis), period);
+    let output = Output::new(StdioSink);
+    let lock = match run_lock::work_lock(Path::new(asked.lock), asked.key, bound, &output, crate::console::Stamp::Bare) {
+        WorkLock::Held(lock) => lock,
+        WorkLock::Busy => return Err(busy(asked, console)),
+        WorkLock::Gone => return Err(GONE_STATUS),
+        WorkLock::Untaken(error) => return Err(not_laid_out(asked, run::lock_untaken(&error, asked.lock), console)),
     };
     let work = laid_out(asked).map_err(|not| not_laid_out(asked, not, console))?;
     Ok(step(&work, &lock, console))
@@ -913,7 +922,9 @@ fn staged(job: Job<'_>, seams: &BoxSeams, input: &mut impl BufRead, stage: &Stag
         left: &place.left,
         entries: &entries,
     };
-    locked(job.asked, console, |work, lock, console| installed(job, &staged, work, lock, console))
+    locked(job.asked, seams, console, |work, lock, console| {
+        installed(job, &staged, work, lock, console)
+    })
 }
 
 /// A put's stage, made and held: the stages folder (`{root}/inputs-stage` for an inputs put, `{root}/lfs-stage` for
@@ -1965,7 +1976,12 @@ mod tests {
     fn answer(json: &Value, input: &[u8]) -> (u8, Console) {
         let mut console = Console::captured();
         let mut input = input;
-        let status = answered(&decoded(json), &BoxSeams::default(), &mut input, &mut console);
+        // A case that holds the work lock expects it refused, so the box tries it once.
+        let seams = BoxSeams {
+            lock_wait_ms: Some(0),
+            ..BoxSeams::default()
+        };
+        let status = answered(&decoded(json), &seams, &mut input, &mut console);
         (status, console)
     }
 

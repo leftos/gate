@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
 use crate::remote_client::{
-    CLIENT_IGNORED, HOST, SENT_TEST, Tuned, client_case, client_gate, client_gate_tuned, dotnet_gate, fallbacks, pair_case, sent_build_case,
-    sibling_repository, work_folder, write,
+    CLIENT_IGNORED, HOST, SENT_TEST, Tuned, client_case, client_gate, client_gate_tuned, dotnet_gate, fallbacks, hold_box_lock, key_of, pair_case,
+    sent_build_case, sibling_repository, work_folder, write,
 };
 use crate::support::{
     Case, Go, Outcome, Running, assert_in_order, beside, calls, events, finish, free_channel_port, git, log_texts, shown, ssh_steps, start,
@@ -114,6 +114,35 @@ fn an_ignored_input_is_in_the_builder_s_work_folder_when_the_command_runs() {
     assert_eq!(calls(&steps), ["preflight", "inputs", "inputs", "run"], "the diff, then the put");
     assert!(sent_line().is_match(&outcome.stderr), "{outcome:?}");
     assert_eq!(on_builder(&case).as_deref(), Some("one"));
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
+}
+
+/// The builder's work folder is still held when the second run's inputs call asks for it: the call waits, the console
+/// says so though the call's other lines are only logged, and the run goes on there once the folder is let go.
+#[test]
+fn a_routed_run_with_inputs_waits_for_a_held_work_folder_and_never_falls_back() {
+    let case = inputs_case("client-inputs-folder-held");
+    let first_steps = ssh_steps(&case, "first", &["ok"; 4]);
+    let first = finish(client_gate(&case, "first.log", &first_steps, &RAN));
+    assert_eq!(first.code, Some(0), "{first:?}");
+    write(&case, INPUT, "changed");
+    let key = key_of(&events(&case));
+    let waiting = format!("gate: remote waiting for work folder {key}: another run still holds it");
+    let took = format!("gate: remote took work folder {key} after ");
+    let held = hold_box_lock(&case, &key);
+    let steps = ssh_steps(&case, "second", &["ok"; 4]);
+
+    let running = start(client_gate(&case, "second.log", &steps, &RAN));
+    running.wait_for_stderr(&waiting);
+    drop(held);
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stderr.matches(&waiting).count(), 1, "the wait is said once: {outcome:?}");
+    assert!(!outcome.stderr.contains(&took), "the take is only logged: {outcome:?}");
+    assert!(log_of(&case, "second.log").contains(&took), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "inputs", "inputs", "run"], "{outcome:?}");
+    assert_eq!(on_builder(&case).as_deref(), Some("changed"), "{outcome:?}");
     assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
 }
 

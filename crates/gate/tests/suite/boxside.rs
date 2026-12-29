@@ -100,10 +100,16 @@ impl BoxCall {
     /// Starts the box as [`start_with_closable_stderr`] does, its request line written and its stdin then closed; the
     /// case closes the box's stderr with the [`StderrCloser`] returned.
     fn start_with_closable_stderr(self) -> (Running, StderrCloser) {
-        let (running, mut stdin, stderr) = start_with_closable_stderr(self.command);
-        send_request(&mut stdin, &self.request);
+        let (running, stdin, stderr) = self.start_with_stdin_and_closable_stderr();
         drop(stdin);
         (running, stderr)
+    }
+
+    /// [`BoxCall::start_with_closable_stderr`] with the box's stdin left open, for the case to write more.
+    fn start_with_stdin_and_closable_stderr(self) -> (Running, ChildStdin, StderrCloser) {
+        let (running, mut stdin, stderr) = start_with_closable_stderr(self.command);
+        send_request(&mut stdin, &self.request);
+        (running, stdin, stderr)
     }
 }
 
@@ -4149,6 +4155,89 @@ fn wait_until_gone(pid: u32) {
     });
 }
 
+/// The seam that gives a held work folder one try, so a case that expects the busy refusal waits for nothing.
+const NO_LOCK_WAIT: [&str; 2] = ["--test-box-lock-wait-ms", "0"];
+
+/// The line a box says once when it starts to wait for the work folder `k` another run holds.
+const WAITING_FOR_K: &str = "gate: remote waiting for work folder k: another run still holds it";
+
+/// How the line of a box that took the work folder `k` after such a wait begins, before the seconds it waited.
+const TOOK_K: &str = "gate: remote took work folder k after ";
+
+/// A beat a waiting box says, unstamped: from the start of its line, whatever comes before it.
+const BARE_BEAT: &str = "\ngate-remote-heartbeat: 0";
+
+/// [`run_box`] with one try at the work folder's lock ([`NO_LOCK_WAIT`]).
+fn run_box_trying_once(case: &Case, payload: &Value) -> Outcome {
+    let [seam, none] = NO_LOCK_WAIT;
+    box_call(case, &["box", seam, none, "run"], &self::payload(payload)).finish()
+}
+
+/// `gate box <verb>` of `payload`, not yet started, beating every 200 ms while it waits.
+fn beating_call(case: &Case, verb: &str, payload: &Value) -> BoxCall {
+    let stop = shown(&case.folder());
+    let words = ["box", "--test-heartbeat-ms", "200", "--test-box-root-walk-stop", &stop, verb];
+    bare_box_call(case, &words, &self::payload(payload))
+}
+
+/// The lock of the work folder of `payload`, held by the test until dropped as another run holds it.
+fn held_work_lock(payload: &Value) -> fs::File {
+    let lock = Path::new(field(payload, "Lock"));
+    fs::create_dir_all(lock.parent().expect("a lock has a folder")).expect("the lock's folder can be made");
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(lock)
+        .expect("the work folder's lock can be held")
+}
+
+/// How many of the lines `outcome` holds on stderr begin with `start`.
+fn said_starting(outcome: &Outcome, start: &str) -> usize {
+    lines(&outcome.stderr).iter().filter(|line| line.starts_with(start)).count()
+}
+
+/// A run that finds its work folder held says it waits, beats while it does, and runs once the folder is let go,
+/// saying that it took it.
+#[test]
+fn a_run_behind_a_held_work_lock_waits_then_runs() {
+    let case = Case::new("box_run_waits_for_the_folder");
+    let marker = case.folder().join("marker");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "mark", &shown(&marker)]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    let held = held_work_lock(&payload);
+
+    let running = beating_call(&case, "run", &payload).start();
+    running.wait_for_stderr(WAITING_FOR_K);
+    running.wait_for_stderr(BARE_BEAT);
+    drop(held);
+    let outcome = running.finish_read();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(marker.exists(), "the command ran: {outcome:?}");
+    assert_eq!(said_starting(&outcome, WAITING_FOR_K), 1, "the wait is said once: {outcome:?}");
+    assert_eq!(said_starting(&outcome, TOOK_K), 1, "the take is said once: {outcome:?}");
+}
+
+#[test]
+fn a_client_gone_while_waiting_for_the_work_folder_starts_nothing() {
+    let case = Case::new("box_run_wait_client_gone");
+    let marker = case.folder().join("marker");
+    let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "mark", &shown(&marker)]);
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    let _held = held_work_lock(&payload);
+
+    let (running, stderr) = box_call(&case, &["box", "run"], &self::payload(&payload)).start_with_closable_stderr();
+    running.wait_for_stderr(WAITING_FOR_K);
+    stderr.close();
+    let outcome = running.finish_read();
+
+    assert_eq!(outcome.code, Some(255), "a closed connection exits 255: {outcome:?}");
+    assert!(!marker.exists(), "the command never ran: {outcome:?}");
+}
+
 #[test]
 fn box_run_a_second_run_on_a_held_lock_is_busy() {
     let case = Case::new("box_run_busy");
@@ -4159,7 +4248,7 @@ fn box_run_a_second_run_on_a_held_lock_is_busy() {
     let first = start_box(&case, &held);
     first.wait_for_stderr("started");
 
-    let second = run_box(&case, &renamed(&held, 1));
+    let second = run_box_trying_once(&case, &renamed(&held, 1));
 
     assert_eq!(second.code, Some(75), "{second:?}");
     assert_eq!(second.stdout, "");
@@ -4334,7 +4423,7 @@ fn a_busy_refusal_is_tagged_and_has_no_marker() {
         .open(field(&payload, "Lock"))
         .expect("the work folder's lock can be held");
 
-    let outcome = run_box(&case, &payload);
+    let outcome = run_box_trying_once(&case, &payload);
 
     drop(held);
     assert_eq!(outcome.code, Some(75), "{outcome:?}");

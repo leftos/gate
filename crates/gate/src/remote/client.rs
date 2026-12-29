@@ -42,7 +42,7 @@ use gate_state::{FallbackReason, KernelObject, LowDiskFacts, LowDiskPrune, State
 use gate_win32::{AcquireError, Interrupt, Job, NamedMutex, OwnedMutexGuard, PipedConsole, Running, Share};
 use gate_wire::floor::{PruneStart, free_of_line};
 use gate_wire::slots::{BOX_SLOTS_LINE, BoxSlots};
-use gate_wire::stamp::{self, Tag};
+use gate_wire::stamp::{self, Tag, Unstamped};
 use gate_wire::{EngineKind, GIB, build_version};
 use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
@@ -50,7 +50,7 @@ use regex::Regex;
 use gate_router::{BuilderOs, Config, DROPPED_NO_BUILD_LINE, SendPlan, UsedTool, build_settings, escaped, repo_name};
 use gate_wire::{
     CREATED_PREFIX, NEW_WORK_TREE, PairRefused, Payload, SDKS_PREFIX, SHA256_DIGITS, USER_TOOL_PREFIX, VERSION_PREFIX, VOLUME_ANSWERS, VOLUME_STUCK,
-    WARM_PREFIX, back_none_line, channel_prefix, checkout_prefix, is_cross_not_brought_back, is_lower_hex, warm_line,
+    WARM_PREFIX, back_none_line, channel_prefix, checkout_prefix, is_cross_not_brought_back, is_lower_hex, is_work_folder_waiting_line, warm_line,
 };
 
 use super::channel;
@@ -1387,7 +1387,7 @@ impl Watch {
 pub(super) enum Echo {
     /// To the console stream each came on, as the command's output is.
     Console,
-    /// Nowhere else: a preflight's lines.
+    /// Nowhere else: a preflight's lines. Only the box's word that it waits for the work folder is on the console too.
     LogOnly,
     /// Nowhere else, each line as its carriage-return updates leave it: a push's progress.
     Progress,
@@ -6117,7 +6117,8 @@ impl Reader {
     /// stamped and tagged `gat`, is never passed on either: the PC's line for it is passed on and kept in its place,
     /// under the box's stamp. Every other line is read once without its stamp: the log gets it as it came, stamped `gat`
     /// now when it came with none, and the console and what is kept get its text. A process line is logged alone: it is
-    /// neither echoed nor kept, and marks no progress.
+    /// neither echoed nor kept, and marks no progress. The box's word that it waits for the work folder reaches the
+    /// console even in a call whose lines are only logged ([`Self::lifted`]).
     fn line_ended(&mut self, bytes: &[u8], shared: &Shared) -> bool {
         if self.reading.capped && watchdog::too_long(bytes) {
             shared.progress.cut_too_long();
@@ -6148,6 +6149,9 @@ impl Reader {
         }
         self.mark_line(shared);
         self.passed(&logged_line(&line, read.tag), Some(read.text), true, shared);
+        if self.lifted(&read) {
+            self.shown(&format!("{}\n", read.text), shared);
+        }
         // Only once the log has the line: a cut that follows it at once must still find it there.
         shared.progress.mark_logged(read.text);
         let mut heard = held(&shared.heard);
@@ -6155,6 +6159,13 @@ impl Reader {
         // Only the box's own stamp tells its line from a copy of it the command printed on the same stream.
         heard.cross_not_brought_back |= self.error && read.tag == Some(Tag::Gat) && is_cross_not_brought_back(read.text);
         true
+    }
+
+    /// Whether a call whose lines are only logged still shows the line `read`: the box's word that it waits for the work
+    /// folder, on standard error, so the wait is not silent. Its tag is `gat`, or absent as every verb but the run says
+    /// its lines.
+    fn lifted(&self, read: &Unstamped<'_>) -> bool {
+        self.reading.echo == Echo::LogOnly && self.error && matches!(read.tag, None | Some(Tag::Gat)) && is_work_folder_waiting_line(read.text)
     }
 
     /// Passes on `piece`, the next of a line past the cap, which ends it when `ended`; else the start of a character
@@ -6210,15 +6221,19 @@ impl Reader {
         if let Some(shown) = shown
             && self.reading.echo == Echo::Console
         {
-            let said = format!("{shown}{line_end}");
-            let written = if self.error {
-                say_on(io::stderr().lock(), &said)
-            } else {
-                say_on(io::stdout().lock(), &said)
-            };
-            if let Err(error) = written {
-                held(&shared.heard).failed(format!("cannot say a line: {error}"));
-            }
+            self.shown(&format!("{shown}{line_end}"), shared);
+        }
+    }
+
+    /// Writes `said` on the console stream this one stands for; a failure to is kept.
+    fn shown(&self, said: &str, shared: &Shared) {
+        let written = if self.error {
+            say_on(io::stderr().lock(), said)
+        } else {
+            say_on(io::stdout().lock(), said)
+        };
+        if let Err(error) = written {
+            held(&shared.heard).failed(format!("cannot say a line: {error}"));
         }
     }
 }

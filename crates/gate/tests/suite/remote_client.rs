@@ -595,7 +595,7 @@ pub(super) fn fallbacks(events: &[Value]) -> Vec<&str> {
 }
 
 /// The work-folder key the run's queue line names.
-fn key_of(events: &[Value]) -> String {
+pub(super) fn key_of(events: &[Value]) -> String {
     events[0]["key"].as_str().expect("the queue line has a key").to_owned()
 }
 
@@ -3499,8 +3499,14 @@ fn runs(case: &Case) -> (usize, usize) {
     (runs_in(&case.folder()), runs_in(&work))
 }
 
+/// `gate` with its box giving a held work folder one try, so a run behind [`hold_box_lock`] is refused busy unwaited.
+pub(super) fn trying_the_folder_once(mut gate: Command) -> Command {
+    gate.env(BOX_SEAMS_VARIABLE, "--test-box-lock-wait-ms 0");
+    gate
+}
+
 /// Holds the builder's lock of the work folder `key`, as another run on the builder holds it, until it is dropped.
-fn hold_box_lock(case: &Case, key: &str) -> fs::File {
+pub(super) fn hold_box_lock(case: &Case, key: &str) -> fs::File {
     let lock = case.folder().join("builder").join("work").join(format!("{key}.lock"));
     fs::OpenOptions::new()
         .read(true)
@@ -7452,7 +7458,7 @@ fn a_refused_run_call_syncs_nothing_back() {
     let second = ssh_steps(&case, "second", &["ok", "ok"]);
 
     let command = [r".\tool.exe", "mark", RAN, "out", "ran here"];
-    let (pid, outcome) = finish_with_pid(client_gate(&case, "second.log", &second, &command));
+    let (pid, outcome) = finish_with_pid(trying_the_folder_once(client_gate(&case, "second.log", &second, &command)));
 
     drop(held);
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
@@ -9505,7 +9511,8 @@ fn a_refused_killed_or_lost_run_leaves_the_marker() {
     assert!(!marker.exists(), "the first run brought nothing back: {cleared:?}");
     let held = hold_box_lock(&refused, &key_of(&events(&refused)));
     let second = ssh_steps(&refused, "second", &["ok", "ok"]);
-    let outcome = finish(client_gate(&refused, "second.log", &second, &[r".\tool.exe", "out", "ran here"]));
+    let gate = client_gate(&refused, "second.log", &second, &[r".\tool.exe", "out", "ran here"]);
+    let outcome = finish(trying_the_folder_once(gate));
     drop(held);
     assert!(outcome.stderr.contains(BUSY_LINE), "{outcome:?}");
     assert!(marker.exists(), "a refused run leaves the marker: {outcome:?}");
@@ -16313,7 +16320,7 @@ fn a_commit_stage_the_box_refuses_at_the_run_call_falls_back_to_the_local_hooks(
     let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
     let base = git_out(&case, &[], &["rev-parse", "HEAD"]);
 
-    let outcome = finish(stage_gate(&case, &steps));
+    let outcome = finish(trying_the_folder_once(stage_gate(&case, &steps)));
 
     drop(held);
     assert_eq!(outcome.code, Some(0), "{outcome:?}");

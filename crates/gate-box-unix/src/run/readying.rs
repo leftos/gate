@@ -14,16 +14,17 @@ use gate_watchdog::Pump;
 
 use crate::console::{Console, Forwarding, GAT, LineSink, Output, Stamp, Stream};
 use crate::drain::{self, Unpassed};
-use crate::files::{self, HeldLock, Locked};
+use crate::files::HeldLock;
 use crate::git::{Git, RunGit};
 #[cfg(test)]
 use crate::heartbeat;
 use crate::heartbeat::Periods;
 use crate::inputs::{self, Unmatched};
 use crate::lfs::RunLfs;
-use crate::lines::{Along, FAILED_STATUS, Godot, Login, Translation, USAGE_STATUS, login_path_line, rosetta_lines, translation};
+use crate::lines::{Along, FAILED_STATUS, GONE_STATUS, Godot, Login, Translation, USAGE_STATUS, login_path_line, rosetta_lines, translation};
 use crate::packages;
 use crate::process::GroupRecord;
+use crate::run_lock::{self, WorkLock};
 use crate::slots::{self, Untaken};
 use crate::tools;
 
@@ -124,8 +125,9 @@ pub type LoginShell = fn() -> Result<Login, String>;
 /// together, [`REFUSED_STATUS`]; a box running under Rosetta refused `install` the same way
 /// ([`crate::lines::rosetta_lines`]), and one whose `sysctl.proc_translated` cannot be read said and taken as native; the
 /// work root, `<root>/work` and `Bare` checked as the preflight checks them
-/// ([`root_checked`]); the work lock taken, a held one refused `busy` with the busy line, one that cannot be opened
-/// failing with [`FAILED_STATUS`]; an earlier run's group record whose group still runs refused `busy`, and one whose
+/// ([`root_checked`]); the work lock taken, waited for while another run holds it, one still held refused `busy` with
+/// the busy line, one that cannot be opened failing with [`FAILED_STATUS`]; an earlier run's group record whose group
+/// still runs refused `busy`, and one whose
 /// group is gone removed ([`earlier_group_cleared`](super::layout::earlier_group_cleared)); the lock files a git step cut short left removed ([`swept`]), else
 /// refused `layout`;
 /// the subfolder placed inside the work folder, else refused with [`USAGE_STATUS`] once the earlier run's back ref is
@@ -177,16 +179,7 @@ pub(super) fn prepared<'p, S: LineSink + 'static>(
     let admitted = admitted(payload, &request, &sources.drain.seams(), output)?;
     // A session whose slot lapsed and was taken takes a free one, else the run is refused as its preflight would be.
     let taken = slot_taken(payload, &request, &sources.drain.seams(), output)?;
-    let lock = match files::take_lock(Path::new(request.lock)) {
-        Ok(Locked::Held(lock)) => lock,
-        Ok(Locked::Busy) => return Err(refused(output, &request, Refusal::Busy, &busy_line(request.key))),
-        Err(error) => {
-            return Err(match not_laid_out(output, &request, lock_untaken(&error, request.lock)) {
-                Unready::Refused => REFUSED_STATUS,
-                Unready::Ended(status) => back_commits_failed(output, &request, status),
-            });
-        }
-    };
+    let lock = work_locked(output, &request, periods, sources.lock_wait)?;
     // Made once the lock is held and only when the session holds a claim, so a second call of the session refused busy
     // leaves the live run's slot alone, and dropped at every later end of the run, before its admission and so while
     // its session is held: the session's builder slot is let go.
@@ -224,6 +217,23 @@ pub(super) fn prepared<'p, S: LineSink + 'static>(
         // commits never made.
         Err(Unready::Refused) => Err(REFUSED_STATUS),
         Err(Unready::Ended(status)) => Err(back_commits_failed(output, &request, status)),
+    }
+}
+
+/// The work lock of `request`, waited for while another run holds it ([`run_lock::work_lock`]), `lock_wait` the seam
+/// in place of its bound and `periods` the period of its beats. Else the status the run ends on, its lines said: a lock
+/// still held past the wait refused `busy`, a client gone meanwhile [`GONE_STATUS`], and one that cannot be opened
+/// refused `layout` or failed, a pair run's back commits then never made.
+fn work_locked<S: LineSink>(output: &Output<S>, request: &Request<'_>, periods: Periods, lock_wait: Option<Duration>) -> Result<HeldLock, u8> {
+    let bound = run_lock::work_bound(lock_wait, periods.heartbeat);
+    match run_lock::work_lock(Path::new(request.lock), request.key, bound, output, GAT) {
+        WorkLock::Held(lock) => Ok(lock),
+        WorkLock::Busy => Err(refused(output, request, Refusal::Busy, &busy_line(request.key))),
+        WorkLock::Gone => Err(GONE_STATUS),
+        WorkLock::Untaken(error) => Err(match not_laid_out(output, request, lock_untaken(&error, request.lock)) {
+            Unready::Refused => REFUSED_STATUS,
+            Unready::Ended(status) => back_commits_failed(output, request, status),
+        }),
     }
 }
 
@@ -267,7 +277,8 @@ type StartBeat = fn(Arc<dyn Forwarding>, Duration) -> io::Result<Pump>;
 
 /// Where a run reads what its payload does not hold: the login shell's `PATH`, how its heartbeat starts, the input
 /// the PC's outputs manifest follows the request line on, the drain's clock the run is admitted by, and how long it waits
-/// for the tool restore's lock in place of [`tools::RESTORE_LOCK_WAIT`], `None` for that bound.
+/// for the work folder's lock and the tool restore's in place of their bounds (the latter [`tools::RESTORE_LOCK_WAIT`]),
+/// `None` for those bounds.
 pub(super) struct Sources<'i> {
     pub(super) login: LoginShell,
     pub(super) start: StartBeat,
@@ -290,7 +301,7 @@ pub(super) fn prepare<'p, S: LineSink + 'static>(
         start: heartbeat::start,
         input: &mut io::empty(),
         drain: DrainSeams::default(),
-        lock_wait: None,
+        lock_wait: Some(Duration::ZERO),
     };
     prepared(payload, output, periods, sources)
 }

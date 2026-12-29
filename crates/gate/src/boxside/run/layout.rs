@@ -5,14 +5,17 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
-use std::time::SystemTime;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
 
+use gate_args::BoxSeams;
 use gate_router::escaped;
-use gate_wire::{PathForm, layout_text, names_another_layout, ordinal_upper, trees};
+use gate_wire::{PathForm, layout_text, names_another_layout, ordinal_upper, trees, work_folder_took_line, work_folder_waiting_line};
 
 use crate::boxside::forward::{ClientGone, OutputLock};
+use crate::boxside::heartbeat;
 use crate::boxside::inputs;
-use crate::boxside::preflight::{self, Failed, Unready};
+use crate::boxside::preflight::{self, Failed, Turn, Unready, Waited};
 use crate::boxside::run::{
     Beat, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, LOCK_VIOLATION, REFUSED_STATUS, Repo, Request, SHARE_READ_WRITE,
     SHARING_VIOLATION, WorkGit, repo_name_of, said,
@@ -343,7 +346,7 @@ pub(super) fn write_layout(record: &str, layout: &str) -> Result<(), NotLaidOut>
 }
 
 /// The name the lines of [`take_lock`] give the work folder's lock.
-pub(in crate::boxside) const WORK_LOCK: &str = "work folder lock";
+const WORK_LOCK: &str = "work folder lock";
 
 /// Whether a take of a lock ([`take_lock`]) writes its last-write time: the work folder's lock's time is one sign of
 /// when the work folder was last used, which the prune reads; a bare repository's lock is left unstamped.
@@ -395,6 +398,106 @@ pub(in crate::boxside) fn take_lock(path: &str, name: &str, stamp: Stamp, consol
         }
         Err(error) if matches!(error.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)) => Ok(None),
         Err(error) => Err(cannot(error)),
+    }
+}
+
+/// How long a call waits for the work folder's lock another run holds ([`take_work_lock`]): a killed run's box takes
+/// some seconds to see its client gone, end the command and let the folder go.
+const WORK_LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// How often a waiting call opens the work folder's lock again ([`take_work_lock`]).
+const WORK_LOCK_POLL: Duration = Duration::from_millis(200);
+
+/// The heartbeat's line of a call that waits for the work folder and so uses no CPU of note.
+const WAITING_BEAT: &str = "gate-remote-heartbeat: 0";
+
+/// Why a call does not hold the work folder's lock ([`take_work_lock`]).
+pub(in crate::boxside) enum NotTaken {
+    /// Another run still held it once the wait was over.
+    Busy,
+    /// The call's client closed the connection, so the lock was left alone.
+    ClientGone,
+    /// It could not be opened, as this line says.
+    Failed(String),
+}
+
+/// Takes the lock `path` of the work folder `key` ([`take_lock`], stamped as used), waiting up to [`WORK_LOCK_WAIT`]
+/// while another run holds it; `--test-box-lock-wait-ms` in `seams` replaces that bound, and 0 is one try, which says
+/// nothing of a wait. A wait says once that it began and, when it ends in the lock, that the folder was taken; between
+/// the two it says a heartbeat every period ([`heartbeat::period`]), so the PC's stall watch does not cut the call.
+/// Each try first looks whether the client is still there, so a call nobody waits for never takes the folder.
+pub(in crate::boxside) fn take_work_lock(path: &str, key: &str, seams: &BoxSeams, console: &mut Console) -> Result<HeldWorkLock, NotTaken> {
+    let bound = seams.lock_wait_ms.map_or(WORK_LOCK_WAIT, Duration::from_millis);
+    let mut wait = WorkLockWait {
+        path,
+        key,
+        says: !bound.is_zero(),
+        period: heartbeat::period(seams),
+        output: OutputLock::default(),
+        gone: ClientGone::default(),
+        begun: None,
+    };
+    match preflight::lock_waited(|| wait.turn(console), bound, WORK_LOCK_POLL) {
+        Ok(Waited::Held(lock)) => Ok(lock),
+        Ok(Waited::RanOut) => Err(NotTaken::Busy),
+        Ok(Waited::Ended(why)) => Err(why),
+        Err(line) => Err(NotTaken::Failed(line)),
+    }
+}
+
+/// A call's wait for the work folder's lock ([`take_work_lock`]).
+struct WorkLockWait<'a> {
+    path: &'a str,
+    key: &'a str,
+    /// Whether the wait is said: false for a call with one try.
+    says: bool,
+    /// How often a heartbeat is said.
+    period: Duration,
+    /// The lock the client probe asks for: no other thread of the call writes while it waits.
+    output: OutputLock,
+    gone: ClientGone,
+    /// When the wait was said and when it last said anything; `None` until the first busy turn.
+    begun: Option<Begun>,
+}
+
+/// When a wait was said and when its last line was.
+struct Begun {
+    at: Instant,
+    last: Instant,
+}
+
+impl WorkLockWait<'_> {
+    /// One turn: ended when the client is gone, looked at before the lock is opened; else held, said when the wait was,
+    /// or busy ([`WorkLockWait::busy`]).
+    fn turn(&mut self, console: &mut Console) -> Result<Turn<HeldWorkLock, NotTaken>, String> {
+        heartbeat::probe_stderr(&self.output, &self.gone);
+        if self.gone.load(Ordering::SeqCst) {
+            return Ok(Turn::Ended(NotTaken::ClientGone));
+        }
+        let turn = Turn::of(take_lock(self.path, WORK_LOCK, Stamp::Use, console)?);
+        match (&turn, &self.begun) {
+            (Turn::Held(_), Some(begun)) => stamping::err(console, &work_folder_took_line(self.key, begun.at.elapsed().as_secs())),
+            (Turn::Busy, _) if self.says => self.busy(console),
+            _ => {}
+        }
+        Ok(turn)
+    }
+
+    /// Says a busy turn: the first that the call waits, a later one a heartbeat, unstamped, once a period has passed
+    /// since the last line.
+    fn busy(&mut self, console: &mut Console) {
+        let now = Instant::now();
+        match &mut self.begun {
+            None => {
+                stamping::err(console, &work_folder_waiting_line(self.key));
+                self.begun = Some(Begun { at: now, last: now });
+            }
+            Some(begun) if now.duration_since(begun.last) >= self.period => {
+                stamping::protocol(console, WAITING_BEAT);
+                begun.last = now;
+            }
+            Some(_) => {}
+        }
     }
 }
 

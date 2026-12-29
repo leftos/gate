@@ -19,8 +19,9 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_S
 use super::ReadBack;
 use super::channel_pc::{BOX_PROOF, PC_PROOF, assert_no_proof, channel_line, has_line, listening, not_completed, pc_connected, proved, with_windows};
 use super::{
-    PAIR_KEY, box_call, field, gate_box, git, lines, pair_payload, pair_snapshot, passed, path_for_run, payload, refused_line, restore_lines,
-    run_box, run_box_with_path, sibling_bare, snapshot, stub_dotnet_running, stub_dotnet_words, stub_dotnet_words_doing,
+    BARE_BEAT, NO_LOCK_WAIT, PAIR_KEY, WAITING_FOR_K, beating_call, box_call, field, gate_box, git, held_work_lock, lines, pair_payload,
+    pair_snapshot, passed, path_for_run, payload, refused_line, restore_lines, run_box, run_box_with_path, said_starting, sibling_bare, snapshot,
+    stub_dotnet_running, stub_dotnet_words, stub_dotnet_words_doing,
 };
 use crate::support::{Case, FAKE_TOOL, Outcome, Running, box_payload, free_channel_port, junction, shown};
 
@@ -359,7 +360,7 @@ fn an_inputs_call_on_a_held_lock_is_refused_busy() {
         .open(field(&payload, "Lock"))
         .expect("the work folder's lock can be held");
 
-    let outcome = diff(&case, &payload, &[DATA]);
+    let outcome = inputs_call(&case, &payload, &NO_LOCK_WAIT, &manifest_line(&[DATA]), &[]);
 
     drop(held);
     assert_eq!(outcome.code, Some(75), "{outcome:?}");
@@ -370,6 +371,50 @@ fn an_inputs_call_on_a_held_lock_is_refused_busy() {
         "{outcome:?}"
     );
     assert_eq!(outcome.stdout, "", "{outcome:?}");
+}
+
+#[test]
+fn an_inputs_diff_behind_a_held_work_lock_waits_then_answers() {
+    let case = Case::new("box_inputs_waits_for_the_folder");
+    let payload = inputs_payload(&case, "diff");
+    let held = held_work_lock(&payload);
+
+    let (running, mut stdin) = beating_call(&case, "inputs", &payload).start_with_stdin();
+    stdin
+        .write_all(format!("{}\n", manifest_line(&[DATA])).as_bytes())
+        .expect("the manifest can be sent");
+    drop(stdin);
+    running.wait_for_stderr(WAITING_FOR_K);
+    running.wait_for_stderr(BARE_BEAT);
+    drop(held);
+    let outcome = running.finish_read();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stdout, needs(&[DATA.0]), "the usual answer: {outcome:?}");
+    assert_eq!(said_starting(&outcome, WAITING_FOR_K), 1, "the wait is said once: {outcome:?}");
+}
+
+#[test]
+fn a_put_whose_client_goes_while_it_waits_installs_nothing_and_removes_its_stage() {
+    let case = Case::new("box_inputs_put_wait_client_gone");
+    let payload = inputs_payload(&case, "put");
+    let _held = held_work_lock(&payload);
+
+    let call = box_call(&case, &["box", "inputs"], &self::payload(&payload));
+    let (running, mut stdin, stderr) = call.start_with_stdin_and_closable_stderr();
+    stdin
+        .write_all(format!("{}\n", manifest_line(&[DATA])).as_bytes())
+        .expect("the manifest can be sent");
+    stdin.write_all(&archive(&[DATA])).expect("the archive can be sent");
+    drop(stdin);
+    running.wait_for_stderr(WAITING_FOR_K);
+    assert_eq!(stages_left(&payload).len(), 1, "the put waits with its archive staged");
+    stderr.close();
+    let outcome = running.finish_read();
+
+    assert_eq!(outcome.code, Some(255), "a closed connection exits 255: {outcome:?}");
+    assert_eq!(outcome.stdout, "", "{outcome:?}");
+    assert_nothing_installed(&payload);
 }
 
 #[test]
@@ -2353,7 +2398,7 @@ fn box_inputs_put_after_the_ack_never_says_the_channel_tag() {
         .open(field(&put, "Lock"))
         .expect("the work folder's lock can be held");
     let port = free_channel_port();
-    let running = channel_inputs(&case, &put, port, &[], &manifest_line(&[DATA]));
+    let running = channel_inputs(&case, &put, port, &NO_LOCK_WAIT, &manifest_line(&[DATA]));
     listening(&running, &put, port);
 
     let ack = pc_put(port, &bytes);

@@ -85,8 +85,9 @@ struct Job<'j> {
 /// Answers `gate-box box lfs`: the request read, a payload refused a usage error (2); one asking for a data channel
 /// refused `channel` (75) ([`channel_refusal`]); the work root and every bare repository judged as the `inputs` verb
 /// judges them ([`root_checked`]); the call passed through the drain ([`drain::passed`]) or refused `drain` (75); then
-/// the manifest read from stdin before any lock is taken, so a client that stalls holds nothing; then the step. A held
-/// work folder lock is refused `busy` (75); any other failure is refused `lfs` and fails the step (1).
+/// the manifest read from stdin before any lock is taken, so a client that stalls holds nothing; then the step. A work
+/// folder lock another run holds is waited for, one still held refused `busy` (75) and a client gone meanwhile 255; any
+/// other failure is refused `lfs` and fails the step (1).
 #[must_use]
 pub fn lfs(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> u8 {
     answered(payload, seams, &mut io::stdin().lock(), console)
@@ -118,7 +119,7 @@ fn answered(payload: &Payload, seams: &BoxSeams, input: &mut impl BufRead, conso
         Err(why) => return refused(&request.asked, &why, console),
     };
     match request.asked.step {
-        Step::Diff => diff(&request, &wanted, console),
+        Step::Diff => diff(&request, &wanted, seams, console),
         Step::Put => put(&request, &wanted, seams, input, console),
     }
 }
@@ -308,9 +309,9 @@ fn is_object(stat: &libc::stat, size: u64) -> bool {
 /// The diff, under the work folder's lock and the store's: `gate-remote-lfs: need <n>`, then `gate-remote-lfs: oid
 /// <oid>` on stdout for each object of the manifest `wanted` the store lacks, in the manifest's order; 0. Else the
 /// status, its lines said.
-fn diff(request: &Request<'_>, wanted: &[Wanted], console: &mut Console) -> u8 {
+fn diff(request: &Request<'_>, wanted: &[Wanted], seams: &BoxSeams, console: &mut Console) -> u8 {
     let asked = &request.asked;
-    let lacking = locked(asked, console, |_, _, _| {
+    let lacking = locked(asked, seams, console, |_, _, _| {
         let store = Store::opened(&asked.root, &request.store)?;
         store.lacking(wanted)
     });
@@ -394,7 +395,9 @@ fn staged(job: Job<'_>, seams: &BoxSeams, input: &mut impl BufRead, stage: &Stag
         return Ok(Err(why));
     }
     let left = &place.left;
-    locked(&job.request.asked, console, |_, _, _| installed(job.store, &stage.folder, left, &entries))
+    locked(&job.request.asked, seams, console, |_, _, _| {
+        installed(job.store, &stage.folder, left, &entries)
+    })
 }
 
 /// Installs each object of `entries`, checked and unpacked into the held stage `files`, which the unpack left as
@@ -899,6 +902,11 @@ mod tests {
     fn answer(json: &Value, input: &[u8], seams: &BoxSeams) -> (u8, Console) {
         let mut console = Console::captured();
         let mut input = input;
+        // A case that holds the work lock expects it refused, so the box tries it once.
+        let seams = &BoxSeams {
+            lock_wait_ms: Some(0),
+            ..seams.clone()
+        };
         let status = answered(&decoded(json), seams, &mut input, &mut console);
         (status, console)
     }

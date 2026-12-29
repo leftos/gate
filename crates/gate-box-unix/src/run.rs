@@ -71,8 +71,9 @@ pub struct Watches {
     /// `--test-box-park-pack`: the path a passing run parks on just before its pack, after its cross build
     /// ([`parked`](commanded::parked)).
     pub park_pack: Option<PathBuf>,
-    /// `--test-box-lock-wait-ms`: how long a run waits for its `--lock`, in place of its `RunLockWait`, and for
-    /// the tool restore's lock, in place of [`tools::RESTORE_LOCK_WAIT`](crate::tools::RESTORE_LOCK_WAIT).
+    /// `--test-box-lock-wait-ms`: how long a run waits for the work folder's lock, in place of its 60 s, for its
+    /// `--lock`, in place of its `RunLockWait`, and for the tool restore's lock, in place of
+    /// [`tools::RESTORE_LOCK_WAIT`](crate::tools::RESTORE_LOCK_WAIT).
     pub lock_wait: Option<Duration>,
     /// The path a run's own pack parks on once its archive is written, before its trim ([`brought_back`](fn@brought_back), [`parked`](commanded::parked)):
     /// a unit test's, set by no flag; `None` from [`Watches::of`]. Only in a build with the test seams.

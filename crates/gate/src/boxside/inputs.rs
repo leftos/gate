@@ -53,7 +53,7 @@ use crate::answer::USAGE_STATUS;
 use crate::boxside::channel;
 use crate::boxside::drain;
 use crate::boxside::preflight::{self, is_folder_itself};
-use crate::boxside::run::{self, FAILED_STATUS, FILE_FLAG_OPEN_REPARSE_POINT, REFUSED_STATUS, SHARING_VIOLATION};
+use crate::boxside::run::{self, CLOSED_STATUS, FAILED_STATUS, FILE_FLAG_OPEN_REPARSE_POINT, NotTaken, REFUSED_STATUS, SHARING_VIOLATION};
 use crate::boxside::stamping;
 use crate::boxside::tools;
 use crate::console::Console;
@@ -577,7 +577,7 @@ pub(super) fn inputs(payload: &Payload, seams: &BoxSeams, console: &mut Console)
     }
     let sent = asked.placed(sent);
     match asked.step {
-        Step::Diff => match locked(&asked.work_lock(), console, |work, console| {
+        Step::Diff => match locked(&asked.work_lock(), seams, console, |work, console| {
             let _trees = held_trees(work, asked.work, &asked.prefixed_trees())?;
             diff(&asked, &sent, work, console)
         }) {
@@ -595,22 +595,25 @@ fn failed(asked: &Asked<'_>, why: &str, console: &mut Console) -> u32 {
     FAILED_STATUS
 }
 
-/// `step` run on the work folder, held, under its lock: the lock taken as a run takes it, a held lock refused `busy`
-/// (75), and the work folder laid out as a run lays it out ([`run::lay_out_alone`]) and held through the step. `Err`
-/// with the status to answer when the step never ran, its lines said.
+/// `step` run on the work folder, held, under its lock: the lock taken as a run takes it ([`run::take_work_lock`]), one
+/// another run still holds once the wait is over refused `busy` (75) and a client gone meanwhile 255, and the work
+/// folder laid out as a run lays it out ([`run::lay_out_alone`]) and held through the step. `Err` with the status to
+/// answer when the step never ran, its lines said.
 pub(super) fn locked<T>(
     asked: &WorkLock<'_>,
+    seams: &BoxSeams,
     console: &mut Console,
     step: impl FnOnce(&File, &mut Console) -> Result<T, String>,
 ) -> Result<Result<T, String>, u32> {
-    let _lock = match run::take_lock(asked.lock, run::WORK_LOCK, run::Stamp::Use, console) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
+    let _lock = match run::take_work_lock(asked.lock, asked.key, seams, console) {
+        Ok(lock) => lock,
+        Err(NotTaken::ClientGone) => return Err(CLOSED_STATUS),
+        Err(NotTaken::Busy) => {
             stamping::protocol(console, &tagged_line(asked.nonce, Refusal::Busy));
             stamping::err(console, &busy_line(asked.key));
             return Err(REFUSED_STATUS);
         }
-        Err(line) => {
+        Err(NotTaken::Failed(line)) => {
             stamping::err(console, &line);
             return Err(FAILED_STATUS);
         }
@@ -1021,7 +1024,7 @@ fn staged(asked: &Asked<'_>, sent: &Sent, seams: &BoxSeams, stage: &Stage, conso
         Ok(files) => files,
         Err(why) => return Ok(Err(why)),
     };
-    locked(&asked.work_lock(), console, |work, console| {
+    locked(&asked.work_lock(), seams, console, |work, console| {
         let _trees = held_trees(work, asked.work, &asked.prefixed_trees())?;
         installed(asked, sent, (&files, &entries), work, console)
     })

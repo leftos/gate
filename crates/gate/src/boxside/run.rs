@@ -76,7 +76,7 @@ pub(super) use beat::{Beat, Folders, StopSignal};
 pub(super) use command_env::{box_run_job, box_variables, command_base_variables, with_safe_directory};
 pub(super) use flow::Of;
 pub(super) use launching::{Look, Stopper, before_the_job, job_made, said_stopped, stopped_before_start};
-pub(super) use layout::{HeldWorkLock, Laid, Stamp, WORK_LOCK, full_path, lay_out_alone, refused_sent, take_lock};
+pub(super) use layout::{HeldWorkLock, Laid, NotTaken, Stamp, full_path, lay_out_alone, refused_sent, take_lock, take_work_lock};
 pub(super) use records::{Interrupted, command_record, ended_clean, ran_record, read_command_record, record_failed, unstarted_record_removed};
 pub(super) use warm::{At, CommandLines, Commands, each_command, job_name_freed, stopped_status};
 pub(super) use watching::{Ran, WaitEnd, Watched, Watching};
@@ -103,8 +103,8 @@ use command_env::{restricted_token, with_event_log_off};
 #[cfg(doc)]
 use records::renewed_empty;
 
-/// The status of a run refused: another run holds the work folder, the work folder's dotnet tools could not be
-/// restored, or the run asked for the builder's desktop and could not have it.
+/// The status of a run refused: another run still holds the work folder after a wait, the work folder's dotnet tools
+/// could not be restored, or the run asked for the builder's desktop and could not have it.
 pub(super) const REFUSED_STATUS: u32 = 75;
 /// The status of a run the box failed on its own, and of a passed command whose tree could not be committed back.
 pub(super) const FAILED_STATUS: u32 = 1;
@@ -177,13 +177,14 @@ const RENEWING_SUFFIX: &str = ".new";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 
 /// Runs the payload's command in its work folder and returns the status: the command's own whole 32-bit code, 127
-/// when it could not be started, 75 when another run holds the work folder, it could not be laid out for the run's
-/// repos, its dotnet tools could not be restored or the run asked for the builder's desktop and could not have it
+/// when it could not be started, 75 when another run still holds the work folder once the wait for it is over
+/// ([`take_work_lock`]), it could not be laid out for the run's repos, its dotnet tools could not be restored or the
+/// run asked for the builder's desktop and could not have it
 /// ([`desktop_run`]: the console's session is read before the checkout and again under the desktop lock), 2 for a
 /// payload or a word refused, a failing git step's status, 1 when the box failed, the tree of a passed command could
 /// not be committed back or a passed command's outputs are not brought back, or 255 when the client closed the
-/// connection and the box stopped the job. A warm-up's payload runs its commands in order instead and brings nothing
-/// back ([`warm_up`]).
+/// connection and the box stopped the job, or never started it. A warm-up's payload runs its commands in order instead
+/// and brings nothing back ([`warm_up`]).
 /// Once the subfolder is checked, a heartbeat goes to stderr every period, 5 s unless `seams` set it, until the run
 /// ends; `seams` may also make the command's console fail, or park its launch.
 pub(crate) fn run(payload: &Payload, seams: &BoxSeams, console: &mut Console) -> u32 {
@@ -227,14 +228,15 @@ pub(crate) fn run(payload: &Payload, seams: &BoxSeams, console: &mut Console) ->
     };
     // Held until the run returns; the command does not inherit it, so no process it leaves running keeps the work
     // folder busy.
-    let _lock = match take_lock(request.lock, WORK_LOCK, Stamp::Use, console) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
+    let _lock = match take_work_lock(request.lock, request.key, seams, console) {
+        Ok(lock) => lock,
+        Err(NotTaken::ClientGone) => return CLOSED_STATUS,
+        Err(NotTaken::Busy) => {
             stamping::protocol(console, &refused_line(request.nonce, Refusal::Busy));
             stamping::err(console, &crate::remote::busy_line(request.key));
             return REFUSED_STATUS;
         }
-        Err(line) => {
+        Err(NotTaken::Failed(line)) => {
             stamping::err(console, &line);
             no_back_commits(&request, console);
             return FAILED_STATUS;
