@@ -993,6 +993,14 @@ Invoke-Step 'Playwright 1.64.1 browsers' { Install-PlaywrightBrowser @('npx.cmd'
 Invoke-Step 'Playwright 1.65.1 browsers' {
     Install-PlaywrightBrowser @('uv', 'tool', 'run', '--from', 'playwright==1.65.1', 'playwright') @('chromium')
 }
+# zoa-reference-cli's pytest browser tests skip, never fail, without the Chromium of the Python playwright they pin; its
+# branches pin 1.60.0 or 1.66.1.
+Invoke-Step 'Playwright 1.60.0 browsers' {
+    Install-PlaywrightBrowser @('uv', 'tool', 'run', '--from', 'playwright==1.60.0', 'playwright') @('chromium')
+}
+Invoke-Step 'Playwright 1.66.1 browsers' {
+    Install-PlaywrightBrowser @('uv', 'tool', 'run', '--from', 'playwright==1.66.1', 'playwright') @('chromium')
+}
 
 $gitSystemConfig = [ordered]@{ 'core.autocrlf' = 'false'; 'core.longpaths' = 'true'; 'gc.pruneExpire' = 'never' }
 $gateWorkSafeDir = ($GateRoot.TrimEnd('\') -replace '\\', '/') + '/work/*'

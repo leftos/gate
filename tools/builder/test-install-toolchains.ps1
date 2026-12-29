@@ -1927,11 +1927,11 @@ try {
             -Throws "$amdRyzen reads back as CM_PROB_NONE after pnputil /disable-device, expected CM_PROB_DISABLED"
     }
 
-    Test-Case 'the Playwright 1.64.1 and 1.65.1 steps come directly after the Playwright 1.63.0 step' {
+    Test-Case 'the Playwright 1.64.1, 1.65.1, 1.60.0 and 1.66.1 steps come directly after the Playwright 1.63.0 step' {
         $names = @(Get-StepName $sourceScript)
         $index = $names.IndexOf('Playwright 1.63.0 browsers')
         if ($index -lt 0) { return "the Playwright 1.63.0 step is missing from: $($names -join ', ')" }
-        $expected = @('Playwright 1.64.1 browsers', 'Playwright 1.65.1 browsers')
+        $expected = @('Playwright 1.64.1 browsers', 'Playwright 1.65.1 browsers', 'Playwright 1.60.0 browsers', 'Playwright 1.66.1 browsers')
         $after = @($names | Select-Object -Skip ($index + 1) -First $expected.Count)
         if (($after -join ' | ') -ne ($expected -join ' | ')) {
             return "the steps after it are '$($after -join ''', ''')', expected '$($expected -join ''', ''')'"
@@ -1959,6 +1959,19 @@ try {
         }
         if ($text.Contains('webkit')) { return 'the step names webkit' }
         return ''
+    }
+
+    foreach ($version in '1.60.0', '1.66.1') {
+        Test-Case "the Playwright $version step installs chromium only" {
+            $block = Get-StepBlock "Playwright $version browsers"
+            if (-not $block) { return "install-toolchains.ps1 has no Playwright $version browsers step" }
+            $text = $block.Extent.Text
+            foreach ($wanted in "playwright==$version", 'chromium') {
+                if (-not $text.Contains($wanted)) { return "the step does not name '$wanted'" }
+            }
+            if ($text.Contains('webkit')) { return 'the step names webkit' }
+            return ''
+        }
     }
 
     $wrapperLine = "rustc-wrapper = 'C:\Tools\bin\sccache.exe'"
