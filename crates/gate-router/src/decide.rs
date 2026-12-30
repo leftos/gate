@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::balance::{self, Balanced, BalancedEntry, BuilderFigures};
+use crate::balance::{self, Balanced, BuilderFigures};
 use crate::config::{Builder, BuilderOs, CARGO_OUTPUTS, Config, ConfigProblem, DEFAULT_OUTPUTS, FolderGlob, UserToolKind, ignored_line};
 use crate::desktop::{DesktopDeclaration, DesktopMode};
 use crate::escape::escaped;
@@ -17,6 +17,8 @@ use crate::key::{is_layout_name, lane_key, repo_name, work_folder_key};
 use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
 use crate::windows::{WINDOWS_NAME, WindowsChange};
+
+mod rerank;
 
 /// The line said when `--no-build` was dropped from the builder's words.
 pub const DROPPED_NO_BUILD_LINE: &str = "gate: dropped --no-build: the last build may have run on the other machine";
@@ -586,7 +588,8 @@ pub trait Facts {
     /// `place`: only from its exact key with at least five passing runs in the window, never a family key's; `None`
     /// otherwise, and when these facts read no durations. Asked once per decision, only of a light gate's matched
     /// command that its `.gate/local.toml` does not keep here, before the builders' figures; a `Some` is compared with
-    /// the expected finish of the builder the steer-offs choose ([`balance::faster_here`]).
+    /// the expected finish of the builder the steer-offs choose, or of a lower-scoring best learned one when that one has
+    /// no duration of its own and two or more have one ([`balance::faster_here`]).
     fn local_p50(&self, place: &Place, words: &[String]) -> Option<f64>;
 }
 
@@ -852,8 +855,9 @@ pub enum LocalReason {
     /// ([`Inputs::local_parent`]).
     LocalParent { reason: String },
     /// A light gate's command is proven faster here ([`balance::faster_here`]): its learned local p50, `here_tenths`,
-    /// is under the share of the expected finish, `there_tenths`, of `builder`, the builder the run would go to once the
-    /// steer-offs chose it; both in whole tenths of a second ([`balance::tenths`]).
+    /// is under the share of the expected finish, `there_tenths`, of `builder`; both in whole tenths of a second
+    /// ([`balance::tenths`]). `builder` is the builder the run would go to once the steer-offs chose it, or, when that one
+    /// has no duration of its own, two or more builders have one and the best of those scores lower, that best one.
     FasterHere { here_tenths: u64, builder: String, there_tenths: u64 },
     /// The routing file at `path` is there but cannot be used, for `reason`.
     Ignored { path: PathBuf, reason: String },
@@ -1394,7 +1398,8 @@ fn absent_line(names: &[String]) -> Option<String> {
 /// here under its own settings ([`Facts::built_here`]) and whose send of the PC's build cannot be made runs here
 /// keeping its word, saying why ([`LocalReason::BuiltHere`]). A light gate's matched command its `.gate/local.toml`
 /// does not keep here runs here, saying why, when its learned local p50 proves it faster here than the builder the
-/// macOS and backslash steer-offs leave it ([`LocalReason::FasterHere`]).
+/// macOS and backslash steer-offs leave it, or a lower-scoring best learned one when that one has no duration of its own
+/// and two or more have one ([`LocalReason::FasterHere`]).
 ///
 /// A desktop run, a command its `.gate/desktop.toml` (read right after `.gate/local.toml`) gives a pattern the routing
 /// file consents, never runs here: it skips the light-run speed check, and every later reason that would keep it here,
@@ -2356,7 +2361,8 @@ fn file_stem(path: &str) -> &str {
 ///
 /// A macOS pick runs the words rewritten with `/` ([`Separators::Slash`]) and its relative `\` paths the snapshot carries
 /// written with `/` ([`unix_form`]); a pick whose words still hold a `\` goes on, silently, to the next builder that is
-/// no macOS one ([`steer_off_backslashes`]).
+/// no macOS one ([`steer_off_backslashes`]). A macOS pick either steer-off turns away has the builders ranked again for
+/// the trial and the spare, the macOS ones left out ([`rerank::after_steer_off`]).
 fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Matched, Unrouted> {
     let (git_hook, words) = (inputs.git_hook, inputs.words);
     let hidden = inputs.desktop_hidden;
@@ -2389,11 +2395,14 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
             .then(|| facts.local_p50(&opened.place, &sent.words))
             .flatten();
         let candidates = candidates(config, &opened.repo, &sent.words, matching);
-        let Scored { order, balanced, scores } = scored(candidates, &opened.place, &sent.words, facts, local_p50);
-        let first = pick(&order, |_| true).ok_or(None)?;
-        let (builder, pattern) = steer_off_macos((config, &order), &opened, &sent.words, facts, (first, &found.clone().filter(|_| !hidden)))?;
+        let ranked = scored(candidates, &opened.place, &sent.words, facts, local_p50);
+        let first = pick(&ranked.order, |_| true).ok_or(None)?;
+        let picked_os = first.0.os;
+        let found_for_steer = found.clone().filter(|_| !hidden);
+        let (builder, pattern) = steer_off_macos((config, &ranked.order), &opened, &sent.words, facts, (first, &found_for_steer))?;
         let unix = slashed(&builder, &opened, words, &drives, facts);
-        let (builder, pattern, unix) = steer_off_backslashes(&order, (builder, pattern, unix))?;
+        let (builder, pattern, unix) = steer_off_backslashes(&ranked.order, (builder, pattern, unix))?;
+        let (Scored { order, balanced, scores }, (builder, pattern)) = rerank::after_steer_off(ranked, picked_os, (builder, pattern));
         let (later, balanced) = finish_pick(&order, scores.as_ref(), balanced, local_p50, &builder)?;
         let kept = Kept {
             builder,
@@ -4350,7 +4359,8 @@ pub fn pattern_for(config: &Config, repo: &str, text: &str) -> Option<String> {
 /// others, each group in file order, and nothing is kept. Fewer than two are not scored, and nothing is asked; they
 /// keep their file order. A light run's learned local p50, `local_p50`, has the figures asked even of one builder,
 /// whose scores ([`Scored::scores`]) the p50 is compared with once the steer-offs have chosen the builder
-/// ([`proven_faster_here`]); one builder alone is still never kept as balanced.
+/// ([`proven_faster_here`]); one builder alone is still never kept as balanced. A steer-off that turns a macOS pick away
+/// has the same figures ranked again ([`rerank::after_steer_off`]).
 ///
 /// # Panics
 ///
@@ -4377,32 +4387,30 @@ fn scored(candidates: Vec<Candidate>, place: &Place, words: &[String], facts: &d
     let ranking = balance::ranked_with_first(&figures, &first);
     let aliases: Vec<String> = builders.iter().map(|builder| builder.alias.clone()).collect();
     if matching.len() < 2 {
+        let scores = Scores {
+            aliases,
+            figures,
+            first: first.clone(),
+            left_out: Vec::new(),
+            ranking,
+        };
         return Scored {
-            scores: Some(Scores { aliases, ranking }),
+            scores: Some(scores),
             ..unscored(matching)
         };
     }
-    let entries = ranking
-        .ranks
-        .iter()
-        .map(|rank| BalancedEntry {
-            alias: builders[rank.index].alias.clone(),
-            tenths: balance::tenths(rank.seconds),
-            free: figures[rank.index].free_slots,
-            cold: !figures[rank.index].holds_folder,
-            spared: rank.spared,
-            trial: rank.trial,
-        })
-        .collect();
-    let balanced = Balanced {
-        entries,
-        has_duration: ranking.has_duration,
-    };
+    let balanced = rerank::balanced_of(&aliases, &figures, &ranking);
     let order = in_rank_order(matching, &ranking);
     Scored {
         order,
         balanced: Some(balanced),
-        scores: Some(Scores { aliases, ranking }),
+        scores: Some(Scores {
+            aliases,
+            figures,
+            first,
+            left_out: Vec::new(),
+            ranking,
+        }),
     }
 }
 
@@ -4426,28 +4434,36 @@ struct Scored {
 struct Scores {
     /// Each builder's alias, in the order its figures were asked, which the ranking's indexes count.
     aliases: Vec<String>,
+    /// Each builder's figures, in that order.
+    figures: Vec<BuilderFigures>,
+    /// Whether each builder is first for the command, in that order.
+    first: Vec<bool>,
+    /// Whether each builder is left out of the trial, the spare and the light compare, in that order; empty when none is
+    /// ([`rerank::after_steer_off`]).
+    left_out: Vec<bool>,
     /// The builders best first, each with its score.
     ranking: balance::Ranking,
 }
 
-/// Why a light run whose learned local p50 is `local_p50` runs here: proven faster here than on `chosen`, the builder
-/// the macOS and backslash steer-offs left it, by that builder's score ([`balance::faster_here`]). `None`, so the run
-/// routes, without a p50 or `scores`, and when the p50 is no proof.
+/// Why a light run whose learned local p50 is `local_p50` runs here: proven faster here than on the builder
+/// [`rerank::compared_with`] names for `chosen`, the builder the steer-offs left it, by that builder's score
+/// ([`balance::faster_here`]). `None`, so the run routes, without a p50 or `scores`, and when the p50 is no proof.
 fn proven_faster_here(local_p50: Option<f64>, scores: Option<&Scores>, chosen: &Builder) -> Option<LocalReason> {
     let (here, scores) = (local_p50?, scores?);
     let index = scores.aliases.iter().position(|alias| *alias == chosen.alias)?;
+    let index = rerank::compared_with(scores, index);
     let rank = balance::faster_here(here, &scores.ranking, index)?;
     Some(LocalReason::FasterHere {
         here_tenths: balance::tenths(here),
-        builder: chosen.alias.clone(),
+        builder: scores.aliases[index].clone(),
         there_tenths: balance::tenths(rank.seconds),
     })
 }
 
 /// The scored builders as the run that goes to `chosen` tells them ([`RemoteRun::balanced`]): the chosen builder first,
-/// then every other in score order. The chosen builder is never said spared ([`BalancedEntry::spared`]), as the run
-/// takes its slot after all, and no other is said a trial ([`BalancedEntry::trial`]), as a run a steer-off turned away
-/// from the trial builder tries nothing there.
+/// then every other in score order. The chosen builder is never said spared ([`balance::BalancedEntry::spared`]), as the run
+/// takes its slot after all, and no other is said a trial ([`balance::BalancedEntry::trial`]), as a run tries nothing on a builder
+/// it does not go to.
 fn picked_first(mut balanced: Balanced, chosen: &Builder) -> Balanced {
     for entry in &mut balanced.entries {
         entry.trial = entry.trial && entry.alias == chosen.alias;

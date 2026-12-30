@@ -70,7 +70,7 @@ Each part is a sub-issue of CC-178. Part 1 comes first, part 2 next, and parts 3
 
   A missing store, or a shard that is torn or of another format or key version, needs a rebuild. One gate rebuilds at a time, holding the `durations.rebuilding` marker (`{"pid","start"}`) in the state root; a marker whose holder is dead, or that is unreadable, is taken over.
 
-  The rebuild reads the live journal newest first, then the archives within 14 days, outside the journal mutex, then files the releases written since under the mutex. A missing store is staged in `durations-3.<pid>.tmp` and renamed into place, so `durations-3` is only ever whole; in a store that is there, only the shards that cannot be used are replaced.
+  The rebuild reads the live journal newest first, then the archives within 14 days, outside the journal mutex, then files the releases written since under the mutex. As each run is filed, a key of its own that has been idle past the window at that run's time is dropped first, as live filing drops it. A missing store is staged in `durations-3.<pid>.tmp` and renamed into place, so `durations-3` is only ever whole; in a store that is there, only the shards that cannot be used are replaced.
 
   A journal rollover removes `durations.json`, its temp files, the folders of lower key versions and leftover stage folders, each once unmodified for a day and only while `durations-3` exists.
 - **Lines.** When the gate takes its slot: `gate: expected about <mean> (usual <p50>, p90 <p90>, <n> runs)`, each figure in whole seconds, or in whole minutes from a mean of 90 s, and never below 1; or nothing for a command without history. `gate expect -- <command>` prints the same figure for the current folder, or `no history`, and exits 0 without queueing.

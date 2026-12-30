@@ -11,5 +11,6 @@ mod like;
 mod rewrite;
 mod spare;
 mod support;
+mod trial;
 mod warm;
 mod watch;

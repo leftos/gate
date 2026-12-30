@@ -4,7 +4,7 @@
 //! ([`ranked_with_first`]), and a top builder down to its last [`SPARE_SLOTS`] free slots giving way to one with more
 //! room whose expected finish is at most [`SPARE_SHARE`] times its own, so they stay for runs with no other builder, or,
 //! before either of those two, a builder without a learned duration beside one that has it going first as a trial until it
-//! has one or [`TRIAL_RUNS`] runs are counted there;
+//! has one or [`TRIAL_RUNS`] runs are counted there, a caller able to leave builders out of the trial and the spare;
 //! and the compare that keeps a light run here when its learned local p50 is under
 //! [`FASTER_HERE_SHARE`] of the expected finish of the builder it would go to, made from figures of this very command
 //! ([`faster_here`]).
@@ -113,6 +113,15 @@ pub fn ranked(figures: &[BuilderFigures]) -> Ranking {
 /// builder's own.
 #[must_use]
 pub fn ranked_with_first(figures: &[BuilderFigures], first: &[bool]) -> Ranking {
+    ranked_without(figures, first, &[])
+}
+
+/// [`ranked_with_first`], with the builders `left_out` marks (one flag per figure; a figure past the flags is not left
+/// out) kept from the trial and the spare: none goes to the front as either, and the spare's top builder is the best one
+/// not left out. Each keeps its place and score otherwise, and still counts for the median, for another builder having a
+/// duration, and as a free first builder that blocks a trial.
+pub(crate) fn ranked_without(figures: &[BuilderFigures], first: &[bool], left_out: &[bool]) -> Ranking {
+    let out = |index: usize| left_out.get(index).copied().unwrap_or(false);
     let usable = |seconds: f64| seconds.is_finite() && seconds >= 0.0;
     debug_assert!(
         figures
@@ -130,10 +139,10 @@ pub fn ranked_with_first(figures: &[BuilderFigures], first: &[bool]) -> Ranking 
         let warm_first = figures[right].holds_folder.cmp(&figures[left].holds_folder);
         first_ahead.then(scores[left].total_cmp(&scores[right])).then(warm_first)
     });
-    let trial = trial_first(&mut indexes, figures, free_first);
+    let trial = trial_first(&mut indexes, figures, free_first, out);
     let spared = match trial {
         Some(_) => None,
-        None => spare_last_slots(&mut indexes, figures, &scores, free_first),
+        None => spare_last_slots(&mut indexes, figures, &scores, free_first, out),
     };
     let all_exact = fill.is_some() && figures.iter().all(|builder| builder.duration.is_none() || builder.exact);
     let exact = |index: usize| match figures[index].duration {
@@ -158,9 +167,15 @@ pub fn ranked_with_first(figures: &[BuilderFigures], first: &[bool]) -> Ranking 
 
 /// Moves to the front of the sorted `indexes` the first builder due a trial, whatever its score, every other index keeping
 /// its place in order: one without a duration while another has one, with more than [`SPARE_SLOTS`] free slots, a held
-/// work folder and fewer than [`TRIAL_RUNS`] counted runs. Its index, also when it was at the front already; `None`, the
-/// order left as sorted, when no builder is due one or any is a free first builder (`free_first`).
-fn trial_first(indexes: &mut Vec<usize>, figures: &[BuilderFigures], free_first: impl Fn(usize) -> bool) -> Option<usize> {
+/// work folder and fewer than [`TRIAL_RUNS`] counted runs, and not left out (`left_out`). Its index, also when it was at
+/// the front already; `None`, the order left as sorted, when no builder is due one or any is a free first builder
+/// (`free_first`), left out or not.
+fn trial_first(
+    indexes: &mut Vec<usize>,
+    figures: &[BuilderFigures],
+    free_first: impl Fn(usize) -> bool,
+    left_out: impl Fn(usize) -> bool,
+) -> Option<usize> {
     let learned = figures.iter().any(|builder| builder.duration.is_some());
     if !learned || indexes.iter().any(|&index| free_first(index)) {
         return None;
@@ -168,7 +183,7 @@ fn trial_first(indexes: &mut Vec<usize>, figures: &[BuilderFigures], free_first:
     let due = |builder: &BuilderFigures| {
         builder.duration.is_none() && builder.free_slots > SPARE_SLOTS && builder.holds_folder && builder.runs < TRIAL_RUNS
     };
-    let position = indexes.iter().position(|&index| due(&figures[index]))?;
+    let position = indexes.iter().position(|&index| !left_out(index) && due(&figures[index]))?;
     let trial = indexes.remove(position);
     indexes.insert(0, trial);
     Some(trial)
@@ -176,15 +191,23 @@ fn trial_first(indexes: &mut Vec<usize>, figures: &[BuilderFigures], free_first:
 
 /// Moves to the front of the sorted `indexes` the first builder after the top one with more than [`SPARE_SLOTS`] free
 /// slots and an expected finish (`scores`) at most [`SPARE_SHARE`] times the top one's, when the top builder is no free
-/// first builder (`free_first`) and has 1 to [`SPARE_SLOTS`] free slots; every other index keeps its place in order.
-/// The index of the top builder so passed over, `None` when the order stays as sorted.
-fn spare_last_slots(indexes: &mut Vec<usize>, figures: &[BuilderFigures], scores: &[f64], free_first: impl Fn(usize) -> bool) -> Option<usize> {
-    let &top = indexes.first()?;
+/// first builder (`free_first`) and has 1 to [`SPARE_SLOTS`] free slots; every other index keeps its place in order. The
+/// top builder is the first not left out (`left_out`), and no left-out builder is taken in its place. The index of the top
+/// builder so passed over, `None` when the order stays as sorted.
+fn spare_last_slots(
+    indexes: &mut Vec<usize>,
+    figures: &[BuilderFigures],
+    scores: &[f64],
+    free_first: impl Fn(usize) -> bool,
+    left_out: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let top_at = indexes.iter().position(|&index| !left_out(index))?;
+    let top = indexes[top_at];
     if free_first(top) || !(1..=SPARE_SLOTS).contains(&figures[top].free_slots) {
         return None;
     }
-    let roomy = |index: usize| figures[index].free_slots > SPARE_SLOTS && scores[index] <= SPARE_SHARE * scores[top];
-    let position = indexes.iter().skip(1).position(|&index| roomy(index))? + 1;
+    let roomy = |index: usize| !left_out(index) && figures[index].free_slots > SPARE_SLOTS && scores[index] <= SPARE_SHARE * scores[top];
+    let position = indexes.iter().skip(top_at + 1).position(|&index| roomy(index))? + top_at + 1;
     let alt = indexes.remove(position);
     indexes.insert(0, alt);
     Some(top)
@@ -335,7 +358,7 @@ pub fn median(mut durations: Vec<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Balanced, BalancedEntry, BuilderFigures, Rank, faster_here, order, ranked, ranked_with_first};
+    use super::{Balanced, BalancedEntry, BuilderFigures, Rank, faster_here, order, ranked, ranked_with_first, ranked_without};
 
     fn figures(queue_wait: f64, duration: Option<f64>, holds_folder: bool) -> BuilderFigures {
         BuilderFigures {
@@ -747,6 +770,63 @@ mod tests {
         let mut ended = value(true);
         ended.end_trial();
         assert_eq!(ended, value(false));
+    }
+
+    #[test]
+    fn a_left_out_builder_is_no_trial_and_no_spare() {
+        /// A case's name, its figures, the builders first for it, those left out, the order, the trial and the spared.
+        type Row<'a> = (
+            &'a str,
+            &'a [BuilderFigures],
+            &'a [bool],
+            &'a [bool],
+            &'a [usize],
+            Option<usize>,
+            Option<usize>,
+        );
+        let known = with_free(6, 100.0, true);
+        let unknown = BuilderFigures {
+            duration: None,
+            exact: false,
+            ..known
+        };
+        let low = with_free(2, 90.0, true);
+        let rows: [Row; 4] = [
+            (
+                "the next due one is the trial",
+                &[unknown, known, unknown],
+                &[],
+                &[true],
+                &[2, 0, 1],
+                Some(2),
+                None,
+            ),
+            (
+                "a left-out free first one blocks",
+                &[known, unknown],
+                &[true, false],
+                &[true],
+                &[0, 1],
+                None,
+                None,
+            ),
+            (
+                "the top is the best one left in",
+                &[known, low, known],
+                &[],
+                &[true],
+                &[2, 1, 0],
+                None,
+                Some(1),
+            ),
+            ("a left-out one takes no spare", &[low, known], &[], &[false, true], &[0, 1], None, None),
+        ];
+        for (name, given, first, left_out, order, trial, spared) in rows {
+            let ranks = ranked_without(given, first, left_out).ranks;
+            assert_eq!(ranks.iter().map(|rank| rank.index).collect::<Vec<_>>(), order, "{name}");
+            assert_eq!(ranks.iter().find(|rank| rank.trial).map(|rank| rank.index), trial, "{name}");
+            assert_eq!(ranks.iter().find(|rank| rank.spared).map(|rank| rank.index), spared, "{name}");
+        }
     }
 
     #[test]

@@ -88,7 +88,7 @@ fn matched_against_pattern_for_answers_the_first_pattern_of_the_first_list() {
     assert_eq!(pattern_for(&config, "yaat", "cargo build").as_deref(), Some("cargo*"));
 }
 
-fn routed(route: Route) -> RemoteRun {
+pub(crate) fn routed(route: Route) -> RemoteRun {
     assert!(matches!(route, Route::Routed(_)), "the command runs here: {:?}", local_line(&route));
     match route {
         Route::Routed(run) => *run,
@@ -5433,7 +5433,7 @@ fn a_command_the_repos_patterns_do_not_route_reads_no_desktop_file() {
 }
 
 /// A routing file whose `host`, `builder-1`, lists the repos `host_repos`, with the `builders` entries `builders`.
-fn with_builders(host_repos: &str, builders: &str) -> Config {
+pub(crate) fn with_builders(host_repos: &str, builders: &str) -> Config {
     Config::parse(&format!(r#"{{"host": "builder-1", "repos": {host_repos}, "builders": {builders}}}"#)).expect("usable")
 }
 
@@ -5517,7 +5517,7 @@ fn a_warm_up_target_goes_to_host_even_when_a_builder_entry_lists_the_repo() {
 }
 
 /// The builders [`RemoteRun::later`] lists after the first pick, in try order, by alias.
-fn later_aliases(run: &RemoteRun) -> Vec<&str> {
+pub(crate) fn later_aliases(run: &RemoteRun) -> Vec<&str> {
     run.later.iter().map(|later| later.alias.as_str()).collect()
 }
 
@@ -5565,7 +5565,7 @@ fn a_single_builder_route_has_no_later_candidates() {
 }
 
 /// Figures of a builder with `queue_wait` seconds to wait for a slot, its learned `duration` and a work folder held.
-fn figures(queue_wait: f64, duration: Option<f64>) -> BuilderFigures {
+pub(crate) fn figures(queue_wait: f64, duration: Option<f64>) -> BuilderFigures {
     BuilderFigures {
         free_slots: u32::from(queue_wait <= 0.0),
         queue_wait,
@@ -5823,7 +5823,7 @@ fn a_spared_builder_the_steer_off_picks_is_not_said_spared() {
 }
 
 /// Figures of a builder with six free slots, its learned `duration` and a work folder held.
-fn roomy_figures(duration: Option<f64>) -> BuilderFigures {
+pub(crate) fn roomy_figures(duration: Option<f64>) -> BuilderFigures {
     BuilderFigures {
         free_slots: 6,
         ..figures(0.0, duration)
@@ -7303,7 +7303,7 @@ const MAC_THEN_WINDOWS_TEST: &str = r#"[{"host": "mac-1", "os": "macos", "root":
 
 /// A gate at the root whose `dotnet test` test projects are Windows-only when `windows_only`, under a routing file whose
 /// `host` lists `yaat` as `host_repos` says, with the `builders` entries `builders`.
-fn windows_only_facts(host_repos: &str, builders: &str, windows_only: bool) -> FakeFacts {
+pub(crate) fn windows_only_facts(host_repos: &str, builders: &str, windows_only: bool) -> FakeFacts {
     FakeFacts {
         windows_only,
         ..FakeFacts::with_config(with_builders(host_repos, builders))

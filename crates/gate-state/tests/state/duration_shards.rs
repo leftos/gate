@@ -422,6 +422,35 @@ fn a_missed_trial_counts_a_failure_as_live_filing_does() {
 }
 
 #[test]
+fn a_rebuild_drops_a_key_idle_between_two_runs_as_live_filing_does() {
+    const COMMAND: &str = "cargo nextest run -E one";
+    let balanced = r#"[{"builder":"win-1","free":6,"cold":false,"trial":true},{"builder":"win-2","free":6,"cold":false}]"#;
+    // A case's name, the second run of the key, and the samples, cold runs and failures each key then counts.
+    let cases = [
+        ("a failure, then a failure after the window", failed(1.0), Some((0, 0, 1))),
+        ("a failure, then a pass after the window", passed(1.0), Some((1, 0, 0))),
+    ];
+    for (index, (name, second, expected)) in cases.into_iter().enumerate() {
+        let live = fresh_dir(&format!("duration_shards_idle_live_{index}"));
+        let rebuilt_root = fresh_dir(&format!("duration_shards_idle_rebuilt_{index}"));
+        write_store(&live, &DurationStore::new()).expect("an empty store can be written");
+        let mut lines = Vec::new();
+        for (time, facts) in [("2026-09-01T01:00:00Z", failed(1.0)), ("2026-09-25T01:00:00Z", second)] {
+            let line = local_release(time, ROOT, COMMAND, facts).on(Some(HOST)).line();
+            let open = line.strip_suffix('}').expect("a line is an object");
+            lines.push(format!("{open},\"balanced\":{balanced}}}"));
+            file_live(&live, COMMAND, time, (Some(HOST), Some(HOST), Some(facts)));
+        }
+        write_lines(&rebuilt_root.join("events.jsonl"), &lines);
+
+        let rebuilt = rebuild_store(&rebuilt_root, Some(TEMP), ts(NOW), lookup, no_pair);
+
+        assert_eq!(counted(&live, &key_on(Some(HOST), COMMAND)), [expected; 2], "{name}: filed live");
+        assert_eq!(read_all_shards(&live), StoreRead::Current(rebuilt.store), "{name}");
+    }
+}
+
+#[test]
 fn a_rebuild_files_a_failed_trial_as_live_filing_does() {
     const COMMAND: &str = "cargo nextest run -E one";
     let ours = r#"[{"builder":"win-1","free":6,"cold":false,"trial":true},{"builder":"win-2","free":6,"cold":false}]"#;

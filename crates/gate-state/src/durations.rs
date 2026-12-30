@@ -626,10 +626,14 @@ impl DurationStore {
         }
     }
 
-    /// Files `outcome` under the key's exact and family keys ([`file_under`]).
+    /// Files `outcome` under the key's exact and family keys ([`file_under`]), a key idle past the window at `time`
+    /// dropped first, as live filing drops it.
     pub(crate) fn file(&mut self, key: &DurationKey, time: Timestamp, outcome: &Outcome, marks: RunMarks) {
         for (shard, name) in key.names() {
             let mut histories = self.shards.remove(&shard).unwrap_or_default();
+            if histories.get(name).is_some_and(|history| history.last < window_start(time)) {
+                histories.remove(name);
+            }
             file_under(&mut histories, name, time, outcome, marks);
             if !histories.is_empty() {
                 self.shards.insert(shard, histories);
