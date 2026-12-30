@@ -8,10 +8,10 @@ use std::path::Path;
 use gate_args::RunRequest;
 use gate_state::v1;
 use gate_win32::Interrupt;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 
 use crate::nesting::Nesting;
-use crate::worktree_record;
+use crate::prune_stamp::last_sweep;
 
 use super::{BuilderCall, Run};
 
@@ -35,14 +35,8 @@ fn job_lets_sweep(nesting: &Nesting, refused: io::Result<bool>) -> bool {
     !nesting.inside_a_gate() || refused.is_ok_and(|refused| !refused)
 }
 
-/// How long a background prune sweep's stamp stands before a routed run starts the next sweep.
-const PRUNE_SWEEP_EVERY: SignedDuration = SignedDuration::from_hours(6);
-/// How far in the future a sweep stamp may be, for a clock set back a little, before it counts as stale.
-const PRUNE_SWEEP_SKEW: SignedDuration = SignedDuration::from_mins(5);
 /// The variable that names the state root, which the background sweep is given the run's in.
 const STATE_DIR_VARIABLE: &str = "GATE_STATE_DIR";
-/// The most bytes a sweep stamp is read to.
-const PRUNE_SWEEP_STAMP_CAP: usize = 4096;
 
 /// Starts the background prune sweep, `gate prune --builders --quiet` detached from this run, when its stamp under the
 /// state root `state` is missing, unreadable, six hours old or more, or more than five minutes in the future: the stamp
@@ -57,7 +51,7 @@ pub(super) fn start_prune_sweep(request: &RunRequest, state: &Path, nesting: &Ne
     }
     let stamp = v1::prune_sweep_stamp_path(state);
     let now = Timestamp::now();
-    if !prune_sweep_due(&stamp, now) || v1::write_prune_sweep_stamp(&stamp, &v1::PruneSweepStamp { at: now }).is_err() {
+    if !last_sweep(&stamp, now).due(now) || v1::write_prune_sweep_stamp(&stamp, &v1::PruneSweepStamp { at: now }).is_err() {
         return;
     }
     if prune_sweep_started(request, state).is_err() {
@@ -65,19 +59,6 @@ pub(super) fn start_prune_sweep(request: &RunRequest, state: &Path, nesting: &Ne
         // leaves nothing more to do.
         let _ = fs::remove_file(&stamp);
     }
-}
-
-/// Whether the background sweep is due at `now` by the stamp at `path`: when it cannot be read as a stamp, or its `at`
-/// is [`PRUNE_SWEEP_EVERY`] or more before `now` or more than [`PRUNE_SWEEP_SKEW`] after it.
-fn prune_sweep_due(path: &Path, now: Timestamp) -> bool {
-    let read = worktree_record::read_regular_within(path, PRUNE_SWEEP_STAMP_CAP)
-        .ok()
-        .and_then(|bytes| v1::prune_sweep_stamp(&bytes).ok());
-    let Some(stamp) = read else {
-        return true;
-    };
-    let age = now.duration_since(stamp.at);
-    age >= PRUNE_SWEEP_EVERY || age < -PRUNE_SWEEP_SKEW
 }
 
 /// Starts this gate's own exe as `prune --builders --quiet` detached ([`gate_win32::start_detached`]), with this

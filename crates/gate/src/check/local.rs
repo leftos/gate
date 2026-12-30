@@ -17,6 +17,7 @@ use gate_state::v1;
 
 use crate::answer::FAILED_STATUS;
 use crate::boxside::probe;
+use crate::check::prune;
 use crate::check::report::{self, Checked, Found, Problem, Sdk, Sibling, Tool, Warmup};
 use crate::console::Console;
 use crate::environment::Variables;
@@ -60,7 +61,8 @@ pub(crate) fn check(request: &CheckRequest, console: &mut Console) -> u32 {
             return u32::from(FAILED_STATUS);
         }
     };
-    super::say(&report::said(report::HERE, &checked(&place, &request.seams)), console)
+    let checked = checked(&place, &request.seams);
+    super::say(&report::said_here(&checked, prune::here()), console)
 }
 
 /// How long the tool probes may take together, `--test-probe-limit-ms` when given, else [`probe::PROBE_LIMIT`], and
@@ -527,7 +529,7 @@ fn recorded(root: &str, state: &Path, file: &FileRead, host: &str, only_its_own:
 }
 
 /// The item of the warm-up record `record` for the warm-up file `file` that parsed, its lock held or not, on `host` at
-/// `now`, as the judge ([`judge`]) weighs them: warm, warming, failed within its backoff, unreadable, or else
+/// `now`, as the judge ([`judge`]) weighs them: warm, warming, queued, failed within its backoff, unreadable, or else
 /// not warm, a `warming` record whose lock is free said as one that ended without a verdict.
 pub(super) fn record_item(record: &RecordRead, file: &FileRead, lock_held: bool, host: &str, now: SystemTime) -> Warmup {
     let gate = build_version();
@@ -547,6 +549,7 @@ pub(super) fn record_item(record: &RecordRead, file: &FileRead, lock_held: bool,
     match (judge(&situation), record) {
         (Judgement::Ready, _) => Warmup::Warm { host: host.to_owned() },
         (Judgement::Warming { host }, _) => Warmup::Warming { host },
+        (Judgement::Queued, _) => Warmup::Queued,
         (Judgement::Problem, RecordRead::Unreadable { path, error }) => Warmup::UnreadableRecord(record_problem_text(path, error)),
         (
             Judgement::Start,

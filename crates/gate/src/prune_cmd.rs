@@ -195,7 +195,7 @@ fn scanned(state: &Path, console: &mut Console) -> Result<Option<Vec<Scanned>>, 
 
 /// Whether `stem` is a key the box's `--keys` takes: a key ([`gate_wire::is_key`]) that does not start with `-`, so
 /// the box never reads it as a flag.
-fn box_key(stem: &str) -> bool {
+pub(crate) fn box_key(stem: &str) -> bool {
     gate_wire::is_key(stem) && !stem.starts_with('-')
 }
 
@@ -323,7 +323,7 @@ fn found(record: &v1::WorktreeRecord, git: &Git) -> Found {
 }
 
 /// The drive root of `root` as it spells it, `X:\`; `None` for a root that does not start with a drive letter.
-fn drive_root(root: &str) -> Option<String> {
+pub(crate) fn drive_root(root: &str) -> Option<String> {
     let mut characters = root.chars();
     match (characters.next(), characters.next()) {
         (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => Some(format!(r"{letter}:\")),
@@ -418,7 +418,7 @@ fn listing(porcelain: &str, root: &str) -> Listing {
 }
 
 /// `root` as roots are compared: lower-cased, each `/` a `\`, trailing separators left out.
-fn compared(root: &str) -> String {
+pub(crate) fn compared(root: &str) -> String {
     root.replace('/', r"\").trim_end_matches('\\').to_lowercase()
 }
 

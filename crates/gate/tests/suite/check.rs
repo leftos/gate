@@ -11,7 +11,7 @@ use std::process::Command;
 use gate_router::warm::warmup_hash;
 use gate_router::work_folder_key;
 use gate_state::v1::{self, WarmRecord, WarmState};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 use crate::remote_client::{builder_drain, drain_entries, fake_unreal_install, open_to_another_account};
 use crate::support::{
@@ -100,6 +100,7 @@ fn check_as_given(case: &Case, folders: &[PathBuf], extra: &[&str]) -> Outcome {
     command.env("PATH", path_with_git(folders));
     command.env_remove("GATE_GODOT_ROOT");
     command.env_remove("GATE_UNREAL_ROOT");
+    command.env("GATE_STATE_DIR", case.root());
     finish(command)
 }
 
@@ -129,6 +130,7 @@ fn check_unreal(case: &Case, manifest: &str, root: &Path, versions: &[&str]) -> 
     command.env("PATH", path_with_git(&[]));
     command.env_remove("GATE_GODOT_ROOT");
     command.env("GATE_UNREAL_ROOT", root);
+    command.env("GATE_STATE_DIR", case.root());
     finish(command)
 }
 
@@ -348,6 +350,7 @@ fn check_a_godot_root_inside_the_repo_is_refused() {
     let mut command = case.gate_in(REPO, &args);
     command.env("PATH", path_with_git(&[]));
     command.env("GATE_GODOT_ROOT", &root);
+    command.env("GATE_STATE_DIR", case.root());
 
     let outcome = finish(command);
 
@@ -381,6 +384,7 @@ fn check_a_pinned_godot_the_probe_cannot_run_is_missing() {
     let mut command = case.gate_in(REPO, &args);
     command.env("PATH", path_with_git(&[]));
     command.env("GATE_GODOT_ROOT", &root);
+    command.env("GATE_STATE_DIR", case.root());
 
     let outcome = finish(command);
 
@@ -1222,6 +1226,69 @@ fn check_a_held_warm_up_lock_says_the_host_is_warming() {
     );
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     drop(held);
+}
+
+/// A warm-up lock held while the record does not say `warming` is a warm-up that only waits its turn.
+#[test]
+fn check_a_held_warm_up_lock_with_a_warm_record_says_it_waits_its_turn() {
+    let case = warm_case("check_warm_lock_queued");
+    write_warm_record(&case, WarmState::Warm);
+    let held = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(v1::warm_lock_path(&case.root(), &key(&case)))
+        .expect("the case holds the warm-up lock");
+
+    let outcome = check_warm(&case);
+
+    assert_eq!(
+        lines(&outcome.stdout),
+        warm_lines(
+            &case,
+            "check: here: warm-up: a warm-up of the work folder waits its turn",
+            "check: here: nothing missing"
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    drop(held);
+}
+
+/// A prune sweep stamp seven hours old and a record of a worktree that is gone: the check says the sweep is overdue,
+/// and does not fail.
+#[test]
+fn check_says_an_overdue_background_prune_without_failing() {
+    let case = repo_case("check_prune_overdue");
+    fs::create_dir_all(case.root().join("remote")).expect("the remote folder can be made");
+    let at = Timestamp::now() - SignedDuration::from_hours(7);
+    v1::write_prune_sweep_stamp(&v1::prune_sweep_stamp_path(&case.root()), &v1::PruneSweepStamp { at }).expect("the stamp can be written");
+    let gone = case.folder().join("gone").display().to_string();
+    let record = v1::WorktreeRecord {
+        common_dir: format!("{gone}/.git"),
+        root: gone,
+        repo: REPO.to_owned(),
+        last_routed: at,
+        gone_since: None,
+        builders: Vec::new(),
+    };
+    v1::write_worktree_record(&v1::worktree_record_path(&case.root(), "gone"), &record).expect("the record can be written");
+
+    let outcome = check(&case, &[], &[]);
+
+    assert_eq!(
+        lines(&outcome.stdout),
+        warm_lines(
+            &case,
+            "check: here: background prune: last started 7 h ago; overdue: 1 worktree's folder is gone; a routed run starts the next sweep",
+            "check: here: nothing missing"
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
 }
 
 /// A routing file whose `warmup` is no array of repo names.

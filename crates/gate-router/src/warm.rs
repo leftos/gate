@@ -255,7 +255,7 @@ pub struct Situation<'a> {
     pub file: &'a FileRead,
     pub record: &'a RecordRead,
     /// Whether the work folder's warm-up lock is held, as the caller's probe found it: a held lock means a warm-up is
-    /// running, whatever the record says.
+    /// running or waits its turn, and the record tells which.
     pub lock_held: bool,
     /// `remote.json`'s current host.
     pub host: &'a str,
@@ -273,6 +273,8 @@ pub enum Judgement {
     Ready,
     /// A warm-up is running. Holds the host whose warm-up it is, for the text.
     Warming { host: String },
+    /// The work folder's warm-up lock is held, and the record does not say `warming`: a warm-up waits its turn.
+    Queued,
     /// A warm-up is due: no record; a `warming` record whose lock is free to take; a record of another host or file
     /// hash; a failed record of another gate build; a failure dated in the future; or one past its backoff.
     Start,
@@ -283,10 +285,10 @@ pub enum Judgement {
 }
 
 /// Where a work folder's warm-up stands. In order: no consent or no warm-up file is no warm-up; a file problem is a
-/// problem; the work folder's lock being held means a warm-up is running, whatever the record says; else an unreadable
-/// record is a problem, no record is due a warm-up, a `warm` record of this host and the file's hash is ready, a
-/// `warming` record with its lock free is due one, and a `failed` record of this host, file hash and gate build is
-/// failed until its backoff has passed, then due one.
+/// problem; the work folder's lock being held means a warm-up is running when the record says `warming` or cannot be
+/// read, and that one waits its turn otherwise; else an unreadable record is a problem, no record is due a warm-up, a
+/// `warm` record of this host and the file's hash is ready, a `warming` record with its lock free is due one, and a
+/// `failed` record of this host, file hash and gate build is failed until its backoff has passed, then due one.
 #[must_use]
 pub fn judge(situation: &Situation<'_>) -> Judgement {
     if !situation.consented {
@@ -298,9 +300,7 @@ pub fn judge(situation: &Situation<'_>) -> Judgement {
         FileRead::Parsed { hash, .. } => hash,
     };
     if situation.lock_held {
-        return Judgement::Warming {
-            host: warming_host(situation),
-        };
+        return judge_held(situation);
     }
     match situation.record {
         RecordRead::Absent => Judgement::Start,
@@ -309,12 +309,16 @@ pub fn judge(situation: &Situation<'_>) -> Judgement {
     }
 }
 
-/// The host a warm-up is running on: the one the record names, whatever its state, when one read, else `remote.json`'s
-/// current host.
-fn warming_host(situation: &Situation<'_>) -> String {
+/// The judgement of a work folder whose warm-up lock is held: warming on the record's host when the record says
+/// `warming`, warming on `remote.json`'s current host when it cannot be read, else queued, as a warm-up writes
+/// `warming` only once it runs.
+fn judge_held(situation: &Situation<'_>) -> Judgement {
     match situation.record {
-        RecordRead::Parsed(record) => record.host.clone(),
-        RecordRead::Absent | RecordRead::Unreadable { .. } => situation.host.to_owned(),
+        RecordRead::Parsed(record) if record.state == RecordState::Warming => Judgement::Warming { host: record.host.clone() },
+        RecordRead::Unreadable { .. } => Judgement::Warming {
+            host: situation.host.to_owned(),
+        },
+        RecordRead::Absent | RecordRead::Parsed(_) => Judgement::Queued,
     }
 }
 
@@ -349,6 +353,12 @@ fn judge_record(record: &Record, hash: &str, situation: &Situation<'_>) -> Judge
 #[must_use]
 pub fn warming_text(host: &str) -> String {
     format!("{} is warming the work folder", shown_value(host))
+}
+
+/// That a warm-up of the work folder waits its turn, as `gate check`'s item says it.
+#[must_use]
+pub fn queued_text() -> &'static str {
+    "a warm-up of the work folder waits its turn"
 }
 
 /// That the warm-up record at `path` cannot be read, for `error`, as `gate check`'s item says it.

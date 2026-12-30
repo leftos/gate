@@ -14,6 +14,7 @@ use crate::console::Console;
 
 mod builder;
 mod local;
+mod prune;
 mod report;
 
 /// Checks this PC, or the builder the request names, and returns the exit status.

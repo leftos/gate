@@ -270,8 +270,8 @@ fn a_warming_record_with_the_lock_free_starts_a_warm_up() {
 }
 
 #[test]
-fn a_held_lock_with_no_record_is_warming() {
-    assert_eq!(judged(&RecordRead::Absent, true), Judgement::Warming { host: HOST.to_owned() });
+fn a_held_lock_with_no_record_is_queued() {
+    assert_eq!(judged(&RecordRead::Absent, true), Judgement::Queued);
 }
 
 #[test]
@@ -289,36 +289,28 @@ fn a_held_lock_with_an_unreadable_record_is_warming() {
 }
 
 #[test]
-fn a_held_lock_with_a_record_of_another_host_names_that_host() {
+fn a_held_lock_with_a_warm_record_of_another_host_is_queued() {
     let [other_host, _, _] = voided(RecordState::Warm);
 
-    assert_eq!(
-        judged(&other_host, true),
-        Judgement::Warming {
-            host: "other-builder".to_owned()
-        }
-    );
+    assert_eq!(judged(&other_host, true), Judgement::Queued);
 }
 
 #[test]
-fn a_held_lock_with_a_record_of_another_hash_is_warming() {
+fn a_held_lock_with_a_record_of_another_hash_is_queued() {
     let [_, other_hash, _] = voided(RecordState::Warm);
-    assert_eq!(judged(&other_hash, true), Judgement::Warming { host: HOST.to_owned() });
+    assert_eq!(judged(&other_hash, true), Judgement::Queued);
 }
 
 #[test]
-fn a_held_lock_with_a_warm_record_is_warming() {
-    assert_eq!(
-        judged(&record(RecordState::Warm, Duration::from_hours(24)), true),
-        Judgement::Warming { host: HOST.to_owned() }
-    );
+fn a_held_lock_with_a_warm_record_is_queued() {
+    assert_eq!(judged(&record(RecordState::Warm, Duration::from_hours(24)), true), Judgement::Queued);
 }
 
 #[test]
-fn a_held_lock_with_a_failed_record_is_warming() {
+fn a_held_lock_with_a_failed_record_is_queued() {
     assert_eq!(
         judged(&record(failed(FailureClass::Commands), Duration::from_mins(1)), true),
-        Judgement::Warming { host: HOST.to_owned() }
+        Judgement::Queued
     );
 }
 

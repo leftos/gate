@@ -3,7 +3,8 @@
 //! `siblings` problem, siblings, the warm-up's items (`warm-up: ...`), a builder's Tailscale path
 //! (`tailscale path: ...`), a builder's held slots (`box slots: ...`, then a `box slot <n>: ...` line per holder), a
 //! builder's pending reboot (`a reboot is pending (Windows updates); ask the owner, then drain the builder before
-//! rebooting`) when its preflight said one, a builder's data channel (`data channel: ...`), an install hint per missing
+//! rebooting`) when its preflight said one, a builder's data channel (`data channel: ...`), this PC's background prune
+//! sweep (`background prune: ...`), an install hint per missing
 //! or too-old item, then a summary, all prefixed `check: <where>: `
 //! (`install: <where>: ` for a hint), `<where>` being `here` for this PC and the host for a builder, and the problems of
 //! the `.gate` files on stderr as `check: .gate/<file>: <problem>`. A builder's hints are commands that work over ssh,
@@ -12,11 +13,12 @@
 
 use std::net::Ipv4Addr;
 
-use gate_router::warm::{shown_value, warming_text};
+use gate_router::warm::{queued_text, shown_value, warming_text};
 use gate_router::{BuilderOs, SiblingFolder, escaped, spelled};
 use gate_wire::slots::{BoxSlots, Claim, Holder};
 
 use crate::answer::FAILED_STATUS;
+use crate::check::prune::PruneLine;
 use crate::remote::toolchain::{Pin, Pinned, Reported, Standing, ToolNeed, Version, pinned, standing};
 use crate::tailscale::{self, PeerPath};
 
@@ -114,8 +116,10 @@ pub(crate) enum Warmup {
     NoStateRoot(String),
     /// The record says the work folder is warm on `host` for the file on disk.
     Warm { host: String },
-    /// The work folder's warm-up lock is held: `host` is warming it.
+    /// The work folder's warm-up lock is held and its record says `warming` or cannot be read: `host` is warming it.
     Warming { host: String },
+    /// The work folder's warm-up lock is held and its record does not say `warming`: a warm-up waits its turn.
+    Queued,
     /// A warm-up on `host` failed `minutes_ago` whole minutes ago, for `reason`.
     Failed { host: String, minutes_ago: u64, reason: String },
     /// The work folder is not warm on `host` and nothing holds a warm-up back; `stale` when the record still says
@@ -301,6 +305,17 @@ impl Item {
 
 /// What the check says of `checked`, found `at` this PC or a builder.
 pub(crate) fn said(place: At<'_>, checked: &Checked) -> Said {
+    said_with(place, checked, None)
+}
+
+/// What the check says of `checked`, found at this PC, with the background prune sweep's line `prune` as its last item.
+pub(super) fn said_here(checked: &Checked, prune: Option<PruneLine>) -> Said {
+    let last = prune.map(|line| Item::new(line.text, if line.ok { Kind::Ok } else { Kind::Unchecked }));
+    said_with(HERE, checked, last)
+}
+
+/// [`said`], with `last` as one more item after the others.
+fn said_with(place: At<'_>, checked: &Checked, last: Option<Item>) -> Said {
     let at = place.name();
     let header = match place {
         At::Here => format!("{} at {}", checked.repo, checked.root),
@@ -339,7 +354,8 @@ pub(crate) fn said(place: At<'_>, checked: &Checked) -> Said {
             .iter()
             .map(|problem| Line::Err(format!("check: {}: {}", checked.named(problem.file), escaped(&problem.text)))),
     );
-    let items = items(place, checked);
+    let mut items = items(place, checked);
+    items.extend(last);
     lines.extend(items.iter().map(|item| Line::Out(format!("check: {at}: {}", item.text))));
     lines.extend(
         items
@@ -549,6 +565,7 @@ fn warmup_item(checked: &Checked, warmup: &Warmup) -> Item {
         Warmup::NoStateRoot(why) => (format!("the state root cannot be found: {}", escaped(why)), Kind::Skipped),
         Warmup::Warm { host } => (format!("warm on {}", shown_value(host)), Kind::Ok),
         Warmup::Warming { host } => (warming_text(host), Kind::Unchecked),
+        Warmup::Queued => (queued_text().to_owned(), Kind::Unchecked),
         Warmup::Failed { host, minutes_ago, reason } => (
             format!(
                 "the warm-up on {} failed {minutes_ago} min ago: {}; run gate warm to try again",
@@ -1627,19 +1644,18 @@ mod tests {
 
     #[test]
     fn a_held_lock_says_the_host_is_warming_and_does_not_fail() {
-        for (name, read) in [
-            ("no record", RecordRead::Absent),
-            ("a warming record", record(HOST, RecordState::Warming, HASH)),
-            ("a warm record", record(HOST, RecordState::Warm, HASH)),
+        let warming = "check: here: warm-up: builder-1 is warming the work folder";
+        let queued = "check: here: warm-up: a warm-up of the work folder waits its turn";
+        for (name, read, line) in [
+            ("no record", RecordRead::Absent, queued),
+            ("a warming record", record(HOST, RecordState::Warming, HASH), warming),
+            ("a warm record", record(HOST, RecordState::Warm, HASH), queued),
         ] {
             let item = warm_item(&read, true, Duration::from_secs(5));
             assert_eq!(
                 warm_said(vec![item], &[]),
                 Said {
-                    lines: one_item(
-                        "check: here: warm-up: builder-1 is warming the work folder",
-                        "check: here: nothing missing"
-                    ),
+                    lines: one_item(line, "check: here: nothing missing"),
                     status: 0,
                 },
                 "{name}"
