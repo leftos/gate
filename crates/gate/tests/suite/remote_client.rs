@@ -7263,6 +7263,57 @@ fn a_filter_that_prints_the_no_back_commit_line_hides_no_change() {
     );
 }
 
+/// Through `local-ssh`, a command that commits a new file on the builder: the file comes back uncommitted, this PC's
+/// `HEAD` stays, and the box says the commit does not come back.
+#[test]
+fn a_routed_command_s_commit_comes_back_as_uncommitted_files() {
+    let case = client_case("client-command-commits");
+    let commit = "@git -c user.name=suite -c user.email=suite@example.invalid -c commit.gpgsign=false commit -q --no-verify -m made";
+    write(&case, "tool.cmd", &format!("@echo made>new.txt\r\n@git add new.txt\r\n{commit}\r\n"));
+    git(&case, &["add", "-A"]);
+    git(&case, &["commit", "--quiet", "-m", "start"]);
+    let head = git(&case, &["rev-parse", "HEAD"]);
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", "ok", "ok", "ok"]);
+
+    let outcome = finish(client_gate_through(&case, "local-ssh", "out.log", &steps, &[r".\tool.cmd"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let made = fs::read_to_string(case.folder().join("new.txt")).expect("the file came back");
+    assert_eq!(made.trim(), "made");
+    assert_eq!(
+        git(&case, &["status", "--porcelain", "new.txt"]),
+        "?? new.txt",
+        "uncommitted: {outcome:?}"
+    );
+    assert_eq!(git(&case, &["rev-parse", "HEAD"]), head, "this PC's HEAD stays");
+    assert!(outcome.stderr.contains(&gate_wire::back_uncommitted_line(None)), "{outcome:?}");
+}
+
+/// Through `local-ssh`, a command that leaves the builder on an unborn branch with a changed file: the run ends with the
+/// command's status and this PC ignores the back commit as stale, never saying no tracked file changed.
+#[test]
+fn a_routed_command_left_on_an_unborn_branch_has_its_changes_ignored_as_stale() {
+    let case = client_case("client-command-unborn");
+    write(&case, "a.txt", "a\n");
+    write(
+        &case,
+        "tool.cmd",
+        "@git checkout -q --orphan other\r\n@echo changed>a.txt\r\n@exit /b 3\r\n",
+    );
+    git(&case, &["add", "-A"]);
+    git(&case, &["commit", "--quiet", "-m", "start"]);
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", "ok", "ok", "ok"]);
+
+    let outcome = finish(client_gate_through(&case, "local-ssh", "out.log", &steps, &[r".\tool.cmd"]));
+
+    assert_eq!(outcome.code, Some(3), "{outcome:?}");
+    assert!(outcome.stderr.contains("gate: ignored stale remote changes "), "{outcome:?}");
+    assert!(!outcome.stderr.contains("changed no tracked file"), "{outcome:?}");
+    assert!(!outcome.stderr.contains("nothing to bring back"), "{outcome:?}");
+    let kept = fs::read_to_string(case.folder().join("a.txt")).expect("the file is here");
+    assert_eq!(kept, "a\n", "this PC's file is untouched");
+}
+
 /// The box clears `refs/gate-back/<key>` as it checks the snapshot out, before the command runs, so a ref planted while
 /// the run call parks on a `hold` step is gone before the client looks for one. The stale ref is planted between two
 /// runs instead, and the second run's call runs nothing (`exit 0`), so nothing clears it before the client reads it.

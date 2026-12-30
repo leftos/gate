@@ -1316,6 +1316,7 @@ The lines of a run that starts its command:
   An estimate from the family key ends `<runs> runs of similar commands)`. A key with fewer than 5 passing runs, a `--slot none` run, and a run a parent's slot covers or lends say nothing, other than a routed gate that runs beside the commit run whose slot covers it ([design/gate-durations.md](design/gate-durations.md), Estimate).
 - A routed run that sends a `--env` value as its place in the builder's work folder, on stderr and in the log, once per attempt before the run call: `gate: remote: --env {names} named a path in the worktree and was sent as its place in the builder's work folder` ([Command environment](#command-environment)).
 - The checkout lines of a routed run, on stderr and in the log, said from the box's checkout lines ([Routing](#routing), the run call): `gate: checking out on {builder}` before the builder's checkout and `gate: checked out on {builder} in {s.s} s` after it succeeds, each logged under the box's stamp. A builder too old to say its lines gives none. They are prose.
+- A routed run whose command moved `HEAD` on the builder and left a tree unlike the snapshot's says it from the box, on stderr and in the log, once the back commits are pushed: `gate: remote the command committed on the builder: ...` or `gate: remote the command left the builder on another commit: ...` ([The box side](#the-box-side), the back commit).
 - The ceiling lines, on stderr and in the log, right after the expected-time line (at each take, a lent take included): `gate: ceiling 42 min (3x this command's p99 of 14 min, above the given 15 min)` only when history raised an auto ceiling above its floor, then `gate: the ceiling 10 min is below this command's load-adjusted p90 of 14 min` when the resolved ceiling, given or auto, is below the estimate's adjusted p90.
 
   The ceiling is in load-adjusted seconds, so the hint compares it with the adjusted p90 alone: an estimate without one says no hint, however long its wall p90.
@@ -4365,7 +4366,7 @@ A command that names none of those, whose first positional word is a folder that
     The quarantine is deleted at the sync-back's end, whatever the ending (a Ctrl+C, a cut, an ignored commit, a failed git call, or a kept or applied commit whose objects were moved out), except after a failed move (below).
 
     Their output stays out of the run's log. No back ref on the builder means the command changed nothing, and the run ends with the command's status and no line. A Ctrl+C during either call ends the run as an interrupt.
-    - A back commit whose only parent is not this run's snapshot, or a fetched commit that is not the one `ls-remote` advertised for exactly that ref, says `gate: ignored stale remote changes <back 8 hex>: not made from snapshot <snapshot 8 hex>`, applies nothing and leaves the status.
+    - A back commit whose only parent is not this run's snapshot (one with no parent included, as the box makes for a command that left `HEAD` elsewhere or unborn, [The box side](#the-box-side)), or a fetched commit that is not the one `ls-remote` advertised for exactly that ref, says `gate: ignored stale remote changes <back 8 hex>: not made from snapshot <snapshot 8 hex>`, applies nothing and leaves the status.
 
       One `git rev-list --parents -n 1 FETCH_HEAD --` answers both which commit was fetched and what it was made from. `git rev-parse FETCH_HEAD` runs only when that call fails: when it names the advertised commit, or itself fails, the run fails.
     - A back commit that touches a path with a component starting with `.git` (letter case aside: `.gitignore`, `.gitattributes`, `.gitmodules`, `.git`, `.github`) or named `.lfsconfig` (at any depth), or makes a symbolic link (mode 120000) or a submodule (160000), is never applied, since the builder is trusted less than this machine: such a change could widen what the next snapshot uploads or plant what runs here.
@@ -5229,7 +5230,7 @@ Built verbs:
 
   On a pair run a step's line names its repo after the step: `gate: remote git init --bare failed for <leaf|sibling>` (status `n` and message forms as above), `gate: remote git init failed for <name>`, `gate: remote git remote add failed for <name>`, `gate: remote git config core.autocrlf failed for <name> (status <n>)`; a run of one repo says them as above.
 
-  Every git step the box runs has a bound: 5 minutes for a step that reads or writes refs, config or a listing (`init`, `config`, `remote add`, `cat-file`, `grep`, `check-ignore`, `write-tree`, `commit-tree`, `rev-parse`, `diff-tree`, `update-ref`, `reset`, the LFS listing), 30 minutes for one that moves content (`fetch`, `checkout`, `lfs checkout`, `clean`, `add -A`, `push`).
+  Every git step the box runs has a bound: 5 minutes for a step that reads or writes refs, config or a listing (`init`, `config`, `remote add`, `cat-file`, `grep`, `check-ignore`, `write-tree`, `commit-tree`, `rev-parse`, `merge-base`, `diff-tree`, `update-ref`, `reset`, the LFS listing), 30 minutes for one that moves content (`fetch`, `checkout`, `lfs checkout`, `clean`, `add -A`, `push`).
 
   A git that does not answer in time is ended with its process tree and the step says `gate: remote <step> failed: git did not answer within <n> s` and exits 1 (a sync-back step says it in the `gate: remote sync-back failed: <message>` form, after the command). A git that cannot be waited on says `gate: remote <step> failed: cannot wait for git: <error>`.
 
@@ -5902,7 +5903,15 @@ Built verbs:
 
   On stderr, best effort, it says `gate: remote the client closed the connection; stopped job <name>` once the job is empty. Otherwise it says `gate: remote the client closed the connection; stopping job <name>` followed by the could-not-stop line or the `still has <n> process(es)` line of `stop`. The stdin closing is not the signal. A command that itself exits 255 is indistinguishable from a lost connection, as with the PowerShell wrapper.
 
-  After the command, the sync-back commits the tree when it changed: a copy of the index at `<Work>.index` is staged, and the commit (message `gate-remote back`, parent HEAD, or the snapshot on a commit stage's main repo, whose `HEAD` is the PC's; the no-change test and the paths the outputs leave out compare with that parent too) is written to `refs/gate-back/<key>` in `Bare`.
+  After the command, the sync-back commits the tree when it differs from the snapshot's, wherever `HEAD` is: a copy of the index at `<Work>.index` is staged, and the commit (message `gate-remote back`) is written to `refs/gate-back/<key>` in `Bare`.
+
+  Its one parent is the snapshot when `HEAD` is the snapshot or a commit made on top of it, so what such commits changed comes back as uncommitted files and the commits do not. A `HEAD` on any other commit is the parent itself, and a `HEAD` naming no commit (an unborn branch) gives the commit no parent; the PC ignores either as stale (Sync-back).
+
+  A commit stage's main repo, whose `HEAD` is the PC's, always stands on the snapshot. The paths the outputs leave out are those the back commit changes against the snapshot.
+
+  Once every back commit is pushed, and before the `gate-remote-back-none` or back commits line below, the box says on stderr `gate: remote the command committed on the builder: its file changes come back uncommitted, its commits do not` for a `HEAD` made on top of the snapshot, or `gate: remote the command left the builder on another commit: its changes do not come back` for any other (`gate_wire::back_note_lines`).
+
+  A pair run says them per repo, as `committed on the builder in <name>:` and `on another commit in <name>:` (control characters in the name escaped), and when any repo was left elsewhere it says those repos' lines only, since the PC applies nothing of the run. A repo whose tree is the snapshot's has none, and a run whose commit or push failed says none.
 
   A sync-back that fails prints `gate: remote sync-back failed: <message>` and turns a 0 status into 1; an index copy that cannot be removed prints `gate: remote could not remove <index>: <error>` and changes no status.
 
@@ -7070,7 +7079,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   `add -A` and `write-tree` run on that copy with `GIT_INDEX_FILE`, and the copy is removed after; a removal that fails says `gate: remote could not remove <Work>.index: <error>` and fails nothing. Before `write-tree` the copy must still be there and the lock still held, and the lock is checked again before `commit-tree` and `push`. A copy left by a run that lost its lock stays in place.
 
-  A tree equal to `HEAD^{tree}` makes no commit and pushes nothing. Else `commit-tree -p HEAD` writes a commit with the message `gate-remote back` and the payload's identity, and `push -q` sends it, to its end though the client goes. The steps are the run's git steps below, with its attribute and LFS pins, their groups recorded in `<Work>.pgid`.
+  A tree equal to the snapshot's makes no commit and pushes nothing, wherever `HEAD` is. Else `commit-tree` writes a commit with the message `gate-remote back` and the payload's identity, on the parent [The box side](#the-box-side) gives its back commit, and `push -q` sends it, to its end though the client goes. The box says that section's lines of a `HEAD` the command moved. The steps are the run's git steps below, with its attribute and LFS pins, their groups recorded in `<Work>.pgid`.
 
   A back commit that fails says `gate: remote sync-back failed: <why>` and the status becomes 1 when the command exited 0, else the command's own; a client gone during it gives 255, and a cut run then packs after that line (the cut pack, Outputs). The reasons of the copy and the lock are:
   - `write-tree failed: the copied index <Index> is gone`

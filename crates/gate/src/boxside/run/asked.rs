@@ -318,9 +318,9 @@ type Repos<'a> = (Repo<'a>, Vec<Repo<'a>>, Vec<String>);
 /// snapshot is fetched from and its back commit pushed to, the commit checked out, and the PC's default branch, whose
 /// `refs/gate-base/<key>` the fetch names `refs/remotes/origin/<base>` in the tree, `None` for a repo the PC sent none
 /// of, and on a commit stage's repo the PC's `HEAD` commit, fetched with the snapshot ([`WorkGit::fetched`]), to which
-/// its `HEAD` is soft-reset after the checkout ([`WorkGit::at_pc_head`]), its back commit made on the snapshot
-/// ([`Repo::back_parent`]); `None` on any other repo. Every git call in its tree names the tree's own `.git` and the tree ([`Repo::at`]), so no `core.worktree` and no
-/// repository above it is followed.
+/// its `HEAD` is soft-reset after the checkout ([`WorkGit::at_pc_head`]), its back commit always made on the
+/// snapshot; `None` on any other repo. Every git call in its tree names the tree's own `.git` and the tree
+/// ([`Repo::at`]), so no `core.worktree` and no repository above it is followed.
 pub(super) struct Repo<'a> {
     pub(super) name: Option<String>,
     pub(super) tree: String,
@@ -364,12 +364,6 @@ impl<'a> Repo<'a> {
     /// This repo as a commit stage's on the PC's `HEAD` commit `head`, or as no commit stage's when `None`.
     fn staged(self, head: Option<&'a str>) -> Repo<'a> {
         Repo { head, ..self }
-    }
-
-    /// What the back commit is made on and compared with: the snapshot on a commit stage's repo, whose `HEAD` is the
-    /// PC's, so the PC's sync-back finds it made from the snapshot; else `HEAD`.
-    pub(super) fn back_parent(&self) -> &str {
-        if self.head.is_some() { self.snapshot } else { "HEAD" }
     }
 
     /// The options that point git at this repo's tree.

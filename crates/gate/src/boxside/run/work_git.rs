@@ -12,7 +12,7 @@ use gate_inputs::OUTPUT_CAP;
 use gate_inputs::lfs::{ATTRIBUTES_FILES, RECHECKOUT_OUTPUT, UNSENT_LISTING, UNSENT_STATUS, no_storage, pointers_of, unsent_line, unsent_pointers};
 use gate_router::escaped;
 use gate_win32::NamedEvent;
-use gate_wire::{LAYOUT_CHANGING, back_none_line};
+use gate_wire::{BackNote, BackParent, LAYOUT_CHANGING, NotedRepo, back_none_line, back_note_lines};
 
 use crate::boxside::forward::{ClientGone, OutputLock};
 use crate::boxside::inputs;
@@ -795,8 +795,9 @@ impl WorkGit {
     /// The back commit of each repo, all or none: every repo's commit made first, the main one first
     /// ([`WorkGit::repo_back_commit`]), then each pushed ([`WorkGit::push_back`]), and a failed push deleting every
     /// back ref this run pushed and, on a pair run, the failing repo's own ([`WorkGit::undo_pushes`]), so the PC finds
-    /// a back commit of every changed repo or of none. A pair run then says each repo's commit, or none, on one line
-    /// ([`back_commits_line`]). The main repo's commit, `None` when its tree is unchanged; else why one failed.
+    /// a back commit of every changed repo or of none. Once every commit is pushed, the repos' notes are said, and a
+    /// pair run says each repo's commit, or none, on one line ([`WorkGit::say_back_commits`]). The main repo's
+    /// commit, `None` when its tree is unchanged; else why one failed.
     /// A run of one repo says [`back_none_line`] once its command ended unchanged and `started`, as an unstamped
     /// protocol line; a command that never started changed nothing of its own, so it says nothing of a back commit it
     /// did not make.
@@ -810,8 +811,11 @@ impl WorkGit {
         console: &mut Console,
     ) -> Result<Option<String>, BackFailed> {
         let mut commits = Vec::with_capacity(1 + request.siblings.len());
+        let mut notes = Vec::with_capacity(commits.capacity());
         for repo in request.repos() {
-            commits.push(self.repo_back_commit(request, repo, lfs, console)?);
+            let (commit, note) = self.repo_back_commit(request, repo, lfs, console)?.unzip();
+            commits.push(commit);
+            notes.push((repo.name.as_deref(), note.flatten()));
         }
         let mut pushed = Vec::with_capacity(commits.len());
         for (repo, commit) in request.repos().zip(&commits) {
@@ -826,15 +830,24 @@ impl WorkGit {
             }
             pushed.push(repo);
         }
+        self.say_back_commits(request, (&commits, &notes), started, console);
+        Ok(commits.into_iter().next().flatten())
+    }
+
+    /// Says, once every back commit of the run is pushed, the notes of its repos ([`back_note_lines`]), then a pair
+    /// run's back commits line, or the line [`back_none_line`] names for a run of one repo whose command started and left
+    /// the tree as the snapshot had it.
+    fn say_back_commits(&self, request: &Request<'_>, (commits, notes): (&[Option<String>], &[NotedRepo<'_>]), started: bool, console: &mut Console) {
+        let _held = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        for line in back_note_lines(notes) {
+            stamping::err(console, &line);
+        }
         if !request.siblings.is_empty() {
-            let _held = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-            stamping::err(console, &back_commits_line(request, &commits));
+            stamping::err(console, &back_commits_line(request, commits));
         } else if started && commits.first().is_none_or(Option::is_none) {
-            // A run of one repo whose command left the tree as the snapshot had it: nothing for the PC to bring back.
-            let _held = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+            // Nothing for the PC to bring back.
             stamping::protocol(console, &back_none_line(request.nonce));
         }
-        Ok(commits.into_iter().next().flatten())
     }
 
     /// Pushes the back commit `commit` of `repo` to `refs/gate-back/<key>` in its bare repository; else why it failed.
@@ -859,12 +872,18 @@ impl WorkGit {
         )
     }
 
-    /// The tree the command left in `repo`, committed on its back parent ([`Repo::back_parent`]), unpushed; nothing when
-    /// the tree is the back parent's. It
+    /// The tree the command left in `repo`, committed on the parent [`BackGit::parent_of`] gives, if it gives one,
+    /// unpushed; nothing when the tree is the snapshot's. It
     /// starts from a copy of the repo's index, which the checkout just refreshed, so `add -A` skips every unchanged
     /// file; a copy that cannot be removed afterwards is said and fails nothing. The run's one `Index` file is used by
-    /// each repo in turn. The commit, `None` when the tree is unchanged; else why it failed.
-    fn repo_back_commit(&self, request: &Request<'_>, repo: &Repo<'_>, lfs: &RunLfs, console: &mut Console) -> Result<Option<String>, BackFailed> {
+    /// each repo in turn. The commit and its note, `None` when the tree is unchanged; else why it failed.
+    fn repo_back_commit(
+        &self,
+        request: &Request<'_>,
+        repo: &Repo<'_>,
+        lfs: &RunLfs,
+        console: &mut Console,
+    ) -> Result<Option<(String, Option<BackNote>)>, BackFailed> {
         let program = self
             .git
             .program
@@ -900,18 +919,15 @@ impl WorkGit {
             _ => {}
         }
         let tree = tree?;
-        let parent = repo.back_parent();
-        let parent_tree = format!("{parent}^{{tree}}");
-        if tree == back.line(("rev-parse", GitClass::Short), &["rev-parse", &parent_tree], false, console)? {
+        let Some((parent, note)) = back.parent_of(&tree, console)? else {
             return Ok(None);
+        };
+        let mut args = vec!["commit-tree", &tree, "-m", "gate-remote back"];
+        if let Some(parent) = &parent {
+            args.extend(["-p", parent]);
         }
-        let commit = back.line(
-            ("commit-tree", GitClass::Short),
-            &["commit-tree", &tree, "-p", parent, "-m", "gate-remote back"],
-            false,
-            console,
-        )?;
-        Ok(Some(commit))
+        let commit = back.line(("commit-tree", GitClass::Short), &args, false, console)?;
+        Ok(Some((commit, note)))
     }
 
     /// The paths of the run's trees that differ from their snapshots, each repo in turn, since a back commit commits
@@ -943,8 +959,7 @@ impl WorkGit {
         Ok(paths)
     }
 
-    /// The `/`-separated paths the main repo's back commit `commit` changes against its back parent
-    /// ([`Repo::back_parent`]); else why they could not be read.
+    /// The `/`-separated paths the main repo's back commit `commit` changes against its snapshot; else why they could not be read.
     pub(super) fn back_paths(&self, request: &Request<'_>, commit: &str, console: &mut Console) -> Result<Vec<String>, BackFailed> {
         let program = self
             .git
@@ -1040,12 +1055,71 @@ impl BackGit<'_> {
             .ok_or_else(|| BackFailed::Step(format!("{} printed nothing", self.repo.step(step))))
     }
 
-    /// The `/`-separated paths `commit` changes against the repo's back parent ([`Repo::back_parent`]); else why they
-    /// could not be read.
+    /// The parent of the back commit of `tree`, `None` for a commit with none, and the note to say of `HEAD`; `None`
+    /// when the tree is the snapshot's, which makes no back commit. The parent is the snapshot when `HEAD` is it or a
+    /// commit made on top of it, the latter noted ([`BackNote::Uncommitted`]). Any other `HEAD` is the parent, and one
+    /// naming no commit leaves none, so the PC ignores the back commit, both noted ([`BackNote::Left`]). A commit
+    /// stage's repo, whose `HEAD` is the PC's, always stands on the snapshot.
+    fn parent_of(&self, tree: &str, console: &mut Console) -> Result<Option<BackParent>, BackFailed> {
+        let snapshot = self.repo.snapshot;
+        let snapshot_tree = format!("{snapshot}^{{tree}}");
+        if self.repo.head.is_some() {
+            let was = self.line(("rev-parse", GitClass::Short), &["rev-parse", &snapshot_tree], false, console)?;
+            return Ok((tree != was).then(|| (Some(snapshot.to_owned()), None)));
+        }
+        let (was, head) = self.tree_and_head(&snapshot_tree, console)?;
+        if tree == was {
+            return Ok(None);
+        }
+        let Some(head) = head else {
+            return Ok(Some((None, Some(BackNote::Left))));
+        };
+        if head == snapshot {
+            return Ok(Some((Some(head), None)));
+        }
+        if self.made_on_snapshot(&head, console)? {
+            return Ok(Some((Some(snapshot.to_owned()), Some(BackNote::Uncommitted))));
+        }
+        Ok(Some((Some(head), Some(BackNote::Left))))
+    }
+
+    /// The object `snapshot_tree` names and `HEAD`'s commit, `None` for a `HEAD` that names none, told from a failed
+    /// git by `HEAD` asked for alone.
+    fn tree_and_head(&self, snapshot_tree: &str, console: &mut Console) -> Result<(String, Option<String>), BackFailed> {
+        let step = ("rev-parse", GitClass::Short);
+        let ran = self.run(step, &["rev-parse", snapshot_tree, "HEAD", "--"], false, true, console)?;
+        let said = String::from_utf8_lossy(&ran.stdout);
+        let mut lines = said.lines().map(str::to_owned);
+        let (was, head) = (lines.next(), lines.next());
+        if ran.code == 0 {
+            return was
+                .zip(head)
+                .map(|(was, head)| (was, Some(head)))
+                .ok_or_else(|| BackFailed::Step(format!("{} printed nothing", self.repo.step(step.0))));
+        }
+        let alone = self.run(step, &["rev-parse", "--verify", "-q", "HEAD"], false, true, console)?;
+        match was {
+            Some(was) if alone.code == 1 => Ok((was, None)),
+            _ => Err(BackFailed::Step(format!("{} failed (status {})", self.repo.step(step.0), ran.code))),
+        }
+    }
+
+    /// Whether the commit `head` descends from the snapshot.
+    fn made_on_snapshot(&self, head: &str, console: &mut Console) -> Result<bool, BackFailed> {
+        let args = ["merge-base", "--is-ancestor", self.repo.snapshot, head];
+        let ran = self.run(("merge-base", GitClass::Short), &args, false, false, console)?;
+        match ran.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            code => Err(BackFailed::Step(format!("{} failed (status {code})", self.repo.step("merge-base")))),
+        }
+    }
+
+    /// The `/`-separated paths `commit` changes against the repo's snapshot; else why they could not be read.
     fn changed(&self, commit: &str, console: &mut Console) -> Result<Vec<String>, BackFailed> {
         let stdout = self.stdout(
             ("diff-tree", GitClass::Short),
-            &["diff-tree", "--name-only", "-r", "-z", self.repo.back_parent(), commit],
+            &["diff-tree", "--name-only", "-r", "-z", self.repo.snapshot, commit],
             false,
             console,
         )?;

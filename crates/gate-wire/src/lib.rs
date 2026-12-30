@@ -2389,6 +2389,62 @@ pub fn back_commits_line(commits: &[(&str, Option<&str>)]) -> String {
     format!("{BACK_COMMITS_PREFIX}{}", named.join(", "))
 }
 
+/// The line a box says on stderr when the command committed on the builder, on top of the run's snapshot: the back
+/// commit stands on the snapshot, so the changes reach the PC as uncommitted files. `name` is the repo's on a pair run,
+/// `None` on a run of one repo.
+#[must_use]
+pub fn back_uncommitted_line(name: Option<&str>) -> String {
+    format!(
+        "gate: remote the command committed on the builder{}: its file changes come back uncommitted, its commits do not",
+        in_repo(name)
+    )
+}
+
+/// The line a box says on stderr when the command left `HEAD` on a commit not made on the run's snapshot, or on none:
+/// its changes do not reach the PC. `name` as in [`back_uncommitted_line`].
+#[must_use]
+pub fn back_left_line(name: Option<&str>) -> String {
+    format!(
+        "gate: remote the command left the builder on another commit{}: its changes do not come back",
+        in_repo(name)
+    )
+}
+
+/// What a box says of a repo's `HEAD` once its back commit is made.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackNote {
+    /// The command committed on top of the snapshot ([`back_uncommitted_line`]).
+    Uncommitted,
+    /// The command left `HEAD` on a commit not made on the snapshot, or on none ([`back_left_line`]).
+    Left,
+}
+
+/// A back commit's parent, `None` for a commit with none, and the note of its repo.
+pub type BackParent = (Option<String>, Option<BackNote>);
+
+/// A repo's name, `None` on a run of one repo, and its note.
+pub type NotedRepo<'a> = (Option<&'a str>, Option<BackNote>);
+
+/// The lines a box says once every back commit of a run is pushed, one for each repo of `notes` with a note to say,
+/// by its name (`None` on a run of one repo). With any repo [`BackNote::Left`] the PC applies nothing of the run, so
+/// only those repos' lines are said.
+#[must_use]
+pub fn back_note_lines(notes: &[NotedRepo<'_>]) -> Vec<String> {
+    let any_left = notes.iter().any(|(_, note)| *note == Some(BackNote::Left));
+    notes
+        .iter()
+        .filter_map(|&(name, note)| match note? {
+            BackNote::Left => Some(back_left_line(name)),
+            BackNote::Uncommitted => (!any_left).then(|| back_uncommitted_line(name)),
+        })
+        .collect()
+}
+
+/// ` in <name>` for the repo `name` of a pair run, its control characters escaped; nothing for `None`.
+fn in_repo(name: Option<&str>) -> String {
+    name.map_or_else(String::new, |name| format!(" in {}", escaped(name)))
+}
+
 #[cfg(test)]
 mod tests {
     use base64::Engine;

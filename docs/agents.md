@@ -59,7 +59,7 @@ Gate a command as usual and let gate decide where it runs. A command that a repo
 
 **Never add `--local` unless that command was tried routed and failed**, or gate refused it as too long to run here and only this PC can run it. Then rerun locally only what failed, with the narrowest command that reproduces it, and report the routed failure as a GitHub issue on gate's repo: the command, gate's lines, the log and what the local rerun showed. A command that must stay local is declared in the repo's `.gate/local.toml`, so callers never carry the flag.
 
-A routed run brings back what the command left in the worktree: tracked edits and untracked files git does not ignore come back after the run, passed or failed. Ignored files (build output) come back only through the repo's `outputs` globs in `remote.json`. A formatter or a code generator therefore routes like any other command, and its rewrites land in the worktree.
+A routed run brings back what the command left in the worktree: tracked edits and untracked files git does not ignore come back after the run, passed or failed. Ignored files (build output) come back only through the repo's `outputs` globs in `remote.json`. A formatter or a code generator therefore routes like any other command, and its rewrites land in the worktree. A command that commits on the builder gets its changes back as uncommitted files, without the commits, and one that leaves `HEAD` on another commit gets none back; a `gate: remote ...` line says which.
 
 Those rewrites come with the sync-back (`gate: syncing back from <builder>`), never as outputs, so `gate-remote-outputs: 0` is normal for a formatter. CSharpier's `Formatted N files` counts the files it visited, not the files it changed.
 

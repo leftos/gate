@@ -36,7 +36,7 @@ fn a_run_says_the_checkout_start_and_done_lines_before_its_start_marker() {
 }
 
 #[test]
-fn a_command_that_changes_the_tree_pushes_a_back_commit_on_head_with_the_payload_s_identity() {
+fn a_command_that_changes_the_tree_pushes_a_back_commit_on_the_snapshot_with_the_payload_s_identity() {
     let case = Case::new("back-changed");
     let commit = case.snapshot(&[("a.txt", "a\n")]);
     case.back_ref_set(&commit);
@@ -59,6 +59,137 @@ fn a_command_that_changes_the_tree_pushes_a_back_commit_on_head_with_the_payload
     assert_eq!(git(&[&bare, "show", &format!("{back}:a.txt")]), "b");
     assert!(!Path::new(&format!("{}.index", case.work())).exists(), "the copied index is removed");
     assert!(matches!(take_lock(Path::new(&case.lock())), Ok(Locked::Held(_))), "the lock is let go");
+}
+
+/// git in a case's command script, with an identity and no signing.
+const SCRIPT_GIT: &str = "git -c user.name=suite -c user.email=suite@example.invalid -c commit.gpgsign=false";
+
+/// A run of `script` as the routed command over a snapshot of `a.txt`; the case, the snapshot and the lines said,
+/// the run checked to have passed.
+fn ran_script(name: &str, script: &str) -> (Case, String, Vec<(Stream, String)>) {
+    let case = Case::new(name);
+    let commit = case.snapshot(&[("a.txt", "a\n")]);
+    let (status, said) = whole_run(&case.commanded(&commit, &["/bin/sh", "-c", script]));
+    assert_eq!(status, 0, "{said:?}");
+    (case, commit, said)
+}
+
+/// Whether `said` holds exactly the line `line` on stderr.
+fn said_line(said: &[(Stream, String)], line: &str) -> bool {
+    said.iter().any(|(stream, text)| *stream == Stream::Err && text == line)
+}
+
+#[test]
+fn a_command_that_commits_and_leaves_more_brings_all_of_it_back() {
+    let script = format!("echo changed > a.txt && {SCRIPT_GIT} commit -q -am moved && echo x > new.txt");
+
+    let (case, commit, said) = ran_script("back-commit-and-more", &script);
+
+    let back = case.back_commit().expect("the back ref is pushed");
+    assert_eq!(case.shown("%P", &back), commit, "its only parent is the snapshot");
+    let bare = format!("--git-dir={}", case.bare());
+    assert_eq!(git(&[&bare, "show", &format!("{back}:a.txt")]), "changed");
+    assert_eq!(git(&[&bare, "show", &format!("{back}:new.txt")]), "x");
+    assert!(said_line(&said, &gate_wire::back_uncommitted_line(None)), "{said:?}");
+}
+
+#[test]
+fn a_command_that_commits_everything_brings_it_back() {
+    let script = format!("echo changed > a.txt && echo x > new.txt && git add -A && {SCRIPT_GIT} commit -q -m all");
+
+    let (case, commit, said) = ran_script("back-commit-all", &script);
+
+    let back = case.back_commit().expect("the back ref is pushed");
+    assert_eq!(case.shown("%P", &back), commit);
+    let bare = format!("--git-dir={}", case.bare());
+    assert_eq!(git(&[&bare, "show", &format!("{back}:a.txt")]), "changed");
+    assert_eq!(git(&[&bare, "show", &format!("{back}:new.txt")]), "x");
+    assert!(said_line(&said, &gate_wire::back_uncommitted_line(None)), "{said:?}");
+}
+
+#[test]
+fn a_command_that_commits_and_reverts_brings_nothing_back() {
+    let script = format!("echo changed > a.txt && {SCRIPT_GIT} commit -q -am moved && {SCRIPT_GIT} revert --no-edit HEAD >/dev/null");
+
+    let (case, _, said) = ran_script("back-commit-revert", &script);
+
+    assert!(!case.has_back_ref(), "no back commit: {said:?}");
+    assert!(!said_line(&said, &gate_wire::back_uncommitted_line(None)), "{said:?}");
+    assert!(!said_line(&said, &gate_wire::back_left_line(None)), "{said:?}");
+}
+
+#[test]
+fn a_command_that_leaves_another_commit_says_its_changes_stay() {
+    let script = format!("git checkout -q --orphan other && echo other > a.txt && git add -A && {SCRIPT_GIT} commit -q -m other");
+
+    let (case, commit, said) = ran_script("back-other-commit", &script);
+
+    let back = case.back_commit().expect("the back ref is pushed");
+    assert_ne!(case.shown("%P", &back), commit, "not made on the snapshot");
+    assert!(said_line(&said, &gate_wire::back_left_line(None)), "{said:?}");
+    assert!(!said_line(&said, &gate_wire::back_uncommitted_line(None)), "{said:?}");
+}
+
+#[test]
+fn a_command_on_an_unborn_branch_gets_a_back_commit_with_no_parent() {
+    let (case, _, said) = ran_script("back-unborn", "git checkout -q --orphan other && echo changed > a.txt");
+
+    let back = case.back_commit().expect("the back ref is pushed");
+    assert_eq!(case.shown("%P", &back), "", "it has no parent");
+    assert!(said_line(&said, &gate_wire::back_left_line(None)), "{said:?}");
+    assert!(!said_line(&said, &gate_wire::back_none_line(NONCE)), "{said:?}");
+}
+
+#[test]
+fn a_pair_run_whose_sibling_is_left_unborn_still_names_both_back_commits() {
+    let case = Case::new("back-pair-unborn");
+
+    let (_, _, status, err) = case.pair_ran("echo x > new.txt && git -C ../lib checkout -q --orphan other && echo y > ../lib/made.txt");
+
+    assert_eq!(status, 0, "{err:?}");
+    let main_back = case.back_commit().expect("the main back ref is pushed");
+    let lib_bare = case.lib_bare();
+    let lib_back = Case::back_ref_in(&lib_bare).expect("the sibling's back ref is pushed");
+    let named = gate_wire::back_commits_line(&[("repo", Some(&main_back)), ("lib", Some(&lib_back))]);
+    assert!(err.contains(&named), "{err:?}");
+    let bare = format!("--git-dir={lib_bare}");
+    assert_eq!(git(&[&bare, "show", "-s", "--format=%P", &lib_back]), "", "the sibling's has no parent");
+    assert!(err.contains(&gate_wire::back_left_line(Some("lib"))), "{err:?}");
+}
+
+#[test]
+fn a_pair_run_with_one_repo_left_elsewhere_says_only_that_line() {
+    let case = Case::new("back-pair-one-left");
+    let script = format!(
+        "echo changed > a.txt && {SCRIPT_GIT} commit -q -am app && git -C ../lib checkout -q --orphan other && \
+         echo y > ../lib/b.txt && git -C ../lib add -A && {SCRIPT_GIT} -C ../lib commit -q -m lib"
+    );
+
+    let (_, _, status, err) = case.pair_ran(&script);
+
+    assert_eq!(status, 0, "{err:?}");
+    assert!(err.contains(&gate_wire::back_left_line(Some("lib"))), "{err:?}");
+    assert!(!err.contains(&gate_wire::back_left_line(Some("repo"))), "{err:?}");
+    assert!(!err.contains(&gate_wire::back_uncommitted_line(Some("repo"))), "{err:?}");
+}
+
+#[test]
+fn a_pair_run_whose_sibling_commits_everything_brings_both_back() {
+    let case = Case::new("back-pair-commits");
+    let script = format!("echo x > new.txt && echo y > ../lib/made.txt && git -C ../lib add -A && {SCRIPT_GIT} -C ../lib commit -q -m lib");
+
+    let (main, lib, status, err) = case.pair_ran(&script);
+
+    assert_eq!(status, 0, "{err:?}");
+    let main_back = case.back_commit().expect("the main back ref is pushed");
+    assert_eq!(case.shown("%P", &main_back), main);
+    let lib_bare = case.lib_bare();
+    let lib_back = Case::back_ref_in(&lib_bare).expect("the sibling's back ref is pushed");
+    let bare = format!("--git-dir={lib_bare}");
+    assert_eq!(git(&[&bare, "show", "-s", "--format=%P", &lib_back]), lib);
+    assert_eq!(git(&[&bare, "show", &format!("{lib_back}:made.txt")]), "y");
+    assert!(err.contains(&gate_wire::back_uncommitted_line(Some("lib"))), "{err:?}");
+    assert!(!err.contains(&gate_wire::back_uncommitted_line(Some("repo"))), "{err:?}");
 }
 
 #[test]
