@@ -731,8 +731,8 @@ pub(crate) fn push(request: &PushRequest, environment: &Environment, console: &m
             }
         }
     }
-    swept(&ssh, environment, console);
     clear_push_pending(&prepared.bin, &prepared.raw_version, console);
+    swept(&ssh, environment, console);
     status
 }
 
@@ -740,11 +740,11 @@ pub(crate) fn push(request: &PushRequest, environment: &Environment, console: &m
 const CLEAR_LOCK_RETRY: Duration = Duration::from_millis(200);
 const CLEAR_LOCK_BOUND: Duration = Duration::from_secs(10);
 
-/// Clears the push-pending marker in `bin` ([`installed::PUSH_PENDING_FILE`]) once a push of the gate `raw_version`
-/// ended, under `bin`'s `push.lock`, tried again every [`CLEAR_LOCK_RETRY`] for up to [`CLEAR_LOCK_BOUND`] while an
-/// install holds it: a marker naming that version goes, saying nothing; one naming another build, a later install's,
-/// stays, said; none is nothing. A marker that cannot be read or removed, or a lock never taken, is said and left to
-/// expire. The push's status is never changed by any of it.
+/// Clears the push-pending marker in `bin` ([`installed::PUSH_PENDING_FILE`]) once a push of the gate `raw_version` has
+/// sent it to every builder, before the prune sweep, under `bin`'s `push.lock`, tried again every [`CLEAR_LOCK_RETRY`]
+/// for up to [`CLEAR_LOCK_BOUND`] while an install holds it: a marker naming that version goes, saying nothing; one
+/// naming another build, a later install's, stays, said; none is nothing. A marker that cannot be read or removed, or a
+/// lock never taken, is said and left to expire. The push's status is never changed by any of it.
 fn clear_push_pending(bin: &Path, raw_version: &str, console: &mut Console) {
     let cleared = lock_to_clear(bin).and_then(|lock| {
         let ended = cleared_under_lock(bin, raw_version, console);

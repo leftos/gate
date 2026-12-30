@@ -260,6 +260,12 @@ fn a_push_prunes_a_gone_worktree_s_key_from_the_builders() {
             .contains(&format!("gate: remote {HOST} pruned {SWEPT_KEY} (worktree gone)\n")),
         "the sweep's line is said on stderr: {outcome:?}"
     );
+    assert!(
+        outcome
+            .stderr
+            .contains(&format!("gate: prune: {HOST}: pruning 1 key of an ended worktree\n")),
+        "how many keys go to the builder is said on stderr: {outcome:?}"
+    );
 }
 
 #[test]
@@ -784,6 +790,28 @@ fn a_push_clears_the_push_pending_marker_of_its_build() {
 
     assert_installed(&case, &outcome);
     assert!(!marker.exists(), "the marker of the build the push sent is gone: {outcome:?}");
+}
+
+/// A routed run waits on the marker, so it goes once the builders hold the build and not after the sweep.
+#[test]
+fn a_push_clears_the_push_pending_marker_before_its_sweep() {
+    let case = push_case("a_push_clears_the_push_pending_marker_before_its_sweep");
+    seed_gone_record(&case);
+    let marker = write_push_pending(&case, version());
+    let release = case.folder().join("release");
+    let steps = steps(&case, &["ok", &format!("hold {}", shown(&release))]);
+    let mut command = push_command(&case, &steps, FAKE_SSH, &[]);
+    command.env("GATE_STATE_DIR", case.root());
+
+    let running = start(command);
+    running.wait_until("the sweep's prune call is in progress", || calls(&steps) == ["push", "prune"]);
+    let left = marker.exists();
+    // The held call is let go before any assertion, so a failing one leaves no process waiting.
+    fs::write(&release, "").expect("the release file can be written");
+    let outcome = running.finish();
+
+    assert!(!left, "the marker is gone while the sweep's prune call is still in progress: {outcome:?}");
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
 }
 
 #[test]

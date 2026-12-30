@@ -1,4 +1,4 @@
-//! The detached PC prune sweep a routed run or push starts.
+//! The detached PC prune sweep a routed run starts. `gate push` runs the sweep itself and starts none.
 
 use std::ffi::OsString;
 use std::fs;

@@ -224,7 +224,7 @@ Test-seams builds accept hidden options on `cutover`: `--test-poll-ms`, `--test-
 
 ### `gate push`
 
-`gate push` takes no words; its usage line is `       gate push`, after `gate cutover`. A word prints `gate: unexpected argument <word>` and any option, `--state-dir` included, prints `gate: unknown option <opt>`, each followed by the usage, exit 2. It reads `%LOCALAPPDATA%` only; `GATE_STATE_DIR` is ignored. What it does is [Install](#install); this is what it says.
+`gate push` takes no words; its usage line is `       gate push`, after `gate cutover`. A word prints `gate: unexpected argument <word>` and any option, `--state-dir` included, prints `gate: unknown option <opt>`, each followed by the usage, exit 2. It reads `%LOCALAPPDATA%` only and ignores `GATE_STATE_DIR`, except in its prune sweep, which finds the state root as [`gate prune`](#gate-prune) does. What it does is [Install](#install); this is what it says.
 
 It copies the installed `%LOCALAPPDATA%\gate\bin\gate.exe` and the desktop helper `gate-desktop-helper.exe` beside it to each builder, one after another, in the order `host` then `hosts` of `remote.json` ([remote.json](#remotejson)), into the builder's admin-owned `C:\Program Files\gate\bin` (so the builder's ssh session runs elevated), and registers the desktop task there by running the builder's installed `gate box register-desktop`.
 
@@ -232,7 +232,7 @@ A macOS `builders` entry is pushed to after them, by building its `gate-box` fro
 
 The routing file must be one routing accepts, so `repos` and the other keys are checked as routing checks them. Every builder is tried, whatever happened to an earlier one. The exit is 1 if any builder failed or nothing could be pushed, else 0; a registration that failed is said on that builder's line and does not change the exit.
 
-After the last builder, whatever each one's result, it runs the PC's prune sweep as `gate prune --builders --quiet` does, through the ssh it called the builders with, its lines on stderr as [`gate prune`](#gate-prune) says them. A push with no worktree records says nothing of it, and the sweep's status never changes the push's exit.
+After the last builder, whatever each one's result, and once it has cleared the push-pending marker (below), it runs the PC's prune sweep as `gate prune --builders --quiet` does, through the ssh it called the builders with, its lines on stderr as [`gate prune`](#gate-prune) says them. A push with no worktree records says nothing of it, and the sweep's status never changes the push's exit.
 
 With nothing to push or nowhere to push it, `gate push` tries no builder, prints one line on stderr and exits 1:
 
@@ -302,7 +302,7 @@ A note on stderr never fails the push: `push: <host>: no slot count written: <wh
 
 `push: <host>: could not stop the version read of <path>: <message>` says a version read past its bound could not be killed (the read still gives no version).
 
-Last of all, after the prune sweep, a push that got past reading the installed files (a partial failure included) clears the push-pending marker `tools/install.ps1` wrote ([Install](#install)), under this PC's `push.lock` (tried again for up to 10 s while an install holds it). A marker naming the version this push sent is removed, saying nothing.
+After the last builder and before the prune sweep, a push that got past reading the installed files (a partial failure included) clears the push-pending marker `tools/install.ps1` wrote ([Install](#install)), under this PC's `push.lock` (tried again for up to 10 s while an install holds it). A marker naming the version this push sent is removed, saying nothing.
 
 A marker naming another build stays, with `push: left the push-pending marker for gate <v>: this push sent gate <raw_version>` on stderr; one that cannot be read, removed or locked for is left with `push: could not clear the push-pending marker: <why>; it expires within 10 minutes`. The push's exit never changes for it, and a push refused before any builder (the refusals above) leaves the marker.
 
@@ -746,7 +746,7 @@ The barrier, the sessions and the gated verbs are the box's ([The box side](#the
 
 - With no option it raises the barrier, or raises it again, and waits. `--lift` lifts the barrier, whoever raised it; the waiting tickets stay and are admitted in arrival order. `--status` says how the drain stands and changes nothing.
 - The builder is the one `remote.json`'s `host` names, else the one `--builder <host>` names, which must be a builder `remote.json` lists. No line names the builder.
-- It reads `%LOCALAPPDATA%` only, as `gate push` does; `GATE_STATE_DIR` and `--state-dir` do not apply. It takes no slot and writes no claim, journal line or log.
+- It reads `%LOCALAPPDATA%` only; `GATE_STATE_DIR` and `--state-dir` do not apply. It takes no slot and writes no claim, journal line or log.
 
 It calls the builder's `gate box drain --stdin` over ssh, the `ssh` of `remote.json` when it names one, else found along the gate's own `PATH`, with the payload `{"Root","Action"}` (`payload::drain_word`), `Action` being `raise`, `status` or `lift`. Each call is bounded at 120 s and ended by Ctrl+C. Every line goes to stderr.
 
@@ -836,7 +836,9 @@ Anything else is unknown and the record is kept: `gate: prune: kept {key}: canno
 
 A later sweep that finds it gone less than an hour after `goneSince` says `gate: prune: {key}: {root} gone since {goneSince}; its builders are pruned once it has been gone an hour`. A sweep that finds a marked worktree live again writes the record back without `goneSince`, saying nothing. A write that fails says `gate: cannot write {path}: {error}` and the sweep exits 1.
 
-**The builders.** Once a record has been gone an hour, its key goes to every builder `remote.json` lists, `host`, each `hosts` entry, then each `builders` entry no `hosts` alias names, routed or not, one at a time. A call is `gate box prune --root {root} --keys {key}...` over ssh, found along the gate's own `PATH`, with no `--stdin`, at most 50 keys a call and bounded at 300 s; a builder whose root has a space is not called.
+**The builders.** Once a record has been gone an hour, its key goes to every builder `remote.json` lists, `host`, each `hosts` entry, then each `builders` entry no `hosts` alias names, routed or not, one at a time. A call is `gate box prune --root {root} --keys {key}...` over ssh, found along the gate's own `PATH`, with no `--stdin`, at most 10 keys a call and bounded at 300 s; a builder whose root has a space is not called.
+
+Before a builder's first call the sweep says `gate: prune: {host}: pruning {n} keys of ended worktrees` (`1 key of an ended worktree` for one), and after each answered call while keys remain, `gate: prune: {host}: {done} of {n} keys sent`, `--quiet` or not. A builder whose root has a space gets neither line, and one that the sweep stops calling (below) gets no further progress line.
 
 Each line the box says is passed on, its stamp taken off and its text escaped: a line of a swept key becomes `gate: remote {host} {line}` and any other `gate: remote {host}: {line}`, `{host}` being the builder's alias.
 

@@ -271,7 +271,8 @@ fn a_key_every_builder_pruned_has_its_pc_files_refs_and_record_removed() {
     assert_eq!(
         outcome.stderr,
         format!(
-            "gate: remote builder-1 pruned {KEY} (worktree gone)\ngate: remote builder-2 pruned {KEY} (worktree gone)\n\
+            "gate: prune: builder-1: pruning 1 key of an ended worktree\ngate: remote builder-1 pruned {KEY} (worktree gone)\n\
+             gate: prune: builder-2: pruning 1 key of an ended worktree\ngate: remote builder-2 pruned {KEY} (worktree gone)\n\
              gate: prune: removed {KEY} ({root})\n"
         ),
         "{outcome:?}"
@@ -299,7 +300,10 @@ fn a_key_one_builder_held_keeps_its_shared_files_and_record_and_loses_the_pruned
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(
         outcome.stderr,
-        format!("gate: remote builder-1 kept {KEY}: in use\ngate: remote builder-2 pruned {KEY} (worktree gone)\n"),
+        format!(
+            "gate: prune: builder-1: pruning 1 key of an ended worktree\ngate: remote builder-1 kept {KEY}: in use\n\
+             gate: prune: builder-2: pruning 1 key of an ended worktree\ngate: remote builder-2 pruned {KEY} (worktree gone)\n"
+        ),
         "{outcome:?}"
     );
     assert!(all_there(&files.host), "the holding builder keeps its own files");
@@ -594,7 +598,8 @@ fn a_gone_worktree_past_the_age_is_pruned_on_every_builder_and_said_with_each_al
     assert_eq!(
         second.stderr,
         format!(
-            "gate: remote builder-1 pruned {KEY} (worktree gone)\ngate: remote builder-2 pruned {KEY} (worktree gone)\n\
+            "gate: prune: builder-1: pruning 1 key of an ended worktree\ngate: remote builder-1 pruned {KEY} (worktree gone)\n\
+             gate: prune: builder-2: pruning 1 key of an ended worktree\ngate: remote builder-2 pruned {KEY} (worktree gone)\n\
              gate: prune: removed {KEY} ({root})\n"
         ),
         "{second:?}"
@@ -656,8 +661,9 @@ fn an_unreachable_builder_fails_the_sweep_and_the_other_is_still_pruned() {
     assert_eq!(
         outcome.stderr,
         format!(
-            "gate: remote builder-1 could not be reached: ssh: connect to host builder-1 port 22: Connection refused\n\
-             gate: remote builder-2 pruned {KEY} (worktree gone)\n"
+            "gate: prune: builder-1: pruning 1 key of an ended worktree\n\
+             gate: remote builder-1 could not be reached: ssh: connect to host builder-1 port 22: Connection refused\n\
+             gate: prune: builder-2: pruning 1 key of an ended worktree\ngate: remote builder-2 pruned {KEY} (worktree gone)\n"
         ),
         "{outcome:?}"
     );
@@ -677,8 +683,8 @@ fn a_box_that_refuses_the_verb_keeps_the_key_without_failing() {
     assert_eq!(
         outcome.stderr,
         format!(
-            "gate: remote builder-1 kept {KEY}: its box cannot prune by key\n\
-             gate: remote builder-2 kept {KEY}: its box cannot prune by key\n"
+            "gate: prune: builder-1: pruning 1 key of an ended worktree\ngate: remote builder-1 kept {KEY}: its box cannot prune by key\n\
+             gate: prune: builder-2: pruning 1 key of an ended worktree\ngate: remote builder-2 kept {KEY}: its box cannot prune by key\n"
         ),
         "{outcome:?}"
     );
@@ -697,8 +703,8 @@ fn a_key_the_box_says_nothing_of_is_kept_and_fails() {
     assert_eq!(
         outcome.stderr,
         format!(
-            "gate: remote builder-1 kept {KEY}: its box said nothing of it\n\
-             gate: remote builder-2 kept {KEY}: its box said nothing of it\n"
+            "gate: prune: builder-1: pruning 1 key of an ended worktree\ngate: remote builder-1 kept {KEY}: its box said nothing of it\n\
+             gate: prune: builder-2: pruning 1 key of an ended worktree\ngate: remote builder-2 kept {KEY}: its box said nothing of it\n"
         ),
         "{outcome:?}"
     );
@@ -717,7 +723,10 @@ fn a_held_work_lock_keeps_the_key_without_failing() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(
         outcome.stderr,
-        format!("gate: remote builder-1 kept {KEY}: in use\ngate: remote builder-2 pruned {KEY} (worktree gone)\n"),
+        format!(
+            "gate: prune: builder-1: pruning 1 key of an ended worktree\ngate: remote builder-1 kept {KEY}: in use\n\
+             gate: prune: builder-2: pruning 1 key of an ended worktree\ngate: remote builder-2 pruned {KEY} (worktree gone)\n"
+        ),
         "{outcome:?}"
     );
     assert!(one.exists(), "the held key's work folder stays");
@@ -795,11 +804,81 @@ fn a_builder_root_with_a_space_is_refused_and_fails_the_sweep() {
     assert_eq!(
         outcome.stderr,
         format!(
-            "gate: remote builder-1 cannot prune: its root {} has a space\ngate: remote builder-2 pruned {KEY} (worktree gone)\n",
+            "gate: remote builder-1 cannot prune: its root {} has a space\n\
+             gate: prune: builder-2: pruning 1 key of an ended worktree\ngate: remote builder-2 pruned {KEY} (worktree gone)\n",
             shown(&spaced)
         ),
         "{outcome:?}"
     );
     assert_eq!(calls(&steps), ["prune"], "the builder with the space is not called");
     assert!(!two.exists(), "the other builder's work folder is gone");
+}
+
+/// A routing file naming `builder-1` alone.
+const ONE_BUILDER: &str = r#"{"host": "builder-1", "repos": {"app": ["*"]}}"#;
+
+/// `count` worktree records of ended worktrees of one repo, gone long enough for their builder to be called, each with its
+/// work folder on `builder-1`; their keys, in the order the sweep sends them.
+fn many_gone(case: &Case, count: usize) -> Vec<String> {
+    write_remote_json(case, ONE_BUILDER);
+    let (_, common) = gone_worktree(case);
+    let folder = case.root().join("remote");
+    fs::create_dir_all(&folder).expect("the records' folder can be made");
+    (0..count)
+        .map(|at| {
+            let key = format!("app-000000{at:02}");
+            let record = json!({
+                "v": 1,
+                "root": shown(&case.folder().join(format!("gone-{at}"))),
+                "commonDir": common,
+                "repo": "app",
+                "lastRouted": "2026-10-27T00:00:00Z",
+                "goneSince": LONG_GONE,
+            });
+            fs::write(folder.join(format!("{key}.worktree")), record.to_string()).expect("the record can be written");
+            fs::create_dir_all(builder_root(case, "builder-1").join("work").join(&key)).expect("the work folder can be made");
+            key
+        })
+        .collect()
+}
+
+#[test]
+fn a_sweep_of_many_keys_says_how_far_it_is() {
+    let case = prune_case("prune_many_keys");
+    let keys = many_gone(&case, 11);
+    let steps = ssh_steps(&case, "ssh", &ANSWERS);
+
+    let outcome = pruned(&case, &steps, &[]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["prune", "prune"], "{outcome:?}");
+    let said = keys
+        .iter()
+        .map(|key| format!("gate: remote builder-1 pruned {key} (worktree gone)\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let (first, second) = said.split_at(said.len() - said.len() / keys.len());
+    let expected = format!(
+        "gate: prune: builder-1: pruning 11 keys of ended worktrees\n\
+         {first}gate: prune: builder-1: 10 of 11 keys sent\n{second}"
+    );
+    assert!(outcome.stderr.starts_with(&expected), "{outcome:?}");
+    assert_eq!(outcome.stderr.matches("keys sent").count(), 1, "{outcome:?}");
+}
+
+#[test]
+fn a_stopped_builder_says_no_progress() {
+    let case = prune_case("prune_stopped_no_progress");
+    many_gone(&case, 11);
+    let steps = ssh_steps(&case, "ssh", &["fail-host"]);
+
+    let outcome = pruned(&case, &steps, &[]);
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_eq!(calls(&steps), ["prune"], "the builder is not called again: {outcome:?}");
+    assert!(
+        outcome.stderr.starts_with("gate: prune: builder-1: pruning 11 keys of ended worktrees\n"),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stderr.contains("keys sent"), "{outcome:?}");
 }

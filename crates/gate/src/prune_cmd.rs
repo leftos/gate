@@ -39,8 +39,9 @@ const LEAST_AGE: Duration = Duration::from_hours(1);
 const BOUND: Duration = Duration::from_secs(300);
 /// How long `git worktree list` may take.
 const GIT_BOUND: Duration = Duration::from_secs(30);
-/// The most keys one keyed prune call carries, as the box takes them.
-const MOST_KEYS: usize = 50;
+/// The keys one keyed prune call carries: few enough that a call ends well inside [`BOUND`] on a builder that deletes
+/// slowly.
+const KEYS_A_CALL: usize = 10;
 /// What a line the box refuses a keyed prune's words with starts with, once its stamp is taken off.
 const BOX_REFUSAL: &str = "gate: box prune ";
 /// What every line of the box's prune starts with, once its stamp is taken off.
@@ -499,8 +500,9 @@ enum Stopped {
     Unreachable,
 }
 
-/// Sends `keys` to `builder` through `transport`, at most [`MOST_KEYS`] a call ([`calls_of`]), saying each answer
-/// with its alias; what it did with each key. A builder whose root has a space is not called.
+/// Sends `keys` to `builder` through `transport`, at most [`KEYS_A_CALL`] a call ([`calls_of`]), saying how many keys
+/// it sends, each answer with its alias and how far it is after each answered call but the last; what it did with each
+/// key. A builder whose root has a space is not called.
 fn builder_swept(
     transport: &dyn Transport,
     builder: &Builder,
@@ -517,37 +519,63 @@ fn builder_swept(
         ));
         return keys.iter().map(|key| (key.clone(), Outcome::Failed)).collect();
     }
+    console.err(&format!("gate: prune: {host}: pruning {}", keys_of_ended(keys.len())));
     let mut answered = Vec::new();
     let mut stopped = None;
+    let mut sent = 0;
     for (chunk, line) in calls_of(&profile.line(BoxVerb::Prune), profile.root(), keys) {
         if let Some(stopped) = stopped {
             answered.extend(kept_all(&host, chunk, stopped, console));
             continue;
         }
-        let program = transport.call(&builder.alias, &line, Wire::Plain);
-        match called(&program, place).map(|output| answer_of(&host, chunk, &output)) {
-            Ok(Answer::Said { lines, keyed }) => {
-                for line in lines {
-                    console.err(&line);
-                }
-                answered.extend(keyed);
-            }
-            Ok(Answer::Refused(why)) => {
-                console.err(&format!("gate: remote {host} could not prune: {why}"));
-                answered.extend(chunk.iter().map(|key| (key.clone(), Outcome::Failed)));
-            }
-            Ok(Answer::TooOld) => {
-                stopped = Some(Stopped::TooOld);
-                answered.extend(kept_all(&host, chunk, Stopped::TooOld, console));
-            }
-            Ok(Answer::Unreachable(why)) | Err(why) => {
-                console.err(&format!("gate: remote {host} could not be reached: {why}"));
-                stopped = Some(Stopped::Unreachable);
-                answered.extend(kept_all(&host, chunk, Stopped::Unreachable, console));
-            }
+        let (keyed, stop) = call_swept(transport, &builder.alias, (chunk, &line), place, console);
+        answered.extend(keyed);
+        stopped = stop;
+        sent += chunk.len();
+        if stopped.is_none() && sent < keys.len() {
+            console.err(&format!("gate: prune: {host}: {sent} of {} keys sent", keys.len()));
         }
     }
     answered
+}
+
+/// `count` keys of ended worktrees, in words.
+fn keys_of_ended(count: usize) -> String {
+    if count == 1 {
+        "1 key of an ended worktree".to_owned()
+    } else {
+        format!("{count} keys of ended worktrees")
+    }
+}
+
+/// Makes the one keyed prune call `line` of `chunk` to the builder `alias` through `transport`, saying its answer; what
+/// it did with each key, and why the builder is called no more, if it is not.
+fn call_swept(
+    transport: &dyn Transport,
+    alias: &str,
+    (chunk, line): (&[String], &str),
+    place: &ProgramPlace,
+    console: &mut Console,
+) -> (Vec<(String, Outcome)>, Option<Stopped>) {
+    let host = escaped(alias);
+    let program = transport.call(alias, line, Wire::Plain);
+    match called(&program, place).map(|output| answer_of(&host, chunk, &output)) {
+        Ok(Answer::Said { lines, keyed }) => {
+            for line in lines {
+                console.err(&line);
+            }
+            (keyed, None)
+        }
+        Ok(Answer::Refused(why)) => {
+            console.err(&format!("gate: remote {host} could not prune: {why}"));
+            (chunk.iter().map(|key| (key.clone(), Outcome::Failed)).collect(), None)
+        }
+        Ok(Answer::TooOld) => (kept_all(&host, chunk, Stopped::TooOld, console), Some(Stopped::TooOld)),
+        Ok(Answer::Unreachable(why)) | Err(why) => {
+            console.err(&format!("gate: remote {host} could not be reached: {why}"));
+            (kept_all(&host, chunk, Stopped::Unreachable, console), Some(Stopped::Unreachable))
+        }
+    }
 }
 
 /// Each key of `chunk` as a builder `host` that `stopped` keeps it, said when its box cannot prune by key.
@@ -564,10 +592,10 @@ fn kept_all(host: &str, chunk: &[String], stopped: Stopped, console: &mut Consol
     chunk.iter().map(|key| (key.clone(), outcome)).collect()
 }
 
-/// The keyed prune calls of `keys` to a builder whose box line is `line` and whose root is `root`: each [`MOST_KEYS`]
+/// The keyed prune calls of `keys` to a builder whose box line is `line` and whose root is `root`: each [`KEYS_A_CALL`]
 /// keys, in order, with the line that sends them, the words not quoted.
 fn calls_of<'k>(line: &str, root: &str, keys: &'k [String]) -> Vec<(&'k [String], String)> {
-    keys.chunks(MOST_KEYS)
+    keys.chunks(KEYS_A_CALL)
         .map(|chunk| (chunk, format!("{line} --root {root} --keys {}", chunk.join(" "))))
         .collect()
 }
@@ -702,8 +730,7 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::{
-        Answer, GitAt, Listing, MOST_KEYS, Outcome, Outcomes, answer_of, box_key, calls_of, compared, drive_root, listing, merged, said_of,
-        sweep_call,
+        Answer, GitAt, Listing, Outcome, Outcomes, answer_of, box_key, calls_of, compared, drive_root, listing, merged, said_of, sweep_call,
     };
     use crate::remote::git::ProgramOutput;
 
@@ -806,17 +833,17 @@ mod tests {
     }
 
     #[test]
-    fn keys_go_at_most_fifty_a_call() {
-        let many: Vec<String> = (0..=MOST_KEYS).map(|at| format!("k-{at}")).collect();
+    fn keys_go_at_most_ten_a_call() {
+        let many: Vec<String> = (0..11).map(|at| format!("k-{at}")).collect();
         let calls = calls_of(r#""C:\gate.exe" box prune"#, r"D:\root", &many);
         let lines: Vec<&String> = calls.iter().map(|(_, line)| line).collect();
         let sizes: Vec<usize> = calls.iter().map(|(chunk, _)| chunk.len()).collect();
-        assert_eq!(sizes, [50, 1], "51 keys are two calls, each carrying its own keys");
+        assert_eq!(sizes, [10, 1], "11 keys are two calls, each carrying its own keys");
         let first = lines.first().map(|line| line.split(' ').count());
-        assert_eq!(first, Some(6 + 50), "the exe, box, prune, --root, the root and --keys, then 50 keys");
+        assert_eq!(first, Some(6 + 10), "the exe, box, prune, --root, the root and --keys, then 10 keys");
         assert_eq!(
             lines.get(1).map(|line| line.as_str()),
-            Some(r#""C:\gate.exe" box prune --root D:\root --keys k-50"#)
+            Some(r#""C:\gate.exe" box prune --root D:\root --keys k-10"#)
         );
     }
 
