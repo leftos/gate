@@ -73,6 +73,7 @@ const RESTORE_LOCK_POLL: Duration = Duration::from_millis(100);
 /// How long a run waits for the restore lock another run holds before it is refused.
 const RESTORE_LOCK_WAIT: Duration = Duration::from_mins(5);
 
+use gate_router::GATE_FOLDER_MARK;
 use gate_wire::pre_restore_line;
 pub(crate) use gate_wire::tools_line;
 
@@ -517,8 +518,8 @@ fn refused_tools(request: &Request<'_>, line: &str, beat: &Beat<'_>, console: &m
 const PRE_RESTORE: &str = "restore for the framework override";
 
 /// Restores the run's framework override before its command, when it has a `PreRestore`: the box's own `dotnet` run with
-/// those words in `place`, in the job of the sent restore ([`sent_restore_job_name`], as the two never run at once) and
-/// with the command's token and environment, as it evaluates the repo's `MSBuild`. The command then keeps its
+/// those words, their folder mark as `place`, in `place`, in the job of the sent restore ([`sent_restore_job_name`], as
+/// the two never run at once) and with the command's token and environment, as it evaluates the repo's `MSBuild`. The command then keeps its
 /// `--no-restore`, as the builder's implicit restore would not restore a framework a property sets. `Ok` when there is
 /// none or it passed; else `Err` with the status the run ends on, its lines already said: 75 with the `tools` tag and
 /// [`pre_restore_line`] when it failed or could not start, so the PC runs the command itself, whose own restore already
@@ -528,7 +529,8 @@ pub(crate) fn update_pre(request: &Request<'_>, place: &Path, beat: &Beat<'_>, c
     let Some(words) = &request.pre_restore else {
         return Ok(());
     };
-    let words: Vec<OsString> = words.iter().map(OsString::from).collect();
+    let folder = place.to_string_lossy();
+    let words: Vec<OsString> = words.iter().map(|word| OsString::from(word.replace(GATE_FOLDER_MARK, &folder))).collect();
     let one = OneRestore {
         words: &words,
         called: PRE_RESTORE,

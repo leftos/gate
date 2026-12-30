@@ -118,6 +118,23 @@ fn a_framework_override_restore_that_cannot_start_refuses_the_run_tools_and_runs
 }
 
 #[test]
+fn a_pre_restore_word_s_folder_mark_becomes_the_run_s_folder() {
+    let case = Case::new("box_pre_restore_folder_mark");
+    let mut payload = pre_restore_payload(&case, &["dotnet", "build", "p.csproj", "--no-restore"]);
+    payload["PreRestore"] = json!(["restore", "p.csproj", "-p:Custom={gate-folder}/a.targets"]);
+    let stub = stub_dotnet_words(&case, 0, false);
+
+    let run = run_box_with_path(&case, &payload, Some(&path_for_run(&[stub])));
+
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let called = dotnet_word_lines(&case);
+    let restored = called.first().expect("the restore ran");
+    let expected = format!("-p:Custom={}/a.targets", field(&payload, "Work"));
+    assert!(restored.contains(&expected), "the word starts with the run's folder: {restored}");
+    assert!(!restored.contains("{gate-folder}"), "{restored}");
+}
+
+#[test]
 fn a_framework_override_restore_runs_after_the_tool_restore_and_before_the_command() {
     let case = Case::new("box_pre_restore_after_tools");
     let mut payload = box_payload(&case, "k", &["dotnet", "build", "p.csproj", "--no-restore"]);

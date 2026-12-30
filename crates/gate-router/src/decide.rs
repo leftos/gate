@@ -18,7 +18,11 @@ use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
 use crate::windows::{WINDOWS_NAME, WindowsChange};
 
+mod pre_restore;
 mod rerank;
+
+pub use pre_restore::pre_restore_words;
+use pre_restore::with_pre_restore;
 
 /// The line said when `--no-build` was dropped from the builder's words.
 pub const DROPPED_NO_BUILD_LINE: &str = "gate: dropped --no-build: the last build may have run on the other machine";
@@ -140,14 +144,6 @@ const VALUE_OPTIONS: [&str; 18] = [
 const VALUE_SPELLINGS: [&[&str]; 4] = [&CONFIGURATION_OPTIONS, &FRAMEWORK_OPTIONS, &RUNTIME_OPTIONS, &VALUE_OPTIONS];
 /// The spellings of the package source option, which a cross build carries with the framework.
 const SOURCE_OPTIONS: [&str; 2] = ["-s", "--source"];
-/// The source option a pre-restore carries with its value ([`pre_restore_carried`]).
-const SOURCE_OPTION: &str = "--source";
-/// The spellings of the switch a pre-restore carries alone ([`pre_restore_carried`]).
-const USE_CURRENT_RUNTIME: [&str; 2] = ["--use-current-runtime", "--ucr"];
-/// The property whose override a routed dotnet command's builder restores before it ([`pre_restore_words`]).
-const TARGET_FRAMEWORK: &str = "TargetFramework";
-/// The dotnet verb a pre-restore runs ([`pre_restore_words`]).
-const RESTORE_VERB: &str = "restore";
 /// The dotnet build and test options beyond [`VALUE_OPTIONS`] that take the next word as their value when written
 /// without `=` or `:`, which only the cross build reads ([`cross_plan`]); an option in none of [`CROSS_VALUE_SPELLINGS`]
 /// and [`NO_VALUE_OPTIONS`] keeps a build from its cross build ([`unknown_option`]).
@@ -2516,13 +2512,7 @@ fn ended(config: &Config, matched: Matched, given: &[String], facts: &dyn Facts)
         carried,
     };
     let mut run = remote_run(config, matched, subfolder, given, facts)?;
-    mark_carried_properties(&mut run.words, &marks);
-    if let Some(plan) = &mut run.send {
-        mark_carried_properties(&mut plan.words, &marks);
-    }
-    if let Some(cross) = &mut run.cross_build {
-        mark_carried_properties(&mut cross.words, &marks);
-    }
+    mark_run(&mut run, &marks);
     let Carried { main, siblings } = marks.carried;
     run.inputs.extend(main.into_iter().map(|file| format!("{CARRIED_INPUT}{file}")));
     for (sibling, files) in run.siblings.iter_mut().zip(siblings) {
@@ -2609,6 +2599,21 @@ impl Marks {
     fn names_carried(&self, named: &str) -> bool {
         tree_path(&self.prefix, &self.siblings, named)
             .is_some_and(|(tree, path)| self.carried.of(tree).iter().any(|file| file.eq_ignore_ascii_case(&path)))
+    }
+}
+
+/// Marks ([`mark_carried_properties`]) each list of words `run` sends to the builder: the command's, its send's, its
+/// cross build's and its pre-restore's.
+fn mark_run(run: &mut RemoteRun, marks: &Marks) {
+    mark_carried_properties(&mut run.words, marks);
+    if let Some(plan) = &mut run.send {
+        mark_carried_properties(&mut plan.words, marks);
+    }
+    if let Some(cross) = &mut run.cross_build {
+        mark_carried_properties(&mut cross.words, marks);
+    }
+    if let Some(words) = &mut run.pre_restore {
+        mark_carried_properties(words, marks);
     }
 }
 
@@ -5294,81 +5299,6 @@ pub fn without_no_restore(words: Vec<String>) -> Vec<String> {
         .filter(|(index, word)| !(own.contains(index) && word == NO_RESTORE))
         .map(|(_, word)| word)
         .collect()
-}
-
-/// The words after `dotnet` of the restore the builder runs before a routed dotnet command that keeps its `--no-restore`,
-/// as the builder's implicit restore does not restore a target framework a property sets: `restore <target>`, then each
-/// of the command's own words after its verb that a restore reads ([`pre_restore_carried`]), in their order.
-///
-/// `Some` only for a direct dotnet command (its first non-empty word's file name without extension is `dotnet`, not a
-/// wrapping script's) whose own words name no response file, whose verb is one of [`NO_RESTORE_DROP_VERBS`], whose own
-/// words hold `--no-restore` and set `TargetFramework` ([`sets_property`]), which names a project or solution file, or
-/// a folder as its `--project` value ([`dotnet_target`]), and of whose carried words none is empty. `None` for every
-/// other command, one naming a positional folder or no target among them, whose `--no-restore` [`without_no_restore`]
-/// drops.
-#[must_use]
-pub fn pre_restore_words(words: &[String]) -> Option<Vec<String>> {
-    let direct = first_word(words).is_some_and(|(_, word)| names_program(word, DOTNET));
-    let own = &words[dotnet_own(words).filter(|_| direct)?];
-    let wanted = verb_in(own, &NO_RESTORE_DROP_VERBS) && own.iter().any(|word| word == NO_RESTORE) && sets_property(own, TARGET_FRAMEWORK);
-    let (DotnetTarget::Project(target) | DotnetTarget::Solution(target)) = dotnet_target(words).filter(|_| wanted)?;
-    if target.is_empty() {
-        return None;
-    }
-    let mut restore = vec![RESTORE_VERB.to_owned(), target];
-    let mut at = verb_at(own)? + 1;
-    while at < own.len() {
-        let (carried, taken) = pre_restore_carried(own, at);
-        restore.extend(carried);
-        at += taken;
-    }
-    restore.iter().all(|word| !word.is_empty()).then_some(restore)
-}
-
-/// A routed command's builder words after their `--no-build` drop, and its pre-restore: `--no-restore` kept beside the
-/// pre-restore when there is one ([`pre_restore_words`]), else dropped as ever ([`without_no_restore`]).
-fn with_pre_restore(words: Vec<String>) -> (Vec<String>, Option<Vec<String>>) {
-    match pre_restore_words(&words) {
-        Some(pre_restore) => (words, Some(pre_restore)),
-        None => (without_no_restore(words), None),
-    }
-}
-
-/// What the pre-restore ([`pre_restore_words`]) carries of the dotnet command's own word at `at` (`own`, its dotnet word
-/// first), and how many words that reads: a property word starting with `-` or `/` in each form [`property_list`]
-/// reads, as written, a two-word one with its next word; a configuration in each spelling [`build_settings`] reads as
-/// `-p:Configuration=<c>`; a runtime or `--source` with its value, as written; `--use-current-runtime` or `--ucr`.
-/// Nothing of any other word, a bare one such as an option's value among them, one word read.
-fn pre_restore_carried(own: &[String], at: usize) -> (Vec<String>, usize) {
-    let word = &own[at];
-    let next = own.get(at + 1);
-    let switch = word.starts_with(['-', '/']);
-    if (switch && property_list(word, None).is_some()) || USE_CURRENT_RUNTIME.contains(&word.as_str()) {
-        return (vec![word.clone()], 1);
-    }
-    if switch && property_list(word, next).is_some() {
-        return (own[at..at + 2].to_vec(), 2);
-    }
-    if let Some((configuration, taken)) = spelled_value(word, next, &CONFIGURATION_OPTIONS) {
-        return (vec![format!("-p:Configuration={configuration}")], taken);
-    }
-    match spelled_value(word, next, &RUNTIME_OPTIONS).or_else(|| spelled_value(word, next, &[SOURCE_OPTION])) {
-        Some((_, taken)) => (own[at..at + taken].to_vec(), taken),
-        None => (Vec::new(), 1),
-    }
-}
-
-/// The value `word` gives an option spelled as one of `spellings`, as [`option_value`] reads it, and how many words
-/// that reads: `next` for the spelling alone (two), the text after `=` or `:` for `-c=X` or `-c:X` (one).
-fn spelled_value(word: &str, next: Option<&String>, spellings: &[&str]) -> Option<(String, usize)> {
-    spellings.iter().find_map(|spelling| {
-        if word == *spelling {
-            return next.map(|next| (next.clone(), 2));
-        }
-        word.strip_prefix(spelling)
-            .and_then(|after| after.strip_prefix(['=', ':']))
-            .map(|value| (value.to_owned(), 1))
-    })
 }
 
 /// Writes the first non-empty word `./name` when it is a bare name (no separator, drive or `.`/`..`) of a file in the

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use gate_wire::{Refusal, build_server_settings, pre_restore_line, refused_line, tools_line};
 use sha2::{Digest, Sha256};
 
-use crate::command::{signals_reset, stopped_line, stopped_why};
+use crate::command::{signals_reset, stopped_line, stopped_why, with_folder};
 use crate::console::{Forwarding, GAT, LineSink, Output, Stamp, Stream};
 use crate::files::{self, HeldLock};
 use crate::git::CLOSED_STATUS;
@@ -266,9 +266,9 @@ fn refused_tools<S: LineSink>(request: &Request<'_>, line: &str, output: &Output
 const PRE_RESTORE: &str = "restore for the framework override";
 
 /// Restores the run's framework override before its command, when it has a `PreRestore`: the box's own `dotnet` run
-/// with those words in `place`, along `along` and with the caller's `Env` pairs and the build-server settings of the
-/// command's run `gate-box-<nonce>` ([`restored`]), after the tool restore and under its group record and job, as the
-/// two run one after the other. The command then keeps its `--no-restore`, as `dotnet`'s implicit restore would not
+/// with those words, their folder mark as `place`, in `place`, along `along` and with the caller's `Env` pairs and the
+/// build-server settings of the command's run `gate-box-<nonce>` ([`restored`]), after the tool restore and under its
+/// group record and job, as the two run one after the other. The command then keeps its `--no-restore`, as `dotnet`'s implicit restore would not
 /// restore a framework a property sets. `Ok` when there is none or it exited 0.
 ///
 /// # Errors
@@ -288,6 +288,7 @@ pub(crate) fn update_pre<S: LineSink + 'static>(
     let Some(words) = &request.pre_restore else {
         return Ok(());
     };
+    let words = with_folder(words, place);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let run = format!("gate-box-{}", request.nonce);
     let restoring = Restoring {

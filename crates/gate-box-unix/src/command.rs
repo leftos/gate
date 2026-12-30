@@ -1038,8 +1038,8 @@ pub(crate) fn removed_if_held<S: LineSink>(record: &str, lock: &HeldLock, output
     }
 }
 
-/// `words` with [`GATE_FOLDER_MARK`] replaced by `folder`, the folder the command runs in.
-fn with_folder(words: &[String], folder: &Path) -> Vec<String> {
+/// `words` with [`GATE_FOLDER_MARK`] replaced by `folder`, the folder their `dotnet` or command runs in.
+pub(crate) fn with_folder(words: &[String], folder: &Path) -> Vec<String> {
     let folder = folder.to_string_lossy();
     words.iter().map(|word| word.replace(GATE_FOLDER_MARK, &folder)).collect()
 }

@@ -8,6 +8,7 @@ mod decide;
 mod edit;
 mod key;
 mod like;
+mod pre_restore;
 mod rewrite;
 mod spare;
 mod support;

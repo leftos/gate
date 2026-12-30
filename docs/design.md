@@ -3165,9 +3165,11 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   The one exception is a routed direct command whose own words set `TargetFramework` by a property (`-p:TargetFramework=`, in any spelling the router reads) and name a project or solution file, or a `--project` folder: dotnet's implicit restore does not restore a framework a property sets (NETSDK1005), so the builder's words keep `--no-restore` and the payload gains `PreRestore`, the words after `dotnet` of a restore the box runs first.
 
-  They are `restore <target>`, then the command's property words (prefixed), `-c` rewritten as `-p:Configuration=`, `-r` or `--runtime`, `--source`, and `--use-current-runtime` or `--ucr`, taken before the revision stamp, so the restore never sees the stamped revision or the path map.
+  They are `restore <target>`, then the command's property words (prefixed), `-c` rewritten as `-p:Configuration=`, `-r` or `--runtime`, `--source`, `--use-current-runtime` or `--ucr`, and, for every verb but `format`, `--arch` and `--os` as written and `-a` as `--arch` with its value, beside `-r` too. They are taken before the revision stamp, so the restore never sees the stamped revision or the path map, and a carried file's property word is marked as the command's is (below).
 
-  Never `-f`, `-s`, a bare word (an option's value) or a word after `--`. A carried word that is empty means no pre-restore and the drop above. A wrapped pwsh command, `TargetFrameworks`, a warm-up, a positional folder and a command with no target keep the drop (`pre_restore_words` in `gate-router`'s `decide.rs`).
+  Never `-f`, `-s` (no dotnet verb reads it as a package source), a bare word (an option's value) or a word after `--`. A carried word that is empty, an empty `--arch`, `-a` or `--os` value among them, means no pre-restore and the drop above. A wrapped pwsh command, `TargetFrameworks`, a warm-up, a positional folder and a command with no target keep the drop (`pre_restore_words` in `gate-router`'s `decide/pre_restore.rs`).
+
+  SDK 8's `restore` refuses `--os`, so there a pre-restore carrying it fails and the box refuses the run `tools` (below), which sends it elsewhere.
 
   The PC's own words and a run that falls back keep it, and so do a sent build's kept `--no-build` words, which restore nothing. A commit stage's hooks run inside `git commit`, out of the router's reach, so they need `.gate/stage.toml` instead.
 
@@ -3482,7 +3484,9 @@ A command that names none of those, whose first positional word is a folder that
 
   `git check-ignore` runs first on a candidate's own project files, so a tracked candidate never walks. An ignored project or solution file at the root, and any file that is not a project or solution (a `.rsp`, a `.runsettings`, a source file), is sent by name. A `.targets` or `.props` file carries, besides itself, the existing files its text names (`named_files`): each quoted relative path of its text without comments, resolved from its own folder, a `..` allowed, a leading `$(MSBuildThisFileDirectory)` dropped, and each file a scanned file among them names in turn, breadth first and once each. A list in one value counts each of its `;` pieces. A project or solution file and a folder named that way carry nothing, and a wildcard stays local saying `the build reads the wildcard <value>, which the gate does not follow`. A named file that is a link or junction, lies in a nested repository, or has a name the inputs never send stays local saying `gate: not routed: <path> is gitignored and its files cannot be sent: the inputs never send <file>` (or the link, nested or read reason).
 
-  A property value (`-p:`, `/p:`, `-property:`, `/property:`, `--property:`, in any letter case, joined by `:` or standing as the next word after the switch alone or after the switch and its `:`, as `-p:` `Name=value`) whose piece names a carried file is routed as `{gate-folder}/<path>` (`mark_carried_properties`, `GATE_FOLDER_MARK`, re-exported by `gate-wire`), in the run's words, its send plan and its cross build. The box replaces the mark with the folder the command runs in (`gate box run`, and `with_folder` in `gate-box-unix`), since MSBuild reads such a value from the project's folder or the importing file's.
+  A property value (`-p:`, `/p:`, `-property:`, `/property:`, `--property:`, in any letter case, joined by `:` or standing as the next word after the switch alone or after the switch and its `:`, as `-p:` `Name=value`) whose piece names a carried file is routed as `{gate-folder}/<path>` (`mark_carried_properties`, `GATE_FOLDER_MARK`, re-exported by `gate-wire`), in the run's words, its send plan, its cross build and its pre-restore (`mark_run`).
+
+  The box replaces the mark with the folder the command runs in, in the pre-restore's words too (`gate box run`, and `with_folder` in `gate-box-unix`), since MSBuild reads such a value from the project's folder or the importing file's.
 
   An ignored project or solution file below the root carries its folder's gitignored files, as does a folder candidate. The sweep is recursive and skips `bin` and `obj` below the swept folder, links and junctions, nested repositories, the forms the inputs pipeline excludes, and files past `PATH_DEPTH_LIMIT` parts.
 
@@ -5074,7 +5078,7 @@ A `run` payload also holds `Command` (or, for a warm-up, `WarmCommands` and `War
 
 `FailureOutputs` is a list of globs read like `Outputs`; an older box ignores it.
 
-It may also hold the optional `PreRestore` (a non-empty list of non-empty texts: the words after `dotnet` of the restore a routed command's framework override needs before it, [Routing](#routing); never in a warm-up's payload) and the commit stage's `CommitStage` and `Head` (below).
+It may also hold the optional `PreRestore` (a non-empty list of non-empty texts: the words after `dotnet` of the restore a routed command's framework override needs before it, which may hold the folder mark, [Routing](#routing); never in a warm-up's payload) and the commit stage's `CommitStage` and `Head` (below).
 
 A `PreRestore` that is not such a list is a usage error, `gate: box payload PreRestore must be a non-empty list of non-empty texts`, and a warm-up payload that sets one is refused, `gate: box payload asks a warm-up for PreRestore`, both exit 2 (`gate_wire::Payload::pre_restore`).
 
@@ -6154,7 +6158,7 @@ Built verbs:
 
   It prints `gate: restoring {project} on the builder for the sent build` before and `gate: dotnet restore of {project} took {n} s` after. A restore that fails prints `gate: remote restore of {project} failed (status {status})`, one that cannot start `gate: remote could not start the dotnet restore of {project}: {message}`, and either then the `sent` refusal tag and `gate: remote build sent to work folder {key} cannot run: the builder could not restore {project}`. A record that cannot be read prints `gate: remote could not read the sent-build record: {why}`, then the tag and `gate: remote build sent to work folder {key} cannot run: its sent-build record cannot be read`. The client says the dropped line and runs the dropped words on the builder; it never falls back to a run here.
 
-  The framework override's restore (`update_pre` in `boxside/tools.rs`) runs after the tool restore and the sent restore and before the package restore and the stage preparation, when the payload holds a `PreRestore`: the box's `dotnet` with those words, in the folder the command runs in, in the same `{job}-sent-restore` job (the two never run at once), with the command's restricted token and base environment. The command then keeps its `--no-restore`.
+  The framework override's restore (`update_pre` in `boxside/tools.rs`) runs after the tool restore and the sent restore and before the package restore and the stage preparation, when the payload holds a `PreRestore`: the box's `dotnet` with those words, their folder mark replaced by the folder the command runs in, in that folder, in the same `{job}-sent-restore` job (the two never run at once), with the command's restricted token and base environment. The command then keeps its `--no-restore`.
 
   It prints `gate: restore for the framework override took <n.n> s` after it. A restore that fails prints `gate: remote restore for the framework override failed (status <n>)`, one that cannot start `gate: remote could not start the restore for the framework override: <why>`, and either then the `tools` refusal tag and `gate: remote work folder <key> could not restore its framework override` (`gate_wire::pre_restore_line`), status 75, so the PC tries the next builder or runs the command itself.
 
@@ -7162,7 +7166,9 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   A restore ended by a signal, a `box stop` among them, says `gate: remote tool restore failed (signal <n>)` and ends 1 with no tag.
 
-  The framework override's restore (`PreRestore`, [Routing](#routing)) runs after the tool restore and before the package restore: `dotnet <PreRestore>` in the place folder, as the leader of a process group of its own recorded in `<Work>.tools.pgid` (job `<Job>-tools`), with the login `PATH`, `TMPDIR`, `NUGET_SCRATCH`, the caller's `Env` pairs (which may replace either) and the gate's build-server settings (run id `gate-box-<nonce>`), its streams forwarded like the tool restore's.
+  The framework override's restore (`PreRestore`, [Routing](#routing)) runs after the tool restore and before the package restore: `dotnet <PreRestore>`, each folder mark in the words replaced by the place folder, in that folder. It is the leader of a process group of its own recorded in `<Work>.tools.pgid` (job `<Job>-tools`).
+
+  It runs with the login `PATH`, `TMPDIR`, `NUGET_SCRATCH`, the caller's `Env` pairs (which may replace either) and the gate's build-server settings (run id `gate-box-<nonce>`), its streams forwarded like the tool restore's.
 
   It says `gate: restore for the framework override took <n.n> s`. A nonzero exit says `gate: remote restore for the framework override failed (status <n>)`, a start that failed `gate: remote could not start the restore for the framework override: <why>`, and either then the `tools` refusal tag and `gate: remote work folder <key> could not restore its framework override`, status 75.
 
