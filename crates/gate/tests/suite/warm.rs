@@ -25,7 +25,7 @@ use crate::remote_client::{
 use crate::routing::{CONTROL_C_EXIT, HOST, path_map, repo, routed_case};
 use crate::support::{
     ANSWERING, Case, FAKE_SSH, GATE, GATE_VARIABLE, Go, LOCAL_REASON, Outcome, PREFLIGHT_SEAMS_VARIABLE, Running, STEPS_VARIABLE, build_version,
-    calls, events, finish, git, heavy_words, junction, log_texts, nothing_back, shown, ssh_steps, start, wait_until, write_remote_json,
+    calls, events, finish, git, heavy_words, hold_folder_mutex, junction, log_texts, nothing_back, shown, ssh_steps, start, write_remote_json,
 };
 
 /// The routing git limit and drain no machine reaches, so a starved gate still finds its worktree.
@@ -684,6 +684,25 @@ fn held_cap(case: &Case) -> fs::File {
     hold(&path)
 }
 
+/// The file a warm-up of the case writes when it finds the cap held (`--test-warm-cap-reached`).
+fn cap_reached(case: &Case) -> PathBuf {
+    case.root().join("cap-reached")
+}
+
+/// Starts the scripted warm-up of `case` of the steps file `steps` while the case holds the cap, and returns it once it
+/// has found the cap held.
+fn scripted_queued(case: &Case, steps: &str, background: bool) -> Running {
+    let reached = cap_reached(case);
+    let file = shown(&reached);
+    let mut extra = vec!["--test-warm-wait-ms", "3600000", "--test-warm-cap-reached", file.as_str()];
+    if background {
+        extra.push("--background");
+    }
+    let running = start(warm_command(case, steps, &extra));
+    running.wait_until("the warm-up finds the cap held", || reached.exists());
+    running
+}
+
 #[test]
 fn a_warm_up_kept_from_the_cap_past_the_wait_is_recorded_refused() {
     let case = warm_case("warm-cap");
@@ -701,6 +720,22 @@ fn a_warm_up_kept_from_the_cap_past_the_wait_is_recorded_refused() {
     assert!(!call.exists(), "no call is made");
 }
 
+/// `gate prune` finds a work folder's warm-up files by its worktree record alone, so a warm-up that never begins, in a
+/// worktree no run has used, leaves one beside its lock and record.
+#[test]
+fn a_warm_up_refused_at_the_cap_leaves_a_worktree_record() {
+    let case = warm_case("warm-cap-worktree-record");
+    let cap = held_cap(&case);
+    assert!(!worktree_record_path(&case).exists(), "no run has used the worktree");
+
+    let outcome = warm(&case, &steps(&case, &["warmed"]), &["--test-warm-wait-ms", "1"]);
+    drop(cap);
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert!(worktree_record_path(&case).exists(), "{outcome:?}");
+    assert_eq!(record_builders(&case), Vec::<String>::new(), "it lists no builder");
+}
+
 #[test]
 fn a_warm_up_whose_routing_entry_changes_while_it_waits_is_withdrawn() {
     for background in [false, true] {
@@ -708,12 +743,7 @@ fn a_warm_up_whose_routing_entry_changes_while_it_waits_is_withdrawn() {
         let call = case.folder().join("call.json");
         let cap = held_cap(&case);
         let steps = steps(&case, &[&format!("record {}", shown(&call)), "warmed"]);
-        let mut extra = vec!["--test-warm-wait-ms", "3600000"];
-        if background {
-            extra.push("--background");
-        }
-        let running = start(warm_command(&case, &steps, &extra));
-        wait_until("the warm-up waits on the cap", || record(&case).is_some());
+        let running = scripted_queued(&case, &steps, background);
         let routing = json!({
             "host": HOST,
             "repos": { repo(&case): ["*tool*"] },
@@ -727,7 +757,7 @@ fn a_warm_up_whose_routing_entry_changes_while_it_waits_is_withdrawn() {
         let line = format!("gate: warm: remote.json's entry for {} changed\n", repo(&case));
         let expected = if background { (Some(0), String::new()) } else { (Some(2), line) };
         assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
-        assert_eq!(record(&case), None, "the record is deleted");
+        assert_eq!(record(&case), None, "no record");
         assert!(!call.exists(), "nothing is sent");
     }
 }
@@ -813,12 +843,7 @@ fn waiting_on_the_cap(name: &str, background: bool, before: impl FnOnce(&Case), 
     let call = case.folder().join("call.json");
     let cap = held_cap(&case);
     let steps = steps(&case, &[&format!("record {}", shown(&call)), "warmed"]);
-    let mut extra = vec!["--test-warm-wait-ms", "3600000"];
-    if background {
-        extra.push("--background");
-    }
-    let running = start(warm_command(&case, &steps, &extra));
-    wait_until("the warm-up waits on the cap", || record(&case).is_some());
+    let running = scripted_queued(&case, &steps, background);
     meanwhile(&case);
     drop(cap);
     let outcome = running.finish();
@@ -846,7 +871,7 @@ fn a_warm_up_whose_siblings_change_while_it_waits_says_so() {
         let line = format!("gate: warm: the siblings of {} changed while the warm-up waited\n", repo(&case));
         let expected = if background { (Some(0), String::new()) } else { (Some(2), line) };
         assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
-        assert_eq!(record(&case), None, "the record is deleted");
+        assert_eq!(record(&case), None, "no record");
         assert!(!call.exists(), "nothing is sent");
     }
 }
@@ -872,7 +897,7 @@ fn a_warm_up_whose_sibling_vanishes_while_it_waits_is_withdrawn() {
         let line = format!("gate: warm: the siblings of {} changed while the warm-up waited\n", repo(&case));
         let expected = if background { (Some(0), String::new()) } else { (Some(2), line) };
         assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
-        assert_eq!(record(&case), None, "the record is deleted");
+        assert_eq!(record(&case), None, "no record");
         assert!(!call.exists(), "nothing is sent");
     }
 }
@@ -904,7 +929,7 @@ fn a_warm_up_whose_sibling_check_fails_at_the_recheck_is_refused() {
             (Some(2), line),
             "said in the background too: {outcome:?}"
         );
-        assert_eq!(record(&case), None, "the record is deleted");
+        assert_eq!(record(&case), None, "no record");
         assert!(!call.exists(), "nothing is sent");
     }
 }
@@ -1099,25 +1124,31 @@ fn held_run(case: &Case, name: &str, log: &str, command: &[&str]) -> (Running, G
     (run, go)
 }
 
-/// Starts the warm-up of `case` while `run` holds the work folder's key, runs `meanwhile` once the warm-up has taken
-/// its own lock and written its record (so it waits on the key), lets the run go, and returns the warm-up's steps
-/// file and outcome.
-fn while_the_key_is_held(case: &Case, run: (Running, Go), background: bool, meanwhile: impl FnOnce(&Case)) -> (PathBuf, Outcome) {
-    let (held, go) = run;
+/// Waits until `warm`, a warm-up of the state root of `case` whose key is held, has taken the cap, so it is at its key.
+fn wait_at_the_key(case: &Case, warm: &Running) {
+    let cap = case.root().join("remote").join("warm.lock");
+    warm.wait_until("the warm-up takes the cap", || cap.exists() && !free(&cap));
+}
+
+/// The case worktree's own work-folder key.
+fn base_key(case: &Case) -> String {
+    work_folder_key(&git(case, &["rev-parse", "--show-toplevel"]))
+}
+
+/// Starts the warm-up of `case` while the case holds the work folder's key, as a brief holder does, runs `meanwhile`
+/// once the warm-up is at the key, lets the key go, and returns the warm-up's steps file and outcome.
+fn while_the_key_is_held(case: &Case, background: bool, meanwhile: impl FnOnce(&Case)) -> (PathBuf, Outcome) {
+    let held = hold_folder_mutex(case, &base_key(case));
     let steps = ssh_steps(case, "warm-key-wait", &["ok", "ok"]);
     let mut extra = vec!["--test-warm-wait-ms", "3600000"];
     if background {
         extra.push("--background");
     }
     let warm = start(warm_client(case, &steps, &extra));
-    warm.wait_until("the warm-up's lock and record", || {
-        warm_entry(case, "lock").is_some_and(|lock| record(case).is_some() && !free(&lock))
-    });
+    wait_at_the_key(case, &warm);
     meanwhile(case);
-    fs::write(go.path(), "").expect("the go file can be made");
-    let outcome = warm.finish();
-    let _ = held.finish();
-    (steps, outcome)
+    drop(held);
+    (steps, warm.finish())
 }
 
 #[test]
@@ -1200,28 +1231,26 @@ fn a_warm_up_lists_its_builder_on_the_worktree_record() {
 }
 
 #[test]
-fn a_real_client_warm_up_withdrawn_when_consent_goes_is_deleted() {
+fn a_real_client_warm_up_is_withdrawn_when_consent_goes() {
     for background in [false, true] {
         let case = warm_client_case(if background { "warm-real-consent-bg" } else { "warm-real-consent" });
-        let held = held_run(&case, "run", "run.log", &[r".\tool.exe", "out", "ran there"]);
 
-        let (steps, outcome) = while_the_key_is_held(&case, held, background, |case| routing_with(case, &json!(null)));
+        let (steps, outcome) = while_the_key_is_held(&case, background, |case| routing_with(case, &json!(null)));
 
         let line = format!("gate: warm: {} has not consented to warm-ups in remote.json\n", repo(&case));
         let expected = if background { (Some(0), String::new()) } else { (Some(2), line) };
         assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
-        assert_eq!(record(&case), None, "the record is deleted");
+        assert_eq!(record(&case), None, "no record");
         assert!(calls(&steps).is_empty(), "nothing is sent: {outcome:?}");
     }
 }
 
 #[test]
-fn a_real_client_warm_up_withdrawn_when_the_host_changes_is_deleted() {
+fn a_real_client_warm_up_is_withdrawn_when_the_host_changes() {
     for background in [false, true] {
         let case = warm_client_case(if background { "warm-real-host-bg" } else { "warm-real-host" });
-        let held = held_run(&case, "run", "run.log", &[r".\tool.exe", "out", "ran there"]);
 
-        let (steps, outcome) = while_the_key_is_held(&case, held, background, |case| {
+        let (steps, outcome) = while_the_key_is_held(&case, background, |case| {
             let routing = json!({ "host": "other-builder", "repos": { repo(case): ["*tool*"] }, "warmup": [repo(case)] });
             write_remote_json(case, &routing.to_string());
         });
@@ -1233,7 +1262,7 @@ fn a_real_client_warm_up_withdrawn_when_the_host_changes_is_deleted() {
             (Some(2), line.to_owned())
         };
         assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
-        assert_eq!(record(&case), None, "the record is deleted");
+        assert_eq!(record(&case), None, "no record");
         assert!(calls(&steps).is_empty(), "nothing is sent: {outcome:?}");
     }
 }
@@ -1245,9 +1274,8 @@ fn a_real_client_warm_up_sends_the_file_read_late() {
     let changed = "commands = [[\"tool.exe\", \"out\", \"late\"]]\n";
     let late = warmup_hash(changed.as_bytes());
     assert_ne!(early, late, "the file really changed");
-    let held = held_run(&case, "run", "run.log", &[r".\tool.exe", "out", "ran there"]);
 
-    let (steps, outcome) = while_the_key_is_held(&case, held, false, |case| warmup_file(case, changed.as_bytes()));
+    let (steps, outcome) = while_the_key_is_held(&case, false, |case| warmup_file(case, changed.as_bytes()));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(calls(&steps), ["preflight", "run"], "{outcome:?}");
@@ -1314,50 +1342,122 @@ fn a_real_client_warm_up_that_drops_before_the_marker_is_recorded_refused() {
     assert_failed(&outcome, record(&case).as_ref(), "refused", "the connection to the builder was lost");
 }
 
+/// The bytes of the case's warm-up record and log.
+fn left_files(case: &Case) -> [Vec<u8>; 2] {
+    let [record, log] = left_paths(case);
+    [record, log].map(|path| fs::read(path).expect("the warm-up's file can be read"))
+}
+
+/// The paths of the case's warm-up record and log.
+fn left_paths(case: &Case) -> [PathBuf; 2] {
+    let (state, key) = (case.root(), base_key(case));
+    [
+        gate_state::v1::warm_record_path(&state, &key),
+        gate_state::v1::warm_log_path(&state, &key),
+    ]
+}
+
+/// Runs a warm-up of `case` that passes, so its record and log stand and its builder is listed on the worktree record.
+fn warmed_once(case: &Case) {
+    let steps = ssh_steps(case, "earlier", &["ok", "ok"]);
+    let outcome = finish(warm_client(case, &steps, &[]));
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+}
+
+/// Starts the warm-up of `worktree` under the state root of `case`, whose cap the case holds, its waits the ones it has
+/// outside the suite, and returns it once it has found the cap held.
+fn queued_unseamed(case: &Case, worktree: &Case, steps: &Path, extra: &[&str]) -> Running {
+    let reached = worktree.folder().join("ssh").join("cap-reached");
+    let _ = fs::remove_file(&reached);
+    let file = shown(&reached);
+    let mut words = vec!["--test-warm-cap-reached", file.as_str()];
+    words.extend(extra);
+    let warm = start(warm_client_at(worktree, &case.root(), steps, &words));
+    warm.wait_until("the warm-up finds the cap held", || reached.exists());
+    warm
+}
+
+/// A run that keeps the key past the warm-up's short try of it is left the work folder: the warm-up ends, the earlier
+/// record and log as they were, and another worktree's warm-up, queued on the cap all the while, passes while the run
+/// goes on. The try is the one a warm-up has outside the suite, so a try as long as the file's ceiling hangs the case.
+///
+/// Either of the two may take the cap first once the case lets it go. Only a round whose other warm-up had sent nothing by
+/// the end of the first shows it queued behind the first's try, so the rounds go on until one does.
 #[test]
-fn a_real_client_warm_up_whose_key_is_held_past_the_wait_is_refused() {
-    let case = warm_client_case("warm-real-key-past");
-    let (held, go) = held_run(&case, "run", "run.log", &[r".\tool.exe", "out", "ran there"]);
-    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+fn a_real_client_warm_up_whose_key_a_run_holds_ends_without_warming() {
+    for background in [false, true] {
+        let case = warm_client_case(if background { "warm-real-key-run-bg" } else { "warm-real-key-run" });
+        let other = warm_client_case(if background { "warm-real-key-other-bg" } else { "warm-real-key-other" });
+        warmed_once(&case);
+        let before = left_files(&case);
+        let (held, go) = held_run(&case, "run", "run.log", &[r".\tool.exe", "out", "ran there"]);
+        let extra: &[&str] = if background { &["--background"] } else { &[] };
+        let expected = if background {
+            (Some(0), String::new())
+        } else {
+            (Some(1), format!("{KEY_HELD}\n"))
+        };
 
-    let outcome = finish(warm_client(&case, &steps, &["--test-warm-wait-ms", "300"]));
-    fs::write(go.path(), "").expect("the go file can be made");
-    let _ = held.finish();
+        for round in 0.. {
+            let cap = held_cap(&case);
+            let steps = ssh_steps(&case, &format!("first-{round}"), &["ok", "ok"]);
+            let first = queued_unseamed(&case, &case, &steps, extra);
+            let other_steps = ssh_steps(&other, &format!("other-{round}"), &["ok", "ok"]);
+            let second = queued_unseamed(&case, &other, &other_steps, &[]);
+            drop(cap);
 
-    assert_failed(
-        &outcome,
-        record(&case).as_ref(),
-        "refused",
-        "another routed run held the work folder past the wait",
-    );
-    assert!(calls(&steps).is_empty(), "the warm-up sends nothing: {outcome:?}");
-    let lock = warm_entry(&case, "lock").expect("the warm-up made its lock");
-    assert!(free(&lock), "the per-key lock is released");
+            let outcome = first.finish();
+            let queued_behind = calls(&other_steps).is_empty();
+            let passed = second.finish();
+
+            assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
+            assert!(calls(&steps).is_empty(), "the warm-up sends nothing: {outcome:?}");
+            assert_eq!(left_files(&case), before, "the earlier record and log are untouched");
+            assert_eq!(passed.code, Some(0), "another worktree's warm-up has the cap: {passed:?}");
+            assert_eq!(calls(&other_steps), ["preflight", "run"], "{passed:?}");
+            if queued_behind {
+                break;
+            }
+        }
+        let lock = gate_state::v1::warm_lock_path(&case.root(), &base_key(&case));
+        assert!(free(&lock), "the per-key lock is released");
+        fs::write(go.path(), "").expect("the go file can be made");
+        let held = held.finish();
+        assert_eq!(held.code, Some(0), "{held:?}");
+    }
+}
+
+#[test]
+fn a_real_client_warm_up_rides_out_a_brief_holder_of_its_key() {
+    let case = warm_client_case("warm-real-key-brief");
+
+    let (steps, outcome) = while_the_key_is_held(&case, false, |_| {});
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{outcome:?}");
+    assert_eq!(record(&case).expect("a record")["state"], "warm");
 }
 
 #[test]
 fn a_real_client_warm_up_whose_lock_another_warm_up_holds_leaves_the_record_alone() {
     let case = warm_client_case("warm-real-second-holder");
-    let (held, go) = held_run(&case, "run", "run.log", &[r".\tool.exe", "out", "ran there"]);
+    warmed_once(&case);
+    let before = left_files(&case);
+    let held = hold_folder_mutex(&case, &base_key(&case));
     let first_steps = ssh_steps(&case, "first", &["ok", "ok"]);
     let first = start(warm_client(&case, &first_steps, &["--test-warm-wait-ms", "3600000"]));
-    first.wait_until("the first warm-up's lock and record", || {
-        warm_entry(&case, "lock").is_some_and(|lock| record(&case).is_some() && !free(&lock))
-    });
-    let record_path = warm_entry(&case, "json").expect("the first warm-up wrote its record");
-    let before = fs::read(&record_path).expect("the record can be read");
+    wait_at_the_key(&case, &first);
     let second_steps = ssh_steps(&case, "second", &["ok", "ok"]);
 
     let second = finish(warm_client(&case, &second_steps, &[]));
 
     assert_eq!(second.code, Some(1), "{second:?}");
     assert_eq!(second.stderr.trim_end(), "gate: a warm-up of builder is already running", "{second:?}");
-    assert_eq!(fs::read(&record_path).expect("the record can be read"), before, "the record is untouched");
+    assert_eq!(left_files(&case), before, "the record and the log are untouched");
     assert!(calls(&second_steps).is_empty(), "the second warm-up sends nothing");
-    fs::write(go.path(), "").expect("the go file can be made");
+    drop(held);
     let first = first.finish();
     assert_eq!(first.code, Some(0), "the first warm-up passes: {first:?}");
-    let _ = held.finish();
 }
 
 #[test]
@@ -1373,9 +1473,15 @@ fn a_real_client_warm_up_waits_for_the_cap_of_another_worktree() {
         &second_case,
         &first_case.root(),
         &second_steps,
-        &["--test-warm-wait-ms", "3600000"],
+        &[
+            "--test-warm-wait-ms",
+            "3600000",
+            "--test-warm-cap-reached",
+            &shown(&cap_reached(&first_case)),
+        ],
     ));
-    second.wait_until("the second warm-up's record", || records(&first_case).len() == 2);
+    second.wait_until("the second warm-up finds the cap held", || cap_reached(&first_case).exists());
+    assert_eq!(records(&first_case).len(), 1, "a queued warm-up writes no record");
 
     fs::write(go.path(), "").expect("the go file can be made");
     let first = first.finish();
@@ -1394,6 +1500,273 @@ fn a_real_client_warm_up_waits_for_the_cap_of_another_worktree() {
     assert_eq!(box_warm(&first_case).as_deref(), Some(hash.as_str()));
     assert_eq!(box_warm(&second_case).as_deref(), Some(hash.as_str()));
     assert!(free(&first_case.root().join("remote").join("warm.lock")), "the cap is released");
+}
+
+/// What a warm-up says as it ends without warming because a run holds the key.
+const KEY_HELD: &str = "gate: warm: another run of this worktree holds its work folder; this warm-up ends without warming";
+/// What a warm-up says as it ends without warming because a run used the folder on the builder while it was queued.
+const USED_SINCE: &str = "gate: warm: another run of this worktree has used its work folder on builder since; this warm-up ends without warming";
+
+/// Starts the real-client warm-up of `case`, its calls fed from `steps`, while the case holds the cap, with `extra`
+/// words, and returns it once it has found the cap held.
+fn queued_warm_up(case: &Case, steps: &Path, extra: &[&str]) -> Running {
+    let reached = cap_reached(case);
+    let file = shown(&reached);
+    let mut words = vec!["--test-warm-wait-ms", "3600000", "--test-warm-cap-reached", file.as_str()];
+    words.extend(extra);
+    let warm = start(warm_client(case, steps, &words));
+    warm.wait_until("the warm-up finds the cap held", || reached.exists());
+    warm
+}
+
+/// Runs a heavy routed run of `case` to its end, which falls back at once if its worktree's own work folder is held, and
+/// asserts it reached the builder. Consent is taken out while it runs, as for [`held_run`].
+fn run_reaches_the_builder(case: &Case, name: &str) {
+    let steps = ssh_steps(case, name, &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "1", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+    routing_with(case, &json!(null));
+    let outcome = finish(client_gate_tuned(
+        case,
+        &format!("{name}.log"),
+        &steps,
+        &tuned,
+        &[r".\tool.exe", "out", "ran"],
+    ));
+    routing_with(case, &json!([repo(case)]));
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(fallbacks(&events(case)), Vec::<&str>::new(), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{outcome:?}");
+}
+
+/// The routed run lists the builder on the worktree record, which named none as the warm-up queued, and ends before the cap
+/// is let go: the warm-up then always finds the folder used.
+#[test]
+fn a_queued_warm_up_leaves_its_work_folder_free() {
+    for background in [false, true] {
+        let case = warm_client_case(if background { "warm-real-queued-bg" } else { "warm-real-queued" });
+        let cap = held_cap(&case);
+        let warm_steps = ssh_steps(&case, "warm", &["ok", "ok"]);
+        let extra: &[&str] = if background { &["--background"] } else { &[] };
+        let warm = queued_warm_up(&case, &warm_steps, extra);
+
+        run_reaches_the_builder(&case, "run");
+        drop(cap);
+        let warm = warm.finish();
+
+        let expected = if background {
+            (Some(0), String::new())
+        } else {
+            (Some(1), format!("{USED_SINCE}\n"))
+        };
+        assert_eq!((warm.code, warm.stderr.clone()), expected, "{warm:?}");
+        assert_eq!(calls(&warm_steps), Vec::<String>::new(), "the warm-up sends nothing: {warm:?}");
+        assert_eq!(record(&case), None, "no record");
+        assert_eq!(warm_entry(&case, "log"), None, "no log");
+    }
+}
+
+/// A builder the worktree record listed before the warm-up queued is no news: a run that uses the folder meanwhile keeps
+/// no later warm-up from it.
+#[test]
+fn a_queued_warm_up_whose_folder_was_in_use_before_still_warms() {
+    let case = warm_client_case("warm-real-queued-listed");
+    warmed_once(&case);
+    assert_eq!(record_builders(&case), [HOST], "listed before");
+    let cap = held_cap(&case);
+    let warm_steps = ssh_steps(&case, "warm", &["ok", "ok"]);
+    let warm = queued_warm_up(&case, &warm_steps, &[]);
+
+    run_reaches_the_builder(&case, "run");
+    drop(cap);
+    let warm = warm.finish();
+
+    assert_eq!(warm.code, Some(0), "{warm:?}");
+    assert_eq!(calls(&warm_steps), ["preflight", "run"], "{warm:?}");
+}
+
+/// A record left saying `warming` by a warm-up that died is deleted as soon as another has its lock, so a run that meets
+/// a held key while that one is queued names no warm-up.
+#[test]
+fn a_queued_warm_up_deletes_a_leftover_warming_record() {
+    let case = warm_client_case("warm-real-leftover");
+    warmed_once(&case);
+    let [path, _] = left_paths(&case);
+    let mut leftover = record(&case).expect("a record");
+    leftover["state"] = json!("warming");
+    fs::write(&path, leftover.to_string()).expect("a leftover record can be written");
+    let cap = held_cap(&case);
+    let warm = queued_warm_up(&case, &ssh_steps(&case, "warm", &["ok", "ok"]), &[]);
+
+    assert_eq!(record(&case), None, "the leftover record is deleted");
+    let key = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "run", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "1", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+    routing_with(&case, &json!(null));
+    let run = finish(client_gate_tuned(&case, "run.log", &steps, &tuned, &[r".\tool.exe", "out", "ran"]));
+    routing_with(&case, &json!([repo(&case)]));
+    drop(key);
+    drop(cap);
+    let waiting = "gate: waiting for this worktree's work folder, which another of its runs holds";
+    assert!(run.stderr.lines().any(|line| line == waiting), "{run:?}");
+    let warm = warm.finish();
+    assert_eq!(warm.code, Some(0), "{warm:?}");
+}
+
+#[test]
+fn a_ctrl_c_while_a_warm_up_is_queued_leaves_the_earlier_record_and_log() {
+    let case = warm_client_case("warm-real-queued-ctrl-c");
+    warmed_once(&case);
+    let before = left_files(&case);
+    let cap = held_cap(&case);
+    let steps = ssh_steps(&case, "warm", &["ok", "ok"]);
+
+    let outcome = finish(warm_client(&case, &steps, &["--test-warm-wait-ms", "3600000", "--test-interrupt-queued"]));
+    drop(cap);
+
+    assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
+    assert!(calls(&steps).is_empty(), "nothing is sent: {outcome:?}");
+    assert_eq!(left_files(&case), before, "the earlier record and log are untouched");
+}
+
+#[test]
+fn a_ctrl_c_while_a_warm_up_tries_its_key_leaves_the_earlier_record_and_log() {
+    let case = warm_client_case("warm-real-key-ctrl-c");
+    warmed_once(&case);
+    let before = left_files(&case);
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    let steps = ssh_steps(&case, "warm", &["ok", "ok"]);
+
+    let outcome = finish(warm_client(
+        &case,
+        &steps,
+        &["--test-warm-wait-ms", "3600000", "--test-interrupt-before-key"],
+    ));
+    drop(held);
+
+    assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
+    assert!(calls(&steps).is_empty(), "nothing is sent: {outcome:?}");
+    assert_eq!(left_files(&case), before, "the earlier record and log are untouched");
+}
+
+#[test]
+fn a_warm_up_killed_while_queued_leaves_the_next_run_its_folder() {
+    let case = warm_client_case("warm-real-killed-queued");
+    warmed_once(&case);
+    let before = left_files(&case);
+    let cap = held_cap(&case);
+    let warm = queued_warm_up(&case, &ssh_steps(&case, "warm", &["ok", "ok"]), &[]);
+
+    warm.kill();
+    drop(cap);
+
+    assert_eq!(left_files(&case), before, "the earlier record and log are untouched");
+    run_reaches_the_builder(&case, "run");
+}
+
+/// The key's holder is the case, not the queued warm-up: a run that may use the later work folders takes the second, and a
+/// light run that keeps to the worktree's own waits past its bound, as behind any holder no claim names.
+#[test]
+fn a_queued_warm_up_is_not_taken_for_the_holder_of_its_key() {
+    let case = warm_client_case("warm-real-queued-not-holder");
+    let key = base_key(&case);
+    let held = hold_folder_mutex(&case, &key);
+    let cap = held_cap(&case);
+    let warm = queued_warm_up(&case, &ssh_steps(&case, "warm", &["ok", "ok"]), &[]);
+    // No consent, as for [`held_run`], and no output globs, which would keep the run to the worktree's own work folder.
+    let routing = json!({ "host": HOST, "repos": { repo(&case): ["*tool*"] }, "outputs": { repo(&case): [] } });
+    write_remote_json(&case, &routing.to_string());
+    let command = [r".\tool.exe", "out", "ran"];
+
+    let steps = ssh_steps(&case, "lanes", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "1"],
+        ..Tuned::default()
+    };
+    let lanes = finish(client_gate_tuned(&case, "lanes.log", &steps, &tuned, &command));
+    assert_eq!(lanes.code, Some(0), "{lanes:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{lanes:?}");
+    let lane = format!("{key}-2");
+    let taken = events(&case)
+        .into_iter()
+        .find(|event| event["event"] == "take")
+        .expect("the run took a slot");
+    assert_eq!(taken["key"], lane.as_str(), "{taken}");
+
+    let steps = ssh_steps(&case, "light", &["ok", "ok"]);
+    let tuned = Tuned {
+        slot: "light",
+        extra: &["--test-key-wait-ms", "100", "--test-remote-wait-ms", "3600000", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+    let light = start(client_gate_tuned(&case, "light.log", &steps, &tuned, &command));
+    light.wait_for_stderr("gate: waiting past the work folder wait: the run holding it has not started on a builder yet");
+    drop(held);
+    let light = light.finish();
+    assert_eq!(light.code, Some(0), "{light:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{light:?}");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "{light:?}");
+    warm.kill();
+    drop(cap);
+}
+
+#[test]
+fn a_run_waits_out_a_warm_up_that_runs_in_its_folder_and_names_it() {
+    let case = warm_client_case("warm-real-running-waited");
+    let go = Go(case.folder().join("ssh").join("go"));
+    let warm_steps = ssh_steps(&case, "warm", &["ok", &format!("hold {}", shown(go.path()))]);
+    let warm = start(warm_client(&case, &warm_steps, &[]));
+    warm.wait_until("the warm-up's run call", || calls(&warm_steps).len() == 2);
+    routing_with(&case, &json!(null));
+    let steps = ssh_steps(&case, "run", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "3600000", "--test-remote-wait-ms", "3600000"],
+        ..Tuned::default()
+    };
+    let run = start(client_gate_tuned(&case, "run.log", &steps, &tuned, &[r".\tool.exe", "out", "ran"]));
+    run.wait_for_stderr("gate: waiting for this worktree's work folder on builder, which a warm-up holds\n");
+
+    fs::write(go.path(), "").expect("the go file can be made");
+    let (warm, run) = (warm.finish(), run.finish());
+
+    assert_eq!((warm.code, run.code), (Some(0), Some(0)), "{warm:?}\n{run:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{run:?}");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "{run:?}");
+}
+
+/// A warm-up killed at its run call leaves a record that says `warming`. The next run, which finds the key held by another,
+/// does not take the dead warm-up for the holder, since nobody holds the warm-up lock.
+#[test]
+fn a_warm_up_killed_at_its_run_call_is_not_taken_for_the_holder_of_its_key() {
+    let case = warm_client_case("warm-real-killed-running");
+    let warm_steps = ssh_steps(&case, "warm", &["ok", &format!("hold {}", never(&case))]);
+    let warm = start(warm_client(&case, &warm_steps, &[]));
+    warm.wait_until("the warm-up's run call", || calls(&warm_steps).len() == 2);
+    warm.kill();
+    assert_eq!(record(&case).expect("a record")["state"], "warming");
+    let held = hold_folder_mutex(&case, &base_key(&case));
+    routing_with(&case, &json!(null));
+    let steps = ssh_steps(&case, "run", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-key-wait-ms", "3600000", "--test-remote-wait-ms", "3600000", "--test-lanes", "1"],
+        ..Tuned::default()
+    };
+
+    let run = start(client_gate_tuned(&case, "run.log", &steps, &tuned, &[r".\tool.exe", "out", "ran"]));
+    run.wait_for_stderr("gate: waiting for this worktree's work folder");
+    drop(held);
+    let run = run.finish();
+
+    let waiting = "gate: waiting for this worktree's work folder, which another of its runs holds";
+    assert!(run.stderr.lines().any(|line| line == waiting), "{run:?}");
+    assert!(!run.stderr.contains("which a warm-up holds"), "{run:?}");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{run:?}");
 }
 
 #[test]

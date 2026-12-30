@@ -8,20 +8,19 @@ use std::{fs, io};
 
 use gate_args::RunRequest;
 use gate_router::{MOST_LANES, RemoteRun, lane_key};
-use gate_state::{FallbackReason, JournalEvent, KernelObject, key_hash, v1};
+use gate_state::{FallbackReason, JournalEvent, KernelObject, key_hash};
 use gate_win32::{AcquireError, Interrupt, NamedMutex, OwnedMutexGuard};
-use jiff::Timestamp;
 
 use crate::console::Console;
-use crate::durations::{Usual, span_text};
+use crate::durations::Usual;
 use crate::remote::drain;
 use crate::remote::{self, KEY_WAIT_SLICE, KeyHold, KeyWait, LaneCall, RemoteCall, RemoteClient, RemoteOutcome};
 use crate::slots::Survey;
 use crate::wait::{self, Uncounted};
-use crate::warm;
 use crate::worktree_record;
 
 use super::commit_stage::StageClock;
+use super::key_holder::{Holder, WarmSaid, holder_now, key_waiting, on_holder, past_bound_line, warm_up_holds};
 use super::remote_call::{CallParts, Remotely, call_of, routed_env, waits_its_ceiling, warmth_of};
 use super::{BRIEF_KEY_WAIT, HOLDER_GRACE, KEY_WAIT, KeyTake, Run, Untaken};
 
@@ -80,8 +79,8 @@ struct KeyPlan<'l> {
     lanes: &'l [String],
     /// Whether the run waits its ceiling out for a holder ([`waits_its_ceiling`]).
     patient: bool,
-    /// Whether a warm-up lock that cannot be probed was said ([`warm_up_holds`]).
-    probe_said: bool,
+    /// What of a warm-up's lock and record that cannot be read was said ([`warm_up_holds`]).
+    warm_said: WarmSaid,
 }
 
 /// When a wait's still-waiting lines are due: every period from the wait's start.
@@ -119,33 +118,10 @@ impl Beat {
     }
 }
 
-/// What the live claims say of the run that holds a work folder.
-enum Holder {
-    /// No live claim names the folder's key: a run writes its claim when it takes its builder slot, so a holder still
-    /// queued for one has none.
-    Unclaimed,
-    /// The holder's claim: the builder it names, and what the holder has left of its usual run time, in seconds, below
-    /// zero once past it; `None` for a claim that carries no usual.
-    Claimed { host: Option<String>, left: Option<f64> },
-    /// No readable live claim names the folder's key, and the claims, or one of them, could not be read, so the holder may
-    /// have a claim all the same.
-    Unread,
-}
-
-impl Holder {
-    /// The builder the holder's claim names; `None` without a claim that names one.
-    fn host(self) -> Option<String> {
-        match self {
-            Holder::Claimed { host, .. } => host,
-            Holder::Unclaimed | Holder::Unread => None,
-        }
-    }
-}
-
 /// What a routed run's wait for its work folder reads of the key's holder once the wait is past its bound
 /// ([`Run::waited_key`]): it waits on while the holder ends soon by its usual run time ([`holder_ends_soon`]), up to the
 /// bound and the run's own ceiling, or, for a run with an `unclaimed` limit, while no claim names the holder, up to that
-/// limit; it falls back busy for a holder whose claim carries no usual.
+/// limit; it falls back busy for a holder whose claim carries no usual, and for a warm-up.
 struct PastBound<'p> {
     /// The work folder's key, whose holder's live claim the wait reads.
     key: &'p str,
@@ -168,6 +144,8 @@ struct PastBound<'p> {
     unclaimed_said: bool,
     /// The reader of the live claims, each problem in reading them said once a wait.
     survey: Survey,
+    /// What of a warm-up's lock and record that cannot be read the run has said.
+    warm_said: &'p WarmSaid,
 }
 
 impl PastBound<'_> {
@@ -179,12 +157,12 @@ impl PastBound<'_> {
         }
         let holder = match self.holder.take() {
             Some(read) => read,
-            None => holder_now(&mut self.survey, state, self.key, console),
+            None => self.holder_now(state, console),
         };
         let waits = match &holder {
             Holder::Unclaimed => self.waits_unclaimed(waited, console),
-            Holder::Claimed { host, left } => self.waits_claimed(waited, (host.as_deref(), *left), console),
-            Holder::Unread => false,
+            Holder::Claimed { host, left, .. } => self.waits_claimed(waited, (host.as_deref(), *left), console),
+            Holder::WarmUp { .. } | Holder::Unread => false,
         };
         self.holder = Some(holder);
         waits
@@ -214,30 +192,14 @@ impl PastBound<'_> {
         self.holder = None;
     }
 
-    /// The builder the holder's live claim under `state` names now, for the still-waiting line; `None` for no claim.
-    fn host_now(&mut self, state: &Path, console: &mut Console) -> Option<String> {
-        holder_now(&mut self.survey, state, self.key, console).host()
+    /// The key's holder under `state` as it is now ([`holder_now`]).
+    fn holder_now(&mut self, state: &Path, console: &mut Console) -> Holder {
+        holder_now(&mut self.survey, state, self.key, self.warm_said, console)
     }
 }
 
 /// What a wait for the work folder says once it goes past its bound for a holder no live claim names.
 const UNCLAIMED_LINE: &str = "gate: waiting past the work folder wait: the run holding it has not started on a builder yet";
-
-/// How a line about a work folder names the builder its holder runs on, by the `host` of the holder's live claim:
-/// nothing when no claim names one.
-fn on_holder(host: Option<&str>) -> String {
-    host.map_or_else(String::new, |host| format!(" on {host}"))
-}
-
-/// The line a wait for the work folder says once it goes past its bound for a holder on the builder `host` with `left`
-/// of its usual run time: what is left, by the gate's figure rule ([`span_text`]), while some is.
-pub(super) fn past_bound_line(host: Option<&str>, left: Option<f64>) -> String {
-    let head = format!("gate: waiting past the work folder wait{}", on_holder(host));
-    match left.filter(|left| *left > 0.0) {
-        Some(left) => format!("{head}: the run holding it usually ends in about {}", span_text(left)),
-        None => format!("{head}: the run holding it is past its usual time"),
-    }
-}
 
 /// The bound of a routed run's wait for its work folder's key or for this PC's desktop queue, which a live drain marker
 /// of any builder holds off ([`Run::take_key`], [`Run::wait_in_desktop_queue`]).
@@ -414,7 +376,7 @@ impl Run<'_> {
         let mut plan = KeyPlan {
             lanes: &lanes,
             patient,
-            probe_said: false,
+            warm_said: WarmSaid::default(),
         };
         let call = match call_of(parts, remote) {
             Ok(call) => call,
@@ -429,7 +391,7 @@ impl Run<'_> {
         let (end, waited, counted) = if let Some(end) = self.key_at_once(&call, remote, &mut plan, console) {
             (end, Duration::ZERO, Duration::ZERO)
         } else {
-            let line = key_waiting(&mut self.survey, &self.root.path, call.key, console);
+            let line = key_waiting(&mut self.survey, &self.root.path, call.key, &plan.warm_said, console);
             console.wait(&line);
             // The seam raises the console interrupt once the gate has said it waits, the key wait's line among them.
             if self.request.test_seams.interrupt_queued
@@ -442,22 +404,24 @@ impl Run<'_> {
                 past_holds: self.past_holds(desktop),
                 ..Bound::new(bound, KEY_LINES)
             };
-            let (end, waited) = self.waited_key(&call, remote, &mut plan, &mut bound, console);
+            let (end, waited) = self.waited_key(&call, remote, &plan, &mut bound, console);
             (end, waited, bound.counted(waited, &self.root.path, console))
         };
-        self.key_ended(end, (waited, bound, !lanes.is_empty()), remote, console)
+        self.key_ended(end, (waited, bound, !lanes.is_empty()), remote, &plan.warm_said, console)
             .map(|taken| KeyTaken { waited: counted, ..taken })
     }
 
     /// How the routed run `remote` goes on once its take of a work folder ended as `end`, after `waited`, its key-wait
     /// bound `bound`: a work folder held is the run's, kept as [`Run::lane`] for every run that may use the later ones
     /// (`eligible`), whichever it took, and a later one named by the run's tag; else the run falls back busy, a line
-    /// saying why first when one does, or ends as an interrupted wait.
+    /// saying why first when one does, or ends as an interrupted wait, whose reading of the holder says what `warm_said` has
+    /// not.
     fn key_ended(
         &mut self,
         end: KeyEnd,
         (waited, bound, eligible): (Duration, Duration, bool),
         remote: &RemoteRun,
+        warm_said: &WarmSaid,
         console: &mut Console,
     ) -> Result<KeyTaken, Remotely> {
         // The key is the worktree's on every builder: a key held elsewhere is busy on all of them, so the run runs here,
@@ -487,7 +451,7 @@ impl Run<'_> {
                 console.err(&line);
                 Err(busy(self, console))
             }
-            KeyEnd::Interrupted => Err(self.interrupted_key_wait(remote, waited, console)),
+            KeyEnd::Interrupted => Err(self.interrupted_key_wait(remote, waited, warm_said, console)),
         }
     }
 
@@ -522,13 +486,13 @@ impl Run<'_> {
 
     /// Whether a warm-up holding the worktree's own work folder sends the routed run `remote` busy at once
     /// ([`warm_up_sends_busy`]); a warm-up that does not keeps the run to that folder, its later ones taken out of
-    /// `plan`, so a run that waits its ceiling waits for the warm-up as it did. The warm-up lock is probed only by a run
+    /// `plan`, so a run that waits its ceiling waits for the warm-up as it did. The warm-up is looked for only by a run
     /// it would send busy or keep from the later folders.
     fn warm_up_busy_or_one_folder(&self, remote: &RemoteRun, plan: &mut KeyPlan<'_>, console: &mut Console) -> bool {
         if plan.patient && plan.lanes.is_empty() {
             return false;
         }
-        let warming = warm_up_holds(&self.root.path, &remote.key, console, &mut plan.probe_said);
+        let warming = warm_up_holds(&self.root.path, &remote.key, &plan.warm_said, console);
         if warming {
             plan.lanes = &[];
         }
@@ -543,12 +507,12 @@ impl Run<'_> {
         &self,
         call: &RemoteCall<'k>,
         remote: &RemoteRun,
-        plan: &mut KeyPlan<'k>,
+        plan: &KeyPlan<'k>,
         bound: &mut Bound,
         console: &mut Console,
     ) -> (KeyEnd, Duration) {
         let mut beat = Beat::new(self.request.test_seams.heartbeat_ms.map_or(wait::HEARTBEAT, Duration::from_millis));
-        let mut past = self.past_bound(call.key, remote, (bound.limit, plan.patient));
+        let mut past = self.past_bound(call.key, remote, bound.limit, plan);
         loop {
             if let Some(end) = self.key_slice(call, plan.lanes) {
                 return (end, beat.waited());
@@ -565,17 +529,11 @@ impl Run<'_> {
             if let Some(waited) = beat.due() {
                 past.read_again();
                 // A warm-up that took the key during the wait is not waited for either, but by a run that waits its ceiling.
-                if warm_up_sends_busy(plan.patient, || {
-                    warm_up_holds(&self.root.path, &remote.key, console, &mut plan.probe_said)
-                }) {
+                if warm_up_sends_busy(plan.patient, || warm_up_holds(&self.root.path, &remote.key, &plan.warm_said, console)) {
                     return (KeyEnd::Busy, beat.waited());
                 }
-                let host = past.host_now(&self.root.path, console);
-                console.wait(&format!(
-                    "gate: still waiting for this worktree's work folder{} ({} s)",
-                    on_holder(host.as_deref()),
-                    waited.as_secs()
-                ));
+                let holder = past.holder_now(&self.root.path, console);
+                console.wait(&holder.still_waiting_line(waited.as_secs()));
             }
         }
     }
@@ -589,20 +547,21 @@ impl Run<'_> {
     }
 
     /// What the wait for the work folder of `key` of the routed run `remote`, whose bound is `limit`, reads of the key's
-    /// holder once past that bound ([`PastBound`]): a run that never runs here never waits past it. A run that is not
-    /// `patient`, so keeps the short wait, and is not staged waits its remote budget in all for a holder no claim names.
-    fn past_bound<'p>(&self, key: &'p str, remote: &RemoteRun, (limit, patient): (Duration, bool)) -> PastBound<'p> {
+    /// holder once past that bound ([`PastBound`]): a run that never runs here never waits past it. A run whose
+    /// `plan` is not patient, so keeps the short wait, and is not staged waits its remote budget in all for a holder no claim names.
+    fn past_bound<'p>(&self, key: &'p str, remote: &RemoteRun, limit: Duration, plan: &'p KeyPlan<'_>) -> PastBound<'p> {
         let ceiling = Duration::from_secs(self.request.timeout.floor());
         PastBound {
             key,
             allowed: self.not_here(remote).is_none(),
             ceiling,
             cap: limit + ceiling,
-            unclaimed: (!patient && !self.staged()).then(|| wait::remote_budget(self.request, self.is_desktop(remote))),
+            unclaimed: (!plan.patient && !self.staged()).then(|| wait::remote_budget(self.request, self.is_desktop(remote))),
             holder: None,
             said: false,
             unclaimed_said: false,
             survey: Survey::new(&self.gate),
+            warm_said: &plan.warm_said,
         }
     }
 
@@ -756,13 +715,13 @@ impl Run<'_> {
     }
 
     /// Ends a run whose wait for its work folder's key was interrupted after `waited`: says so with the builder the
-    /// holder's live claim names now, none without one, journals the abandon with how long it waited and the run's
+    /// holder is on now, none when none is known, journals the abandon with how long it waited and the run's
     /// remote tag, and ends the run as an interrupted wait does, with no ticket and no claim to delete.
-    fn interrupted_key_wait(&mut self, remote: &RemoteRun, waited: Duration, console: &mut Console) -> Remotely {
-        let host = holder_now(&mut self.survey, &self.root.path, &remote.key, console).host();
+    fn interrupted_key_wait(&mut self, remote: &RemoteRun, waited: Duration, warm_said: &WarmSaid, console: &mut Console) -> Remotely {
+        let holder = holder_now(&mut self.survey, &self.root.path, &remote.key, warm_said, console);
         let line = format!(
             "gate: interrupted while waiting for this worktree's work folder{}",
-            on_holder(host.as_deref())
+            on_holder(holder.host())
         );
         self.abandon_wait(&line, waited, console)
     }
@@ -864,20 +823,6 @@ impl Run<'_> {
     }
 }
 
-/// The line a routed run says as it starts waiting for its worktree's work folder, which another of its runs holds on
-/// the builder `host`, when its remote claim names it, with `left`, the holder's time left by that claim, when it carries
-/// a usual run time.
-pub(super) fn key_wait_line(host: Option<&str>, left: Option<String>) -> String {
-    let line = format!(
-        "gate: waiting for this worktree's work folder{}, which another of its runs holds",
-        on_holder(host)
-    );
-    match left {
-        Some(left) => format!("{line} (about {left} left)"),
-        None => line,
-    }
-}
-
 /// The keys of the later work folders of the worktree whose own key is `base` a run that may use `lanes` of them takes:
 /// lane 2's first ([`lane_key`]); none for one.
 fn lane_keys(base: &str, lanes: u32) -> Vec<String> {
@@ -909,52 +854,6 @@ fn pulls_outputs(remote: &RemoteRun) -> bool {
     (!remote.outputs.is_empty() || !remote.failure_outputs.is_empty()) && !remote.outputs_withheld
 }
 
-/// The key wait's first line ([`key_wait_line`]) for the holder of the work folder of `key` by its live claim under
-/// `state`: one naming no builder and no time left when no claim names `key`, or the claims cannot be read, which the
-/// survey said.
-fn key_waiting(survey: &mut Survey, state: &Path, key: &str, console: &mut Console) -> String {
-    let claims = survey.live_claims(state, console).unwrap_or_default();
-    let claim = holder_claim(&claims, key);
-    key_wait_line(
-        claim.and_then(|claim| claim.host.as_deref()),
-        claim.and_then(|claim| key_wait_left(claim, Timestamp::now())),
-    )
-}
-
-/// The live claim of the work folder of `key` among `claims` with the latest `started`, when one names it: a holder
-/// that let the key go keeps its claim until its run ends, so the latest one is the run that holds it now.
-pub(super) fn holder_claim<'c>(claims: &'c [v1::Claim], key: &str) -> Option<&'c v1::Claim> {
-    claims
-        .iter()
-        .filter(|claim| claim.key.as_deref() == Some(key))
-        .max_by_key(|claim| claim.started)
-}
-
-/// What the key wait's first line says of `claim` at `now`: the holder's time left by its usual run time, by the gate's
-/// figure rule ([`span_text`]), or `None` when the claim carries no usual run time or that time is at or past.
-pub(super) fn key_wait_left(claim: &v1::Claim, now: Timestamp) -> Option<String> {
-    let left = wait::usual(claim, now)?.left;
-    (left > 0.0).then(|| span_text(left))
-}
-
-/// The holder of the work folder of `key` as the live claims under `state` have it now: its claim when a readable one
-/// names `key`, whatever else could not be read.
-fn holder_now(survey: &mut Survey, state: &Path, key: &str, console: &mut Console) -> Holder {
-    let Ok(folder) = survey.said_claims_folder(state, console) else {
-        return Holder::Unread;
-    };
-    let unread = folder.claim_unread || folder.entry_failed;
-    let claims: Vec<v1::Claim> = folder.claims.into_iter().map(|(_, claim)| claim).collect();
-    match holder_claim(&claims, key) {
-        Some(claim) => Holder::Claimed {
-            host: claim.host.clone(),
-            left: wait::usual(claim, Timestamp::now()).map(|usual| usual.left),
-        },
-        None if unread => Holder::Unread,
-        None => Holder::Unclaimed,
-    }
-}
-
 /// Whether a key wait at its bound keeps waiting for a holder with `usual_left` left of its usual run time, for a run
 /// whose own ceiling is `ceiling`: while that time plus [`HOLDER_GRACE`] is above zero and at most the ceiling; never for a
 /// holder with no usual.
@@ -964,27 +863,6 @@ pub(super) fn holder_ends_soon(usual_left: Option<f64>, ceiling: Duration) -> bo
     };
     let grace_left = left + HOLDER_GRACE.as_secs_f64();
     grace_left > 0.0 && grace_left <= ceiling.as_secs_f64()
-}
-
-/// Whether a warm-up of the work folder of `key` under `state` holds the key's lock, by the warm-up lock beside it: a
-/// run whose holder is a warm-up falls back at once rather than wait for a warm-up to end. A lock that cannot be
-/// probed reads as no warm-up, said once through `said`, and the wait goes on.
-fn warm_up_holds(state: &Path, key: &str, console: &mut Console, said: &mut bool) -> bool {
-    let path = v1::warm_lock_path(state, key);
-    match warm::lock_held(&path) {
-        Ok(held) => held,
-        Err(error) => {
-            if !*said {
-                *said = true;
-                console.err(&format!(
-                    "gate: cannot probe the warm-up lock {}: {}",
-                    gate_router::escaped(&path.to_string_lossy()),
-                    gate_router::escaped(&error.to_string())
-                ));
-            }
-            false
-        }
-    }
 }
 
 /// How long a routed run of `request` waits for its worktree's work folder while another of its runs holds it

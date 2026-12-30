@@ -566,7 +566,7 @@ fn warmup_item(checked: &Checked, warmup: &Warmup) -> Item {
             Kind::Unchecked,
         ),
         Warmup::UnreadableRecord(text) => (
-            format!("{text}; gate warm overwrites it, and only a layout fallback's delete reads it"),
+            format!("{text}; gate warm overwrites it, and a layout fallback's delete and a routed run waiting on the work folder read it"),
             Kind::Unchecked,
         ),
         Warmup::UnreadableLock(text) => (
@@ -1738,7 +1738,7 @@ mod tests {
             warm_said(vec![warm_item(&unreadable, false, Duration::ZERO)], &[]),
             Said {
                 lines: one_item(
-                    r"check: here: warm-up: the warm-up record C:\state\remote\warm\app-1.json cannot be read: is larger than 64 KiB; gate warm overwrites it, and only a layout fallback's delete reads it",
+                    r"check: here: warm-up: the warm-up record C:\state\remote\warm\app-1.json cannot be read: is larger than 64 KiB; gate warm overwrites it, and a layout fallback's delete and a routed run waiting on the work folder read it",
                     "check: here: nothing missing"
                 ),
                 status: 0,

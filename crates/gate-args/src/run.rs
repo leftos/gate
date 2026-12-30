@@ -169,6 +169,8 @@ pub(crate) enum ValueOption {
     #[cfg(feature = "test-seams")]
     WarmWaitMs,
     #[cfg(feature = "test-seams")]
+    WarmCapReached,
+    #[cfg(feature = "test-seams")]
     DrainRaiseMs,
     #[cfg(feature = "test-seams")]
     PruneGoneAgeMs,
@@ -470,6 +472,7 @@ impl RunBuilder {
             | ValueOption::SdkLimitMs
             | ValueOption::NetfxKey
             | ValueOption::WarmWaitMs
+            | ValueOption::WarmCapReached
             | ValueOption::DrainRaiseMs
             | ValueOption::PruneGoneAgeMs => self.apply_seam(option, spelled, value)?,
         }
@@ -538,6 +541,7 @@ impl RunBuilder {
                 seams.remote_channel_send_buffer_bytes = Some(values::in_range(spelled, value, 1, CHANNEL_SEND_BUFFER_MOST)?);
             }
             ValueOption::WarmWaitMs => seams.warm_wait_ms = Some(values::above_zero(spelled, value)?),
+            ValueOption::WarmCapReached => seams.warm_cap_reached = Some(PathBuf::from(value)),
             ValueOption::ConfirmMs => self.cutover_seams.confirm_ms = Some(values::above_zero(spelled, value)?),
             ValueOption::PushSsh => self.push_seams.ssh = Some(PathBuf::from(value)),
             ValueOption::PushBoundMs => self.push_seams.bound_ms = Some(values::above_zero(spelled, value)?),

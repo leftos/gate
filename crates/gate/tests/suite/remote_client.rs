@@ -2786,6 +2786,80 @@ fn a_still_waiting_line_names_the_builder_of_a_claim_written_during_the_wait() {
     assert_eq!(calls(&steps), ["preflight", "run"], "{outcome:?}");
 }
 
+/// The first line of a routed run waiting for a work folder a warm-up holds.
+const KEY_WAITING_WARM_UP: &str = "gate: waiting for this worktree's work folder on builder, which a warm-up holds";
+
+/// The warm-up lock of the work folder `key` of the case's state root, held as a warm-up holds it, its record saying
+/// `warming` on the builder, as once the warm-up has the folder.
+fn held_warm_up(case: &Case, key: &str) -> fs::File {
+    let (lock, record) = (
+        gate_state::v1::warm_lock_path(&case.root(), key),
+        gate_state::v1::warm_record_path(&case.root(), key),
+    );
+    fs::create_dir_all(lock.parent().expect("the lock has a folder")).expect("the warm-up folder can be made");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&lock)
+        .expect("the warm-up lock can be held");
+    let now = jiff::Timestamp::now();
+    let warming = gate_state::v1::WarmRecord {
+        host: HOST.to_owned(),
+        state: gate_state::v1::WarmState::Warming,
+        at: now,
+        hash: "0".repeat(64),
+        gate: "0.0.0".to_owned(),
+        pid: std::process::id(),
+        started: now,
+        failure: None,
+        reason: None,
+    };
+    gate_state::v1::write_warm_record(&record, &warming).expect("the warm-up record can be written");
+    held
+}
+
+/// A run that let the key go keeps its claim until it ends, so a claim on another builder may stand while a warm-up runs in
+/// the folder: the warm-up is the holder.
+#[test]
+fn a_running_warm_up_is_named_before_a_claim_on_its_work_folder() {
+    let case = client_case_of("client-key-warm-up-before-claim", 1);
+    let key = base_key(&case);
+    let held = hold_folder_mutex(&case, &key);
+    claim_folder_on_win_2(&case, &key);
+    let warm = held_warm_up(&case, &key);
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+
+    let outcome = finish(key_waiter(&case, &steps, "heavy", ["1", "3600000"]));
+    drop(warm);
+    drop(held);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(&outcome.stderr, &[KEY_WAITING_WARM_UP, BUSY_LINE]);
+    assert!(!outcome.stderr.contains("win-2"), "{outcome:?}");
+}
+
+#[test]
+fn a_still_waiting_line_names_a_warm_up_that_took_the_work_folder_during_the_wait() {
+    let case = client_case_of("client-key-warm-up-while-waiting", 1);
+    let key = base_key(&case);
+    let held = hold_folder_mutex(&case, &key);
+    let steps = ssh_steps(&case, "second", &["ok", "ok"]);
+    let running = start(key_waiter(&case, &steps, "heavy", ["600000", "3600000"]));
+    running.wait_for_stderr("gate: still waiting for this worktree's work folder (");
+
+    let warm = held_warm_up(&case, &key);
+    running.wait_for_stderr("gate: still waiting for this worktree's work folder on builder, which a warm-up holds (");
+    drop(warm);
+    drop(held);
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "{outcome:?}");
+}
+
 /// The words of a routed run that waits for a work folder and a remote slot as long as any holder runs.
 const PATIENT: [&str; 4] = ["--test-key-wait-ms", "600000", "--test-remote-wait-ms", "3600000"];
 
@@ -3129,16 +3203,7 @@ fn a_patient_run_behind_a_warm_up_keeps_to_the_worktree_s_own_work_folder() {
     let case = client_case("client-warm-lane");
     let key = base_key(&case);
     let held = hold_folder_mutex(&case, &key);
-    let lock = gate_state::v1::warm_lock_path(&case.root(), &key);
-    fs::create_dir_all(lock.parent().expect("the lock has a folder")).expect("the warm-up folder can be made");
-    let warm = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(&lock)
-        .expect("the warm-up lock can be held");
+    let warm = held_warm_up(&case, &key);
     let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
     let tuned = Tuned {
         extra: &["--test-key-wait-ms", "100"],
@@ -3150,7 +3215,7 @@ fn a_patient_run_behind_a_warm_up_keeps_to_the_worktree_s_own_work_folder() {
     drop(warm);
     drop(held);
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert_in_order(&outcome.stderr, &[KEY_WAITING_UNCLAIMED, BUSY_LINE]);
+    assert_in_order(&outcome.stderr, &[KEY_WAITING_WARM_UP, BUSY_LINE]);
     assert_eq!(calls(&steps), Vec::<String>::new(), "the run made no ssh call");
     assert_eq!(fallbacks(&own(&case, pid)), ["busy"]);
     let later = case.folder().join("builder").join("work").join(format!("{key}-2"));
@@ -3271,23 +3336,14 @@ fn a_ctrl_c_already_raised_at_the_key_take_abandons_before_busy() {
 #[test]
 fn a_light_run_behind_a_warm_up_falls_back_busy_without_waiting() {
     // A work folder with no warm-up consent of its own is warmed by a warm-up the route never probes the lock for, and
-    // the run reaches the key with a warm-up holding it. The warm-up lock is held here as a warm-up holds it, and the
-    // light run falls back at once rather than wait a warm-up out, as it keeps the short wait.
+    // the run reaches the key with a warm-up holding it. The warm-up lock is held here as a warm-up holds it, its record
+    // saying `warming`, and the light run falls back at once rather than wait a warm-up out, as it keeps the short wait.
     let case = client_case_of("client-warm-holder", 1);
     let go = Go(case.folder().join("ssh").join("go"));
     let first_steps = ssh_steps(&case, "first", &["ok", &format!("hold {}", shown(go.path()))]);
     let first = start(client_gate(&case, "first.log", &first_steps, &[r".\tool.exe", "out", "ran there"]));
     first.wait_until("the first run's run call", || calls(&first_steps).len() == 2);
-    let lock = gate_state::v1::warm_lock_path(&case.root(), &key_of(&events(&case)));
-    fs::create_dir_all(lock.parent().expect("the lock has a folder")).expect("the warm-up folder can be made");
-    let held = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(&lock)
-        .expect("the warm-up lock can be held");
+    let held = held_warm_up(&case, &key_of(&events(&case)));
     let second_steps = ssh_steps(&case, "second", &["ok", "ok"]);
     let tuned = Tuned {
         extra: &["--test-key-wait-ms", "3600000"],

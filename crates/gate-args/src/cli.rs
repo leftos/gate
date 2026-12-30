@@ -370,11 +370,12 @@ fn warm_option(name: &str) -> Option<RunOption> {
     }
 }
 
-/// The warm-up's own wait, then the client seams a routed run takes; `gate warm` has no request printer.
+/// The warm-up's own waits and the file it says its queue in, then the client seams a routed run takes; `gate warm` has no request printer.
 #[cfg(feature = "test-seams")]
 fn warm_seam_option(name: &str) -> Option<RunOption> {
     match name {
         "test-warm-wait-ms" => Some(RunOption::Value(ValueOption::WarmWaitMs)),
+        "test-warm-cap-reached" => Some(RunOption::Value(ValueOption::WarmCapReached)),
         "test-print-request" => None,
         _ => seam_option(name),
     }

@@ -40,6 +40,7 @@ mod builder_wait;
 mod commit_stage;
 mod ending;
 mod handover;
+mod key_holder;
 mod key_wait;
 mod launching;
 mod no_build_record;

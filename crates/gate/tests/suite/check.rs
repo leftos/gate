@@ -2631,7 +2631,7 @@ fn check_builder_says_a_work_folder_that_is_not_warm() {
 }
 
 /// A PC warm-up record that cannot be read names no builder, so a builder check says it, as it may be the builder's; a
-/// routed run does not read it, so it fails nothing.
+/// routed run that waits for the work folder takes it for no warm-up, so it fails nothing.
 #[test]
 fn check_builder_says_an_unreadable_warm_record_and_exits_0() {
     let case = builder_case("check_builder_unreadable_record");
@@ -2654,7 +2654,7 @@ fn check_builder_says_an_unreadable_warm_record_and_exits_0() {
             "check: builder-1: app declares no toolchain".to_owned(),
             format!(
                 "check: builder-1: warm-up: the warm-up record {} cannot be read: is larger than 64 KiB; \
-                 gate warm overwrites it, and only a layout fallback's delete reads it",
+                 gate warm overwrites it, and a layout fallback's delete and a routed run waiting on the work folder read it",
                 record.display()
             ),
             "check: builder-1: warm-up: the work folder is not warm".to_owned(),

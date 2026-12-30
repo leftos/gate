@@ -2,14 +2,18 @@
 //! `.gate/warmup.toml` there, and keeps the outcome in the worktree's warm-up record.
 //!
 //! The warm-up is worded and laid out from the worktree root, as a routed run of the worktree is, whatever folder of it
-//! the gate starts in. It holds, in order, the warm-up lock of the work folder's key for its whole life, then the key's
-//! mutex and then the cap of one warm-up at a time on this PC, each wait bounded by the file's ceiling. The record says
-//! `warming` from just after the warm-up lock is taken; once the client has run the warm-up it says `warm` or `failed`,
-//! decided from how the client says the warm-up ended alone, or it is deleted by a Ctrl+C. Consent, the routing entry
-//! and the file are read again just before the builder is called, and the commands, their hash and the record come from
-//! that read; a recheck that finds one of them gone or changed withdraws the warm-up and deletes the record. The
-//! warm-up's log is made new for each warm-up and held open, so nothing can put a link in its place while the client
-//! writes it. A warm-up takes no slot and writes no journal event.
+//! the gate starts in. It holds, in order, the warm-up lock of the work folder's key for its whole life, then the cap
+//! of one warm-up at a time on this PC, waited for up to the file's ceiling, and last the key's mutex, tried for a
+//! moment ([`turn`]), so a warm-up that waits for its turn keeps no run of its worktree from the work folder. One whose
+//! folder a run holds, or has used on the builder since the warm-up queued, ends without warming.
+//!
+//! The record says `warming` only while the key is held; once the client has run the warm-up it says `warm` or
+//! `failed`, decided from how the client says the warm-up ended alone, or it is deleted by a Ctrl+C. Consent, the
+//! routing entry and the file are read again under the key, just before the builder is called, and the commands, their
+//! hash and the record come from that read; a recheck that finds one of them gone or changed withdraws the warm-up. One
+//! that skips, is withdrawn or is ended by a Ctrl+C before its record says `warming` leaves the earlier record and log
+//! as they were. The warm-up's log is made new for each warm-up that begins and held open, so nothing can put a link in
+//! its place while the client writes it. A warm-up takes no slot and writes no journal event.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -33,11 +37,13 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE
 use crate::answer::{FAILED_STATUS, USAGE_STATUS, enter};
 use crate::console::Console;
 use crate::remote::drain;
-use crate::remote::{self, KeyWait, RemoteCall, RemoteClient, RemoteOutcome, WarmEnd, Warmth};
+use crate::remote::{self, RemoteCall, RemoteOutcome, WarmEnd, Warmth};
 use crate::resolve::{self, Environment, ResolvedRoot};
 use crate::route::{self, Machine, Origin, Source};
 use crate::run::CONTROL_C_EXIT;
 use crate::worktree_record;
+
+mod turn;
 
 /// `ERROR_SHARING_VIOLATION`: another handle holds the file without sharing it.
 const SHARING_VIOLATION: i32 = 32;
@@ -49,25 +55,19 @@ const LOCK_RETRY: Duration = Duration::from_millis(200);
 const LOCK_STEP: Duration = Duration::from_millis(20);
 /// The largest warm-up record the route reads: 64 KiB.
 const RECORD_MOST_BYTES: u64 = 64 * 1024;
-/// How long one slice of the cap's wait lasts, between two looks at the console interrupt.
-const CAP_SLICE: Duration = Duration::from_millis(100);
 /// The warm-up file, as its path below the worktree root is said.
 const FILE_SAID: &str = r".gate\warmup.toml";
 /// The warm-up file's name in `.gate` and in a declarations folder.
 pub(crate) const WARMUP_NAME: &str = "warmup.toml";
-/// Why a warm-up whose key another routed run held past the wait did not start.
-const KEY_BUSY: &str = "another routed run held the work folder past the wait";
-/// Why a warm-up that another warm-up kept from the cap past the wait did not start.
-const CAP_BUSY: &str = "another warm-up held the warm-up cap past the wait";
 /// Why a warm-up the client ended without saying how it ended, and why it could not start, failed.
 const NOT_STARTED: &str = "the client did not start the warm-up";
 /// What a warm-up the builder's drain refused says as it ends, with status 1 and no record.
 const DRAINED: &str = "gate: warm: the builder is drained; this warm-up ends without warming";
 
 /// Warms the worktree of `request`'s folder, saying its lines through `console`, and returns the exit status: 0 warm;
-/// 2 a usage or precondition problem; 1 a warm-up that failed, was refused, met the builder's drain or is already running;
-/// [`CONTROL_C_EXIT`] on Ctrl+C. With `--background`, no consent, no file and a warm-up already running say nothing
-/// and exit 0.
+/// 2 a usage or precondition problem; 1 a warm-up that failed, was refused, met the builder's drain, is already running
+/// or left the work folder to a run of the worktree; [`CONTROL_C_EXIT`] on Ctrl+C. With `--background`, no consent, no
+/// file, a warm-up already running and a folder left to a run say nothing and exit 0.
 pub(crate) fn warm(request: &WarmRequest, environment: &Environment, console: &mut Console) -> u32 {
     let started = Timestamp::now();
     match prepare(request, environment) {
@@ -83,7 +83,8 @@ enum End {
     Usage(String),
     /// No consent or no file: the line and status 2, or nothing and status 0 with `--background`.
     Quiet(String),
-    /// Another warm-up of the key is running: the line and status 1, or nothing and status 0 with `--background`.
+    /// Another warm-up of the key is running, or a run of the worktree holds or has used the work folder: the line and
+    /// status 1, or nothing and status 0 with `--background`.
     Running(String),
     /// A failure with no record: the line, status 1.
     Failed(String),
@@ -466,16 +467,19 @@ enum Ending {
     Warm { hash: String },
     /// The warm-up of the file of `hash` failed, of the class `failure`, for `reason`.
     Failed { hash: String, failure: WarmFailure, reason: String },
-    /// Ctrl+C ended it: the record is deleted.
+    /// Ctrl+C ended it once its record said `warming`: the record is deleted.
     Deleted,
+    /// Ctrl+C ended it before its record said `warming`: the earlier record stays.
+    Interrupted,
     /// The builder is drained and refused it: the record is deleted, and the end says so.
     Drained,
-    /// The late recheck found no consent, no file, a file problem or another builder: the record is deleted, and the
-    /// end says why.
+    /// It ended before its record said `warming`, which leaves the earlier record: a run of the worktree holds or has
+    /// used the work folder, the late recheck found no consent, no file, a file problem or another builder, or its log or
+    /// record could not be written. The end says why.
     Withdrawn(End),
 }
 
-/// Takes the warm-up lock, writes the `warming` record, runs the warm-up and writes how it ended.
+/// Takes the warm-up lock, runs the warm-up in its turn and writes how it ended.
 fn warm_up(prepared: &Prepared<'_>, request: &WarmRequest, started: Timestamp, console: &mut Console) -> u32 {
     let state = &prepared.root.path;
     let key = &prepared.target.key;
@@ -496,28 +500,16 @@ fn warm_up(prepared: &Prepared<'_>, request: &WarmRequest, started: Timestamp, c
             return End::Failed(line).say(request.background, console);
         }
     };
-    leave_worktree_record(prepared, console);
-    // The warm-up goes on with no folder spared, its line among the log's notes and, unless in the background, on stderr.
-    let mut notes = prepared.machine.unsaid_notes();
-    if let Some(line) = &prepared.spare_problem {
-        notes.push(line.clone());
-        if !request.background {
-            console.err(line);
-        }
-    }
-    let log_path = v1::warm_log_path(state, key);
-    let _log = match fresh_log(&log_path).and_then(|log| noted(log, &log_path, &notes)) {
-        Ok(log) => log,
-        Err(line) => return End::Failed(line).say(request.background, console),
-    };
+    leave_early_worktree_record(prepared, console);
     let record = Recorder {
         path: v1::warm_record_path(state, key),
         host,
         started,
     };
-    if let Err(line) = record.write(WarmState::Warming, &prepared.first.hash, None) {
+    if let Err(line) = record.delete_leftover() {
         return End::Failed(line).say(request.background, console);
     }
+    let notes = early_notes(prepared, request.background, console);
     let interrupt = Interrupt::install()
         .inspect_err(|error| {
             console.err(&format!(
@@ -525,80 +517,122 @@ fn warm_up(prepared: &Prepared<'_>, request: &WarmRequest, started: Timestamp, c
             ));
         })
         .ok();
+    let warm_up = WarmUp {
+        prepared,
+        seams: &request.test_seams,
+        interrupt,
+        record: &record,
+        log: &v1::warm_log_path(state, key),
+        notes: &notes,
+    };
     let mut held = Held::default();
-    let ending = attempt(prepared, &request.test_seams, interrupt, &mut held, console);
+    let ending = attempt(&warm_up, &mut held, console).unwrap_or_else(|ending| ending);
     let status = conclude(ending, &record, request.background, console);
     drop(held);
     status
 }
 
-/// Writes the worktree record of the warm-up's key ([`worktree_record::leave`]) under the key's mutex, the one a routed
-/// run writes it under, taken without waiting and let go at once. A mutex another gate holds writes none and says
-/// nothing: its routed run writes the record. A mutex that cannot be opened or taken is said, and writes none.
-fn leave_worktree_record(prepared: &Prepared<'_>, console: &mut Console) {
-    let target = &prepared.target;
-    match worktree_record::try_hold_key(&prepared.root.root, &target.key) {
-        Ok(Some(_key)) => worktree_record::leave(&prepared.root.path, &target.place.root, &target.repo, &target.key, console),
+/// Writes the worktree record of the warm-up's key as soon as the warm-up has its lock, so `gate prune` finds the files of
+/// one that never begins: under the key's mutex, the one a routed run writes it under, taken without waiting and let go
+/// at once. A mutex another gate holds writes none and says nothing. A mutex that cannot be opened or taken is said, and
+/// writes none.
+fn leave_early_worktree_record(prepared: &Prepared<'_>, console: &mut Console) {
+    match worktree_record::try_hold_key(&prepared.root.root, &prepared.target.key) {
+        Ok(Some(_key)) => leave_worktree_record(prepared, console),
         Ok(None) => {}
         Err(line) => console.err(&format!("gate: {line}")),
     }
 }
 
-/// The key's mutex and the cap a warm-up holds until its record is written.
+/// Writes the worktree record of the warm-up's key ([`worktree_record::leave`]), whose mutex the warm-up holds.
+fn leave_worktree_record(prepared: &Prepared<'_>, console: &mut Console) {
+    let target = &prepared.target;
+    worktree_record::leave(&prepared.root.path, &target.place.root, &target.repo, &target.key, console);
+}
+
+/// The notes the warm-up's log begins with: the machine's unsaid ones, then the line of a problem of the repo's spare
+/// file, with which the warm-up goes on, no folder spared; unless in the `background` that line is said on stderr too.
+fn early_notes(prepared: &Prepared<'_>, background: bool, console: &mut Console) -> Vec<String> {
+    let mut notes = prepared.machine.unsaid_notes();
+    if let Some(line) = &prepared.spare_problem {
+        notes.push(line.clone());
+        if !background {
+            console.err(line);
+        }
+    }
+    notes
+}
+
+/// A warm-up that holds its warm-up lock: what its steps go by.
+struct WarmUp<'a, 'e> {
+    prepared: &'a Prepared<'e>,
+    seams: &'a TestSeams,
+    interrupt: Option<Interrupt>,
+    record: &'a Recorder<'a>,
+    /// Where its log goes, made once its turn has come.
+    log: &'a Path,
+    /// The notes its log begins with.
+    notes: &'a [String],
+}
+
+impl WarmUp<'_, '_> {
+    /// Whether a Ctrl+C was raised.
+    fn interrupted(&self) -> bool {
+        self.interrupt.is_some_and(Interrupt::is_raised)
+    }
+}
+
+/// What a warm-up holds until its record is written, let go in this order: its log, the key's mutex and the cap.
 #[derive(Default)]
 struct Held {
+    log: Option<File>,
     key: Option<OwnedMutexGuard>,
     cap: Option<File>,
 }
 
-/// Runs the warm-up once its record says `warming`: the client chosen and ready, the key's mutex and the cap waited
-/// for into `held`, consent, the routing entry and the file read again, then the client's warm call, its builder listed
-/// on the worktree record as the call says ([`list_builder`]); how it ended.
-fn attempt(prepared: &Prepared<'_>, seams: &TestSeams, interrupt: Option<Interrupt>, held: &mut Held, console: &mut Console) -> Ending {
-    let first = &prepared.first;
-    let mut client = match remote::chosen(seams) {
-        Ok(client) => client,
-        Err(line) => return refused(&first.hash, line),
-    };
-    if let Err(why) = client.ready() {
-        return refused(&first.hash, why);
-    }
-    let wait = seams
-        .warm_wait_ms
-        .map_or_else(|| Duration::from_secs(ceiling_of(&prepared.first.file)), Duration::from_millis);
-    let log = v1::warm_log_path(&prepared.root.path, &prepared.target.key);
-    let early = Warmth::WarmUp {
-        commands: &first.commands,
-        hash: &first.hash,
-    };
-    let key = call_of(prepared, &log, interrupt, ceiling_of(&first.file), early)
-        .map_err(|why| refused(&first.hash, why))
-        .and_then(|call| held_key(client.as_ref(), &call, wait, &first.hash));
-    match key {
-        Ok(guard) => held.key = guard,
-        Err(ending) => return ending,
-    }
-    match held_cap(&v1::warm_cap_lock_path(&prepared.root.path), wait, interrupt, &first.hash) {
-        Ok(cap) => held.cap = Some(cap),
-        Err(ending) => return ending,
-    }
-    let late = match recheck(prepared) {
-        Ok(late) => late,
-        Err(end) => return Ending::Withdrawn(end),
-    };
+/// Runs the warm-up: the client chosen and ready, its turn taken into `held` ([`turn::take`]), consent, the routing
+/// entry and the file read again, the record made to say `warming` ([`begin`]), then the client's warm call, its builder
+/// listed on the worktree record as the call says ([`list_builder`]); how it ended.
+///
+/// # Errors
+///
+/// How it ended without the call.
+fn attempt(warm_up: &WarmUp<'_, '_>, held: &mut Held, console: &mut Console) -> Result<Ending, Ending> {
+    let prepared = warm_up.prepared;
+    let not_ready = |why| refused(&prepared.first.hash, why);
+    let mut client = remote::chosen(warm_up.seams).map_err(not_ready)?;
+    client.ready().map_err(not_ready)?;
+    turn::take(warm_up, client.as_ref(), held, console)?;
+    let late = recheck(prepared).map_err(Ending::Withdrawn)?;
     let warmth = Warmth::WarmUp {
         commands: &late.commands,
         hash: &late.hash,
     };
-    let call = call_of(prepared, &log, interrupt, ceiling_of(&late.file), warmth);
-    match call.and_then(|call| unmeasured(prepared, call, console)) {
-        Ok(call) => {
-            let outcome = client.run(&call);
-            list_builder(prepared, &outcome, console);
-            ending_of(&outcome, &late.hash)
-        }
-        Err(why) => refused(&late.hash, why),
+    let call = call_of(prepared, warm_up.log, warm_up.interrupt, ceiling_of(&late.file), warmth)
+        .and_then(|call| unmeasured(prepared, call, console))
+        .map_err(|why| refused(&late.hash, why))?;
+    held.log = Some(begin(warm_up, &late.hash, console)?);
+    let outcome = client.run(&call);
+    list_builder(prepared, &outcome, console);
+    Ok(ending_of(&outcome, &late.hash))
+}
+
+/// Begins the warm-up of the file of `hash` under the key's mutex it holds: writes the worktree record of its key, which a
+/// held key may have kept it from writing as it took its lock, makes its log new, its notes first, and last has the record say `warming`. The
+/// log, held open.
+///
+/// # Errors
+///
+/// A Ctrl+C raised by now, which leaves the earlier record and log, or a log or a record that cannot be written.
+fn begin(warm_up: &WarmUp<'_, '_>, hash: &str, console: &mut Console) -> Result<File, Ending> {
+    if warm_up.interrupted() {
+        return Err(Ending::Interrupted);
     }
+    leave_worktree_record(warm_up.prepared, console);
+    fresh_log(warm_up.log)
+        .and_then(|log| noted(log, warm_up.log, warm_up.notes))
+        .and_then(|log| warm_up.record.write(WarmState::Warming, hash, None).map(|()| log))
+        .map_err(|line| Ending::Withdrawn(End::Failed(line)))
 }
 
 /// `call`, unless a critical run of this PC holds its builder: a warm-up neither calls one nor waits for it.
@@ -636,17 +670,6 @@ fn refused(hash: &str, reason: String) -> Ending {
     }
 }
 
-/// The cap of one warm-up at a time, waited for up to `wait`: its lock file; else the ending of a warm-up of the file
-/// of `hash` that did not get it.
-fn held_cap(path: &Path, wait: Duration, interrupt: Option<Interrupt>, hash: &str) -> Result<File, Ending> {
-    match wait_for_cap(path, wait, interrupt) {
-        Cap::Taken(file) => Ok(file),
-        Cap::OutOfTime => Err(refused(hash, CAP_BUSY.to_owned())),
-        Cap::Interrupted => Err(Ending::Deleted),
-        Cap::Refused(why) => Err(refused(hash, why)),
-    }
-}
-
 /// Makes the warm-up's log at `path` new: an earlier one removed, as a run's log is, then created as a plain file
 /// without following a link, and held open sharing reading and writing but not deletion, so nothing can put a link in
 /// its place while the client appends to it by its path; else the line saying why it cannot be.
@@ -678,17 +701,6 @@ fn noted(mut log: File, path: &Path, notes: &[String]) -> Result<File, String> {
     log.write_all(text.as_bytes())
         .map_err(|error| format!("gate: warm: cannot write the warm-up log {}: {error}", shown(path)))?;
     Ok(log)
-}
-
-/// The key's mutex, waited for up to `wait`: the guard, `None` for a client that takes none; else the ending of a
-/// warm-up of the file of `hash` that did not get it.
-fn held_key(client: &dyn RemoteClient, call: &RemoteCall<'_>, wait: Duration, hash: &str) -> Result<Option<OwnedMutexGuard>, Ending> {
-    match client.hold_key_waiting(call, wait) {
-        Ok(KeyWait::Held(guard)) => Ok(guard),
-        Ok(KeyWait::Busy) => Err(refused(hash, KEY_BUSY.to_owned())),
-        Ok(KeyWait::Interrupted) => Err(Ending::Deleted),
-        Err(line) => Err(refused(hash, line)),
-    }
 }
 
 /// Consent, the routing entry and the file read again, just before the builder is called: the file's late read, whose
@@ -808,8 +820,9 @@ fn ending_of(outcome: &RemoteOutcome, hash: &str) -> Ending {
 }
 
 /// Writes or deletes the record as the warm-up ended, says its verdict and returns the status. A final write that
-/// fails for a warm-up that ran deletes the `warming` record the warm-up wrote first, saying the write's line and, when
-/// the delete fails too, its line as well, so a failed write leaves no record behind.
+/// fails deletes the record that stands, a warm-up that ran's `warming` one, saying the write's line and, when the delete
+/// fails too, its line as well, so a failed write leaves no record behind. A warm-up that ended before its record said
+/// `warming` touches no record.
 fn conclude(ending: Ending, record: &Recorder<'_>, background: bool, console: &mut Console) -> u32 {
     let host = escaped(record.host);
     let replaces = matches!(&ending, Ending::Warm { .. } | Ending::Failed { .. });
@@ -824,7 +837,8 @@ fn conclude(ending: Ending, record: &Recorder<'_>, background: bool, console: &m
         }),
         Ending::Deleted => record.delete().map(|()| CONTROL_C_EXIT),
         Ending::Drained => record.delete().map(|()| End::Failed(DRAINED.to_owned()).say(background, console)),
-        Ending::Withdrawn(end) => record.delete().map(|()| end.say(background, console)),
+        Ending::Interrupted => Ok(CONTROL_C_EXIT),
+        Ending::Withdrawn(end) => Ok(end.say(background, console)),
     };
     match written {
         Ok(status) => status,
@@ -863,6 +877,15 @@ impl Recorder<'_> {
         };
         v1::write_warm_record(&self.path, &record)
             .map_err(|error| format!("gate: warm: cannot write the warm-up record {}: {error}", shown(&self.path)))
+    }
+
+    /// Deletes a record that says `warming`, whose writer is dead: only the holder of the warm-up lock, now this
+    /// warm-up, writes that state. Else the line saying why it cannot be deleted.
+    fn delete_leftover(&self) -> Result<(), String> {
+        match read_warm_record(&self.path) {
+            RecordRead::Parsed(record) if record.state == RecordState::Warming => self.delete(),
+            _ => Ok(()),
+        }
     }
 
     /// Deletes the record; one already gone is deleted.
@@ -915,38 +938,6 @@ fn take_lock(path: &Path, retry: Duration) -> Lock {
             }
             Err(error) => return Lock::Refused(error.to_string()),
         }
-    }
-}
-
-/// How the wait for the warm-up cap ended.
-enum Cap {
-    Taken(File),
-    /// Another warm-up still held it at the end of the wait.
-    OutOfTime,
-    /// The console interrupt was raised during the wait.
-    Interrupted,
-    /// It cannot be opened, or is not a plain file: why.
-    Refused(String),
-}
-
-/// The cap of one warm-up at a time at `path`, waited for up to `wait` in slices of [`CAP_SLICE`], the interrupt
-/// looked at between them.
-fn wait_for_cap(path: &Path, wait: Duration, interrupt: Option<Interrupt>) -> Cap {
-    let begun = Instant::now();
-    loop {
-        match take_lock(path, Duration::ZERO) {
-            Lock::Taken(file) => return Cap::Taken(file),
-            Lock::Refused(why) => return Cap::Refused(format!("cannot take {}: {why}", shown(path))),
-            Lock::Held => {}
-        }
-        if interrupt.is_some_and(Interrupt::is_raised) {
-            return Cap::Interrupted;
-        }
-        let left = wait.saturating_sub(begun.elapsed());
-        if left.is_zero() {
-            return Cap::OutOfTime;
-        }
-        thread::sleep(left.min(CAP_SLICE));
     }
 }
 

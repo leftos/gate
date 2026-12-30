@@ -485,9 +485,11 @@ pub struct TestSeams {
     /// Whether the samples `interrupt_after_samples` counts start at the first one that sees the command's output, so
     /// the interrupt follows what the command wrote first.
     pub interrupt_from_output: bool,
-    /// Raise the console interrupt once the gate has said it is waiting for a slot.
+    /// Raise the console interrupt once the gate has said it is waiting for a slot; on `gate warm`, which says nothing as
+    /// it waits, the first time it finds the warm-up cap held.
     pub interrupt_queued: bool,
-    /// Raise the console interrupt just before a routed run's zero-wait take of its work folder's key.
+    /// Raise the console interrupt just before a routed run's zero-wait take of its work folder's key; on `gate warm`,
+    /// just before a warm-up that has the cap tries its key.
     pub interrupt_before_key: bool,
     /// Raise the console interrupt as soon as a routed run that fell back has built the next builder it may try, before
     /// it tries it.
@@ -657,9 +659,12 @@ pub struct TestSeams {
     /// Let a routed run whose builder call ended start the background prune sweep (`--test-prune-sweep`), which a
     /// gate built with the `test-seams` feature starts only then, its child given the run's remote transport seams.
     pub prune_sweep: bool,
-    /// How long `gate warm` waits for the key mutex and for the warm-up cap each, in milliseconds, in place of the
-    /// warm-up file's ceiling.
+    /// How long `gate warm` waits for the warm-up cap and then for the key mutex each, in milliseconds, in place of the
+    /// warm-up file's ceiling and of the key's 2 s.
     pub warm_wait_ms: Option<u64>,
+    /// The file `gate warm` writes once, the first time it finds the warm-up cap held, so a case acts only once the
+    /// warm-up is queued.
+    pub warm_cap_reached: Option<PathBuf>,
 }
 
 /// A run's ceiling as the caller gave it, in whole seconds.
@@ -956,7 +961,7 @@ pub struct WarmRequest {
     pub background: bool,
     /// `--state-dir` as given.
     pub state_dir: Option<PathBuf>,
-    /// The remote client's seams, as a routed run's, and the warm-up's own wait.
+    /// The remote client's seams, as a routed run's, and the warm-up's own.
     pub test_seams: TestSeams,
 }
 
