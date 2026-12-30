@@ -19,8 +19,8 @@
 //! before any of that, the PC's file kept, and one line says so: a file an install put here is as old as the box it came
 //! from wrote it, which the worktree's installed record holds for each file the moves put in place, and any other as old
 //! as its own last write, unless the record lacks it and is no older than it, when nothing says who wrote it and the
-//! box's is installed. A complete install also keeps the hash of each file it put in place, at the stamp that file's
-//! handle reads after the move, in the worktree's hash cache, so the next run takes it instead of reading the file
+//! box's is installed. A complete install also keeps the hash of each file it put in place, at the stamp read from its
+//! staged file before the moves, in the worktree's hash cache, so the next run takes it instead of reading the file
 //! again. The success line says what came back; every end removes the archive and the stage this run made, and the
 //! pending marker is cleared by a success whose skips every later run would repeat, and by a refusal a refetch of the
 //! same archive would be refused the same way.
@@ -38,10 +38,9 @@ use gate_router::{escaped, is_layout_char};
 use gate_state::v1;
 use gate_wire::ordinal_upper;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-};
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
+use self::ahead::{Ahead, Stamped, remembered, save_ahead, stamp_ahead};
 use super::RemoteCall;
 use super::client::{Attempt, End};
 use super::git::{Git, GitError};
@@ -51,10 +50,12 @@ use crate::outputs::archive::{Entry, PcFiles, UnpackError, below, check_folder, 
 use crate::outputs::cache::{HashCache, file_time_now};
 use crate::outputs::glob::Globs;
 use crate::outputs::hash::file_sha256;
-use crate::outputs::installed::{InstalledFile, InstalledRecord};
-use crate::outputs::manifest::{Manifest, Wrote};
+use crate::outputs::installed::InstalledRecord;
+use crate::outputs::manifest::{MANIFEST_LIMIT, Manifest, Wrote};
 use crate::outputs::walk::{Stamp, in_context, stamp_of};
 use crate::route::is_run_log;
+
+mod ahead;
 
 /// The name of the ASP.NET test host's file of content roots, which records the box's work folder.
 const TEST_HOST_MANIFEST: &str = "MvcTestingAppManifest.json";
@@ -144,14 +145,14 @@ struct Installed {
     bytes: u64,
     compressed: u64,
     skipped: Vec<(String, Skip)>,
-    /// Each file the install moved into place, with the stamp its handle read after the move; never a member left in
+    /// Each file the install moved into place, with its stamp as read before the moves; never a member left in
     /// place ([`Placed::InPlace`]).
     moved: Vec<Moved>,
 }
 
 /// A file the install moved into place: the archive's entry for it, whose SHA-256 [`unpack`] verified against the
-/// staged bytes, the stamp the installed file's handle reads after the move, none when that read failed, and the box's
-/// own last write of it, as a Windows file time.
+/// staged bytes, the stamp the installed file has, read from the staged file before the move, none when that read failed,
+/// and the box's own last write of it, as a Windows file time.
 #[derive(Debug, PartialEq, Eq)]
 struct Moved {
     entry: Entry,
@@ -495,10 +496,11 @@ fn staged_items(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<
 
 /// Installs the `unpacked` archive `fetched` holds into the attempt's worktree, whose lock the caller holds, as
 /// [`installed`] says; it drops from the hash cache the entry of every file it
-/// is about to move ([`forgotten`]), then moves them, and writes each it moved, whether or not the moves ended whole, to
-/// the worktree's installed record ([`remembered`]), which it read before to tell which PC files are newer
-/// ([`newer_here`]); and it returns what it installed and the file time its moves began, which the hash cache keeps their
-/// hashes against ([`cached`]).
+/// is about to move ([`forgotten`]), sets each staged file's final last write ([`stamp_ahead`]) and saves them as moving
+/// in the worktree's installed record ([`save_ahead`]), then moves them, and writes each it moved, whether or not the
+/// moves ended whole, to that record ([`remembered`]), which it read before, its moving files taken
+/// ([`InstalledRecord::resolve`]), to tell which PC files are newer ([`newer_here`]); and it returns what it installed
+/// and the file time its moves began, which the hash cache keeps their hashes against ([`cached`]).
 fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged) -> Result<(Installed, u64), Unmet> {
     let Staged { items, compressed, root } = unpacked;
     let all;
@@ -516,7 +518,10 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged) -
     let trees = trees_of(fetched, &root)?;
     let items = not_yet_rewritten((&fetched.stage, &root), items, &trees);
     let record_path = v1::outputs_installed_path(attempt.call.state_dir, attempt.call.base_key());
-    let record = InstalledRecord::load(&record_path);
+    let mut record = InstalledRecord::load(&record_path);
+    if let Some(record) = &mut record {
+        record.resolve(&root);
+    }
     let items = newer_here((&fetched.stage, &root), items, fetched.manifest, record.as_ref(), &mut skipped)?;
     skipped.extend(skips(attempt, &root, &items, &checks.in_use)?);
     let skipped_paths: HashSet<&str> = skipped.iter().map(|(path, _)| path.as_str()).collect();
@@ -531,9 +536,11 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged) -
     forgotten(&hashes_path(attempt), &items);
     let raise = attempt.call.interrupt.filter(|_| attempt.raises_at(INSTALL));
     let total = items.len();
+    let stamped = stamp_ahead(&fetched.stage, &items, fetched.snapshot);
+    let record = save_ahead(&record_path, record, &stamped, MANIFEST_LIMIT);
     // The file time the moves begin at, from which the racy rule keeps the hash of a file written long enough before.
     let started = file_time_now();
-    let (moves, ended) = moved((&fetched.stage, &root), &items, fetched.manifest, fetched.snapshot, |done| {
+    let (moves, ended) = moved((&fetched.stage, &root), stamped, fetched.manifest, |done| {
         // A park that hung stops the moves as an interrupt does, so its case fails.
         #[cfg(feature = "test-seams")]
         let parked = done != 1 || attempt.park_at("install-moved").is_ok();
@@ -546,7 +553,6 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged) -
         }
         parked && attempt.go_on().is_ok()
     });
-    let record = record.unwrap_or_else(|| InstalledRecord::new(started));
     remembered(&record_path, &root, record, &moves.moved);
     ended.map_err(|unmoved| match unmoved {
         Unmoved::Interrupted { done } => Unmet::Interrupted { done, total },
@@ -1290,54 +1296,49 @@ fn ends_a_component(next: Option<char>) -> bool {
 /// What the moves did, each list in archive order.
 #[derive(Debug, PartialEq, Eq)]
 struct Moves {
-    /// Each file moved into place, with the stamp its handle read after the move, none when that read failed.
+    /// Each file moved into place, with its stamp as read before the moves, none when that read failed.
     moved: Vec<Moved>,
     /// The paths of the members, any of them, whose PC file something held open against the move ([`Placed::InUse`]),
     /// which the install skips as in use ([`Skip::InUse`]).
     in_use: Vec<String>,
 }
 
-/// Moves each of `items` from `stage` into place below `root`, as [`move_one`] does against `manifest`, asking
+/// Moves each of `stamped`'s items from `stage` into place below `root`, as [`move_one`] does against `manifest`, asking
 /// `go_on`, given the files moved so far, before each one; else the interrupt once `go_on` says no, or why a file
 /// failed, the files handled before it counted and left in place. Each folder on the way is made and checked once for
-/// the set of moves. Each file the run wrote ([`Wrote::ThisRun`]) takes as
-/// its last write the `snapshot` time, or this PC's clock as the moves begin when that is earlier; each written before
-/// it ([`Wrote::Earlier`]) keeps the box's last write when that is earlier still. A member whose PC file changed after the
+/// the set of moves. Each file has the last write [`stamp_ahead`] set on it. A member whose PC file changed after the
 /// checks ([`Placed::Changed`]) ends them as [`Unmoved::PcChanged`] when none was moved yet, and as the failure naming
 /// it otherwise. What the moves did ([`Moves`]), whether or not they ended whole, and why they stopped when they did not;
 /// a member left in place ([`Placed::InPlace`]) is in neither list.
 fn moved(
     (stage, root): (&Path, &Path),
-    items: &[Item],
+    stamped: Vec<Stamped<'_>>,
     manifest: &Manifest,
-    snapshot: SystemTime,
     go_on: impl FnMut(usize) -> bool,
 ) -> (Moves, Result<(), Unmoved>) {
-    let stamped = snapshot.min(SystemTime::now());
     let mut moves = Moves {
-        moved: Vec::with_capacity(items.len()),
+        moved: Vec::with_capacity(stamped.len()),
         in_use: Vec::new(),
     };
     let mut moving = Moving {
         stage,
         root,
         manifest,
-        stamped,
         checked: HashSet::new(),
     };
-    let ended = move_each(&mut moving, items, &mut moves, go_on);
+    let ended = move_each(&mut moving, stamped, &mut moves, go_on);
     (moves, ended)
 }
 
 /// The moves [`moved`] makes, each file's counted in `moves` as it ends; else why they stopped.
-fn move_each(moving: &mut Moving<'_>, items: &[Item], moves: &mut Moves, mut go_on: impl FnMut(usize) -> bool) -> Result<(), Unmoved> {
-    let total = items.len();
-    for (done, item) in items.iter().enumerate() {
+fn move_each(moving: &mut Moving<'_>, stamped: Vec<Stamped<'_>>, moves: &mut Moves, mut go_on: impl FnMut(usize) -> bool) -> Result<(), Unmoved> {
+    let total = stamped.len();
+    for (done, (item, ahead)) in stamped.into_iter().enumerate() {
         if !go_on(done) {
             return Err(Unmoved::Interrupted { done });
         }
         let entry = &item.entry;
-        let placed = move_one(moving, item)
+        let placed = move_one(moving, item, ahead)
             .map_err(|error| Unmoved::Failed(format!("{done} of {total} files were installed before {} failed: {error}", entry.path)))?;
         match placed {
             Placed::Moved { stamp, builder } => moves.moved.push(Moved {
@@ -1366,8 +1367,8 @@ fn move_each(moving: &mut Moving<'_>, items: &[Item], moves: &mut Moves, mut go_
 /// How [`move_one`] put a member in place.
 #[derive(Debug, PartialEq, Eq)]
 enum Placed {
-    /// Moved from the stage, with the stamp its handle read after the move, none when that read failed, and the box's own
-    /// last write of it, as a Windows file time.
+    /// Moved from the stage, with the stamp read from the staged file once its last write was set, none when that read
+    /// failed, and the box's own last write of it, as a Windows file time.
     Moved { stamp: Option<Stamp>, builder: u64 },
     /// Left as it was: the PC's file changed during the run to the member's own bytes, or it records a root and changed
     /// during the run at all ([`Pc::InPlace`]).
@@ -1380,13 +1381,12 @@ enum Placed {
 }
 
 /// The moves' shared state: the stage folder and the worktree root the files move between, the PC's manifest they
-/// are checked against, the last write they clamp to, and the folders they have made or found and checked, each once
+/// are checked against, and the folders they have made or found and checked, each once
 /// for the set of moves.
 struct Moving<'a> {
     stage: &'a Path,
     root: &'a Path,
     manifest: &'a Manifest,
-    stamped: SystemTime,
     checked: HashSet<PathBuf>,
 }
 
@@ -1476,58 +1476,33 @@ impl Moving<'_> {
 
 /// Moves the staged file of `item` from the stage folder of `moving` to the same path below the worktree's root,
 /// replacing a file there, each folder between the root and it made when missing and refused when it is a link, a
-/// junction or not a folder, once for the set of moves ([`Moving::target_of`]). Its last write is set in the stage,
-/// before the move: to the last write the moves clamp to when the run wrote it ([`Wrote::ThisRun`]), whatever the box
-/// wrote; else to the box's last write the unpack gave the staged file, or that clamp when that is earlier, a failure to
-/// read it the failure. The PC's file is then checked against the manifest once more ([`pc_file`]), just before the
-/// move, and one in place is left ([`Placed::InPlace`]): one already holding the member's bytes, or one recording a
-/// root that a PC writer changed or made. One that changed is [`Placed::Changed`], and one the PC deleted during the
-/// run is the failure saying so. Any member whose rename is refused because
-/// something holds a file open ([`held_open`]) is not moved when its PC file is the one held, as it is when that file
-/// cannot be opened for deletion ([`held_against_replacing`]) ([`Placed::InUse`]); else the rename is tried once more,
-/// and its error, a held staged file's included, is the failure. A rename whose target folder went missing during the
-/// moves makes the folders again and checks the PC's file once more ([`Moving::retry_missing_folders`]); any other
-/// rename error is the failure at once.
-/// The stamp read after the move through a handle opened on the staged file before it, that clamp included, is returned:
-/// the moved file's own, never that of a file put at its path after the move. None when the handle cannot be opened or
-/// read, which costs the file its hash cache entry and its installed record's. With it comes the box's last write, read
-/// before the stage's was set.
-fn move_one(moving: &mut Moving<'_>, item: &Item) -> io::Result<Placed> {
+/// junction or not a folder, once for the set of moves ([`Moving::target_of`]). Its last write is the one
+/// [`stamp_ahead`] set, and `ahead` is what that made of it, or why it could not, which is then the failure. The PC's
+/// file is checked against the manifest once more ([`pc_file`]), just before the move, and one in place is left
+/// ([`Placed::InPlace`]): one already holding the member's bytes, or one recording a root that a PC writer changed or
+/// made. One that changed is [`Placed::Changed`], and one the PC deleted during the run is the failure saying so. Any
+/// member whose rename is refused because something holds a file open ([`held_open`]) is not moved when its PC file is
+/// the one held, as it is when that file cannot be opened for deletion ([`held_against_replacing`]) ([`Placed::InUse`]);
+/// else the rename is tried once more, and its error, a held staged file's included, is the failure. A rename whose target
+/// folder went missing during the moves makes the folders again and checks the PC's file once more
+/// ([`Moving::retry_missing_folders`]); any other rename error is the failure at once. A moved file is returned with the
+/// stamp and the box's last write of `ahead`.
+fn move_one(moving: &mut Moving<'_>, item: &Item, ahead: io::Result<Ahead>) -> io::Result<Placed> {
     let entry = &item.entry;
     let path = entry.path.as_str();
     let source = below(moving.stage, path);
     let target = moving.target_of(path)?;
-    // Its attributes alone: a handle open on the staged file, sharing its deletion, then neither refuses nor is moved.
-    let staged = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
-        .open(&source)?;
-    // The unpack set the box's last write on the staged file; one the run did not write keeps it when it is earlier.
-    let written = staged.metadata()?;
-    let last_write = match item.wrote {
-        Wrote::ThisRun => moving.stamped,
-        Wrote::Earlier => written.modified()?.min(moving.stamped),
-    };
-    staged.set_modified(last_write)?;
-    drop(staged);
+    let Ahead { stamp, builder } = ahead?;
     // A file refused here was checked before the moves; one that changed in between is [`Placed::Changed`], which ends a
     // run whose moves began with none as the checks' own refusal did, one deleted in between is the failure saying so,
     // and one in place is left as it is.
     if let Some(placed) = moving.checked(entry)? {
         return Ok(placed);
     }
-    // Its attributes alone, every sharing given: the handle neither refuses the move nor any other opener.
-    let handle = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .open(&source);
     if let Some(placed) = moving.renamed(&source, &target, entry)? {
         return Ok(placed);
     }
-    // No stamp is the right answer for a handle that cannot be opened or read: the file is installed, its hash not kept.
-    Ok(Placed::Moved {
-        stamp: handle.and_then(|file| file.metadata()).ok().map(|metadata| stamp_of(&metadata)),
-        builder: stamp_of(&written).modified,
-    })
+    Ok(Placed::Moved { stamp, builder })
 }
 
 /// Whether a rename failed because something holds one of its files open: a sharing or lock violation, or the access
@@ -1577,13 +1552,13 @@ fn forgotten(path: &Path, items: &[Item]) {
 }
 
 /// Writes the hash cache at `path` for the files an install put in place: an entry for each of `installed.moved`, at
-/// the stamp its handle read after the move and the hash [`unpack`] verified, kept against `started`, the file time the
+/// the stamp read before the moves and the hash [`unpack`] verified, kept against `started`, the file time the
 /// moves began, so the next run reads no file whose size and last write still match. Nothing is written when the install
 /// is not complete ([`Installed::complete`]): only an archive whose skips a later run repeats none of is one whose files
 /// the run after it may take as the PC's, and the entries of the files an incomplete one was to move were dropped before
 /// its first move ([`forgotten`]), so the next run hashes them again. A file the install rewrote
 /// ([`records_a_root`]) is left out, its bytes
-/// no longer the hash's, and so is one whose stamp could not be read after its move. The cache the file at `path` holds
+/// no longer the hash's, and so is one whose stamp could not be read before its move. The cache the file at `path` holds
 /// is read first, so entries another run saved meanwhile are kept; one missing or corrupt starts empty. The cache is
 /// saved only when it kept at least one entry.
 fn cached(path: &Path, installed: &Installed, started: u64) {
@@ -1606,27 +1581,6 @@ fn cached(path: &Path, installed: &Installed, started: u64) {
     }
 }
 
-/// Writes the installed record at `path`, `record` as the install read it, or a new one when there was none, for the
-/// files `moved` put in place below the worktree `root`: each one's entry added or replaced, or dropped when its stamp
-/// could not be read, the others left, and those of files no longer there dropped. Nothing is written when no file was
-/// moved. The caller holds the worktree's lock from before it read `record`, so no other install's entries are lost.
-fn remembered(path: &Path, root: &Path, mut record: InstalledRecord, moved: &[Moved]) {
-    if moved.is_empty() {
-        return;
-    }
-    for file in moved {
-        match file.stamp {
-            Some(stamp) => {
-                let builder = file.builder;
-                record.insert(file.entry.path.clone(), InstalledFile { stamp, builder });
-            }
-            None => record.remove(&file.entry.path),
-        }
-    }
-    record.drop_missing(root);
-    record.save(path);
-}
-
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test that cannot make its files must fail loudly")]
 mod tests {
@@ -1644,6 +1598,7 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
     use super::outputs::{Cause, Narrowed};
+    use super::stamp_ahead;
     use super::{
         Bringing, Checked, Index, Installed, Kind as RefusalKind, Moved, Moves, Moving, Placed, Refused, Skip, TICKS_PER_SECOND, Unmet, Unmoved,
         Unrewritable, cached, checked, ending, install_start_line, newer_here, own_logs, reasons, rewritten, said, stage_made, success_line, tracked,
@@ -1675,7 +1630,8 @@ mod tests {
         snapshot: SystemTime,
         go_on: impl FnMut(usize) -> bool,
     ) -> Result<Moves, Unmoved> {
-        let (moves, ended) = super::moved(folders, items, manifest, snapshot, go_on);
+        let stamped = stamp_ahead(folders.0, items, snapshot);
+        let (moves, ended) = super::moved(folders, stamped, manifest, go_on);
         ended.map(|()| moves)
     }
 
@@ -1685,7 +1641,7 @@ mod tests {
     }
 
     /// A scratch folder for one test, emptied first.
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         let folder = crate::test_support::temp_dir().join(format!("gate-install-{}-{name}", std::process::id()));
         // A folder left by an earlier run of the test may not be there.
         let _ = fs::remove_dir_all(&folder);
@@ -1694,7 +1650,7 @@ mod tests {
     }
 
     /// Writes `text` to `path` below `root`, its folders made.
-    fn put(root: &Path, path: &str, text: &[u8]) -> PathBuf {
+    pub(super) fn put(root: &Path, path: &str, text: &[u8]) -> PathBuf {
         let full = super::below(root, path);
         fs::create_dir_all(full.parent().expect("a file has a folder")).expect("the folder can be made");
         fs::write(&full, text).expect("the file can be written");
@@ -1702,7 +1658,7 @@ mod tests {
     }
 
     /// An entry of the archive for `path`, its size and hash not checked here.
-    fn entry(path: &str) -> Entry {
+    pub(super) fn entry(path: &str) -> Entry {
         Entry {
             path: path.to_owned(),
             size: 1,
@@ -1711,7 +1667,7 @@ mod tests {
     }
 
     /// The archive's entry for `path` holding `bytes`, its size and hash theirs.
-    fn member(path: &str, bytes: &[u8]) -> Entry {
+    pub(super) fn member(path: &str, bytes: &[u8]) -> Entry {
         let (sha256, size) = sha256_of(bytes).expect("the bytes hash");
         Entry {
             path: path.to_owned(),
@@ -1721,7 +1677,7 @@ mod tests {
     }
 
     /// The list's items of `entries`, each a member the run wrote.
-    fn this_run(entries: &[Entry]) -> Vec<Item> {
+    pub(super) fn this_run(entries: &[Entry]) -> Vec<Item> {
         entries
             .iter()
             .map(|entry| Item {
@@ -1733,7 +1689,7 @@ mod tests {
     }
 
     /// The stamp of the file at `full`.
-    fn stamp(full: &Path) -> Stamp {
+    pub(super) fn stamp(full: &Path) -> Stamp {
         let metadata = fs::metadata(full).expect("the file is there");
         Stamp {
             size: metadata.file_size(),
@@ -1742,7 +1698,7 @@ mod tests {
     }
 
     /// A manifest holding each of `paths` below `root` with its stamp now.
-    fn manifest_of(root: &Path, paths: &[&str]) -> Manifest {
+    pub(super) fn manifest_of(root: &Path, paths: &[&str]) -> Manifest {
         let mut manifest = Manifest::default();
         for path in paths {
             let held = Held {
@@ -2601,7 +2557,6 @@ mod tests {
             stage: &stage,
             root: &root,
             manifest: &manifest,
-            stamped: an_hour_ago(),
             checked: HashSet::new(),
         };
 
@@ -2629,7 +2584,6 @@ mod tests {
             stage: &stage,
             root: &root,
             manifest: &manifest,
-            stamped: an_hour_ago(),
             checked: HashSet::new(),
         };
 
@@ -2787,7 +2741,7 @@ mod tests {
     }
 
     /// A snapshot time an hour ago: long enough before any move that the racy rule keeps a file stamped with it.
-    fn an_hour_ago() -> SystemTime {
+    pub(super) fn an_hour_ago() -> SystemTime {
         SystemTime::now() - Duration::from_hours(1)
     }
 
@@ -3788,7 +3742,7 @@ mod tests {
         assert_eq!(
             moved[0].stamp,
             Some(stamp(&root.join("bin").join("a.txt"))),
-            "the stamp the installed file's handle reads"
+            "the stamp the installed file has"
         );
     }
 
@@ -3799,8 +3753,7 @@ mod tests {
         put(&stage, "bin/ahead.txt", b"a");
         put(&stage, "bin/behind.txt", b"b");
         fs::create_dir_all(&root).expect("the root can be made");
-        // Taken before the moves, as the install takes it: the clamp to this clock then falls at or after it.
-        let started = file_time_now();
+        let before = file_time_now();
         let future = SystemTime::now() + Duration::from_hours(3);
         let mut moved_files = moved(
             (&stage, &root),
@@ -3826,7 +3779,14 @@ mod tests {
             .find(|file| file.entry.path == "bin/ahead.txt")
             .and_then(|file| file.stamp)
             .expect("the clamped file's stamp is read");
-        assert!(clamped.modified >= started, "clamped at or after the moves began: {clamped:?}, {started}");
+        assert!(
+            clamped.modified >= before,
+            "clamped to this clock as the moves began: {clamped:?}, {before}"
+        );
+        assert!(clamped.modified <= file_time_now(), "not left at the time ahead: {clamped:?}");
+        // The install takes the time its moves begin at after the files are stamped. The clamp itself is the earliest that
+        // can be, so the case does not turn on how long this test took to get here.
+        let started = clamped.modified;
         let path = cache_path(&folder);
 
         cached(&path, &installed_of(moved), started);
@@ -4782,7 +4742,7 @@ mod tests {
     }
 
     /// Sets the last write of the file at `full` to `at`.
-    fn set_written(full: &Path, at: SystemTime) {
+    pub(super) fn set_written(full: &Path, at: SystemTime) {
         File::options()
             .write(true)
             .open(full)
@@ -4950,7 +4910,7 @@ mod tests {
 
     /// The last write a file the run did not write is listed or packed with, in seconds since 1970: well before any
     /// snapshot a test takes.
-    const BOX_WRITTEN: u64 = 1_700_000_000;
+    pub(super) const BOX_WRITTEN: u64 = 1_700_000_000;
 
     #[test]
     fn a_listed_copy_the_run_did_not_write_keeps_its_listed_time() {
