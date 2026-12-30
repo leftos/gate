@@ -16,6 +16,7 @@
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
 - [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
 - [/] GATE-1363 Offer the Mac mini every test, format and check it can run — High · Remote
+- [ ] GATE-1448 Route vs-chromium-mcp's dotnet test to the Windows builder — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
@@ -331,8 +332,6 @@
 - [ ] GATE-1257 Make gate-args' large_enum_variant expectation hold on the Mac builder's clippy
 - [/] GATE-1262 Give lanes to routed runs that bring outputs back
   - [/] GATE-1389 Make outputs-from name its folder and open it before an install moves a file
-    - [/] GATE-1437 Name the work folder in outputs-from and open it before an install moves a file
-    - [ ] GATE-1438 Build first when the last outputs install of the same build was cut short
     - [ ] GATE-1439 End a local build without waiting for a routed run's work folder key
   - [ ] GATE-1390 Merge two runs' outputs by snapshot time
   - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes
@@ -342,7 +341,6 @@
 - [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
 - [!] GATE-1338 Route career-driver's Godot exports once its own export template is on the builder
-- [/] GATE-1374 Let no write to a stalled client delay the Windows box's kill of a command past its ceiling
 - [ ] GATE-1385 Keep a nothing-back record a routed run wrote while another build of the worktree ran
 - [ ] GATE-1402 Let a builder go at once when a critical run leaves it without running
 - [ ] GATE-1406 Let a macOS builder run a command that draws in a window
@@ -351,6 +349,7 @@
 - [ ] GATE-1440 Tie outputs-from's whole claim to the output globs it was made under
 - [ ] GATE-1444 Keep files that name this PC's folders out of routed inputs
 - [ ] GATE-1445 Start the box's watch before it writes anything about the started command
+- [ ] GATE-1447 Leave a nothing-back record that stands for a dropped --no-build run over one of another configuration
 
 ## Cutover sweep
 
