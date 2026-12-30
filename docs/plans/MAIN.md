@@ -329,12 +329,9 @@
 - [ ] GATE-1240 Check the drain barrier before each removal of the box age prune's passes
 - [ ] GATE-1242 Place a merged cargo build key after a multi-line value, and handle CRLF configs on macOS
 - [ ] GATE-1257 Make gate-args' large_enum_variant expectation hold on the Mac builder's clippy
-- [ ] GATE-1258 Carry --arch and --os in the TargetFramework pre-restore
-- [ ] GATE-1259 Apply carried-file marks to a routed run's PreRestore words
-- [ ] GATE-1260 Carry -s as --source in the pre-restore for verbs where it means the source
 - [/] GATE-1262 Give lanes to routed runs that bring outputs back
   - [/] GATE-1389 Make outputs-from name its folder and open it before an install moves a file
-    - [ ] GATE-1437 Name the work folder in outputs-from and open it before an install moves a file
+    - [/] GATE-1437 Name the work folder in outputs-from and open it before an install moves a file
     - [ ] GATE-1438 Build first when the last outputs install of the same build was cut short
     - [ ] GATE-1439 End a local build without waiting for a routed run's work folder key
   - [ ] GATE-1390 Merge two runs' outputs by snapshot time
@@ -345,19 +342,15 @@
 - [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
 - [!] GATE-1338 Route career-driver's Godot exports once its own export template is on the builder
-- [ ] GATE-1374 Let no write to a stalled client delay the Windows box's kill of a command past its ceiling
+- [/] GATE-1374 Let no write to a stalled client delay the Windows box's kill of a command past its ceiling
 - [ ] GATE-1385 Keep a nothing-back record a routed run wrote while another build of the worktree ran
 - [ ] GATE-1402 Let a builder go at once when a critical run leaves it without running
-- [ ] GATE-1404 Keep a builder's load lines off the PC's console, in the log only
 - [ ] GATE-1406 Let a macOS builder run a command that draws in a window
 - [!] GATE-1424 Compare the Windows builder at 7 slots with 10 after a week's trial
-- [ ] GATE-1429 Choose a trial builder after the steer-offs when three or more builders can run a command
-- [ ] GATE-1431 Say in gate check that a queued warm-up waits its turn, not that it is warming
-- [ ] GATE-1433 Drop an emptied outputs list when gate remote remove empties it
-- [ ] GATE-1434 Rewrite the builder's paths in staticwebassets.runtime.json when outputs are installed
 - [!] GATE-1435 Give the Windows builder a fixed 64 GB page file at its next reboot
 - [ ] GATE-1440 Tie outputs-from's whole claim to the output globs it was made under
-- [ ] GATE-1442 Say in gate check when the last background prune sweep started
+- [ ] GATE-1444 Keep files that name this PC's folders out of routed inputs
+- [ ] GATE-1445 Start the box's watch before it writes anything about the started command
 
 ## Cutover sweep
 
@@ -523,6 +516,7 @@
 - [ ] GATE-1395 Split or map the oversized remote, router and suite files agents re-read
 - [ ] GATE-1425 Count the queue and an unreadable claim in an unknown builder's wait
 - [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
+- [ ] GATE-1446 Stop reading -s as a package source in the cross build of dotnet build
 
 ## Design files
 
