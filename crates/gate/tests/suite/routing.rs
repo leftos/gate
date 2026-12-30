@@ -14,6 +14,7 @@ use std::time::Duration;
 use gate_router::{DECLARED_NO_OUTPUTS_LINE, DROPPED_NO_BUILD_LINE, DROPPED_UNSENT_LINE, NO_OUTPUTS_LINE, repo_name, work_folder_key};
 use gate_state::{KernelObject, StateRoot, key_hash};
 use gate_win32::NamedMutex;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::launch::{HIDDEN_LINE, hidden_desktop_named};
@@ -8380,6 +8381,55 @@ fn a_builder_with_a_free_slot_wins_over_a_full_builder_listed_first() {
         &[r".\tool.exe", "out", "hi"],
     ));
     holder.wait_for_journal_event("take");
+
+    let (pid, outcome, call) = balanced_run(&case, "out.log");
+    let_go(&go);
+    assert_eq!(holder.finish().code, Some(0));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let own = own(&case, pid);
+    assert_eq!(names(&own), ["queue", "take", "release"], "the full builder is never tried: {own:#?}");
+    assert_eq!(took_on(&case, pid), [HOST], "{outcome:?}");
+    assert_eq!(call["host"], HOST, "{call}");
+}
+
+/// The `started` of the one claim of a builder pool's first slot in the case root, once it is written.
+fn pool_claim_started(case: &Case) -> Timestamp {
+    let slots = case.root().join("slots");
+    let mut claim = None;
+    wait_until("the holder's claim is written", || {
+        claim = fs::read_dir(&slots).expect("the slots folder lists").find_map(|entry| {
+            let path = entry.expect("a slots entry can be read").path();
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            (name.starts_with("gate-remote-") && name.ends_with("-slot-0.json")).then_some(path)
+        });
+        claim.is_some()
+    });
+    let started = json_file(&claim.expect("the claim is written"))["started"].clone();
+    started
+        .as_str()
+        .and_then(|started| started.parse().ok())
+        .expect("the claim says when it took its slot")
+}
+
+#[test]
+fn a_full_builder_whose_holder_overran_loses_to_a_free_one() {
+    let case = balance_case("routing-balance-overrun");
+    seed_both(&case, 0.2, 0.3);
+    plant_worktree_record(&case, &[SLOT_FIRST, HOST]);
+    let go = case.folder().join("go");
+    let holder_steps = shown(&stub(&case, &[&format!("wait {}", shown(&go))]));
+    let holder = case.start(&routed_words(
+        "holder.log",
+        &holder_steps,
+        &["--builder", SLOT_FIRST],
+        &[r".\tool.exe", "out", "ran there"],
+    ));
+    holder.wait_for_journal_event("take");
+    let started = pool_claim_started(&case);
+    wait_until("the holder is past its usual 0.2 s", || {
+        Timestamp::now().duration_since(started).as_secs_f64() > 0.2
+    });
 
     let (pid, outcome, call) = balanced_run(&case, "out.log");
     let_go(&go);

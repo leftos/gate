@@ -83,11 +83,10 @@ pub fn ranked(figures: &[BuilderFigures]) -> Ranking {
 /// marks (one flag per figure, in their order; a figure past the flags is not first): a first builder with a free slot
 /// (`free_slots` above 0) ranks before every other builder, whatever their scores or warmth, and among several such
 /// builders the chain of [`ranked`] (expected finish, a held work folder, then the given order) decides. A first
-/// builder with no free slot ranks by that chain like any other, even when its queue wait reads 0, as it does for a
-/// full pool whose holder has overrun its usual time. A top builder that is no free first builder and has 1 to
-/// [`SPARE_SLOTS`] free slots is spared ([`Rank::spared`]) for the best builder after it with more free slots and an
-/// expected finish at most [`SPARE_SHARE`] times its own, which moves to the front ahead of it. Each score stays the
-/// builder's own.
+/// builder with no free slot ranks by that chain like any other, even when its queue wait reads 0. A top builder that
+/// is no free first builder and has 1 to [`SPARE_SLOTS`] free slots is spared ([`Rank::spared`]) for the best builder
+/// after it with more free slots and an expected finish at most [`SPARE_SHARE`] times its own, which moves to the front
+/// ahead of it. Each score stays the builder's own.
 #[must_use]
 pub fn ranked_with_first(figures: &[BuilderFigures], first: &[bool]) -> Ranking {
     let usable = |seconds: f64| seconds.is_finite() && seconds >= 0.0;

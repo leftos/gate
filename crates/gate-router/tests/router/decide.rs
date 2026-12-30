@@ -5671,7 +5671,7 @@ fn a_waiting_first_builder_loses_to_a_free_faster_one() {
 
 #[test]
 fn a_full_first_builder_whose_wait_reads_zero_is_not_free() {
-    // A full pool whose holder overran its usual time reads a queue wait of 0.
+    // A builder with no free slot is not free, even when its queue wait reads 0.
     let full = BuilderFigures {
         free_slots: 0,
         ..figures(0.0, Some(300.0))
