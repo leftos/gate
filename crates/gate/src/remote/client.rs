@@ -762,11 +762,13 @@ struct Repo {
 }
 
 /// What a run holds from before its snapshots until its last save: a pair's folders ([`Held`]), `None` for a run of one
-/// repository, and the worktree locks of its root and its siblings, so no other run's sync-back or outputs install
-/// writes one of them while it is snapshotted and pushed.
+/// repository; the worktree locks of its root and its siblings, until its last read of a worktree's files, so no other
+/// run's sync-back or outputs install writes one of them while it is snapshotted; and, once those locks are let go
+/// ([`Attempt::let_locks_go`]), the folders they were of, still open, so none is moved or replaced before its push is done.
 struct RunHold {
     held: Option<Held>,
-    _locks: Vec<Locked>,
+    locks: Vec<Locked>,
+    folders: Vec<File>,
 }
 
 /// One repository's push: the repository, at `at` in the run's order, its snapshot, and whether the preflight created
@@ -1916,6 +1918,9 @@ impl Attempt<'_, '_> {
         let lfs = self.lfs_sending(&repos, &snapshots, &trees)?;
         let mut needs = self.preflight_needs(&trees);
         let git_lfs = self.git_lfs_needed(!lfs.is_empty(), &repos, &trees, &mut needs)?;
+        // What follows until the run call reads commits and tool folders, never a worktree's files, and may take as long
+        // as the builder does to answer.
+        self.let_locks_go();
         let prepared = self.preflighted(&location, &needs, begun)?;
         let chosen = self.parity(&repos, &snapshots, &trees, &prepared, git_lfs)?;
         let raised = self.cold_ceiling(self.carried.new_tree);
@@ -2498,8 +2503,20 @@ impl Attempt<'_, '_> {
             };
             self.ceiling = Some(parent.to_path_buf());
         }
-        self.held_run = Some(RunHold { held, _locks: locks });
+        self.held_run = Some(RunHold {
+            held,
+            locks,
+            folders: Vec::new(),
+        });
         Ok(())
+    }
+
+    /// Lets the run's worktree locks go, so another run of a worktree goes on; its folders stay open, and a pair's held,
+    /// until [`Attempt::release_run`].
+    fn let_locks_go(&mut self) {
+        if let Some(run) = &mut self.held_run {
+            run.folders.extend(run.locks.drain(..).map(Locked::into_folder));
+        }
     }
 
     /// Reads every held folder of a pair again ([`Held::recheck`]): one that moved keeps the run here naming it.
@@ -2515,8 +2532,8 @@ impl Attempt<'_, '_> {
         self.held_run.as_ref().and_then(|run| run.held.as_ref())
     }
 
-    /// Lets the run's folders and locks go once every repository is pushed and saved, after reading every held folder's
-    /// path again ([`Attempt::recheck_pair`]).
+    /// Lets the run's folders go, and any lock it still has, once every repository is pushed and saved, after reading
+    /// every held folder's path again ([`Attempt::recheck_pair`]).
     pub(super) fn release_run(&mut self) -> Result<(), End> {
         let rechecked = self.recheck_pair();
         self.places.clear();
@@ -8094,6 +8111,31 @@ mod tests {
         drop(attempt);
         let busy = "gate: not routed: app is busy with another routed run";
         assert!(matches!(&ended, Err(End::NotRouted(line)) if line == busy), "{ended:?}");
+    }
+
+    /// The locks a run took for its snapshot are another run's to take once let go, while the root stays open, so it
+    /// cannot be renamed, until the run lets its folders go too.
+    #[test]
+    fn a_run_that_let_its_locks_go_keeps_its_root_open_until_its_release() {
+        let pair = Pair::new("client-locks-let-go", &[]);
+        let run = pair.run(&pair.root, &[]);
+        let log = pair.top.join("out.log");
+        let mut call = pair_call(&run, Vec::new(), &log);
+        call.interrupt = None;
+        let lock = lock_name(&STATE, &run.root);
+        let transport = nowhere();
+        let mut attempt = attempt(&call, &transport);
+        attempt.hold_run().expect("the run's root is held");
+
+        attempt.let_locks_go();
+
+        let (release, holder) = held_elsewhere(&lock);
+        release.send(()).expect("the other run is still there");
+        holder.join().expect("the other run ends");
+        let (root, elsewhere) = (pair.folder("app"), pair.folder("app-renamed"));
+        assert!(fs::rename(&root, &elsewhere).is_err(), "the open root cannot be renamed");
+        attempt.release_run().expect("the root is where it was");
+        fs::rename(&root, &elsewhere).expect("the root can be renamed once the run let it go");
     }
 
     /// A sibling whose git config names another work tree is not the top folder of its repository as git finds it, so

@@ -1,10 +1,13 @@
 //! The lock of a worktree a run's snapshot, its send of the PC's build or its outputs install reads or its sync-back or
 //! that install writes, the main one's or a pair's sibling's: a kernel mutex named for the worktree folder's id
 //! ([`KernelObject::Worktree`]), read by opening its root at lock time as the route read it, following links, and
-//! refused when it is not the id the route was decided for. The folder stays open, shared for reading and writing but
-//! not deletion, as long as its lock is held, so it cannot be renamed or swapped while the run uses it, and two runs of
-//! one folder, under one spelling of its path or two, never write it at once, nor one write it while another reads it
-//! there. A run takes its worktrees' locks in the order of their ids, so two runs never each hold one the other waits
+//! refused when it is not the id the route was decided for. The folder is opened before its lock is asked for and stays
+//! open, shared for reading and writing but not deletion, at least as long as the lock is held, so it cannot be renamed
+//! or swapped while the run uses it, and two runs of one folder, under one spelling of its path or two, never write it at
+//! once, nor one write it while another reads it there. No lock is held while the builder answers: a run opens the folder
+//! alone ([`opened`]) before a sync-back's fetch and locks it after ([`locked`]), and lets the lock go before its
+//! preflight and its push, the folder staying open ([`Locked::into_folder`]).
+//! A run takes its worktrees' locks in the order of their ids, so two runs never each hold one the other waits
 //! for, and waits for one another run holds, saying so once, until its limit has passed. The mutex is recursive on the
 //! thread that holds it, so no part of a run takes it while another part still holds it, and none takes it under the
 //! records lock, which an outputs install takes under it. A send holds it twice, as it hashes the PC's build and as it
@@ -33,11 +36,20 @@ pub(super) struct Folder<'a> {
     pub(super) id: FolderId,
 }
 
-/// A worktree's folder opened for its lock: its id, the name of its lock, and the open folder.
+/// A worktree's folder opened for its lock: the worktree's name in the run, the folder's id, the name of its lock, and the
+/// folder, held open without delete sharing until this is dropped.
 pub(super) struct Opened {
+    name: String,
     id: (u64, [u8; 16]),
     pub(super) lock: String,
     folder: File,
+}
+
+impl Opened {
+    /// Whether the folder is the one of the id `id`.
+    pub(super) fn is(&self, id: FolderId) -> bool {
+        self.id == (id.volume, id.file)
+    }
 }
 
 /// A worktree's lock held: the mutex's guard and the worktree's folder, held open without delete sharing until both
@@ -45,10 +57,15 @@ pub(super) struct Opened {
 pub(super) struct Locked {
     #[cfg_attr(not(test), expect(dead_code, reason = "held for its drop; only the tests read the lock's name"))]
     guard: OwnedMutexGuard,
-    _folder: File,
+    folder: File,
 }
 
 impl Locked {
+    /// Lets the lock go: the worktree's folder, still open.
+    pub(super) fn into_folder(self) -> File {
+        self.folder
+    }
+
     /// The name of the mutex held.
     #[cfg(test)]
     pub(super) fn name(&self) -> &str {
@@ -56,17 +73,19 @@ impl Locked {
     }
 }
 
-/// The worktree folder at `root`, opened following links, as the route read its id, without delete sharing; its id and
-/// the name of its lock under the state root `state`. Else why its id cannot be read, or, when its id is not
-/// `expected`, the one the route was decided for, that it is another folder.
-pub(super) fn lock_of(state: &StateRoot, root: &str, expected: FolderId) -> Result<Opened, End> {
+/// The folder of `worktree`, opened following links, as the route read its id, without delete sharing; its id and the
+/// name of its lock under the state root `state`. Else why its id cannot be read, or, when its id is not the one the
+/// route was decided for, that it is another folder.
+pub(super) fn lock_of(state: &StateRoot, worktree: Folder<'_>) -> Result<Opened, End> {
+    let root = worktree.root;
     let cannot = |error: std::io::Error| End::Failed(format!("cannot read the id of the worktree {root}: {error}"));
     let folder = open_followed(Path::new(root), Share::NoDelete).map_err(cannot)?;
     let (volume, file) = gate_win32::file_id(&folder).map_err(cannot)?;
-    if (FolderId { volume, file }) != expected {
+    if (FolderId { volume, file }) != worktree.id {
         return Err(End::Failed(format!("the worktree {root} is not the folder the route was decided for")));
     }
     Ok(Opened {
+        name: worktree.name.to_owned(),
         id: (volume, file),
         lock: state.object_name(KernelObject::Worktree { volume, file }),
         folder,
@@ -86,26 +105,40 @@ pub(super) fn held(
     interrupt: Option<Interrupt>,
     say: impl FnMut(String),
 ) -> Result<Vec<Locked>, End> {
-    held_or(state, worktrees, &Wait::until(limit, interrupt, held_too_long), say)
+    held_or(state, worktrees, &Wait::failing(limit, interrupt), say)
 }
 
 /// The locks of `worktrees` as [`held`] takes them, a wait past `wait`'s limit ending as `wait` says.
-pub(super) fn held_or(state: &StateRoot, worktrees: &[Folder<'_>], wait: &Wait, mut say: impl FnMut(String)) -> Result<Vec<Locked>, End> {
-    let mut locks = Vec::with_capacity(worktrees.len());
-    for worktree in worktrees {
-        locks.push((lock_of(state, worktree.root, worktree.id)?, worktree.name));
-    }
-    locks.sort_by_key(|(opened, _)| opened.id);
-    locks.dedup_by_key(|(opened, _)| opened.id);
-    locks
+pub(super) fn held_or(state: &StateRoot, worktrees: &[Folder<'_>], wait: &Wait, say: impl FnMut(String)) -> Result<Vec<Locked>, End> {
+    let folders = opened(state, worktrees)?;
+    let guards = locked(&folders, wait, say)?;
+    let held = folders.into_iter().zip(guards);
+    Ok(held.map(|(Opened { folder, .. }, guard)| Locked { guard, folder }).collect())
+}
+
+/// The folders of `worktrees` opened and checked ([`lock_of`]) for their locks under the state root `state`, in the order
+/// of their ids, one per folder however many spellings name it. No lock is taken.
+pub(super) fn opened(state: &StateRoot, worktrees: &[Folder<'_>]) -> Result<Vec<Opened>, End> {
+    let mut folders = worktrees
+        .iter()
+        .map(|worktree| lock_of(state, *worktree))
+        .collect::<Result<Vec<Opened>, End>>()?;
+    folders.sort_by_key(|folder| folder.id);
+    folders.dedup_by_key(|folder| folder.id);
+    Ok(folders)
+}
+
+/// The locks of `folders`, given in the order [`opened`] gives them, taken one by one as [`held`] takes them, a wait past
+/// `wait`'s limit ending as `wait` says. The caller keeps the folders open while it holds the locks, and after a wait that
+/// failed.
+pub(super) fn locked<'f>(
+    folders: impl IntoIterator<Item = &'f Opened>,
+    wait: &Wait,
+    mut say: impl FnMut(String),
+) -> Result<Vec<OwnedMutexGuard>, End> {
+    folders
         .into_iter()
-        .map(|(opened, name)| {
-            let guard = taken(&opened.lock, name, wait, &mut say)?;
-            Ok(Locked {
-                guard,
-                _folder: opened.folder,
-            })
-        })
+        .map(|folder| taken(&folder.lock, &folder.name, wait, &mut say))
         .collect()
 }
 
@@ -122,6 +155,12 @@ pub(super) struct Wait {
 type Busy = dyn Fn(&str, Duration) -> End;
 
 impl Wait {
+    /// A wait of at most `limit` from now, ended by `interrupt`, whose end past the limit is the run's failure naming the
+    /// worktree.
+    pub(super) fn failing(limit: Duration, interrupt: Option<Interrupt>) -> Wait {
+        Wait::until(limit, interrupt, held_too_long)
+    }
+
     /// A wait of at most `limit` from now, ended by `interrupt`, whose end past the limit is `busy`'s.
     pub(super) fn until(limit: Duration, interrupt: Option<Interrupt>, busy: impl Fn(&str, Duration) -> End + 'static) -> Wait {
         Wait {
@@ -175,7 +214,7 @@ pub(super) mod tests {
     use gate_state::StateRoot;
     use gate_win32::NamedMutex;
 
-    use super::{Folder, Locked, held, lock_of};
+    use super::{Folder, Locked, held, lock_of, opened};
     use crate::remote::client::End;
 
     /// The state root of the test `name`'s own, so no other test's lock is its.
@@ -204,7 +243,7 @@ pub(super) mod tests {
 
     /// The name of the lock of the folder at `root`, as the route reads its id now.
     pub(in crate::remote) fn lock_name(state: &StateRoot, root: &str) -> String {
-        lock_of(state, root, routed("", root).id).expect("the folder's id is read").lock
+        lock_of(state, routed("", root)).expect("the folder's id is read").lock
     }
 
     /// The lock `lock` held by another run, a thread of its own, until the sender it hands back is sent to; the
@@ -306,6 +345,37 @@ pub(super) mod tests {
         );
         assert!(said.is_empty(), "no lock is waited for: {said:?}");
         std::fs::remove_dir_all(&shared).expect("the folder can be removed");
+    }
+
+    /// The folder outlives its lock: once the lock is let go another run takes it, and only once the folder is closed too
+    /// can the worktree be renamed.
+    #[test]
+    fn a_worktree_whose_lock_is_let_go_cannot_be_renamed_until_its_folder_closes() {
+        let state = state("let-go");
+        let shared = folder("let-go");
+        let root = shared.to_string_lossy().into_owned();
+        let elsewhere = shared.with_extension("renamed");
+        if elsewhere.exists() {
+            std::fs::remove_dir_all(&elsewhere).expect("an earlier run's folder is removed");
+        }
+        let lock = lock_name(&state, &root);
+        let locks = held(&state, &[routed("app", &root)], Duration::ZERO, None, |_| {}).expect("the lock is taken");
+
+        let folders: Vec<std::fs::File> = locks.into_iter().map(Locked::into_folder).collect();
+
+        let (release, holder) = held_elsewhere(&lock);
+        release.send(()).expect("the other run is still there");
+        holder.join().expect("the other run ends");
+        assert!(std::fs::rename(&shared, &elsewhere).is_err(), "the open folder cannot be renamed");
+        drop(folders);
+        let unlocked = opened(&state, &[routed("app", &root)]).expect("the folder is opened");
+        assert!(
+            std::fs::rename(&shared, &elsewhere).is_err(),
+            "nor can one opened before its lock is asked for"
+        );
+        drop(unlocked);
+        std::fs::rename(&shared, &elsewhere).expect("the closed folder can be renamed");
+        std::fs::remove_dir_all(&elsewhere).expect("the folder can be removed");
     }
 
     #[test]

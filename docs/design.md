@@ -1593,7 +1593,9 @@ The desktop queue (`KernelObject::DesktopQueue`) is one mutex for the whole PC, 
 
 `<v>` and `<f>` are the worktree lock's folder id: the volume serial number as 16 lower-case hex digits and the 128-bit file id as 32, read from the worktree root opened following links, so two spellings of one folder share one lock.
 
-Every routed run takes it for its main root and each carried sibling before its snapshots and holds it until its last push is saved, and a sync-back takes it again for each worktree it has a back commit for. A send of the PC's build takes it for the main root from its veto check until its files are hashed, and again while it packs them, and an outputs install from its checks to its records. Each take waits for another run's hold ([Routing](#routing), The worktree lock).
+Every routed run takes it for its main root and each carried sibling before its snapshots and lets it go after its last read of a worktree's files, before the preflight; a sync-back takes it again once its back commits are fetched, for each worktree it will write.
+
+A send of the PC's build takes it for the main root from its veto check until its files are hashed, and again while it packs them, and an outputs install from its checks to its records. Each take waits for another run's hold ([Routing](#routing), The worktree lock).
 
 The environment carries more names: `GATE_SLOT_HELD`, the slot marker, `GATE_COMMIT_SLOT`, a commit run's own marker, `GATE_LOCAL_PARENT`, a `--local` gate's reason, `GATE_STAGE_HEAD` and `GATE_STAGE_TREE`, a passed commit stage's checked `HEAD` and tree, and `GATE_CEILING_FILE`, the ceiling reading ([Critical drain and nesting](#critical-drain-and-nesting), [Command launching](#command-launching), Environment).
 
@@ -3827,7 +3829,7 @@ A command that names none of those, whose first positional word is a folder that
     A lock still held past the bound says `gate: remote <host> busy; running here` and falls back `busy` before any queueing. A warm-up that holds or takes the key (its lock held and its record `warming`), looked for before the wait and at each still-waiting heartbeat, makes a run on the 90 s wait fall back `busy` at once instead of waiting it out.
 
     A lock that cannot be opened or taken says `gate: cannot open the mutex <name>: <error>` or `gate: cannot take the mutex <name>: <error>`, then the busy line.
-  - **Hold.** The run takes the worktree locks of its main root and each carried sibling ([Sync-back](#routing), The worktree lock) and, for a pair, holds its folders ([Sibling worktrees](#routing)); one it cannot hold keeps the run here ([Output lines](#output-lines)).
+  - **Hold.** The run takes the worktree locks of its main root and each carried sibling ([Sync-back](#routing), The worktree lock) and, for a pair, holds its folders ([Sibling worktrees](#routing)); one it cannot hold keeps the run here ([Output lines](#output-lines)). The locks are let go after the run's last local read, before the preflight; the folders stay open until the push is done.
   - **Snapshot.** Part A's snapshot and bridge commit, for each repository of a pair.
   - **Run line.** The run call's cmd line is the fixed `"C:\Program Files\gate\bin\gate.exe" box run --stdin`, the same whatever the run holds; every other `gate box` call's line differs only in its verb. The request, base64 of compact UTF-8 JSON, is the first line of the call's stdin, followed for the run call by the outputs manifest line, so no request size is capped by a command line. The box reads the request line with a cap of 16 MiB, newline included ([The box side](#the-box-side)).
   - **Preflight.** `gate box preflight` over ssh, said as `gate: preflighting <builder>` before its first try and `gate: preflighted <builder> in <s.s> s` when it passed (Output lines). Status 255, ssh's own status for a lost connection, says `gate: remote <host> unreachable: <last stderr line>` and falls back `unreachable`; the line is the last `\r` update of the last stderr line, its first 4 KiB, escaped (Escaping, below).
@@ -4208,7 +4210,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The preflight, inputs and lfs calls each carry a fresh `Nonce` too, so the client reads the `drain` tag on them as on the run call. After a `drain` tag the client takes the box's `gate: drain place {n|none}` and `gate: drain barrier {raised} {lapses}|none` lines (stderr only, before any start marker) into the run's view of the drain and echoes neither. A drain with no barrier line has nothing to wait out.
 
-    A call the drain refuses ends its attempt `End::Draining`, wherever in the attempt it came (the preflight, the send, the LFS put, the PC-build send or the run call): the snapshot and worktree locks are released, and the work folder's key and the remote slot are kept.
+    A call the drain refuses ends its attempt `End::Draining`, wherever in the attempt it came (the preflight, the send, the LFS put, the PC-build send or the run call): the run's folders and any worktree lock it still has are let go, and the work folder's key and the remote slot are kept.
 
     The run says once `gate: waiting behind the builder drain (raised {hh:mm} UTC, lapses {hh:mm} UTC); place {n} in line`, the times in UTC from the box's Unix seconds, the parenthesis left out when the box said no barrier stands and `; place {n} in line` when it gave no place.
 
@@ -4349,15 +4351,15 @@ A command that names none of those, whose first positional word is a folder that
 
     The sync-back runs no `git rev-parse --git-path objects`: the real object store's path comes from the snapshot, whose `rev-parse --git-path` call also asks for `objects`. It reads it even when there turns out to be no back commit, and sweeps the quarantines of earlier gates (below).
 
-    Then `git ls-remote -- <url> refs/gate-back/<key>` then `git -c fetch.fsckObjects=true -c maintenance.auto=false -c gc.auto=0 fetch --progress --no-recurse-submodules --no-tags [--negotiation-tip=<snapshot>] -- <url> <ref>` run with the push's `GIT_SSH_COMMAND` and `--upload-pack=pwsh -NoProfile -NonInteractive -Command git-upload-pack`; a bare repository on this machine names no pack command.
+    Then `git ls-remote -- <url> refs/gate-back/<key>` then `git -c fetch.fsckObjects=true -c maintenance.auto=false -c gc.auto=0 fetch --progress --no-recurse-submodules --no-tags --no-write-fetch-head [--negotiation-tip=<snapshot>] -- <url> <ref>` run with the push's `GIT_SSH_COMMAND` and `--upload-pack=pwsh -NoProfile -NonInteractive -Command git-upload-pack`; a bare repository on this machine names no pack command.
 
-    A commit stage's fetch alone passes `--negotiation-tip=<the stage's snapshot>`, after `--no-tags`, so the builder sends only what the fix changed; an ordinary sync-back (one repository, a pair) fetches without it. It does so only when the PC's store holds that commit, checked first with `git cat-file -e <sha>^{commit}`, a bounded local call with no interrupt.
+    A commit stage's fetch alone passes `--negotiation-tip=<the stage's snapshot>`, after `--no-write-fetch-head`, so the builder sends only what the fix changed; an ordinary sync-back (one repository, a pair) fetches without it. It does so only when the PC's store holds that commit, checked first with `git cat-file -e <sha>^{commit}`, a bounded local call with no interrupt.
 
     A check git cannot finish says `gate: cannot check the stage's snapshot <sha> before the fetch (<why>); fetching without it` in the log, and the fetch goes without the tip. A fetch that fails because the tip's object went before the fetch is made once more without it, saying `gate: the stage's snapshot <sha> went before the fetch; fetching without it` in the log.
 
     The fetch writes into a quarantine, a new folder `<git common dir>\objects\incoming-gate-<pid>-<start ms>-<nonce>` (this gate's pid, its start in Unix epoch milliseconds and a nonce), with `GIT_OBJECT_DIRECTORY` the quarantine and `GIT_ALTERNATE_OBJECT_DIRECTORIES` the real store (C-quoted when its path holds `;` or starts with `"`), so nothing reaches the real store before the back commit is kept or applied.
 
-    The fetch and the calls that read its objects (`rev-list --parents`, the `diff-tree` calls, `cat-file --batch-check`) run with that environment; `rev-parse FETCH_HEAD` (made only when the `rev-list` fails), the snapshot calls, the `diff-tree` of the worktree's own changes, `update-ref` and `git apply` run without it.
+    The fetch and the calls that read its objects (`rev-list --parents`, the `diff-tree` calls, `cat-file --batch-check`) run with that environment; the snapshot calls, the `diff-tree` of the worktree's own changes, `update-ref` and `git apply` run without it.
 
     A folder that cannot be made says `gate: the remote run failed: cannot make <folder>: <error>`, and a start of this gate that cannot be read (`--test-own-start-fails` makes it fail) `gate: the remote run failed: cannot read this gate's start: <error>`.
 
@@ -4366,9 +4368,11 @@ A command that names none of those, whose first positional word is a folder that
     The quarantine is deleted at the sync-back's end, whatever the ending (a Ctrl+C, a cut, an ignored commit, a failed git call, or a kept or applied commit whose objects were moved out), except after a failed move (below).
 
     Their output stays out of the run's log. No back ref on the builder means the command changed nothing, and the run ends with the command's status and no line. A Ctrl+C during either call ends the run as an interrupt.
-    - A back commit whose only parent is not this run's snapshot (one with no parent included, as the box makes for a command that left `HEAD` elsewhere or unborn, [The box side](#the-box-side)), or a fetched commit that is not the one `ls-remote` advertised for exactly that ref, says `gate: ignored stale remote changes <back 8 hex>: not made from snapshot <snapshot 8 hex>`, applies nothing and leaves the status.
+    - A back commit whose only parent is not this run's snapshot (one with no parent included, as the box makes for a command that left `HEAD` elsewhere or unborn, [The box side](#the-box-side)), or an advertised commit that is no commit but names one (a tag), says `gate: ignored stale remote changes <back 8 hex>: not made from snapshot <snapshot 8 hex>`, applies nothing and leaves the status.
 
-      One `git rev-list --parents -n 1 FETCH_HEAD --` answers both which commit was fetched and what it was made from. `git rev-parse FETCH_HEAD` runs only when that call fails: when it names the advertised commit, or itself fails, the run fails.
+      One `git rev-list --parents -n 1 <advertised sha> --`, run through the quarantine with `GIT_NO_LAZY_FETCH=1`, answers both which commit it is and what it was made from. An advertised commit the fetch did not bring, as its ref moved in between, fails the run.
+
+      The fetch writes no `FETCH_HEAD`: the sync-back neither writes nor reads the worktree's.
     - A back commit that touches a path with a component starting with `.git` (letter case aside: `.gitignore`, `.gitattributes`, `.gitmodules`, `.git`, `.github`) or named `.lfsconfig` (at any depth), or makes a symbolic link (mode 120000) or a submodule (160000), is never applied, since the builder is trusted less than this machine: such a change could widen what the next snapshot uploads or plant what runs here.
 
       The names are matched as Windows opens them: `\` counts as a separator, `name:stream` as `name`, trailing dots and spaces are dropped, and the 8.3-shaped aliases (`GIT~1`, `GITATT~1`, `GITHUB~1`, `LFSCON~1`) count as the names they shorten.
@@ -4432,7 +4436,7 @@ A command that names none of those, whose first positional word is a folder that
       The cut says on stderr and in the log `gate: remote sync-back stopped: the fetch wrote more than <size>; the run's changes stay on the builder (refs/gate-back/<key>)`. `<size>` is in the largest of B, KiB, MiB and GiB whose value rounded to one decimal is at least 1.0 (`4.0 GiB`, `256.0 KiB`).
 
       Nothing is applied. A passing run exits 1 and fetches no outputs, its outputs step saying they were not brought back; a failing command keeps its status, and its failed run's fetch is still made (Outputs fetch). This cap is the sync-back fetch's alone; the outputs fetch has its own, see Outputs fetch.
-    - After any fetch end that is not a clean exit 0 (a cut, Ctrl+C or git's non-zero status), the call's job is terminated and the client waits up to 30 s for its processes to exit. The quarantine is then deleted with the rest of the sync-back's endings, so a half-written pack goes with it; `FETCH_HEAD` is left to git.
+    - After any fetch end that is not a clean exit 0 (a cut, Ctrl+C or git's non-zero status), the call's job is terminated and the client waits up to 30 s for its processes to exit. The quarantine is then deleted with the rest of the sync-back's endings, so a half-written pack goes with it.
     - The delete of the quarantine retries a file another process holds (os error 32) for up to 30 s. A folder still left says `gate: remote could not remove <path>: <error>` on stderr, naming the quarantine, and changes no status.
     - The objects move into the real store only when the back commit is kept (every case above) or applied, before either `update-ref` or `git apply`. Each pack's files move first with the `.idx` last, then the loose objects; a `.keep` never moves, and a target that exists is skipped. Each is a no-replace rename (`gate_win32::move_no_replace`, both paths given the verbatim `\\?\` prefix so a path past MAX_PATH moves), a file another process holds open retried for up to 30 s.
 
@@ -4445,11 +4449,13 @@ A command that names none of those, whose first positional word is a folder that
 
       The log alone gets `gate: cannot read the bytes <program> wrote: <error>` (the first failed counter read of a call), `gate: the processes of <program> did not end within 30 s`, `gate: cannot read the processes of <program>: <error>` and `gate: cannot end <program>: <error>`.
     - A `fetch` that fails before the banner is not retried when its job wrote more than 1 MiB.
-    - **The worktree lock.** A sync-back with a back commit takes the mutex of each worktree it will write ([Kernel object names](#kernel-object-names)), the main one's alone for a single repository, before its fetch and holds it until the sync-back ends, the quarantine and any patch removed, so two runs that write one folder, under one spelling of its path or two, never write it at once.
+    - **The worktree lock.** No worktree lock is held across a call to the builder. A sync-back with a back commit makes its `ls-remote`, its fetch into the quarantine and its commit check with no lock held, its worktrees' folders open from before the fetch, and only then takes the mutex ([Kernel object names](#kernel-object-names)) of each worktree it will write: the main one's alone for a single repository and for a commit stage, and for a pair those of the repositories whose commit was taken.
 
-      The client takes the same locks for every routed run, a single repository's and a pair's alike, for its main root and each carried sibling, before its snapshots (`Attempt::hold_run`), and holds them until its last push is saved, so no other run's sync-back or outputs install writes a folder while it is snapshotted and pushed.
+      Everything that reads the worktree, the apply and the records are made under it, and it is let go before the quarantine and any patch are removed. So two runs that write one folder, under one spelling of its path or two, never write it at once.
 
-      A send of the PC's build holds the main root's lock from its veto check until the PC's files are hashed, and again while it packs them, not during the builder's diff between the two, and an outputs install holds it from its first check of a PC file until its records are written, a nothing-back record among them. So two installs of one worktree never run at once, and none runs beside another run's snapshot or sync-back of it, or beside a send's reads of its files.
+      The client takes the same locks for every routed run, a single repository's and a pair's alike, for its main root and each carried sibling, before its snapshots (`Attempt::hold_run`), and lets them go after its last read of a worktree's files, before the preflight, so no other run's sync-back or outputs install writes a folder while it is snapshotted. The folders stay open until the push is done.
+
+      A send of the PC's build holds the main root's lock from its veto check until the PC's files are hashed, and again while it packs them, not during the builder's diff between the two, and an outputs install holds it from its first check of a PC file until its records are written, a nothing-back record among them. So two installs of one worktree never run at once, and none runs beside another run's snapshot of it or its sync-back's checks and writes, or beside a send's reads of its files.
 
       The mutex is recursive on its thread, so it keeps out other runs alone, and no take of it is made while the records lock is held.
 
@@ -4457,7 +4463,11 @@ A command that names none of those, whose first positional word is a folder that
 
       The locks are taken in the order of the folders' ids, one per folder.
 
-      One another run holds is waited for, up to the attempt's lock wait, counted from the first lock asked for in that take (a lane-eligible run's key bound, the 60 s git limit for any other), saying once `gate: remote waiting for the worktree <name>: another run holds it`; a sync-back's wait past it fails the run with `another run held the worktree <name> for more than <n> s`, and a Ctrl+C ends the wait as an interrupt. A lock left by a holder that ended is taken.
+      One another run holds is waited for, up to the attempt's lock wait, counted from the first lock asked for in that take (a lane-eligible run's key bound, the 60 s git limit for any other), saying once `gate: remote waiting for the worktree <name>: another run holds it`.
+
+      A sync-back's wait past it fails the run with `another run held the worktree <name> for more than <n> s`, and a Ctrl+C ends the wait as an interrupt. A sync-back that already fetched its back commit keeps it: the failure ends `; the changes are kept: see git diff <snapshot 8 hex> <back 8 hex>`, and the Ctrl+C says `gate: the run was interrupted; the changes are kept: see git diff <snapshot 8 hex> <back 8 hex>` (a pair: `in each repo at refs/gate-remote/<key>-back`).
+
+      A lock left by a holder that ended is taken.
 
       The outputs install alone waits by its own limit, 30 minutes (Outputs install).
     - **A pair's sync-back** (a run that carries siblings, built in `remote/syncback.rs` and the box) is all or nothing across its repos. It applies only the back commits of the box's last stderr line `gate: remote back commits: <name> <sha|none>, ...` (a standard output line never counts), which must name exactly the pair's repos, the main one first, in order.
@@ -4471,18 +4481,24 @@ A command that names none of those, whose first positional word is a folder that
       The box says `gate: remote back commits: failed` instead of the commits on every pair exit past its refusal checks that did not push every back commit: a failed lock, stop event, back ref clear, layout step, checkout, subfolder check or tools restore, a command killed by the ceiling, a failed commit or push, and a failed wait for the command only once its job has ended and its output drained.
 
       A busy, layout or tools refusal says no back commits line. `failed` and a line of only `none` apply nothing and leave the run's status.
-    - In a pair, each repo with a back commit is fetched into a quarantine of its own in its own object store, its commit checked as above (the worktree comparison apart) and its objects moved in, in pair order. Then the worktree of each repo that passed is compared with its snapshot by the same rule, once, after every fetch and before any write, so a repo refused for its commit is said before one refused for a local edit.
+    - In a pair, each repo with a back commit is first fetched, with no lock held, into a quarantine of its own in its own object store, and its commit checked against its snapshot, in pair order, so every line of the pair's calls to the builder comes before its first commit refusal.
+
+      Then, under the locks, each taken commit is checked as above (the worktree comparison apart) and its objects moved in, in pair order. Then the worktree of each repo that passed is compared with its snapshot by the same rule, once, after every fetch and before any write, so a repo refused for its commit is said before one refused for a local edit.
 
       Each refusal has the repo's name right after its first colon (`gate: remote changes not applied: <repo>: <why>`). A back commit the builder does not advertise as the line's says `gate: remote changes not applied: <repo>: the builder does not have the commit it named (<back 8 hex>)`.
 
       Any refusal, ignored commit or failed move applies nothing in any repo and keeps every back commit it took at its worktree's `refs/gate-remote/<key>-back`; a repo that could have been applied is named in `gate: remote changes not applied to <repos> either: a sync-back of a pair is all or nothing`, and a passing run becomes 1.
 
-      When one repo's fetch, or another step before the comparison, fails outright, the repos already fetched that passed are still compared and their refusals said, and the run ends with that first failure. A comparison that itself fails there says `gate: remote changes not applied: <repo>: <why>`. An interrupt compares nothing more.
+      When one repo's fetch, or another step before the comparison, fails outright, the repos already fetched that passed are still compared and their refusals said, and the run ends with that first failure.
+
+      When their locks cannot be had then, it says `gate: remote changes not applied: <why>` instead of comparing, keeps their back commits and ends with that first failure. A comparison that itself fails there says `gate: remote changes not applied: <repo>: <why>`. An interrupt compares nothing more.
     - Otherwise the PC writes every repo's patch and checks it with `git apply --check` (a failure says `git apply --check failed in <repo> (<why>); nothing was applied` and fails the run), looks at the interrupt once (`--test-remote-interrupt-at apply` raises it there), and applies the patches in pair order.
 
       It says `gate: synced back <n> file(s) in <repo>: <names>` for each, and in the log alone `gate: <n> other file(s) changed here during the run in <repo>; the remote changes touch none of them` for one with other changed paths.
     - An apply that fails after the first fails the run with `git apply failed in <repo> (<why>); applied: <repos or none>; not applied: <repos>`. Any step that fails or is interrupted keeps every taken back commit and ends `; the changes are kept: see git diff in each repo at refs/gate-remote/<key>-back` (an interrupt says it as the single repository's does).
-    - **A commit stage's sync-back** (`remote/syncback.rs`, [Commit run](#critical-drain-and-nesting)) applies the hooks' fixes to the real index and the worktree, and only the main repo's; it never goes through the pair's all-or-nothing path or the worktree comparison above. It always says `gate: syncing back from <builder>` and its end line, even with no back commit, and holds the worktree lock until the write is done. It does every check before any write, in this order:
+    - **A commit stage's sync-back** (`remote/syncback.rs`, [Commit run](#critical-drain-and-nesting)) applies the hooks' fixes to the real index and the worktree, and only the main repo's; it never goes through the pair's all-or-nothing path or the worktree comparison above. It always says `gate: syncing back from <builder>` and its end line, even with no back commit.
+
+      It takes the main worktree's lock alone, once the main back commit is fetched, and holds it until the write is done; a sibling's worktree is neither read nor written. It does every check before any write, in this order:
       1. The back commit counts only if it is the advertised one and made from this snapshot; a stale one is ignored as above and counts as none.
       2. The `.git*`, checkout filter and size refusals above, also after a prek failure, since writing such paths is unsafe whatever prek's status; on exit 0 a back commit that adds a path (`--diff-filter=A` against the snapshot) is refused too. The patch is written and the fetched objects are moved in.
       3. The PC's `HEAD` still equals the sent `Head`, then a copy of the index (`gate-remote-<pid>-check.index` in the git folder, removed after each check) still has the sent staged tree. Both run with or without a back commit, on exit 0 and on a prek failure, and are the last reads before the first write. They refuse an unrelated `git add` or commit made while the hooks ran.
@@ -4902,7 +4918,7 @@ A command that names none of those, whose first positional word is a folder that
 
   The client's side of a pair, in order: it holds the folders (`remote/held.rs`) and takes the worktree locks; asks git where each repository is (its top folder, git folder and common git folder, in one `git rev-parse` bounded at the root's parent) and holds the git folders too; snapshots each repository at the place git found, reading the folders again after each snapshot.
 
-  It then reads the payload back with the box's own reader, so a pair the box would refuse stays here; checks toolchain parity for each repository; pushes each and saves each local ref; and lets the folders and locks go before the run call.
+  It then reads the payload back with the box's own reader, so a pair the box would refuse stays here; checks toolchain parity for each repository; pushes each and saves each local ref; and lets the folders go before the run call. The worktree locks are let go earlier, after the last local read and before the preflight.
 
   Parity is checked for each repository in order: a sibling's SDK need is read from its own `global.json` and its lines name it, and the tools, with the Godot pin, are the main repository's manifest and project files alone. A builder that lacks anything says one `gate: remote toolchain mismatch: <repo> needs ...` line per need and falls back `parity` once.
 
@@ -7522,9 +7538,13 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   `--test-remote-park <point>:<file>` makes the client park at one point of its run: it writes `<file>.reached`, then goes on once `<file>` exists, so a case can hold another run against it. It exists only in a `test-seams` build and needs `--test-remote-transport`.
 
-  The points are `send-packing` (the send of the PC's build once it holds the worktree lock again for its pack, before the pack) and `install-moved` (an outputs install once its first file moved, before the second, which an install of a single file never reaches). A park whose file is never made gives up as hung.
+  The points include `send-packing` (the send of the PC's build once it holds the worktree lock again for its pack, before the pack) and `install-moved` (an outputs install once its first file moved, before the second, which an install of a single file never reaches).
 
-  A value naming neither point, or no file, is refused with `gate: --test-remote-park must be send-packing:<file> or install-moved:<file>, got '<v>'`, and the seam without the transport with `gate: --test-remote-park needs --test-remote-transport`. `--test-print-request` does not show it.
+  The others are `inputs-packing` (the inputs' send once the builder's diff asks for files, before the pack), `inputs-again` (between the inputs' two tries, before they are built anew) and `inputs-repacking` (the second try's pack, as `inputs-packing`).
+
+  A park whose file is never made gives up as hung.
+
+  A value naming no point, or no file, is refused with `gate: --test-remote-park must be send-packing:<file>, install-moved:<file>, inputs-packing:<file>, inputs-again:<file> or inputs-repacking:<file>, got '<v>'`, and the seam without the transport with `gate: --test-remote-park needs --test-remote-transport`. `--test-print-request` does not show it.
 
   `--test-remote-channel-fault <kind>` makes the PC's side of an outputs pull's [data channel](GLOSSARY.md) take one fault once it dialled the box. It exists only in a `test-seams` build and needs `--test-remote-transport`, else `gate: --test-remote-channel-fault needs --test-remote-transport`.
 

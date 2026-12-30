@@ -83,7 +83,7 @@ pub(super) const MB: f64 = 1024.0 * 1024.0;
 /// move, never for an install of a single file.
 const INSTALL: &str = "install";
 /// How long an install waits for the worktree's lock another run holds: a hang guard, since the longest hold, a run
-/// pushing its snapshot, ends in minutes.
+/// making its snapshot and hashing its inputs or installing outputs, ends in minutes.
 const INSTALL_LOCK_WAIT: Duration = Duration::from_mins(30);
 /// The most members whose PC files changed during the run a refusal names, one line each; the rest are counted.
 const CHANGED_NAMED: usize = 10;

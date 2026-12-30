@@ -1,8 +1,8 @@
 //! The client's sync-back: after a run call that ended with the command's own status, the changes the command left on
 //! the builder are fetched from `refs/gate-back/<key>` and applied to the worktree when the worktree's own changes
 //! meet none of the remote ones and every path the remote ones write has a free way here.
-//! The builder is trusted less than this PC. A fetched commit that is not the one the builder advertised, or that was
-//! not made from this snapshot, is ignored. One that touches a `.git*` path or a `.lfsconfig` or makes a link or a
+//! The builder is trusted less than this PC. A back commit that was not made from this snapshot is ignored, and an
+//! advertised one the fetch did not bring fails the run. One that touches a `.git*` path or a `.lfsconfig` or makes a link or a
 //! submodule, one that writes or deletes a path the worktree's attributes give a checkout filter or `ident`, one whose
 //! files would write more than the apply cap into the worktree (a file the checkout converts to CRLF counted twice, one
 //! with a `working-tree-encoding` four times, and one with both eight), one whose changes meet a path the worktree
@@ -17,6 +17,9 @@
 //! reads beside the store; they are moved into the store only when the back commit is kept or applied, and the folder
 //! is removed at the sync-back's end, unless a move that failed keeps it. The quarantines gates that ended left are
 //! swept at the start of the next sync-back; a kept one stays for a week.
+//! No worktree lock is held while the builder answers: each back commit is asked for, fetched and checked against its
+//! snapshot first ([`fetched`]), the worktree's folder open, and the lock is taken for the checks that read the worktree
+//! and the writes. A lock not had in time fails the run, and the commit is kept.
 //! A pair's sync-back is all or nothing: only the back commits the box's back commits line names are fetched, each
 //! repository's into a quarantine of its own in its own store; every repository is checked, each refusal said with
 //! the repository's name, and every patch checked with `git apply --check` before any is applied. Any refusal or
@@ -26,33 +29,32 @@
 //! git failure is the run's, status 1 and `gate: the remote run failed: ...`, with no fallback. Every name and git line
 //! said here has its control characters escaped.
 
-use std::cell::Cell;
+mod fetched;
+
 use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use gate_inputs::lfs::{ATTRIBUTES, SLICE_CAP, attribute_values, slices_asking};
 use gate_router::{FolderId, escaped, repo_name};
+use gate_win32::OwnedMutexGuard;
 use gate_wire::{BACK_COMMITS_FAILED, BACK_COMMITS_PREFIX, ordinal_upper};
 
+use self::fetched::{Back, Brought, Quarantine, Remote, Source, brought, cleared, has_back};
 use super::RemoteCall;
-use super::client::{Attempt, Called, End, Watch};
+use super::client::{Attempt, Called, End};
 use super::git::{self, Git, GitBounds, GitError};
 use super::install;
-use super::launch::KILL_WAIT;
 use super::payload;
-use super::retry::GIT_SSH_FAILED;
 use super::snapshot::{self, BACK, REFS, Snapshot};
-use super::watchdog::{self, Cut};
-use super::worktree_lock::{self, Folder};
+use super::watchdog;
+use super::worktree_lock::{self, Folder, Opened, Wait};
 use crate::commit::forward::Checked;
 use crate::outputs::names::{is_git_s, is_lfs_config};
-use crate::slots::{self, Liveness};
 
 /// The patch an applied sync-back is written to in the git folder, named for the process and a nonce, and removed
 /// whether or not it applied.
@@ -168,7 +170,16 @@ struct Worktree<'t> {
     pair: bool,
 }
 
-impl Worktree<'_> {
+impl<'t> Worktree<'t> {
+    /// The worktree of `target`, git found against it; `pair` when the lines of its sync-back name it.
+    fn of(target: &'t Target<'t>, pair: bool) -> Result<Worktree<'t>, End> {
+        Ok(Worktree {
+            target,
+            git: Git::find(Path::new(target.root)).map_err(End::Failed)?,
+            pair,
+        })
+    }
+
     /// The line `line` as the sync-back says it for this worktree: naming its repository in a pair ([`in_repo`]).
     fn said(&self, line: String) -> String {
         if self.pair { in_repo(&line, self.target.name) } else { line }
@@ -251,28 +262,29 @@ thread_local! {
     static AFTER_STAGE_WRITE: std::cell::RefCell<Option<PatchHook>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The sync-back of a commit stage for `targets`, the main repository first: under the worktree locks of every target,
-/// each sibling whose hooks changed it refuses the stage, its back commit kept; then the main repository's fixes are
-/// checked and applied ([`stage_main`]). How the stage ended is left on the attempt ([`Attempt::staged`]); the run's end
-/// is the hooks' `status`, a passing one as 1 when the stage was refused or its apply failed. Its step's start line and
-/// end line are said around it, whatever happened.
+/// The sync-back of a commit stage for `targets`, the main repository first: each sibling whose hooks changed it refuses
+/// the stage, its back commit kept; then the main repository's fixes are checked and applied ([`stage_main`]) under its
+/// worktree's lock. A sibling's worktree is neither read nor written, so its lock is not taken; every target's folder is
+/// open throughout. How the stage ended is left on the attempt ([`Attempt::staged`]); the run's end is the hooks'
+/// `status`, a passing one as 1 when the stage was refused or its apply failed. Its step's start line and end line are
+/// said around it, whatever happened.
 fn stage(attempt: &mut Attempt<'_, '_>, targets: &[Target<'_>], status: i64) -> Result<Synced, End> {
     attempt.go_on()?;
     let Some((main, siblings)) = targets.split_first() else {
         return Err(End::Failed("a commit stage has no repository to sync back".to_owned()));
     };
     let call = attempt.call;
-    let folders: Vec<Folder<'_>> = targets.iter().map(Target::folder).collect();
+    let worktrees: Vec<Folder<'_>> = targets.iter().map(Target::folder).collect();
     attempt.say(syncing_line(call.host()));
     let started = Instant::now();
     let ended = (|| -> Result<StageEnd, End> {
-        let _locks = worktree_lock::held(call.state, &folders, attempt.lock_wait, call.interrupt, |line| attempt.say(line))?;
+        let folders = worktree_lock::opened(call.state, &worktrees)?;
         for sibling in siblings {
             if let Some(refused) = sibling_changed(attempt, sibling, status)? {
                 return Ok(refused);
             }
         }
-        stage_main(attempt, main, status)
+        stage_main(attempt, main, &folders, status)
     })();
     attempt.say(sync_back_ended_line(call.host(), started.elapsed()));
     let (staged, end) = ended?;
@@ -280,38 +292,10 @@ fn stage(attempt: &mut Attempt<'_, '_>, targets: &[Target<'_>], status: i64) -> 
     Ok(Synced { end, reason: None })
 }
 
-/// What `act` makes of `target`'s worktree and of the builder's repository it fetches from, once the quarantines gates
-/// that ended left in its store are swept; `pair` when the target is a sibling, whose lines name it.
-fn with_remote<R>(
-    attempt: &mut Attempt<'_, '_>,
-    target: &Target<'_>,
-    pair: bool,
-    act: impl FnOnce(&mut Attempt<'_, '_>, &Worktree<'_>, &Remote<'_>) -> Result<R, End>,
-) -> Result<R, End> {
-    let profile = attempt.profile();
-    let pushed = attempt.transport.push_target(&profile, &target.repo).map_err(End::Failed)?;
-    let pack = attempt.transport.upload_pack(&profile);
-    let remote = Remote {
-        url: &pushed.url,
-        pack: pack.as_deref(),
-        ssh: pushed.ssh_command.as_deref(),
-        reference: &target.reference,
-    };
-    let worktree = Worktree {
-        target,
-        git: Git::find(Path::new(target.root)).map_err(End::Failed)?,
-        pair,
-    };
-    for line in swept(worktree.objects(), SystemTime::now(), slots::gate_liveness) {
-        attempt.say(line);
-    }
-    act(attempt, &worktree, &remote)
-}
-
-/// Fetches the back commit `advertised` into a quarantine of its own and gives it to `act` when it is the one fetched
+/// Fetches the back commit `advertised` into a quarantine of its own and gives it to `act` when it is the one advertised
 /// and was made from the worktree's snapshot; a stale one is said and is `None` to `act`, as no back commit is. A fetch
-/// stopped at its cap or its ceiling refuses the stage. The quarantine goes however it ended, unless a move that failed
-/// kept it.
+/// stopped at its cap or its ceiling refuses the stage. The quarantine goes however it ended, once `act` let any lock it
+/// took go, unless a move that failed kept it.
 fn fetched_back(
     attempt: &mut Attempt<'_, '_>,
     (worktree, remote): (&Worktree<'_>, &Remote<'_>),
@@ -319,87 +303,101 @@ fn fetched_back(
     status: i64,
     act: impl FnOnce(&mut Attempt<'_, '_>, Option<&Back<'_>>) -> Result<Option<StageEnd>, End>,
 ) -> Result<Option<StageEnd>, End> {
-    let name = incoming_name(std::process::id(), own_start(attempt.own_start_fails)?, &payload::job_nonce());
-    let quarantine = Quarantine::made(worktree.objects(), &name).map_err(End::Failed)?;
+    let quarantine = Quarantine::of_run(attempt, worktree, "")?;
     let back = Back {
         commit: advertised,
         quarantine: &quarantine,
     };
-    let ended = fetch(attempt, worktree, remote, &quarantine, status).and_then(|stopped| {
-        if let Some(stopped) = stopped {
-            return Ok(Some((refused(status, Fixes::None), stopped)));
-        }
-        if let Some(ignored) = stale(attempt, worktree, &back)? {
-            attempt.say(ignored);
+    let ended = brought(attempt, worktree, remote, &back, status).and_then(|brought| match brought {
+        Brought::Stopped(end) => Ok(Some((refused(status, Fixes::None), end))),
+        Brought::Ignored(said) => {
+            attempt.say(said);
             act(attempt, None)
-        } else {
-            act(attempt, Some(&back))
         }
+        Brought::Ours => act(attempt, Some(&back)),
     });
-    if let Some(line) = quarantine.removed(KILL_WAIT, || {}) {
-        attempt.say(line);
-    }
+    cleared(attempt, &quarantine);
     ended
 }
 
 /// How a stage whose sibling `target` holds a back commit ends: refused, the commit kept at the sibling's `-back` ref;
 /// `None` when the sibling's hooks changed nothing.
 fn sibling_changed(attempt: &mut Attempt<'_, '_>, target: &Target<'_>, status: i64) -> Result<Option<StageEnd>, End> {
-    with_remote(attempt, target, true, |attempt, worktree, remote| {
-        let Some(advertised) = has_back(attempt, worktree, remote)? else {
+    let worktree = Worktree::of(target, true)?;
+    let source = Source::of(attempt, &worktree)?;
+    let remote = source.remote(target);
+    let Some(advertised) = has_back(attempt, &worktree, &remote)? else {
+        return Ok(None);
+    };
+    fetched_back(attempt, (&worktree, &remote), &advertised, status, |attempt, back| {
+        let Some(back) = back else {
             return Ok(None);
         };
-        fetched_back(attempt, (worktree, remote), &advertised, status, |attempt, back| {
-            let Some(back) = back else {
-                return Ok(None);
-            };
-            let said = format!(
-                "gate: commit refused: a sibling's hooks changed {}; the fixes are kept at {}",
-                escaped(target.name),
-                target.kept
-            );
-            Ok(Some(stage_refused_end(attempt, worktree, back, said, status)))
-        })
+        let said = format!(
+            "gate: commit refused: a sibling's hooks changed {}; the fixes are kept at {}",
+            escaped(target.name),
+            target.kept
+        );
+        Ok(Some(stage_refused_end(attempt, &worktree, back, said, status)))
     })
 }
 
-/// The main repository's part of a commit stage: its back commit, when the builder holds one made from this snapshot,
-/// is checked and applied ([`stage_receive`]); with none, the checks that the worktree's `HEAD` and index are still the
-/// snapshot's run all the same ([`stage_unchanged`]).
-fn stage_main(attempt: &mut Attempt<'_, '_>, target: &Target<'_>, status: i64) -> Result<StageEnd, End> {
-    with_remote(attempt, target, false, |attempt, worktree, remote| {
-        let received = match has_back(attempt, worktree, remote)? {
-            Some(advertised) => fetched_back(attempt, (worktree, remote), &advertised, status, |attempt, back| match back {
-                Some(back) => stage_receive(attempt, worktree, back, status).map(Some),
-                None => Ok(None),
-            })?,
-            None => None,
+/// The main repository's part of a commit stage: its back commit, when the builder holds one, is fetched with no lock
+/// held, and the stage is then ended under the lock of its worktree, one of `folders`, whether there is one or not
+/// ([`stage_locked`]).
+fn stage_main(attempt: &mut Attempt<'_, '_>, target: &Target<'_>, folders: &[Opened], status: i64) -> Result<StageEnd, End> {
+    let worktree = Worktree::of(target, false)?;
+    let source = Source::of(attempt, &worktree)?;
+    let remote = source.remote(target);
+    let fetched = match has_back(attempt, &worktree, &remote)? {
+        Some(advertised) => fetched_back(attempt, (&worktree, &remote), &advertised, status, |attempt, back| {
+            stage_locked(attempt, &worktree, folders, back, status).map(Some)
+        })?,
+        None => None,
+    };
+    match fetched {
+        Some(ended) => Ok(ended),
+        None => stage_locked(attempt, &worktree, folders, None, status),
+    }
+}
+
+/// Ends a commit stage under the lock of the main worktree, one of `folders`: its back commit `back`, when there is one
+/// made from this snapshot, is checked and applied ([`stage_receive`]); with none, the checks that the worktree's `HEAD`
+/// and index are still the snapshot's run all the same ([`stage_unchanged`]). A lock that cannot be had, or a wait for it
+/// that was interrupted, keeps `back` and is the run's end.
+fn stage_locked(
+    attempt: &mut Attempt<'_, '_>,
+    worktree: &Worktree<'_>,
+    folders: &[Opened],
+    back: Option<&Back<'_>>,
+    status: i64,
+) -> Result<StageEnd, End> {
+    let _locks = locked(attempt, folders, &[worktree.target]).map_err(|failed| match back {
+        Some(back) => kept_after(attempt, worktree, back, failed),
+        None => failed,
+    })?;
+    let ended = match back {
+        Some(back) => stage_receive(attempt, worktree, back, status)?,
+        None => stage_unchanged(attempt, worktree, status)?,
+    };
+    if matches!(ended.0, Staged::Applied(_) | Staged::Clean) {
+        // The stage's end stands whatever becomes of its checked tree: one that cannot be read is carried as why, and
+        // the commit's child runs the local hooks again. An interrupt leaves nothing checked, the fixes being written
+        // already: the run sees the raised interrupt once the stage ends and starts no commit.
+        attempt.checked = match checked_of(attempt, worktree) {
+            Ok(checked) => Some(Ok(checked)),
+            Err(End::Failed(why)) => Some(Err(why)),
+            Err(End::Interrupted) => None,
+            Err(other) => return Err(other),
         };
-        let ended = match received {
-            Some(ended) => ended,
-            None => stage_unchanged(attempt, worktree, status)?,
-        };
-        if matches!(ended.0, Staged::Applied(_) | Staged::Clean) {
-            // The stage's end stands whatever becomes of its checked tree: one that cannot be read is carried as why,
-            // and the commit's child runs the local hooks again. An interrupt leaves nothing checked, the fixes being
-            // written already: the run sees the raised interrupt once the stage ends and starts no commit.
-            attempt.checked = match checked_of(attempt, worktree) {
-                Ok(checked) => Some(Ok(checked)),
-                Err(End::Failed(why)) => Some(Err(why)),
-                Err(End::Interrupted) => None,
-                Err(other) => return Err(other),
-            };
-        }
-        Ok(ended)
-    })
+    }
+    Ok(ended)
 }
 
 #[cfg(test)]
 thread_local! {
     /// What a test does with a stage's worktree root just before its checked tree is read.
     static BEFORE_CHECKED_TREE: std::cell::RefCell<Option<PatchHook>> = const { std::cell::RefCell::new(None) };
-    /// What a test does with a stage's worktree root just before its fetch, once its snapshot was checked.
-    static BEFORE_FETCH: std::cell::RefCell<Option<PatchHook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// What a stage whose hooks passed checked, read under its worktree lock once its fixes, if any, were written: the
@@ -726,31 +724,16 @@ fn apply_failed_line(failed: &End, names: &[String], kept: &str, lock_held: bool
 }
 
 /// The sync-back of a single repository, `target`, as [`sync_back`] ends it: its step's start line said once a back
-/// commit is known, and its end line said however every step after that ends, the lock's refusal, the gate's own start
-/// or the quarantine's failure, a refusal, an interrupted fetch and success among them. A box that said its command
+/// commit is known, and its end line said however every step after that ends, the gate's own start or the quarantine's
+/// failure, an interrupted fetch, the lock's refusal, a refusal and success among them. A box that said its command
 /// left the tree as the snapshot had it, `back_commit_none`, changed nothing: the line saying so is said and the run
 /// ends with its own status, the builder not asked for a back commit. A box that said nothing of its back commit is
 /// asked for one and says nothing when it holds none, since a failed one leaves the files where they are.
 fn one(attempt: &mut Attempt<'_, '_>, target: &Target<'_>, status: i64, back_commit_none: bool) -> Result<End, End> {
     attempt.go_on()?;
-    let profile = attempt.profile();
-    let pushed = attempt.transport.push_target(&profile, &target.repo).map_err(End::Failed)?;
-    let pack = attempt.transport.upload_pack(&profile);
-    let remote = Remote {
-        url: &pushed.url,
-        pack: pack.as_deref(),
-        ssh: pushed.ssh_command.as_deref(),
-        reference: &target.reference,
-    };
-    let worktree = Worktree {
-        target,
-        git: Git::find(Path::new(target.root)).map_err(End::Failed)?,
-        pair: false,
-    };
-    let objects = worktree.objects();
-    for line in swept(objects, SystemTime::now(), slots::gate_liveness) {
-        attempt.say(line);
-    }
+    let worktree = Worktree::of(target, false)?;
+    let source = Source::of(attempt, &worktree)?;
+    let remote = source.remote(target);
     if back_commit_none {
         // Only the box's own line says the command left the tree as the snapshot had it; its absence means a back
         // commit that failed, a killed run or one that ended before its command, none of which says the tree is clean.
@@ -762,38 +745,46 @@ fn one(attempt: &mut Attempt<'_, '_>, target: &Target<'_>, status: i64, back_com
     };
     attempt.say(syncing_line(attempt.call.host()));
     let started = Instant::now();
-    let end = (|| -> Result<End, End> {
-        let call = attempt.call;
-        let _lock = worktree_lock::held(call.state, &[target.folder()], attempt.lock_wait, call.interrupt, |line| {
-            attempt.say(line);
-        })?;
-        let name = incoming_name(std::process::id(), own_start(attempt.own_start_fails)?, &payload::job_nonce());
-        let quarantine = Quarantine::made(objects, &name).map_err(End::Failed)?;
-        let back = Back {
-            commit: &advertised,
-            quarantine: &quarantine,
-        };
-        let end = fetch(attempt, &worktree, &remote, &quarantine, status).and_then(|stopped| match stopped {
-            Some(stopped) => Ok(stopped),
-            None => taken(attempt, &worktree, &back, status),
-        });
-        // However the sync-back ended, the quarantine goes, unless a move that failed kept it; the end stands as it
-        // would without the removal, and its lines come before the removal's.
-        if let Some(line) = quarantine.removed(KILL_WAIT, || {}) {
-            attempt.say(line);
-        }
-        end
-    })();
+    let end = one_back(attempt, (&worktree, &remote), &advertised, status);
     attempt.say(sync_back_ended_line(attempt.call.host(), started.elapsed()));
     end
 }
 
-/// This gate's start in Unix epoch milliseconds, read as the gate reads it for its slots, with the
-/// `--test-own-start-fails` seam `seam`, which names its quarantine beside its pid; else why it cannot be read.
-fn own_start(seam: bool) -> Result<u64, End> {
-    slots::own_start(seam)
-        .map(slots::epoch_ms)
-        .map_err(|error| End::Failed(format!("cannot read this gate's start: {error}")))
+/// Fetches the back commit `advertised` of a single repository into a quarantine of its own, then applies or keeps it
+/// ([`one_received`]). The worktree's folder is open from before the fetch until the quarantine, which goes however the
+/// sync-back ended, is removed; the lock is let go before that.
+fn one_back(attempt: &mut Attempt<'_, '_>, (worktree, remote): (&Worktree<'_>, &Remote<'_>), advertised: &str, status: i64) -> Result<End, End> {
+    let folders = worktree_lock::opened(attempt.call.state, &[worktree.target.folder()])?;
+    let quarantine = Quarantine::of_run(attempt, worktree, "")?;
+    let back = Back {
+        commit: advertised,
+        quarantine: &quarantine,
+    };
+    let end = brought(attempt, worktree, remote, &back, status).and_then(|brought| match brought {
+        Brought::Stopped(end) => Ok(end),
+        Brought::Ignored(said) => {
+            attempt.say(said);
+            Ok(End::Status(status))
+        }
+        Brought::Ours => one_received(attempt, worktree, &folders, &back, status),
+    });
+    cleared(attempt, &quarantine);
+    end
+}
+
+/// Applies or keeps the fetched back commit `back` ([`receive`]) under the lock of the worktree, one of `folders`; a lock
+/// that cannot be had, or a wait for it that was interrupted, keeps it.
+fn one_received(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, folders: &[Opened], back: &Back<'_>, status: i64) -> Result<End, End> {
+    let _locks = locked(attempt, folders, &[worktree.target]).map_err(|failed| kept_after(attempt, worktree, back, failed))?;
+    receive(attempt, worktree, back, status)
+}
+
+/// The worktree locks of `targets`, whose folders are among `folders`, waited for until the attempt's lock wait has
+/// passed, counted from now; held until dropped.
+fn locked(attempt: &mut Attempt<'_, '_>, folders: &[Opened], targets: &[&Target<'_>]) -> Result<Vec<OwnedMutexGuard>, End> {
+    let wait = Wait::failing(attempt.lock_wait, attempt.call.interrupt);
+    let wanted = folders.iter().filter(|folder| targets.iter().any(|target| folder.is(target.id)));
+    worktree_lock::locked(wanted, &wait, |line| attempt.say(line))
 }
 
 /// What every line refusing a back commit starts with; a pair's names the repository right after it.
@@ -845,12 +836,13 @@ impl Fetched<'_> {
 /// only when it names the pair's repositories in order; else nothing is applied anywhere, the line saying so said, and
 /// a passing run ends 1. The box's `failed` line, its failure said already, and a line naming no back commit apply
 /// nothing and end the run as `status`.
-/// In the first phase, in pair order, each repository with a back commit is fetched, the commit checked as a single
-/// one's is, and its objects moved in. Then the worktree of each that passed is compared with its snapshot, once. Every
+/// First, no worktree lock held, each repository with a back commit is fetched in pair order and the commit checked as a
+/// single one's is ([`all_brought`]). Then, under the locks of the worktrees whose commit was taken, each commit's paths
+/// are checked and its objects moved in, and the worktree of each that passed is compared with its snapshot, once. Every
 /// repository refused or ignored is said by the check that refused it, and any refusal applies nothing, keeps every back
 /// commit, and ends a passing run as 1. Otherwise every patch is written and checked, and only then, the interrupt
-/// looked at once, each is applied in pair order. The locks of the worktrees with a back commit
-/// ([`worktree_lock::held`]) are held throughout, and each quarantine and any patch left goes at the end.
+/// looked at once, each is applied in pair order. The folders of the worktrees with a back commit are open throughout;
+/// each quarantine and any patch left goes once the locks are let go.
 /// Its step's start line is said before the first named repository's work and its end line after the last, whatever
 /// happened; a line naming no repository says neither.
 fn pair(attempt: &mut Attempt<'_, '_>, targets: &[Target<'_>], back_commits: Option<&[BackCommit]>, status: i64) -> Result<Synced, End> {
@@ -884,19 +876,16 @@ fn pair(attempt: &mut Attempt<'_, '_>, targets: &[Target<'_>], back_commits: Opt
     attempt.say(syncing_line(attempt.call.host()));
     let started = Instant::now();
     let end = (|| -> Result<Synced, End> {
-        let call = attempt.call;
         let worktrees: Vec<Folder<'_>> = backed.iter().map(|repo| repo.target.folder()).collect();
-        let _locks = worktree_lock::held(call.state, &worktrees, attempt.lock_wait, call.interrupt, |line| attempt.say(line))?;
+        let folders = worktree_lock::opened(attempt.call.state, &worktrees)?;
         let mut fetched = Vec::with_capacity(backed.len());
-        let end = pair_phases(attempt, &backed, &mut fetched, status);
+        let end = pair_phases(attempt, (&backed, &folders), &mut fetched, status);
         for repo in &mut fetched {
             if let Some(patch) = repo.patch.take() {
                 // The end stands; a patch that cannot be removed after it is the lesser problem.
                 drop(remove(&patch));
             }
-            if let Some(line) = repo.quarantine.removed(KILL_WAIT, || {}) {
-                attempt.say(line);
-            }
+            cleared(attempt, &repo.quarantine);
         }
         end
     })();
@@ -911,13 +900,55 @@ fn named_commits<'c>(targets: &[Target<'_>], named: &'c [BackCommit]) -> Option<
     same.then(|| named.iter().map(|(_, commit)| commit.as_deref()).collect())
 }
 
-/// The phases of a pair's sync-back for the repositories `backed`, each fetched one pushed onto `fetched`: the first
-/// ([`first_phases`]), the one comparison of each worktree that got past it, a refused sibling's beside it included
-/// ([`unchanged_since`]), and, when neither refused any, the writes. A step that fails or is interrupted keeps every back
-/// commit taken so far ([`kept_all_after`]).
-fn pair_phases<'t>(attempt: &mut Attempt<'_, '_>, backed: &[Repo<'t, '_>], fetched: &mut Vec<Fetched<'t>>, status: i64) -> Result<Synced, End> {
-    let allowed = first_phases(attempt, backed, fetched, status).and_then(|ready| Ok(unchanged_since(attempt, fetched)? && ready));
-    match allowed {
+/// The phases of a pair's sync-back for the repositories `backed`, whose worktrees' open folders are `folders`, each
+/// fetched one pushed onto `fetched`: the fetches ([`all_brought`]), then, under the locks of the worktrees whose commit
+/// was taken, the checks and the writes ([`pair_received`]). With no commit taken, or once interrupted, no lock is asked
+/// for.
+fn pair_phases<'t>(
+    attempt: &mut Attempt<'_, '_>,
+    (backed, folders): (&[Repo<'t, '_>], &[Opened]),
+    fetched: &mut Vec<Fetched<'t>>,
+    status: i64,
+) -> Result<Synced, End> {
+    let ready = all_brought(attempt, backed, fetched, status);
+    if let Err(End::Interrupted) = ready {
+        return Err(kept_all_after(attempt, fetched, End::Interrupted));
+    }
+    let taken: Vec<&Target<'_>> = fetched
+        .iter()
+        .filter(|repo| repo.held == Held::Taken)
+        .map(|repo| repo.worktree.target)
+        .collect();
+    if taken.is_empty() {
+        return ready.map(|_| not_applied(status));
+    }
+    match locked(attempt, folders, &taken) {
+        Ok(_locks) => pair_received(attempt, fetched, ready, status),
+        Err(refused) => Err(unlocked_end(attempt, fetched, refused, ready.err())),
+    }
+}
+
+/// How a pair whose worktree locks could not be had, for `refused`, ends: every back commit taken kept, and the run's end
+/// `refused`; or `earlier`, the failure that stopped the fetches, once the lock's reason is said. An interrupt of the
+/// wait is the end whatever came before it.
+fn unlocked_end(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>], refused: End, earlier: Option<End>) -> End {
+    let end = match (refused, earlier) {
+        (End::Failed(why), Some(earlier)) => {
+            attempt.say(format!("{NOT_APPLIED}{why}"));
+            earlier
+        }
+        (refused, _) => refused,
+    };
+    kept_all_after(attempt, fetched, end)
+}
+
+/// The part of a pair's sync-back made under its worktree locks: the checks of each back commit taken ([`all_judged`]),
+/// the one comparison of each worktree whose commit passed, a refused sibling's beside it included ([`all_compared`]),
+/// and, when neither refused any and `ready` says every fetch brought its commit, the writes. A step that fails or is
+/// interrupted keeps every back commit taken so far ([`kept_all_after`]).
+fn pair_received(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>], ready: Result<bool, End>, status: i64) -> Result<Synced, End> {
+    let judged = all_judged(attempt, fetched, ready);
+    match all_compared(attempt, fetched, judged) {
         Ok(true) => {}
         Ok(false) => return refused_pair(attempt, fetched, status),
         Err(failed) => return Err(kept_all_after(attempt, fetched, failed)),
@@ -931,101 +962,117 @@ fn pair_phases<'t>(attempt: &mut Attempt<'_, '_>, backed: &[Repo<'t, '_>], fetch
     }
 }
 
-/// The first phase of each repository of `backed` in pair order ([`first_phase`]): whether every one passed it. When one
-/// fails, the ones before it are still compared with their snapshots ([`compared_beside_failure`]) before the failure
-/// ends the run; an interrupt compares nothing more.
-fn first_phases<'t>(attempt: &mut Attempt<'_, '_>, backed: &[Repo<'t, '_>], fetched: &mut Vec<Fetched<'t>>, status: i64) -> Result<bool, End> {
+/// Fetches the back commit of each repository of `backed` in pair order ([`pair_brought`]): whether every one was taken. A
+/// failure stops the fetches and is the result, the repositories before it on `fetched` all the same.
+fn all_brought<'t>(attempt: &mut Attempt<'_, '_>, backed: &[Repo<'t, '_>], fetched: &mut Vec<Fetched<'t>>, status: i64) -> Result<bool, End> {
     let mut ready = true;
     for repo in backed {
-        match first_phase(attempt, repo, fetched, status) {
-            Ok(fine) => ready &= fine,
-            Err(failed) => {
-                if !matches!(failed, End::Interrupted) {
-                    compared_beside_failure(attempt, fetched)?;
-                }
-                return Err(failed);
-            }
-        }
+        ready &= pair_brought(attempt, repo, fetched, status)?;
     }
     Ok(ready)
 }
 
-/// Compares each repository of `fetched` that passed its first phase with its snapshot when another's first phase
-/// failed, which ends the run whatever is found here: a refusal says its line, and so does a comparison that itself
-/// fails, naming the repository. Only an interrupt is this function's own end.
-fn compared_beside_failure(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> Result<(), End> {
-    for repo in fetched.iter_mut().filter(|repo| repo.ready) {
-        match compared(attempt, repo) {
-            Ok(_) => {}
-            Err(End::Failed(why)) => attempt.say(repo.worktree.said(format!("{NOT_APPLIED}{why}"))),
-            Err(ended) => return Err(ended),
-        }
-    }
-    Ok(())
-}
-
-/// The first phase for one repository `repo` of a pair: whether its back commit may be applied as far as the commit
-/// itself says, its worktree not compared yet. One the builder does not advertise as the line's commit is ignored; else
-/// it is fetched into a quarantine of its own, named for its place in the pair, and pushed onto `fetched` however its checks end.
-fn first_phase<'t>(attempt: &mut Attempt<'_, '_>, repo: &Repo<'t, '_>, fetched: &mut Vec<Fetched<'t>>, status: i64) -> Result<bool, End> {
-    let target = repo.target;
-    let profile = attempt.profile();
-    let pushed = attempt.transport.push_target(&profile, &target.repo).map_err(End::Failed)?;
-    let pack = attempt.transport.upload_pack(&profile);
-    let remote = Remote {
-        url: &pushed.url,
-        pack: pack.as_deref(),
-        ssh: pushed.ssh_command.as_deref(),
-        reference: &target.reference,
-    };
-    let worktree = Worktree {
-        target,
-        git: Git::find(Path::new(target.root)).map_err(End::Failed)?,
-        pair: true,
-    };
-    let objects = worktree.objects();
-    for line in swept(objects, SystemTime::now(), slots::gate_liveness) {
-        attempt.say(line);
-    }
+/// Fetches the back commit of one repository `repo` of a pair: whether it was taken, as the commit the box's line named
+/// and made from the worktree's snapshot. One the builder does not advertise as the line's commit is not fetched; else
+/// it is fetched into a quarantine of its own, named for its place in the pair, and pushed onto `fetched` however that
+/// ends. A commit not advertised, a fetch that was stopped and a commit not made from the snapshot each say their line.
+fn pair_brought<'t>(attempt: &mut Attempt<'_, '_>, repo: &Repo<'t, '_>, fetched: &mut Vec<Fetched<'t>>, status: i64) -> Result<bool, End> {
+    let worktree = Worktree::of(repo.target, true)?;
+    let source = Source::of(attempt, &worktree)?;
+    let remote = source.remote(repo.target);
     if has_back(attempt, &worktree, &remote)?.as_deref() != Some(repo.commit) {
         attempt.say(worktree.said(unadvertised_line(repo.commit)));
         return Ok(false);
     }
-    let name = incoming_name(std::process::id(), own_start(attempt.own_start_fails)?, &payload::job_nonce());
-    let quarantine = Quarantine::made(objects, &format!("{name}-{}", repo.at)).map_err(End::Failed)?;
-    let mut repo = Fetched {
+    let quarantine = Quarantine::of_run(attempt, &worktree, &format!("-{}", repo.at))?;
+    let back = Back {
+        commit: repo.commit,
+        quarantine: &quarantine,
+    };
+    let brought = brought(attempt, &worktree, &remote, &back, status);
+    let taken = matches!(brought, Ok(Brought::Ours));
+    if let Ok(Brought::Ignored(said)) = &brought {
+        attempt.say(worktree.said(said.clone()));
+    }
+    fetched.push(Fetched {
         worktree,
         commit: repo.commit.to_owned(),
         quarantine,
-        held: Held::Fetched,
+        held: if taken { Held::Taken } else { Held::Fetched },
         ready: false,
         changes: Vec::new(),
         patch: None,
         local: 0,
         folder: None,
-    };
-    let judged = judged(attempt, &mut repo, &remote, status);
-    fetched.push(repo);
-    judged
+    });
+    brought.map(|_| taken)
 }
 
-/// Whether the back commit `repo` holds may be applied, its worktree not looked at: fetched, taken, touching nothing a
-/// sync-back never writes ([`never_written`]), and its objects moved in. A fetch that was stopped, a commit that is not
-/// the named one or not made from the snapshot, a refusal, and objects that cannot be moved in each say their line, the
-/// refusals naming the repository.
-fn judged(attempt: &mut Attempt<'_, '_>, repo: &mut Fetched<'_>, remote: &Remote<'_>, status: i64) -> Result<bool, End> {
-    if fetch(attempt, &repo.worktree, remote, &repo.quarantine, status)?.is_some() {
-        return Ok(false);
+/// Checks each back commit of `fetched` that was taken ([`judged`]), `ready` being what the fetches came to: whether every
+/// one was taken and passed. The first failure, of a fetch or of a check, is the result, and a later one is said naming
+/// its repository; an interrupt ends the checks.
+fn all_judged(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>], mut ready: Result<bool, End>) -> Result<bool, End> {
+    for repo in fetched.iter_mut().filter(|repo| repo.held == Held::Taken) {
+        ready = match (judged(attempt, repo), ready) {
+            (Ok(fine), Ok(ready)) => Ok(fine && ready),
+            (Ok(_), failed) => failed,
+            (Err(End::Interrupted), _) => return Err(End::Interrupted),
+            (Err(failed), Ok(_)) => Err(failed),
+            (Err(failed), earlier) => {
+                said_beside(attempt, &repo.worktree, failed)?;
+                earlier
+            }
+        };
     }
+    ready
+}
+
+/// Compares each repository of `fetched` that passed its checks with its snapshot, `judged` being what the checks came to:
+/// whether every one may be applied. After a failure they are still compared ([`compared_beside_failure`]) before it
+/// ends the run; an interrupt compares nothing more.
+fn all_compared(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>], judged: Result<bool, End>) -> Result<bool, End> {
+    match judged {
+        Ok(ready) => Ok(unchanged_since(attempt, fetched)? && ready),
+        Err(End::Interrupted) => Err(End::Interrupted),
+        Err(failed) => {
+            compared_beside_failure(attempt, fetched)?;
+            Err(failed)
+        }
+    }
+}
+
+/// Compares each repository of `fetched` that passed its checks with its snapshot when another's fetch or check failed,
+/// which ends the run whatever is found here: a refusal says its line, and so does a comparison that itself fails,
+/// naming the repository. Only an interrupt is this function's own end.
+fn compared_beside_failure(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> Result<(), End> {
+    for repo in fetched.iter_mut().filter(|repo| repo.ready) {
+        if let Err(failed) = compared(attempt, repo) {
+            said_beside(attempt, &repo.worktree, failed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Says the failure `failed` of a step in `worktree`, naming its repository, beside the earlier one that ends the run; any
+/// other end is handed back.
+fn said_beside(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, failed: End) -> Result<(), End> {
+    match failed {
+        End::Failed(why) => {
+            attempt.say(worktree.said(format!("{NOT_APPLIED}{why}")));
+            Ok(())
+        }
+        ended => Err(ended),
+    }
+}
+
+/// Whether the back commit `repo` took may be applied, its worktree not compared yet: touching nothing a sync-back never
+/// writes ([`never_written`]), and its objects moved in. A refusal, and objects that cannot be moved in, each say their
+/// line naming the repository.
+fn judged(attempt: &mut Attempt<'_, '_>, repo: &mut Fetched<'_>) -> Result<bool, End> {
     let back = Back {
         commit: &repo.commit,
         quarantine: &repo.quarantine,
     };
-    if let Some(ignored) = stale(attempt, &repo.worktree, &back)? {
-        attempt.say(repo.worktree.said(ignored));
-        return Ok(false);
-    }
-    repo.held = Held::Taken;
     let refused = match never_written(attempt, &repo.worktree, &back)? {
         Verdict::Refused(said) => Some(said),
         Verdict::Allowed(changes) => {
@@ -1062,8 +1109,8 @@ fn unadvertised_line(back: &str) -> String {
     format!("{NOT_APPLIED}the builder does not have the commit it named ({})", short(back))
 }
 
-/// Whether every worktree of `fetched` whose repository passed the first phase may take its back commit: the pair's one
-/// comparison of each ([`compared`]), made after every fetch and before any write. One the first phase refused is not
+/// Whether every worktree of `fetched` whose repository passed its checks may take its back commit: the pair's one
+/// comparison of each ([`compared`]), made after every fetch and before any write. One the checks refused is not
 /// compared.
 fn unchanged_since(attempt: &mut Attempt<'_, '_>, fetched: &mut [Fetched<'_>]) -> Result<bool, End> {
     let mut unchanged = true;
@@ -1238,631 +1285,14 @@ fn pair_synced_line(names: &[String], name: &str) -> String {
     format!("gate: synced back {} file(s) in {}: {}", names.len(), escaped(name), shown.join(", "))
 }
 
-/// The back commit the fetch brought, applied or kept when it is the one the builder advertised, `back`, and was made
-/// from the worktree's snapshot; else it is ignored, and the run ends as `status`.
-fn taken(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>, status: i64) -> Result<End, End> {
-    if let Some(ignored) = stale(attempt, worktree, back)? {
-        attempt.say(ignored);
-        return Ok(End::Status(status));
-    }
-    receive(attempt, worktree, back, status)
-}
-
-/// The back commit the builder advertised, and the quarantine its fetched objects are read from.
-struct Back<'a> {
-    commit: &'a str,
-    quarantine: &'a Quarantine,
-}
-
-/// The back commit the builder advertises for this run, from `ls-remote` of its ref; `None` when it holds none. The
-/// call's time is added to the run's back check however it ends.
-fn has_back(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, remote: &Remote<'_>) -> Result<Option<String>, End> {
-    let ls_remote = Network {
-        verb: "ls-remote",
-        watch: Watch::Deadline(attempt.deadline_for("ls-remote", attempt.git.limit)),
-        set: &[],
-    };
-    let args = remote.args(&["ls-remote"]);
-    let started = Instant::now();
-    let called = transfer_retried(attempt, worktree, remote, (&ls_remote, &args), |attempt, called| {
-        checked(attempt, worktree, &ls_remote, &args, called)
-    });
-    // Each repository asked adds its time to the run's back check, a pair asking only for those the box named a commit
-    // of, retries and their pauses included.
-    attempt.split.back_check = Some(attempt.split.back_check.unwrap_or_default() + started.elapsed());
-    let called = called?;
-    Ok(advertised(&called.lines, remote.reference))
-}
-
-/// The words of the sync-back's fetch: every object it sends is checked, and the automatic housekeeping git would
-/// otherwise start inside the fetch's own job — a `maintenance run --auto` or a `gc --auto`, whose lock a Ctrl+C
-/// during the fetch can leave in the user's repository — is off. Only the fetch, which runs with the console
-/// interrupt, needs this: the calls that hold a lock already run without it.
-const FETCH_WORDS: [&str; 10] = [
-    "-c",
-    "fetch.fsckObjects=true",
-    "-c",
-    "maintenance.auto=false",
-    "-c",
-    "gc.auto=0",
-    "fetch",
-    "--progress",
-    "--no-recurse-submodules",
-    "--no-tags",
-];
-
-/// Fetches the back ref the builder holds into `FETCH_HEAD`, its objects written into `quarantine` alone, every object
-/// it sends checked, and no tag or submodule. A commit stage's snapshot is the one object no ref of the PC's names, so
-/// only its fetch names it as a negotiation tip, and only while the store holds it: the tip is what lets the builder
-/// send only the fix back. A single repository's and each of a pair's saved snapshot ref already names the snapshot, so
-/// they fetch as they always have. It says its progress, which a live fetch keeps sending on standard error, so only a
-/// fetch that went quiet stalls. Its job may write at most the attempt's fetch cap: past it the fetch is stopped, and
-/// the run of the command that ended `status` ends with the line saying the changes stay on the builder, a passing run
-/// as 1. One still running at its transfer ceiling is stopped with the TRANSFER TIMED OUT line: a passing run ends
-/// killed, and a failing one keeps its command's status. That end; `None` when the fetch went through.
-fn fetch(
-    attempt: &mut Attempt<'_, '_>,
-    worktree: &Worktree<'_>,
-    remote: &Remote<'_>,
-    quarantine: &Quarantine,
-    status: i64,
-) -> Result<Option<End>, End> {
-    let set = quarantine.env();
-    let fetch = Network {
-        verb: "fetch",
-        watch: Watch::Fetch(attempt.limits_for("fetch"), Some(attempt.fetch_cap)),
-        set: &set,
-    };
-    let begun = Instant::now();
-    let stopped = fetched(attempt, worktree, remote, &fetch, status);
-    // A pair's sync-back fetches once per repository, and its part of the run's split is their sum, retries and their
-    // pauses included.
-    attempt.split.sync_back = Some(attempt.split.sync_back.unwrap_or_default() + begun.elapsed());
-    stopped
-}
-
-/// The fetch of [`fetch`], its call `fetch` given the quarantine's variables: a commit stage's snapshot is named as the
-/// tip when the store holds it, and the fetch is made once more without the tip when the snapshot went between the
-/// check and the fetch; every other sync-back fetches with no tip, as it always has.
-fn fetched(
-    attempt: &mut Attempt<'_, '_>,
-    worktree: &Worktree<'_>,
-    remote: &Remote<'_>,
-    fetch: &Network<'_>,
-    status: i64,
-) -> Result<Option<End>, End> {
-    let snapshot = worktree.snapshot();
-    let tipped = attempt.call.commit_stage && holds(attempt, worktree, fetch.set);
-    let tip = format!("--negotiation-tip={snapshot}");
-    let words: Vec<&str> = if tipped {
-        FETCH_WORDS.iter().copied().chain([tip.as_str()]).collect()
-    } else {
-        FETCH_WORDS.to_vec()
-    };
-    #[cfg(test)]
-    BEFORE_FETCH.with_borrow_mut(|hook| {
-        if let Some(hook) = hook {
-            hook(worktree.root());
-        }
-    });
-    let mut went = false;
-    let args = remote.args(&words);
-    let judge = Judge {
-        worktree,
-        fetch,
-        remote,
-        args: &args,
-        status,
-    };
-    let stopped = transfer_retried(attempt, worktree, remote, (fetch, &args), |attempt, called| {
-        if tipped && tip_gone(&called, snapshot) {
-            went = true;
-            return Ok(None);
-        }
-        judge.judge(attempt, called)
-    })?;
-    if !went {
-        return Ok(stopped);
-    }
-    attempt.logged(&format!(
-        "gate: the stage's snapshot {snapshot} went before the fetch; fetching without it"
-    ));
-    let args = remote.args(&FETCH_WORDS);
-    let judge = Judge {
-        worktree,
-        fetch,
-        remote,
-        args: &args,
-        status,
-    };
-    transfer_retried(attempt, worktree, remote, (fetch, &args), |attempt, called| judge.judge(attempt, called))
-}
-
-/// Whether the fetch `called` failed because git could not read the commit its tip names: the stage's snapshot went
-/// between the check and the fetch.
-fn tip_gone(called: &Called, snapshot: &str) -> bool {
-    called.cut.is_none() && called.status != 0 && git::failure_text(&called.lines).contains(&format!("fatal: the object {snapshot} does not exist"))
-}
-
-/// One fetch's calls as they are judged: the worktree, the call with its words, where the builder holds the back ref,
-/// and the status of the command the fetch serves.
-struct Judge<'a, 't> {
-    worktree: &'t Worktree<'t>,
-    fetch: &'a Network<'a>,
-    remote: &'a Remote<'a>,
-    args: &'a [String],
-    status: i64,
-}
-
-impl Judge<'_, '_> {
-    /// What the fetch call `called` means: the run's end when it was stopped at its cap or at its transfer ceiling,
-    /// `None` when it went through, and the run's failure otherwise.
-    fn judge(&self, attempt: &mut Attempt<'_, '_>, called: Called) -> Result<Option<End>, End> {
-        let (worktree, remote, status) = (self.worktree, self.remote, self.status);
-        match called.cut {
-            Some(Cut::TooBig(cap)) => {
-                attempt.noted(&called);
-                attempt.say(worktree.said(stopped_line(cap, remote.reference)));
-                Ok(Some(End::Status(not_passing(status))))
-            }
-            Some(Cut::Ceiling(ceiling)) => {
-                attempt.say(watchdog::transfer_line(ceiling, "fetching the sync-back"));
-                attempt.noted(&called);
-                if status == 0 { Err(End::Killed) } else { Ok(Some(End::Status(status))) }
-            }
-            _ => checked(attempt, worktree, self.fetch, self.args, called).map(|_| None),
-        }
-    }
-}
-
-/// Whether the worktree's store holds the run's snapshot, as git given the variables `set` sees it: `git cat-file -e`
-/// exits 0 only when it does. It is a sub-millisecond local object lookup, which takes no interrupt as [`locked_call`]
-/// takes none, since the fetch right after it ends on a Ctrl+C anyway. A store without it is no failure — only a fetch
-/// made without the tip, since a stage's snapshot is a loose commit no ref names, which a `git gc --prune=now` during
-/// the stage can take away — but a check git could not finish is said, and is no snapshot held either.
-fn holds(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, set: &[(&str, &OsStr)]) -> bool {
-    let snapshot = worktree.snapshot();
-    let object = format!("{snapshot}^{{commit}}");
-    let args = ["cat-file", "-e", object.as_str()];
-    match worktree.git.status_within(&locked_with(worktree, &args, set, attempt.git), 0) {
-        Ok((status, _, _)) => status.success(),
-        Err(error) => {
-            let why = String::from(error);
-            attempt.logged(&format!(
-                "gate: cannot check the stage's snapshot {snapshot} before the fetch ({why}); fetching without it"
-            ));
-            false
-        }
-    }
-}
-
 /// `status`, but 1 for a passing run: how a run whose changes were not applied ends.
 fn not_passing(status: i64) -> i64 {
     if status == 0 { 1 } else { status }
 }
 
-/// The real object store `objects` as `GIT_ALTERNATE_OBJECT_DIRECTORIES` names it: as it is, or C-quoted, its `\` and
-/// `"` escaped, when it holds the list's separator `;` or starts with the `"` git reads a quoted entry by.
-fn alternates(objects: &Path) -> OsString {
-    let bytes = objects.as_os_str().as_encoded_bytes();
-    if !bytes.contains(&b';') && bytes.first() != Some(&b'"') {
-        return objects.as_os_str().to_owned();
-    }
-    let mut quoted = String::from('"');
-    for character in objects.to_string_lossy().chars() {
-        if matches!(character, '\\' | '"') {
-            quoted.push('\\');
-        }
-        quoted.push(character);
-    }
-    quoted.push('"');
-    OsString::from(quoted)
-}
-
-/// What the folder a sync-back's fetch writes its objects into is named, in the repository's object store:
-/// `incoming-gate-<pid>-<start>-<nonce>`, for the gate's pid, its start in Unix epoch milliseconds and a nonce.
-const INCOMING: &str = "incoming-gate-";
-/// The file a quarantine whose objects could not be moved in holds, so that no sweep removes it at once.
-const KEPT_MARK: &str = "gate-kept";
-/// What the reason a move into the store failed for starts with.
-const UNMOVED: &str = "the fetched objects could not be moved into the repository";
-/// What the name of a pack's own file starts with: `pack-<hash>.<kind>`.
-const PACK_FILE: &str = "pack-";
-/// Windows' error for a file another process holds open, which refuses its move or its removal.
-const SHARING_VIOLATION: i32 = 32;
-/// How long a move or a removal waits before it tries again a file another process holds open.
-const RETRY_STEP: Duration = Duration::from_millis(20);
-
-/// The name of the quarantine of the gate `pid` started at `start`, in Unix epoch milliseconds, for the nonce `nonce`.
-fn incoming_name(pid: u32, start: u64, nonce: &str) -> String {
-    format!("{INCOMING}{pid}-{start}-{nonce}")
-}
-
-/// The pid and the start of the gate the quarantine `name` was made for; `None` for a name that does not read as one.
-fn incoming_owner(name: &str) -> Option<(u32, u64)> {
-    let mut parts = name.strip_prefix(INCOMING)?.splitn(3, '-');
-    let pid = parts.next()?.parse().ok()?;
-    let start = parts.next()?.parse().ok()?;
-    parts.next().filter(|nonce| !nonce.is_empty())?;
-    Some((pid, start))
-}
-
-/// The folder a sync-back's fetch writes its objects into, inside the repository's object store `objects` so that each
-/// move into the store is a rename. git is given it as its object store and the real one as its alternate, so nothing
-/// reaches the store before the back commit is kept or applied; it is removed at the sync-back's end, unless a move
-/// that failed kept it.
-struct Quarantine {
-    folder: PathBuf,
-    objects: PathBuf,
-    /// The store as the alternates variable names it.
-    alternates: OsString,
-    /// Whether a move that failed kept the folder.
-    kept: Cell<bool>,
-    /// How long the sync-back's move waits for a file another process holds open: [`KILL_WAIT`], or a test's own.
-    wait: Duration,
-}
-
-impl Quarantine {
-    /// The new folder `name` made in the object store `objects`; else why it could not be made, escaped.
-    fn made(objects: &Path, name: &str) -> Result<Quarantine, String> {
-        let folder = objects.join(name);
-        std::fs::create_dir(&folder).map_err(|error| escaped(&format!("cannot make {}: {error}", folder.display())))?;
-        Ok(Quarantine {
-            folder,
-            objects: objects.to_path_buf(),
-            alternates: alternates(objects),
-            kept: Cell::new(false),
-            wait: KILL_WAIT,
-        })
-    }
-
-    /// The variables that point git at the quarantine, the store its alternate: what the fetch and every call that reads
-    /// the objects it brought are given.
-    fn env(&self) -> [(&'static str, &OsStr); 2] {
-        [
-            ("GIT_OBJECT_DIRECTORY", self.folder.as_os_str()),
-            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", self.alternates.as_os_str()),
-        ]
-    }
-
-    /// Moves the fetched objects into the store as [`move_plan`] orders them, a file the store holds already left where
-    /// it is; a file another process holds open is tried again for up to `wait`, `held` called before each wait. A move
-    /// that fails even so, or a quarantine that cannot be listed, stops there: every file the move put into the store
-    /// is returned to the quarantine, and the quarantine is kept, marked: why, and where the objects are kept. A
-    /// quarantine that is gone keeps nothing, and the reason says so.
-    fn moved_in(&self, wait: Duration, mut held: impl FnMut()) -> Result<(), String> {
-        let deadline = Instant::now() + wait;
-        let plan = match move_plan(&self.folder, &self.objects) {
-            Ok(plan) => plan,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(format!("{UNMOVED}: the quarantine folder is gone")),
-            Err(error) => return Err(self.kept_for(&format!("cannot list the quarantine: {error}"))),
-        };
-        let mut done = Vec::new();
-        for (source, target) in &plan {
-            match moved(source, target, deadline, &mut held) {
-                Ok(true) => done.push((source, target)),
-                Ok(false) => {}
-                Err(error) => {
-                    let shown = source.strip_prefix(&self.folder).unwrap_or(source).display();
-                    let unreturned = returned(&done, wait, &mut held);
-                    return Err(self.kept_for(&format!("{shown}: {error}{unreturned}")));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Keeps the quarantine after a move that failed for `detail`, marked with [`KEPT_MARK`]: the reason, escaped, which
-    /// says where the objects are kept, and when the mark could not be written, that a later sweep may remove them.
-    fn kept_for(&self, detail: &str) -> String {
-        self.kept.set(true);
-        let unmarked = match std::fs::write(self.folder.join(KEPT_MARK), "") {
-            Ok(()) => String::new(),
-            Err(error) => format!("; it could not be marked kept, so the next sync-back may remove it: {error}"),
-        };
-        escaped(&format!("{UNMOVED}: {detail}; they are kept in {}{unmarked}", self.folder.display()))
-    }
-
-    /// Removes the quarantine whole, unless a move that failed kept it; a file another process holds open is tried
-    /// again for up to `wait`, `held` called before each wait. The line saying it could not be removed even so.
-    fn removed(&self, wait: Duration, mut held: impl FnMut()) -> Option<String> {
-        if self.kept.get() {
-            return None;
-        }
-        tree_removed(&self.folder, Instant::now() + wait, &mut held)
-            .err()
-            .map(|error| unremoved_line(&self.folder, &error))
-    }
-}
-
-/// The moves that bring the quarantine `folder`'s objects into the store `objects`, in order, each a file and where it
-/// goes: the packs' own files, every `.idx` after all the others, so that git sees no pack before its data is in;
-/// then the loose objects of each two-hex-digit folder. A `.keep`, or any other file, is left to the quarantine's
-/// removal, and a `pack` folder the quarantine lacks holds nothing; a quarantine `folder` that is gone is a `NotFound`
-/// error.
-fn move_plan(folder: &Path, objects: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-    let mut loose = listed(folder)?;
-    let mut packs = names_in(&folder.join("pack"))?;
-    packs.retain(|name| name.starts_with(PACK_FILE) && !is_kind(name, "keep"));
-    packs.sort();
-    packs.sort_by_key(|name| is_kind(name, "idx"));
-    let mut plan: Vec<(PathBuf, PathBuf)> = packs
-        .iter()
-        .map(|name| (folder.join("pack").join(name), objects.join("pack").join(name)))
-        .collect();
-    loose.retain(|name| name.len() == 2 && is_hex(name));
-    loose.sort();
-    for part in loose {
-        let mut files = names_in(&folder.join(&part))?;
-        files.retain(|name| is_hex(name));
-        files.sort();
-        plan.extend(files.iter().map(|name| (folder.join(&part).join(name), objects.join(&part).join(name))));
-    }
-    Ok(plan)
-}
-
-/// Whether the file `name`'s extension is `kind`, its letter case aside.
-fn is_kind(name: &str, kind: &str) -> bool {
-    Path::new(name).extension().is_some_and(|extension| extension.eq_ignore_ascii_case(kind))
-}
-
-/// Whether `name` is hex digits alone, as the folders and the files of loose objects are named.
-fn is_hex(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// The names in `folder` that are text, as git names every file it writes; a folder that cannot be listed, or is not
-/// there, is an error.
-fn listed(folder: &Path) -> io::Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(folder)? {
-        names.extend(entry?.file_name().into_string().ok());
-    }
-    Ok(names)
-}
-
-/// The names [`listed`] reads in `folder`; none when there is no such folder.
-fn names_in(folder: &Path) -> io::Result<Vec<String>> {
-    match listed(folder) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        names => names,
-    }
-}
-
-/// Moves the file `source` to `target`, its folder made when missing, never replacing a file `target` names, which
-/// has the same content under the same name: whether it moved, `false` when `target` was there already. Tried again
-/// every [`RETRY_STEP`] until `deadline` while another process holds it open, `held` called before each wait.
-fn moved(source: &Path, target: &Path, deadline: Instant, held: &mut impl FnMut()) -> io::Result<bool> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    match retried(deadline, held, || gate_win32::move_no_replace(source, target)) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// Returns each file a move that failed put into the store, `done` as its source in the quarantine and its target in
-/// the store, to the quarantine, the last moved first; a file another process holds open is tried again for up to
-/// `wait`, `held` called before each wait. What the kept line adds: nothing when every file went back, else how many
-/// could not and where the first of them is.
-fn returned(done: &[(&PathBuf, &PathBuf)], wait: Duration, held: &mut impl FnMut()) -> String {
-    let deadline = Instant::now() + wait;
-    let stuck: Vec<&PathBuf> = done
-        .iter()
-        .rev()
-        .filter(|(source, target)| retried(deadline, &mut *held, || gate_win32::move_no_replace(target, source)).is_err())
-        .map(|(_, target)| *target)
-        .collect();
-    match stuck.first() {
-        None => String::new(),
-        Some(first) => format!("; {} moved files could not be returned: {}", stuck.len(), first.display()),
-    }
-}
-
-/// Removes the folder `path` whole, tried again every [`RETRY_STEP`] until `deadline` while another process holds a
-/// file of it open, `held` called before each wait; a folder already gone counts as removed.
-fn tree_removed(path: &Path, deadline: Instant, held: &mut impl FnMut()) -> io::Result<()> {
-    retried(deadline, held, || match std::fs::remove_dir_all(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        done => done,
-    })
-}
-
-/// What `act` ends with, tried again every [`RETRY_STEP`] until `deadline` while it fails as another process holds its
-/// file open, `held` called before each wait.
-fn retried(deadline: Instant, held: &mut impl FnMut(), mut act: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    loop {
-        match act() {
-            Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) && Instant::now() < deadline => {
-                held();
-                thread::sleep(RETRY_STEP);
-            }
-            done => return done,
-        }
-    }
-}
-
-/// The line said for the folder `path`, which could not be removed for `error`.
-fn unremoved_line(path: &Path, error: &io::Error) -> String {
-    format!("gate: remote could not remove {}: {error}", escaped(&path.display().to_string()))
-}
-
-/// The line said for the store `objects`, which could not be listed for `error` to sweep the quarantines left in it.
-fn unlisted_line(objects: &Path, error: &io::Error) -> String {
-    escaped(&format!(
-        "gate: remote could not list {} for leftover sync-backs: {error}",
-        objects.display()
-    ))
-}
-
 /// The line said for a back commit whose fetched objects could not be moved into the repository, for `reason`.
 fn unmoved_line(reason: &str) -> String {
     format!("gate: remote changes not applied: {reason}")
-}
-
-/// How long a quarantine marked kept stays, from its mark's last write, before a sweep removes it.
-const KEPT_FOR: Duration = Duration::from_hours(7 * 24);
-
-/// The most quarantines marked kept, of gates that ended, a sweep leaves in an object store.
-const KEPT_MOST: usize = 3;
-
-/// Removes the quarantines in the store `objects` that gates which ended left, tried once each: one whose gate is gone
-/// by `liveness` at once, unless it is marked kept, and a kept one once it is [`KEPT_FOR`] old at `now`, or once
-/// [`KEPT_MOST`] kept ones are newer. A live gate's own, one whose gate's liveness cannot be read, and a folder whose
-/// name does not read as a quarantine's are left, and not counted. Nothing is said of a removal: the lines saying each
-/// quarantine that could not be removed, or the store that could not be listed.
-fn swept(objects: &Path, now: SystemTime, liveness: impl Fn(u32, u64) -> Liveness) -> Vec<String> {
-    let names = match names_in(objects) {
-        Ok(names) => names,
-        Err(error) => return vec![unlisted_line(objects, &error)],
-    };
-    let mut ended = Vec::new();
-    let mut kept = Vec::new();
-    for folder in names.iter().filter_map(|name| ended_quarantine(objects, name, &liveness)) {
-        match kept_since(&folder, now) {
-            Some(since) if now.duration_since(since).is_ok_and(|age| age < KEPT_FOR) => kept.push((since, folder)),
-            _ => ended.push(folder),
-        }
-    }
-    // The oldest go first, so the newest kept ones stay.
-    kept.sort();
-    let extra = kept.len().saturating_sub(KEPT_MOST);
-    ended.extend(kept.into_iter().take(extra).map(|(_, folder)| folder));
-    ended
-        .iter()
-        .filter_map(|folder| {
-            tree_removed(folder, Instant::now(), &mut || {})
-                .err()
-                .map(|error| unremoved_line(folder, &error))
-        })
-        .collect()
-}
-
-/// The quarantine `name` in the store `objects` when it is a folder whose gate is gone by `liveness`; `None` for a live
-/// gate's, one whose gate's liveness cannot be read, and a name that does not read as a quarantine's.
-fn ended_quarantine(objects: &Path, name: &str, liveness: &impl Fn(u32, u64) -> Liveness) -> Option<PathBuf> {
-    let (pid, start) = incoming_owner(name)?;
-    let folder = objects.join(name);
-    (folder.is_dir() && matches!(liveness(pid, start), Liveness::Gone)).then_some(folder)
-}
-
-/// When the quarantine `folder` was marked kept, as a sweep ages it: its mark's last write; when that cannot be read or
-/// lies past `now`, the folder's creation; when that cannot be read or lies past `now` either, `now`, so it counts as
-/// newly kept and [`KEPT_MOST`] still bounds it. `None` when it is not marked kept.
-fn kept_since(folder: &Path, now: SystemTime) -> Option<SystemTime> {
-    let mark = match std::fs::metadata(folder.join(KEPT_MARK)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-        mark => mark,
-    };
-    let past = |time: io::Result<SystemTime>| time.ok().filter(|time| *time <= now);
-    let since = past(mark.and_then(|mark| mark.modified())).or_else(|| past(std::fs::metadata(folder).and_then(|folder| folder.created())));
-    Some(since.unwrap_or(now))
-}
-
-/// The line said for a fetch stopped once its job wrote more than `cap` bytes, whose changes stay at `reference`.
-fn stopped_line(cap: u64, reference: &str) -> String {
-    format!(
-        "gate: remote sync-back stopped: the fetch wrote more than {}; the run's changes stay on the builder ({reference})",
-        watchdog::size(cap)
-    )
-}
-
-/// One git call of the sync-back that reaches the builder: its verb, and how it is watched. `ls-remote` gets the git
-/// limit; `fetch`, which may take long, ends once nothing came from it for the run's stall window, or at its transfer
-/// ceiling, counted from its own start.
-struct Network<'a> {
-    verb: &'static str,
-    watch: Watch,
-    /// The variables the call is given beside the ssh it runs: the quarantine's, for the fetch.
-    set: &'a [(&'a str, &'a OsStr)],
-}
-
-/// git with `args`, the call `network` that reaches the builder, made by [`reached`] as [`Attempt::transfer_call`]
-/// makes a transfer, each retry said with the reason [`failure_why`] gives, and its last call ended by `judge`. When
-/// that call failed as a connection fails with no retry left, the failure `judge` gives is the run's
-/// [`End::TransferFailed`]. A retried fetch writes into the same quarantine.
-fn transfer_retried<T>(
-    attempt: &mut Attempt<'_, '_>,
-    worktree: &Worktree<'_>,
-    remote: &Remote<'_>,
-    (network, args): (&Network<'_>, &[String]),
-    mut judge: impl FnMut(&mut Attempt<'_, '_>, Called) -> Result<T, End>,
-) -> Result<T, End> {
-    let transferred = attempt.transfer_call(
-        GIT_SSH_FAILED,
-        network.watch,
-        |attempt, watch| reached(attempt, worktree, remote, &Network { watch, ..*network }, args),
-        |called| failure_why(worktree.target.root, network, args, called),
-    )?;
-    match judge(attempt, transferred.called) {
-        Err(End::Failed(why)) if transferred.exhausted => Err(End::TransferFailed(why)),
-        end => end,
-    }
-}
-
-/// Why the call `network` with `args` in the worktree at `root`, made by [`reached`], failed: its cut, or git's
-/// failure.
-fn failure_why(root: &str, network: &Network<'_>, args: &[String], called: &Called) -> String {
-    match called.cut {
-        Some(cut) => escaped(&cut.reason(&format!("git {}", network.verb))),
-        None => git_failure_why(root, args, called),
-    }
-}
-
-/// git with `args` in `worktree`, the call `network` that reaches the builder: retried when it failed before the
-/// banner, its lines kept out of the log, and killed as its watch says or at a line longer than the cap; the call that
-/// counts, however it ended. A retried call is given the same variables, so a retried fetch writes into the same
-/// quarantine.
-fn reached(
-    attempt: &mut Attempt<'_, '_>,
-    worktree: &Worktree<'_>,
-    remote: &Remote<'_>,
-    network: &Network<'_>,
-    args: &[String],
-) -> Result<Called, End> {
-    let mut set = network.set.to_vec();
-    set.extend(remote.ssh.map(|ssh| ("GIT_SSH_COMMAND", OsStr::new(ssh))));
-    let (called, _) = attempt.with_retry(GIT_SSH_FAILED, |attempt| {
-        attempt.git_in(worktree.root(), &worktree.git, args, &set, network.watch)
-    })?;
-    Ok(called)
-}
-
-/// The call `network` with `args` that [`reached`] made, ended: a cut or a failure is the run's, or its interrupt when
-/// the console interrupt was raised during the call.
-fn checked(attempt: &mut Attempt<'_, '_>, worktree: &Worktree<'_>, network: &Network<'_>, args: &[String], called: Called) -> Result<Called, End> {
-    if called.cut.is_some() {
-        attempt.noted(&called);
-        return Err(End::Failed(failure_why(worktree.target.root, network, args, &called)));
-    }
-    if called.status != 0 {
-        attempt.go_on()?;
-        return Err(End::Failed(failure_why(worktree.target.root, network, args, &called)));
-    }
-    Ok(called)
-}
-
-/// The line said for the commit the fetch brought when it is not the one the builder advertised, `back`, or was not
-/// made from the worktree's snapshot; `None` when it is and was. One `rev-list --parents` line of `FETCH_HEAD`, read
-/// through the quarantine, holds both answers; `--` keeps a worktree file named `FETCH_HEAD` from making it ambiguous.
-/// Only when that call fails is `FETCH_HEAD` itself asked for, so one that cannot be read fails the run as its own.
-fn stale(attempt: &Attempt<'_, '_>, worktree: &Worktree<'_>, back: &Back<'_>) -> Result<Option<String>, End> {
-    let asked = ["rev-list", "--parents", "-n", "1", "FETCH_HEAD", "--"];
-    let parents = match line(attempt, worktree, &asked, &back.quarantine.env()) {
-        Err(End::Failed(why)) => {
-            let fetched = line(attempt, worktree, &["rev-parse", "FETCH_HEAD"], &[])?;
-            if fetched == back.commit {
-                return Err(End::Failed(why));
-            }
-            fetched
-        }
-        read => read?,
-    };
-    let fetched = parents.split(' ').next().unwrap_or_default();
-    let ours = fetched == back.commit && from_snapshot(&parents, worktree.snapshot());
-    Ok((!ours).then(|| ignored_line(fetched, worktree.snapshot())))
 }
 
 /// Applies the back commit `back`, or keeps it when it touches what a sync-back never writes, its files would write
@@ -2975,25 +2405,6 @@ fn is_sha(word: &str) -> bool {
     word.len() == 40 && word.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Where the sync-back's two calls that reach the builder go: the push's URL and ssh, the fetch's own pack command,
-/// and the ref the back commit lives at.
-struct Remote<'a> {
-    url: &'a str,
-    pack: Option<&'a str>,
-    ssh: Option<&'a str>,
-    reference: &'a str,
-}
-
-impl Remote<'_> {
-    /// The words of a call: its `words`, the pack command when there is one, then `--`, the URL and the ref.
-    fn args(&self, words: &[&str]) -> Vec<String> {
-        let mut args: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
-        args.extend(self.pack.map(|pack| format!("--upload-pack={pack}")));
-        args.extend(["--".to_owned(), self.url.to_owned(), self.reference.to_owned()]);
-        args
-    }
-}
-
 /// The `check-attr` slicing at the runner's own cap, which a `test-seams` build never slices with, run by a test build
 /// with or without the feature.
 #[cfg(test)]
@@ -3129,10 +2540,12 @@ mod back_commits_lines {
 #[cfg(all(test, feature = "test-seams"))]
 #[expect(clippy::expect_used, reason = "a test whose interrupt, transport or git cannot be had must fail loudly")]
 mod tests {
+    use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs::{File, FileTimes, OpenOptions};
     use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
     use std::time::{Duration, Instant, SystemTime};
 
     use gate_inputs::lfs::ATTRIBUTE_ROOM;
@@ -3140,12 +2553,15 @@ mod tests {
     use gate_win32::Interrupt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES};
 
+    use super::fetched::{
+        BEFORE_FETCH, Back, FETCH_WORDS, Quarantine, Remote, alternates, fetch, has_back, incoming_name, incoming_owner, move_plan, swept,
+        tree_removed,
+    };
     use super::{
-        ATTRIBUTES, Attributes, AutoCrlf, Back, BackCommit, FETCH_WORDS, Fixes, LineEnds, Overlap, Quarantine, Remote, Staged, Synced, Target,
-        Worktree, advertised, after_keep, alternates, attribute_slices, auto_crlf, converts_to_crlf, entries, fetch, filtered, forbidden,
-        from_snapshot, has_back, ignored_line, in_the_way_line, incoming_name, incoming_owner, listed_paths, move_plan, names_odd_driver,
-        not_applied_line, overlap, pair_unchanged_line, read_attributes, receive, refused_end, see_diff, swept, sync_back, sync_back_ended_line,
-        synced_line, syncing_line, total, touched_line, tree_removed, unchanged_line, unmoved_line, weight, written_blobs, written_line,
+        ATTRIBUTES, Attributes, AutoCrlf, BackCommit, Fixes, LineEnds, Overlap, Staged, Synced, Target, Worktree, advertised, after_keep,
+        attribute_slices, auto_crlf, converts_to_crlf, entries, filtered, forbidden, from_snapshot, ignored_line, in_the_way_line, listed_paths,
+        names_odd_driver, not_applied_line, overlap, pair_unchanged_line, read_attributes, receive, refused_end, see_diff, sync_back,
+        sync_back_ended_line, synced_line, syncing_line, total, touched_line, unchanged_line, unmoved_line, weight, written_blobs, written_line,
     };
     use crate::commit::forward::Checked;
     use crate::remote::RemoteCall;
@@ -3153,7 +2569,7 @@ mod tests {
     use crate::remote::git::{self, Git};
     use crate::remote::snapshot::{Snapshot, repository};
     use crate::remote::transport::{Local, Profile, Program, PushTarget, Transport, Wire};
-    use crate::remote::worktree_lock::tests::routed;
+    use crate::remote::worktree_lock::tests::{held_elsewhere, lock_name, routed};
     use crate::slots;
     use gate_router::escaped;
     use gate_router::{CarriedSibling, FolderId, RemoteRun, sibling_root};
@@ -4504,7 +3920,7 @@ mod tests {
             said.contains("gate: builder did not answer the ssh banner; trying again (1 of 3)"),
             "{said}"
         );
-        let back = asked(&client, &[], &["rev-parse", "FETCH_HEAD"]).expect("FETCH_HEAD names the commit");
+        let back = asked(&builder, &[], &["rev-parse", "HEAD"]).expect("the builder's commit is read");
         let back = back.trim_end();
         assert!(asked(&client, &[], &["cat-file", "-e", back]).is_err(), "the real store lacks {back}");
         assert_eq!(
@@ -4567,7 +3983,7 @@ mod tests {
         let fetched = fetch(&mut attempt, &worktree, &remote, &quarantine, 0);
 
         assert!(matches!(fetched, Ok(None)), "{fetched:?}");
-        let back = asked(&client, &[], &["rev-parse", "FETCH_HEAD"]).expect("FETCH_HEAD names the commit");
+        let back = asked(&builder, &[], &["rev-parse", "HEAD"]).expect("the builder's commit is read");
         let back = back.trim_end();
         assert!(asked(&client, &[], &["cat-file", "-e", back]).is_err(), "the real store lacks {back}");
         assert_eq!(
@@ -4627,13 +4043,13 @@ mod tests {
             pair: false,
         };
         let loose = objects.join(&snapshot[..2]).join(&snapshot[2..]);
-        super::BEFORE_FETCH.set(Some(Box::new(move |_: &Path| {
+        BEFORE_FETCH.set(Some(Box::new(move |_: &Path| {
             std::fs::remove_file(&loose).expect("the snapshot's object can be removed");
         })));
 
         let fetched = fetch(&mut attempt, &worktree, &remote, &quarantine, 0);
 
-        super::BEFORE_FETCH.set(None);
+        BEFORE_FETCH.set(None);
         assert!(matches!(fetched, Ok(None)), "{fetched:?}");
         let said = crate::remote::log_texts(&log);
         assert!(
@@ -4642,7 +4058,7 @@ mod tests {
             )),
             "{said}"
         );
-        let back = asked(&client, &[], &["rev-parse", "FETCH_HEAD"]).expect("FETCH_HEAD names the commit");
+        let back = asked(&builder, &[], &["rev-parse", "HEAD"]).expect("the builder's commit is read");
         let back = back.trim_end();
         assert!(asked(&client, &[], &["cat-file", "-e", back]).is_err(), "the real store lacks {back}");
         assert_eq!(
@@ -5012,7 +4428,7 @@ mod tests {
         let case = PairCase::new("local-commit");
         case.plant(0, &[("a.txt", "remote\n")]);
         let root = case.root(0).to_path_buf();
-        super::BEFORE_FETCH.set(Some(Box::new(move |_| {
+        BEFORE_FETCH.set(Some(Box::new(move |_| {
             put(&root.join("b.txt"), "committed\n");
             asked(&root, &[], &["add", "b.txt"]).expect("b.txt is added");
             asked(&root, &[], &[&COMMITTER[..], &["commit", "--quiet", "-m", "local"]].concat()).expect("b.txt is committed");
@@ -5020,7 +4436,7 @@ mod tests {
 
         let ended = single_app(&case);
 
-        super::BEFORE_FETCH.set(None);
+        BEFORE_FETCH.set(None);
         assert!(
             matches!(
                 &ended,
@@ -5276,8 +4692,8 @@ mod tests {
         case.remove();
     }
 
-    /// lib's ref moves between its `ls-remote` and its fetch to another commit, itself made from this run's snapshot:
-    /// only that it is not the one the box named tells them apart.
+    /// lib's ref moves between its `ls-remote` and its fetch to another commit, itself made from this run's snapshot: the
+    /// one the box named is not here, which is the run's failure, and app's is kept.
     #[test]
     fn a_moved_ref_s_commit_of_the_same_snapshot_applies_nothing_in_a_pair() {
         let case = PairCase::new("stale-moved");
@@ -5291,8 +4707,11 @@ mod tests {
 
         let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &through, |_| {});
 
-        assert!(matches!(&ended, Ok(Synced { end: End::Status(1), .. })), "{ended:?}");
-        assert_eq!(without_sync_back(&case), ignored_in_lib(&case, &moved));
+        assert!(
+            matches!(&ended, Err(End::Failed(why)) if why.contains(&lib) && why.ends_with(KEPT_PAIR)),
+            "{ended:?}"
+        );
+        assert_eq!(without_sync_back(&case), Vec::<String>::new(), "the run's own end says it");
         assert!(nothing_written(&case) && !case.root(1).join("e.txt").exists(), "nothing is written");
         assert_eq!((case.kept(0), case.kept(1)), (Some(app), None), "only app's is kept");
         case.remove();
@@ -5644,7 +5063,8 @@ mod tests {
             local: case.local(),
             pack: Some(pack),
             interrupt: None,
-            readied: std::cell::Cell::new(0),
+            readied: Cell::new(0),
+            locks: Vec::new(),
         };
 
         let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &through, |_| {});
@@ -5932,12 +5352,14 @@ mod tests {
     const UNSAID: &str = "gate: remote changes not applied: the builder did not say which commits it made";
 
     /// The local transport, its upload-pack `pack` when there is one, the console interrupt `interrupt` raised as the
-    /// second repository's fetch is readied.
+    /// second repository's fetch is readied, and another run taking and letting go each of `locks` as a push target is
+    /// asked for.
     struct Through {
         local: Local,
         pack: Option<String>,
         interrupt: Option<Interrupt>,
-        readied: std::cell::Cell<u32>,
+        readied: Cell<u32>,
+        locks: Vec<String>,
     }
 
     impl Transport for Through {
@@ -5950,6 +5372,7 @@ mod tests {
         }
 
         fn push_target(&self, profile: &Profile, repo: &str) -> Result<PushTarget, String> {
+            passed_by_another_run(&self.locks);
             self.local.push_target(profile, repo)
         }
 
@@ -6019,7 +5442,8 @@ mod tests {
             local: case.local(),
             pack: Some(pack),
             interrupt: None,
-            readied: std::cell::Cell::new(0),
+            readied: Cell::new(0),
+            locks: Vec::new(),
         };
 
         let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &through, |_| {});
@@ -6237,7 +5661,8 @@ mod tests {
             local: case.local(),
             pack: None,
             interrupt: Some(interrupt),
-            readied: std::cell::Cell::new(0),
+            readied: Cell::new(0),
+            locks: Vec::new(),
         };
         let targets = [0, 1].map(|at| Target::new(routed(PAIR[at], &case.roots[at]), PAIR[at], &case.snapshots[at], KEY));
         let line = line_of([Some(&app), Some(&lib)]);
@@ -6262,15 +5687,14 @@ mod tests {
     /// The lock of the worktree at `at` in `case`'s pair, held by another run until the sender it hands back is sent to.
     fn locked_elsewhere(case: &PairCase, at: usize) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
         let state = StateRoot::new(r"C:\gate-sync-back-tests", None);
-        let lock = crate::remote::worktree_lock::tests::lock_name(&state, &case.roots[at]);
-        crate::remote::worktree_lock::tests::held_elsewhere(&lock)
+        held_elsewhere(&lock_name(&state, &case.roots[at]))
     }
 
     /// What a sync-back whose worktree `app`'s lock another run holds says before it gives up.
     const APP_WAITED: &str = "gate: remote waiting for the worktree app: another run holds it";
 
     #[test]
-    fn a_single_sync_back_whose_worktree_lock_is_held_elsewhere_fetches_nothing() {
+    fn a_single_sync_back_whose_worktree_lock_is_held_elsewhere_keeps_its_back_commit() {
         let case = PairCase::new("single-locked");
         let app = case.plant(0, &[("b.txt", "b\n")]);
         let target = Target::new(routed(PAIR[0], &case.roots[0]), PAIR[0], &case.snapshots[0], KEY);
@@ -6278,23 +5702,20 @@ mod tests {
         let (release, holder) = locked_elsewhere(&case, 0);
 
         let ended = case.with_attempt(&transport, None, |attempt| {
-            attempt.lock_wait = Duration::ZERO;
+            no_lock_wait(attempt);
             sync_back(attempt, &[target], None, 0, false)
         });
 
         release.send(()).expect("the other run is still there");
         holder.join().expect("the other run ends");
-        assert!(
-            matches!(&ended, Err(End::Failed(why)) if why == "another run held the worktree app for more than 0 s"),
-            "{ended:?}"
+        let held = format!(
+            "another run held the worktree app for more than 0 s; the changes are kept: {}",
+            see_diff(&case.snapshots[0].commit, &app)
         );
+        assert!(matches!(&ended, Err(End::Failed(why)) if *why == held), "{ended:?}");
         assert!(!case.root(0).join("b.txt").exists(), "nothing is applied");
-        assert!(
-            asked(case.root(0), &[], &["cat-file", "-e", &app]).is_err(),
-            "nothing is fetched: the worktree's store lacks the back commit"
-        );
-        // A fetch writes FETCH_HEAD even when its objects go only into a quarantine that is then removed.
-        assert!(!case.root(0).join(".git").join("FETCH_HEAD").exists(), "no fetch ran");
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        assert_eq!(case.quarantines(0), 0, "no quarantine is left");
         let said = case.said();
         assert_eq!(said.len(), 3, "the start line, the lock's line and the end line: {said:?}");
         assert_eq!(
@@ -6386,21 +5807,18 @@ mod tests {
         let app = case.plant(0, &[("b.txt", "b\n")]);
         case.plant(1, &[("c.txt", "c\n")]);
         let line = line_of([Some(&app), None]);
-        let no_wait = |attempt: &mut Attempt<'_, '_>| attempt.lock_wait = Duration::ZERO;
 
         let (release, holder) = locked_elsewhere(&case, 0);
-        let app_held = case.synced_with(Some(&line), &case.local(), no_wait);
+        let app_held = case.synced_with(Some(&line), &case.local(), no_lock_wait);
         release.send(()).expect("the other run is still there");
         holder.join().expect("the other run ends");
         let (release, holder) = locked_elsewhere(&case, 1);
-        let lib_held = case.synced_with(Some(&line), &case.local(), no_wait);
+        let lib_held = case.synced_with(Some(&line), &case.local(), no_lock_wait);
         release.send(()).expect("the other run is still there");
         holder.join().expect("the other run ends");
 
-        assert!(
-            matches!(&app_held, Err(End::Failed(why)) if why == "another run held the worktree app for more than 0 s"),
-            "{app_held:?}"
-        );
+        let held = format!("another run held the worktree app for more than 0 s{KEPT_PAIR}");
+        assert!(matches!(&app_held, Err(End::Failed(why)) if *why == held), "{app_held:?}");
         assert!(
             matches!(
                 &lib_held,
@@ -6436,6 +5854,323 @@ mod tests {
                 "each attempt's step ends after its own lines, its figure any: {said:?}"
             );
         }
+        case.remove();
+    }
+
+    /// Takes and lets go each worktree lock of `locks` as another run does; fails when this run holds one.
+    fn passed_by_another_run(locks: &[String]) {
+        for lock in locks {
+            let (release, holder) = held_elsewhere(lock);
+            release.send(()).expect("the other run is still there");
+            holder.join().expect("the other run ends");
+        }
+    }
+
+    /// The local transport of `case`, and the count of the fetches made through it: another run takes and lets go both
+    /// worktrees' locks as each repository's push target is asked for, before its `ls-remote`, and just before each fetch.
+    fn another_run_beside(case: &PairCase) -> (Through, Rc<Cell<u32>>) {
+        let state = StateRoot::new(r"C:\gate-sync-back-tests", None);
+        let locks: Vec<String> = case.roots.iter().map(|root| lock_name(&state, root)).collect();
+        let fetches = Rc::new(Cell::new(0));
+        let (counted, at_fetch) = (Rc::clone(&fetches), locks.clone());
+        BEFORE_FETCH.set(Some(Box::new(move |_: &Path| {
+            passed_by_another_run(&at_fetch);
+            counted.set(counted.get() + 1);
+        })));
+        let through = Through {
+            local: case.local(),
+            pack: None,
+            interrupt: None,
+            readied: Cell::new(0),
+            locks,
+        };
+        (through, fetches)
+    }
+
+    /// The commit stage of `case`'s app with lib its sibling through `transport`, for hooks that passed, once `tweak`
+    /// has set the attempt up: how its sync-back ended, and how the stage did.
+    fn pair_staged(case: &PairCase, transport: &dyn Transport, tweak: impl FnOnce(&mut Attempt<'_, '_>)) -> (Result<Synced, End>, Option<Staged>) {
+        let targets = [0, 1].map(|at| Target::new(routed(PAIR[at], &case.roots[at]), PAIR[at], &case.snapshots[at], KEY));
+        let state = StateRoot::new(r"C:\gate-sync-back-tests", None);
+        let mut call = call_in(&case.roots[0], &case.log, &state);
+        call.commit_stage = true;
+        let mut attempt = Attempt::for_tests(&call, transport);
+        tweak(&mut attempt);
+        let ended = sync_back(&mut attempt, &targets, None, 0, false);
+        (ended, attempt.staged)
+    }
+
+    /// Ends each wait of `attempt` for a worktree lock at once.
+    fn no_lock_wait(attempt: &mut Attempt<'_, '_>) {
+        attempt.lock_wait = Duration::ZERO;
+    }
+
+    #[test]
+    fn a_single_sync_back_holds_no_worktree_lock_while_the_builder_answers() {
+        let case = PairCase::new("single-unlocked");
+        case.plant(0, &[("b.txt", "b\n")]);
+        let (through, fetches) = another_run_beside(&case);
+        let target = Target::new(routed(PAIR[0], &case.roots[0]), PAIR[0], &case.snapshots[0], KEY);
+
+        let ended = case.with_attempt(&through, None, |attempt| sync_back(attempt, &[target], None, 0, false));
+
+        BEFORE_FETCH.set(None);
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(0), .. })), "{ended:?}");
+        assert_eq!(fetches.get(), 1, "the back commit is fetched");
+        assert!(case.root(0).join("b.txt").exists(), "its change is applied");
+        case.remove();
+    }
+
+    #[test]
+    fn a_pair_holds_no_worktree_lock_while_the_builder_answers() {
+        let case = PairCase::new("pair-unlocked");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        let (through, fetches) = another_run_beside(&case);
+
+        let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &through, |_| {});
+
+        BEFORE_FETCH.set(None);
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(0), .. })), "{ended:?}");
+        assert_eq!(fetches.get(), 2, "each back commit is fetched");
+        assert!(
+            case.root(0).join("b.txt").exists() && case.root(1).join("c.txt").exists(),
+            "both changes are applied"
+        );
+        case.remove();
+    }
+
+    /// lib's back commit is a stale one, which the stage fetches, ignores and goes past to app's.
+    #[test]
+    fn a_stage_holds_no_worktree_lock_while_the_builder_answers() {
+        let case = stage_case("stage-unlocked", &[]);
+        case.plant(0, &[("a.txt", "fixed\n")]);
+        case.plant(1, &[("c.txt", "c\n")]);
+        planted_on(&case, 1, "e.txt", &format!("refs/gate-back/{KEY}"));
+        let (through, fetches) = another_run_beside(&case);
+
+        let (ended, staged) = pair_staged(&case, &through, |_| {});
+
+        BEFORE_FETCH.set(None);
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(0), .. })), "{ended:?}");
+        assert_eq!(staged, Some(Staged::Applied(1)));
+        assert_eq!(fetches.get(), 2, "lib's back commit and app's are fetched");
+        case.remove();
+    }
+
+    /// The user's own `git fetch` in the worktree names another commit in `FETCH_HEAD`: the sync-back neither reads it
+    /// nor writes it.
+    #[test]
+    fn a_sync_back_leaves_the_worktree_s_fetch_head_alone() {
+        let case = PairCase::new("fetch-head");
+        case.plant(0, &[("b.txt", "b\n")]);
+        let fetch_head = case.root(0).join(".git").join("FETCH_HEAD");
+        let planted = format!("{}\t\tbranch 'main' of elsewhere\n", case.snapshots[0].commit);
+        put(&fetch_head, &planted);
+
+        let ended = single_app(&case);
+
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(0), .. })), "{ended:?}");
+        assert!(case.root(0).join("b.txt").exists(), "the change is applied");
+        assert_eq!(
+            std::fs::read_to_string(&fetch_head).expect("FETCH_HEAD can be read"),
+            planted,
+            "FETCH_HEAD is as the user's fetch left it"
+        );
+        case.remove();
+    }
+
+    #[test]
+    fn a_pair_whose_worktree_lock_is_held_elsewhere_keeps_every_back_commit() {
+        let case = PairCase::new("pair-locked-kept");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        let (release, holder) = locked_elsewhere(&case, 0);
+
+        let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &case.local(), no_lock_wait);
+
+        release.send(()).expect("the other run is still there");
+        holder.join().expect("the other run ends");
+        let held = format!("another run held the worktree app for more than 0 s{KEPT_PAIR}");
+        assert!(matches!(&ended, Err(End::Failed(why)) if *why == held), "{ended:?}");
+        assert_eq!(without_sync_back(&case), [APP_WAITED]);
+        assert!(nothing_written(&case), "nothing is written");
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), Some(lib)), "both back commits are kept");
+        assert_eq!((case.quarantines(0), case.quarantines(1)), (0, 0), "no quarantine is left");
+        case.remove();
+    }
+
+    #[test]
+    fn a_stage_whose_worktree_lock_is_held_elsewhere_keeps_its_back_commit() {
+        let case = stage_case("stage-locked-kept", &[]);
+        let back = case.plant(0, &[("a.txt", "fixed\n")]);
+        let before = index_bytes(&case);
+        let (release, holder) = locked_elsewhere(&case, 0);
+
+        let (ended, staged) = pair_staged(&case, &case.local(), no_lock_wait);
+
+        release.send(()).expect("the other run is still there");
+        holder.join().expect("the other run ends");
+        let held = format!(
+            "another run held the worktree app for more than 0 s; the changes are kept: {}",
+            see_diff(&case.snapshots[0].commit, &back)
+        );
+        assert!(matches!(&ended, Err(End::Failed(why)) if *why == held), "{ended:?}");
+        assert_eq!(staged, None, "the stage never came to its checks");
+        assert_eq!(text_of(&case, "a.txt"), "a\n", "nothing is written");
+        assert!(index_bytes(&case) == before, "the real index is byte for byte as it was");
+        assert_eq!(case.kept(0), Some(back), "the fixes are kept");
+        assert_eq!(case.quarantines(0), 0, "no quarantine is left");
+        case.remove();
+    }
+
+    /// A stage neither reads nor writes its sibling's worktree, so another run's hold of it is no wait.
+    #[test]
+    fn a_stage_does_not_wait_for_its_sibling_s_worktree_lock() {
+        let case = stage_case("stage-sibling-locked", &[]);
+        case.plant(0, &[("a.txt", "fixed\n")]);
+        let (release, holder) = locked_elsewhere(&case, 1);
+
+        let (ended, staged) = pair_staged(&case, &case.local(), no_lock_wait);
+
+        release.send(()).expect("the other run is still there");
+        holder.join().expect("the other run ends");
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(0), .. })), "{ended:?}");
+        assert_eq!(staged, Some(Staged::Applied(1)));
+        assert_eq!(without_sync_back(&case), Vec::<String>::new(), "nothing is waited for");
+        case.remove();
+    }
+
+    /// The interrupt is raised once the sync-back says it waits for the worktree, its back commit fetched by then.
+    #[test]
+    fn an_interrupt_while_the_worktree_lock_is_waited_for_keeps_the_back_commit() {
+        let case = PairCase::new("interrupt-lock-wait");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let interrupt = Interrupt::install().expect("the console handler is installed");
+        let target = Target::new(routed(PAIR[0], &case.roots[0]), PAIR[0], &case.snapshots[0], KEY);
+        let (release, holder) = locked_elsewhere(&case, 0);
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let order = std::sync::atomic::Ordering::SeqCst;
+
+        let end = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let waits = || std::fs::read_to_string(&case.log).is_ok_and(|log| log.contains(APP_WAITED));
+                while !waits() && !ended.load(order) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                interrupt.raise();
+            });
+            let end = case.with_attempt(&case.local(), Some(interrupt), |attempt| sync_back(attempt, &[target], None, 0, false));
+            ended.store(true, order);
+            end
+        });
+
+        release.send(()).expect("the other run is still there");
+        holder.join().expect("the other run ends");
+        assert!(matches!(&end, Err(End::Interrupted)), "{end:?}");
+        assert!(!case.root(0).join("b.txt").exists(), "nothing is applied");
+        let kept = format!(
+            "gate: the run was interrupted; the changes are kept: {}",
+            see_diff(&case.snapshots[0].commit, &app)
+        );
+        assert_eq!(without_sync_back(&case), [APP_WAITED.to_owned(), kept]);
+        assert_eq!(case.kept(0), Some(app), "the back commit is kept");
+        assert_eq!(case.quarantines(0), 0, "no quarantine is left");
+        case.remove();
+    }
+
+    #[test]
+    fn a_held_worktree_lock_is_said_beside_the_sibling_s_failed_transfer() {
+        let case = PairCase::new("lock-and-transfer");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let lib = case.plant(1, &[("c.txt", "c\n")]);
+        let (release, holder) = locked_elsewhere(&case, 0);
+
+        let ended = case.synced_with(Some(&line_of([Some(&app), Some(&lib)])), &from_call(&case, 4, "exit 1"), no_lock_wait);
+
+        release.send(()).expect("the other run is still there");
+        holder.join().expect("the other run ends");
+        assert_ended_by_lib_s_fetch(&case, &ended);
+        assert_eq!(
+            without_retries(&case),
+            [
+                APP_WAITED,
+                "gate: remote changes not applied: another run held the worktree app for more than 0 s"
+            ]
+        );
+        assert!(nothing_written(&case), "nothing is written");
+        assert_eq!((case.kept(0), case.kept(1)), (Some(app), None), "app's back commit is kept");
+        case.remove();
+    }
+
+    /// The transport of `case` that moves app's back ref between its `ls-remote` and its fetch, to another commit made
+    /// from the same snapshot, so the fetch does not bring the one advertised.
+    fn moved_before_the_fetch(case: &PairCase) -> Through {
+        let scratch = case.folder.join("scratch-app");
+        asked(&scratch, &[], &["reset", "--quiet", "--hard", &case.snapshots[0].commit]).expect("the clone goes back to the snapshot");
+        let moved = planted_on(case, 0, "e.txt", "refs/heads/moved");
+        let bare = case.folder.join("builder").join("app.git").to_string_lossy().replace('\\', "/");
+        on_fetch(case, &format!("git --git-dir='{bare}' update-ref refs/gate-back/{KEY} {moved}"))
+    }
+
+    #[test]
+    fn an_advertised_commit_the_fetch_did_not_bring_fails_a_single_sync_back() {
+        let case = PairCase::new("single-moved");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let through = moved_before_the_fetch(&case);
+        let target = Target::new(routed(PAIR[0], &case.roots[0]), PAIR[0], &case.snapshots[0], KEY);
+
+        let ended = case.with_attempt(&through, None, |attempt| sync_back(attempt, &[target], None, 0, false));
+
+        assert!(matches!(&ended, Err(End::Failed(why)) if why.contains(&app)), "{ended:?}");
+        assert!(
+            !case.root(0).join("b.txt").exists() && !case.root(0).join("e.txt").exists(),
+            "nothing is applied"
+        );
+        assert_eq!(case.kept(0), None, "there is no commit here to keep");
+        assert_eq!(case.quarantines(0), 0, "no quarantine is left");
+        case.remove();
+    }
+
+    #[test]
+    fn an_advertised_commit_the_fetch_did_not_bring_fails_a_stage() {
+        let case = stage_case("stage-moved", &[]);
+        let app = case.plant(0, &[("a.txt", "fixed\n")]);
+        let through = moved_before_the_fetch(&case);
+
+        let (ended, staged) = staged_through(&case, &through, 0);
+
+        assert!(matches!(&ended, Err(End::Failed(why)) if why.contains(&app)), "{ended:?}");
+        assert_eq!(staged, None, "the stage never came to its checks");
+        assert_eq!(text_of(&case, "a.txt"), "a\n", "nothing is written");
+        assert_eq!(staged_names(&case), "", "nothing is staged");
+        case.remove();
+    }
+
+    /// The worktree's store holds the back commit already, named by no ref, so the fetch brings no object of it.
+    #[test]
+    fn a_back_commit_the_store_already_holds_is_applied() {
+        let case = PairCase::new("already-held");
+        let app = case.plant(0, &[("b.txt", "b\n")]);
+        let bare = case.folder.join("builder").join("app.git");
+        let back_ref = format!("refs/gate-back/{KEY}");
+        let words = [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            &bare.to_string_lossy(),
+            &back_ref,
+        ];
+        asked(case.root(0), &[], &words).expect("the store is given the commit");
+        asked(case.root(0), &[], &["cat-file", "-e", &app]).expect("the store holds it");
+
+        let ended = single_app(&case);
+
+        assert!(matches!(&ended, Ok(Synced { end: End::Status(0), .. })), "{ended:?}");
+        assert!(case.root(0).join("b.txt").exists(), "the change is applied");
+        assert_eq!(case.quarantines(0), 0, "no quarantine is left");
         case.remove();
     }
 
@@ -6644,7 +6379,8 @@ mod tests {
             local: case.local(),
             pack: Some(pack),
             interrupt: None,
-            readied: std::cell::Cell::new(0),
+            readied: Cell::new(0),
+            locks: Vec::new(),
         }
     }
 

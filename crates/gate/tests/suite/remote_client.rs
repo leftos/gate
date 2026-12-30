@@ -3152,6 +3152,88 @@ fn an_install_goes_on_while_a_send_waits_for_the_builder_s_diff() {
     assert!(build_not_sent(&case, "send.log", "changed after it was hashed"), "{send:?}");
 }
 
+/// Whether a run's stderr `text` says it waits for the worktree, or that its sync-back or the run ended.
+fn waited_or_ended(text: &str, waiting: &str) -> bool {
+    text.contains(waiting) || text.contains("gate: sync-back from builder ended in ") || text.contains("gate: FAILED")
+}
+
+/// A sync-back holds the worktree for its checks and writes alone, never while the builder sends the back commit:
+/// another run of the worktree syncs back meanwhile, and both runs' changes are applied.
+#[test]
+fn a_run_syncs_back_while_another_s_fetch_is_held() {
+    let case = client_case("client-sync-back-beside-fetch");
+    let go = Go(case.folder().join("ssh").join("go"));
+    let first_steps = ssh_steps(&case, "first", &["ok", "ok", "ok", "ok", &format!("hold {}", shown(go.path()))]);
+    let second_steps = ssh_steps(&case, "second", &["ok"; 5]);
+    let tuned = Tuned {
+        kind: "local-ssh",
+        extra: &PATIENT,
+        ..Tuned::default()
+    };
+    let waiting = worktree_waiting(&case);
+
+    let marks = |name| [r".\tool.exe", "mark", name];
+    let first = start(client_gate_tuned(&case, "first.log", &first_steps, &tuned, &marks("first.txt")));
+    first.wait_until("the first run's fetch", || calls(&first_steps).len() == 5);
+    let second = start(client_gate_tuned(&case, "second.log", &second_steps, &tuned, &marks("second.txt")));
+    second.wait_for_stderr_where("the second run's end or its wait", |text| waited_or_ended(text, &waiting));
+    fs::write(go.path(), "").expect("the go file can be made");
+    let (first, second) = (first.finish(), second.finish());
+
+    assert!(!second.stderr.contains(&waiting), "the second run waits for no fetch: {second:?}");
+    assert_eq!((first.code, second.code), (Some(0), Some(0)), "{first:?}\n{second:?}");
+    for name in ["first.txt", "second.txt"] {
+        assert!(case.folder().join(name).exists(), "{name} is applied: {first:?}\n{second:?}");
+    }
+}
+
+/// A run of the case `name` whose ssh call after the steps `before` is held, beside another of its worktree whose
+/// command ends meanwhile: the other run syncs back without a wait, and both runs' changes are applied.
+fn synced_back_beside_a_held_send(name: &str, before: &[&str]) {
+    let case = client_case(name);
+    let command_go = Go(case.folder().join("ssh").join("go-command"));
+    let send_go = Go(case.folder().join("ssh").join("go-send"));
+    let ending_steps = ssh_steps(&case, "ending", &["ok", "ok", &format!("hold {}", shown(command_go.path())), "ok", "ok"]);
+    let held = format!("hold {}", shown(send_go.path()));
+    let mut steps = before.to_vec();
+    steps.push(&held);
+    let parked = steps.len();
+    steps.resize(5, "ok");
+    let sending_steps = ssh_steps(&case, "sending", &steps);
+    let tuned = Tuned {
+        kind: "local-ssh",
+        extra: &PATIENT,
+        ..Tuned::default()
+    };
+    let waiting = worktree_waiting(&case);
+
+    let marks = |name| [r".\tool.exe", "mark", name];
+    let ending = start(client_gate_tuned(&case, "ending.log", &ending_steps, &tuned, &marks("ending.txt")));
+    ending.wait_until("the ending run's run call", || calls(&ending_steps).len() == 3);
+    let sending = start(client_gate_tuned(&case, "sending.log", &sending_steps, &tuned, &marks("sending.txt")));
+    sending.wait_until("the sending run's held call", || calls(&sending_steps).len() == parked);
+    fs::write(command_go.path(), "").expect("the go file can be made");
+    ending.wait_for_stderr_where("the ending run's end or its wait", |text| waited_or_ended(text, &waiting));
+    fs::write(send_go.path(), "").expect("the go file can be made");
+    let (ending, sending) = (ending.finish(), sending.finish());
+
+    assert!(!ending.stderr.contains(&waiting), "the ending run waits for no send: {ending:?}");
+    assert_eq!((ending.code, sending.code), (Some(0), Some(0)), "{ending:?}\n{sending:?}");
+    for name in ["ending.txt", "sending.txt"] {
+        assert!(case.folder().join(name).exists(), "{name} is applied: {ending:?}\n{sending:?}");
+    }
+}
+
+#[test]
+fn a_run_syncs_back_while_another_s_preflight_is_held() {
+    synced_back_beside_a_held_send("client-sync-back-beside-preflight", &[]);
+}
+
+#[test]
+fn a_run_syncs_back_while_another_s_push_is_held() {
+    synced_back_beside_a_held_send("client-sync-back-beside-push", &["ok"]);
+}
+
 /// The record names the builder both runs go to, so the marker alone makes the second run ask for every output.
 #[test]
 fn a_command_declared_to_bring_nothing_back_marks_the_first_work_folder_and_the_next_pull_asks_for_all() {

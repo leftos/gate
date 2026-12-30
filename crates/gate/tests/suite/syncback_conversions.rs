@@ -5,6 +5,7 @@
 //! converted to CRLF twice and one with a `working-tree-encoding` four times.
 
 use std::fs;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use gate_router::repo_name;
@@ -12,7 +13,8 @@ use serde_json::json;
 
 use crate::remote_client::GIT_HANG_GUARDS;
 use crate::support::{
-    Case, GATE, GIT_REDIRECTS, Outcome, allow_breakaway, copy_tool, events, finish, git, git_init, heavy_words, shown, write_remote_json,
+    Case, GATE, GIT_REDIRECTS, Go, Outcome, allow_breakaway, calls, copy_tool, events, finish, git, git_init, heavy_words, shown, ssh_steps, start,
+    write_remote_json,
 };
 
 const HOST: &str = "builder";
@@ -64,9 +66,14 @@ fn routed(case: &Case, patterns: &[&str]) {
 /// root `builder` in the case folder, each ssh call made through the stand-in, whose steps answer the preflight and the
 /// run, the retry pause 1 ms and the ceiling an hour.
 fn conversion_gate(case: &Case, extra: &[&str], command: &[&str]) -> Command {
-    let steps = case.folder().join("ssh").join("ssh.steps");
-    fs::write(&steps, "ok\nok").expect("the steps file can be written");
-    let transport = format!("local:{}", shown(&case.folder().join("builder")));
+    let steps = ssh_steps(case, "ssh", &["ok", "ok"]);
+    conversion_gate_through(case, "local", &steps, extra, command)
+}
+
+/// [`conversion_gate`] through the local transport of the form `kind`, its stand-in driven by the steps file `steps`:
+/// `local-ssh` pushes and fetches through the stand-in too.
+fn conversion_gate_through(case: &Case, kind: &str, steps: &Path, extra: &[&str], command: &[&str]) -> Command {
+    let transport = format!("{kind}:{}", shown(&case.folder().join("builder")));
     let mut seams = vec![
         "--test-remote-transport",
         transport.as_str(),
@@ -81,7 +88,7 @@ fn conversion_gate(case: &Case, extra: &[&str], command: &[&str]) -> Command {
     assert_eq!(words[3], "--timeout", "the ceiling's value follows it");
     words[4] = "3600";
     let mut gate = case.gate(&words);
-    gate.env(STEPS_VARIABLE, &steps)
+    gate.env(STEPS_VARIABLE, steps)
         .env(GATE_VARIABLE, GATE)
         .env(crate::support::ROOT_WALK_STOP_VARIABLE, case.folder());
     gate
@@ -258,8 +265,8 @@ fn a_filter_in_a_later_check_attr_slice_is_caught() {
 
 /// A `git check-attr` that fails ends the run with its failure and keeps the back commit. `GIT_ATTR_SOURCE` set to
 /// `FETCH_HEAD^{tree}` reads the empty tree planted there, in the checkout for the snapshot and in the builder's bare
-/// repository, made beforehand, for the fetch's pack; but once the fetch points the checkout's `FETCH_HEAD` at the back
-/// commit, whose objects are still in the quarantine `git check-attr` does not read, git cannot find its tree.
+/// repository, made beforehand, for the fetch's pack; the builder's work folder has a `FETCH_HEAD` of its own. The
+/// checkout's is deleted while the sync-back's fetch is held, so `git check-attr`, which runs after it, finds no tree.
 #[test]
 fn a_failing_check_attr_keeps_the_back_commit() {
     let case = conversion_case("syncback-conversions-check-fails", "");
@@ -270,10 +277,16 @@ fn a_failing_check_attr_keeps_the_back_commit() {
         let planted = case.folder().join(git_dir).join("FETCH_HEAD");
         fs::write(planted, format!("{empty}\t\tplanted\n")).expect("FETCH_HEAD can be planted");
     }
-    let mut gate = conversion_gate(&case, &[], &[r".\tool.exe", "mark", "made.txt"]);
+    let go = Go(case.folder().join("ssh").join("go"));
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok", "ok", "ok", &format!("hold {}", shown(go.path()))]);
+    let mut gate = conversion_gate_through(&case, "local-ssh", &steps, &[], &[r".\tool.exe", "mark", "made.txt"]);
     gate.env("GIT_ATTR_SOURCE", "FETCH_HEAD^{tree}");
 
-    let outcome = finish(gate);
+    let running = start(gate);
+    running.wait_until("the run's fetch", || calls(&steps).len() == 5);
+    fs::remove_file(case.folder().join(".git").join("FETCH_HEAD")).expect("the checkout's FETCH_HEAD can be deleted");
+    fs::write(go.path(), "").expect("the go file can be made");
+    let outcome = running.finish();
 
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
     let failed = outcome

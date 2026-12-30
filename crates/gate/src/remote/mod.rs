@@ -323,7 +323,7 @@ pub(crate) struct LaneCall<'a> {
     /// pending, outputs-from and outputs-installed.
     pub base: &'a str,
     /// How long the run waits for a worktree lock another run holds: its own key-wait bound, as runs in the worktree's
-    /// other work folders hold it for their pre-run phases.
+    /// other work folders hold it while they make their snapshot and hash their inputs.
     pub worktree_wait: Duration,
 }
 
