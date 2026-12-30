@@ -22,6 +22,7 @@ Writing, scheduling and fixing the tests. Back to the [index](../ARCHITECTURE.md
 
 - **Write a suite case that runs several gates against one fake-ssh steps file** → give each run its own steps file when any of its calls is watched with a short stall window: a call the watchdog kills before `fake-ssh` logs its verb leaves its step untaken, and every later call then draws the step meant for the one before it.
 - **Write a test that starts `gate.exe`** → give it a non-default state root (`--state-dir`): a gate on the default root takes the machine's real slots and writes the real journal, where it fights every session's gates.
+- **Test a feature that starts a process outside the job** → `client_case` calls `allow_breakaway`, so such a case proves only a job that allows breakaway; add a case under `refuse_breakaway` (`suite/support.rs`) too.
 
 ## Test locations
 

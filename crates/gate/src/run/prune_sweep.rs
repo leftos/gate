@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use gate_args::RunRequest;
@@ -16,13 +17,22 @@ use super::{BuilderCall, Run};
 
 impl Run<'_> {
     /// Starts the background prune sweep ([`start_prune_sweep`]) after a run whose builder call ended, unless a Ctrl+C
-    /// came or the gate runs inside a box run.
+    /// came or the gate runs inside a box run. A run nested under another gate starts it only where its job allows
+    /// breakaway.
     pub(super) fn sweep_after(&self) {
         let interrupted = self.host.interrupt.is_some_and(Interrupt::is_raised);
         if self.builder_call == BuilderCall::Ended && !interrupted && !matches!(self.nesting, Nesting::InBox) {
-            start_prune_sweep(self.request, &self.root.path);
+            start_prune_sweep(self.request, &self.root.path, self.nesting);
         }
     }
+}
+
+/// Whether a run under `nesting` may start the sweep, `refused` being whether its job refuses breakaway
+/// ([`gate_win32::breakaway_refused`]). A run under no other gate may in any job. One nested under another gate
+/// ([`Nesting::inside_a_gate`]) may only where its job allows breakaway: a sweep left in the outer gate's job would count
+/// as that gate's progress and be ended by its kill.
+fn job_lets_sweep(nesting: &Nesting, refused: io::Result<bool>) -> bool {
+    !nesting.inside_a_gate() || refused.is_ok_and(|refused| !refused)
 }
 
 /// How long a background prune sweep's stamp stands before a routed run starts the next sweep.
@@ -35,11 +45,14 @@ const STATE_DIR_VARIABLE: &str = "GATE_STATE_DIR";
 const PRUNE_SWEEP_STAMP_CAP: usize = 4096;
 
 /// Starts the background prune sweep, `gate prune --builders --quiet` detached from this run, when its stamp under the
-/// state root `state` is missing, unreadable, six hours old or more, or more than five minutes in the future, and this
-/// process's job lets it break away: the stamp is written first, and removed again when the sweep cannot be started.
-/// Whatever fails is dropped unsaid: the sweep never changes the run's status or output.
-pub(super) fn start_prune_sweep(request: &RunRequest, state: &Path) {
-    if !prune_sweep_on(request) || !gate_win32::breakaway_refused().is_ok_and(|refused| !refused) {
+/// state root `state` is missing, unreadable, six hours old or more, or more than five minutes in the future: the stamp
+/// is written first, and removed again when the sweep cannot be started. Where this process's job refuses breakaway, a
+/// run under no other gate starts the sweep inside that job, so it ends if the job ends its processes, its stamp
+/// standing all the same; a run nested under another gate starts none and leaves the stamp alone, for the next run that
+/// is not nested ([`job_lets_sweep`]). Whatever fails is dropped unsaid: the sweep never changes the run's status or
+/// output.
+pub(super) fn start_prune_sweep(request: &RunRequest, state: &Path, nesting: &Nesting) {
+    if !prune_sweep_on(request) || !job_lets_sweep(nesting, gate_win32::breakaway_refused()) {
         return;
     }
     let stamp = v1::prune_sweep_stamp_path(state);
@@ -112,4 +125,65 @@ fn prune_sweep_seams(request: &RunRequest) -> Vec<OsString> {
 #[cfg(not(feature = "test-seams"))]
 fn prune_sweep_seams(_request: &RunRequest) -> Vec<OsString> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use gate_args::Slot;
+
+    use super::job_lets_sweep;
+    use crate::nesting::{Nesting, Parent};
+
+    /// A parent gate holding `held`.
+    fn parent(held: Slot) -> Parent {
+        Parent {
+            held,
+            pid: 4242,
+            start_ms: 1,
+            marker: String::new(),
+            unjudged: None,
+            stand_in: false,
+            commit: false,
+        }
+    }
+
+    /// What `breakaway_refused` can say: allowed, refused and unreadable.
+    fn answers() -> [io::Result<bool>; 3] {
+        [Ok(false), Ok(true), Err(io::Error::other("the job cannot be read"))]
+    }
+
+    #[test]
+    fn a_nested_run_may_sweep_only_where_its_job_allows_breakaway() {
+        let nested = [
+            Nesting::Covered(parent(Slot::Heavy)),
+            Nesting::Refused(parent(Slot::Heavy)),
+            Nesting::Under(parent(Slot::Light)),
+            Nesting::Beside(parent(Slot::None)),
+            Nesting::InBox,
+        ];
+        for nesting in nested {
+            let may = answers().map(|refused| job_lets_sweep(&nesting, refused));
+            assert_eq!(may, [true, false, false], "{nesting:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_under_no_gate_may_sweep_in_any_job() {
+        let marker = String::new();
+        let alone = [
+            Nesting::Own,
+            Nesting::Malformed(marker.clone()),
+            Nesting::Ended {
+                marker: marker.clone(),
+                pid: 4242,
+            },
+            Nesting::Unbound { marker, pid: 4242 },
+        ];
+        for nesting in alone {
+            let may = answers().map(|refused| job_lets_sweep(&nesting, refused));
+            assert_eq!(may, [true, true, true], "{nesting:?}");
+        }
+    }
 }

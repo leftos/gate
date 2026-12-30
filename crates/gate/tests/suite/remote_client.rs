@@ -15418,18 +15418,61 @@ fn a_malformed_stamp_starts_the_sweep() {
 }
 
 #[test]
-fn a_routed_run_whose_breakaway_is_refused_starts_no_sweep_and_writes_no_stamp() {
-    let case = client_case("client-sweep-refused");
+fn a_routed_run_whose_breakaway_is_refused_still_starts_the_sweep() {
+    let case = client_case("client-sweep-refused-starts");
     refuse_breakaway();
     seed_gone_record(&case);
+    let old = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(7);
+    seed_stamp(&case, old);
     let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
 
     let outcome = sweeping_run(&case, &steps, &["--test-prune-sweep"], "0");
 
     assert_ran_there(&outcome, 0);
     assert_eq!(calls(&steps), ["preflight", "run"], "the builder was called");
-    assert!(!sweep_stamp(&case).exists(), "no stamp is written");
+    assert!(stamp_time(&case) > old, "the stamp is written again though the job refuses breakaway");
+    assert_swept(&case);
+}
+
+#[test]
+fn a_nested_routed_run_whose_breakaway_is_refused_starts_no_sweep_and_writes_no_stamp() {
+    let case = client_case("client-sweep-nested-refused");
+    seed_gone_record(&case);
+    let old = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(7);
+    seed_stamp(&case, old);
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let tuned = Tuned {
+        extra: &["--test-prune-sweep"],
+        ..Tuned::default()
+    };
+    let inner = client_gate_tuned(&case, "out.log", &steps, &tuned, &[r".\tool.exe", "out", "ran there", "exit", "0"]);
+
+    // The outer gate's job refuses breakaway, and its light slot does not cover the heavy run, which so routes.
+    let outcome = finish(under_an_outer_gate(&case, &inner));
+
+    assert_ran_there(&outcome, 0);
+    assert_eq!(calls(&steps), ["preflight", "run"], "the builder was called");
+    assert_eq!(stamp_time(&case), old, "the stamp is left for a run under no gate");
     assert!(!sweep_log(&case).exists(), "no sweep started");
+}
+
+/// A light local gate of the case whose command is the gate `inner`, started from a script of the case folder with its
+/// words, the outer gate carrying its environment.
+fn under_an_outer_gate(case: &Case, inner: &Command) -> Command {
+    let words: Vec<String> = std::iter::once(inner.get_program())
+        .chain(inner.get_args())
+        .map(|word| format!("\"{}\"", word.to_str().expect("the run's words are Unicode")))
+        .collect();
+    let script = format!("@echo off\r\n{}\r\nexit /b %ERRORLEVEL%\r\n", words.join(" "));
+    fs::write(case.folder().join("nested.cmd"), script).expect("the script can be written");
+    let mut outer = case.gate(&run_words("outer.log", &[], &[r".\nested.cmd"]));
+    for (name, value) in inner.get_envs() {
+        match value {
+            Some(value) => outer.env(name, value),
+            None => outer.env_remove(name),
+        };
+    }
+    outer
 }
 
 #[test]

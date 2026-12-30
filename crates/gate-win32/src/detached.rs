@@ -1,5 +1,6 @@
-//! A command started detached: outside this process's job, on a hidden console of its own, in a process group of its own and in the
-//! below-normal priority class, its stdout and stderr one file, and nothing kept of it but its pid.
+//! A command started detached: outside this process's job where that job allows breakaway and inside it where not, on a
+//! hidden console of its own, in a process group of its own and in the below-normal priority class, its stdout and stderr
+//! one file, and nothing kept of it but its pid.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -14,14 +15,15 @@ use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_
 
 use crate::create::{Creation, DesktopPolicy, Inherited, check_launch, create_inheriting_on};
 use crate::launch::{nul, setup};
-use crate::{EnvironmentBlock, LaunchError, own_handle};
+use crate::{EnvironmentBlock, LaunchError, breakaway_refused, own_handle};
 
 const QUOTE: u16 = 0x22;
 const BACKSLASH: u16 = 0x5C;
 const SPACE: u16 = 0x20;
 
-/// Starts `program` with `args` in `cwd` with the whole environment `env`, detached: outside this process's job
-/// (`CREATE_BREAKAWAY_FROM_JOB`, which fails when that job refuses breakaway), on a hidden console of its own
+/// Starts `program` with `args` in `cwd` with the whole environment `env`, detached: outside this process's job when
+/// that job allows breakaway (`CREATE_BREAKAWAY_FROM_JOB`), and inside it, ending with it if the job ends its
+/// processes, when the job refuses breakaway or that cannot be read; on a hidden console of its own
 /// (`CREATE_NO_WINDOW`: a command with no console at all, as `DETACHED_PROCESS` leaves it, gives every console program
 /// it starts, git or ssh, a new visible window on the user's desktop, where these share the hidden one), in a process
 /// group of its own (`CREATE_NEW_PROCESS_GROUP`, so a Ctrl+C aimed at this process's group never reaches it)
@@ -32,10 +34,9 @@ const SPACE: u16 = 0x20;
 ///
 /// # Errors
 ///
-/// [`LaunchError::CreateProcess`] when `CreateProcessW` fails (code 5, `ERROR_ACCESS_DENIED`, when this process's job
-/// refuses breakaway); [`LaunchError::Setup`] when the launch is refused (a relative or batch-file program, or a NUL in
-/// the program, a word or the working folder), a handle or the attribute list cannot be made, or the command cannot
-/// be resumed, when it is ended first.
+/// [`LaunchError::CreateProcess`] when `CreateProcessW` fails; [`LaunchError::Setup`] when the launch is refused (a
+/// relative or batch-file program, or a NUL in the program, a word or the working folder), a handle or the attribute
+/// list cannot be made, or the command cannot be resumed, when it is ended first.
 pub fn start_detached(program: &Path, args: &[OsString], env: &EnvironmentBlock, cwd: &Path, output: &File) -> Result<u32, LaunchError> {
     let words: Vec<Vec<u16>> = iter::once(program.as_os_str())
         .chain(args.iter().map(OsString::as_os_str))
@@ -57,7 +58,11 @@ pub fn start_detached(program: &Path, args: &[OsString], env: &EnvironmentBlock,
         stdio: [&input, &written, &errors],
         others: &[],
     };
-    let flags = CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS;
+    let breakaway = match breakaway_refused() {
+        Ok(false) => CREATE_BREAKAWAY_FROM_JOB,
+        Ok(true) | Err(_) => 0,
+    };
+    let flags = breakaway | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS;
     let suspended = create_inheriting_on(&creation, flags, &inherited, DesktopPolicy::Absent, None)?;
     // The command holds its own copies now.
     drop((input, written, errors));
