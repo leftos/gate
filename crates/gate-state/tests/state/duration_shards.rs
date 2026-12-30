@@ -1,12 +1,19 @@
-//! The shard each duration key falls in, and the store read by key: the histories of one command under every place.
+//! The store's shard files: the shard each duration key falls in, the read of one command's histories under every place, the
+//! two shards a run rewrites, a whole store swapped in and the repair of a shard that cannot be used.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use gate_state::{
-    DurationKey, DurationStore, KeyInputs, KeyPlace, RunFacts, StoreRead, Verdict, read_all_shards, read_store, root_hash, write_store,
+    DurationKey, DurationStore, Held, JournalLock, KeyInputs, KeyPlace, LockError, RebuildReason, Recorded, RunFacts, StoreError, StoreRead, Swapped,
+    Verdict, read_all_shards, read_store, rebuild_store, record_run, root_hash, shard_path, store_folder, swap_rebuilt, write_store,
 };
+use serde_json::Value;
 
-use crate::journal_write::fresh_dir;
+use crate::durations::{ME, NOW, ROOT, TEMP, append_journal, failed, local_release, lookup, passed, write_lines};
+use crate::journal_write::{FakeLock, LOCK_NAME, fresh_dir};
 use crate::support::ts;
 
 /// The alias of a build box.
@@ -121,40 +128,379 @@ fn names<'a>(keys: &[&'a DurationKey]) -> Vec<&'a str> {
 }
 
 #[test]
-fn a_store_read_by_key_holds_the_command_of_that_key_under_every_place_and_nothing_else() {
+fn a_store_read_by_key_holds_the_command_of_that_key_under_every_place() {
     let short = "cargo nextest run -E mine";
     let long = long_command();
-    let long_here = key_on(None, &long);
-    // Alike to the end of a cut key's first 200 characters, so only their hashes tell the two apart.
-    let long_other = key_on(None, &format!("{long}b"));
-    assert_eq!(long_here.exact[..200], long_other.exact[..200]);
     let wanted = [short, long.as_str()].map(|command| [None, Some(HOST), Some("me@box")].map(|host| key_on(host, command)));
     let others = [
         key_on(None, "cargo nextest run -E other"),
         key_on(Some(HOST), "cargo build"),
         critical_key(short),
-        long_other,
+        // Alike to the end of a cut key's first 200 characters, so only their hashes tell the two apart.
+        key_on(None, &format!("{long}b")),
     ];
     let all: Vec<&DurationKey> = wanted.iter().flatten().chain(&others).collect();
     let root = fresh_dir("duration_shards_read_by_key");
     write_runs(&root, &all);
 
     for places in &wanted {
-        let expected = names(&places.each_ref());
         for key in places {
             let read = read_store(&root, key);
-            assert_eq!(keys_of(&read), Some(expected.clone()), "read by {}", key.exact);
+            let held = keys_of(&read).expect("the store is current");
+            let missing: Vec<&str> = names(&places.each_ref()).into_iter().filter(|name| !held.contains(name)).collect();
+            assert_eq!(missing, Vec::<&str>::new(), "read by {}", key.exact);
         }
     }
     assert_eq!(keys_of(&read_all_shards(&root)), Some(names(&all)), "the whole store holds every key");
 }
 
 #[test]
-fn a_store_read_by_an_unknown_key_is_current_and_empty() {
+fn a_store_read_by_an_unknown_key_is_current_without_it() {
     let root = fresh_dir("duration_shards_unknown_key");
     write_runs(&root, &[&key_on(None, "cargo build")]);
+    let unknown = key_on(None, "cargo test");
 
-    let read = read_store(&root, &key_on(None, "cargo test"));
+    let read = read_store(&root, &unknown);
 
-    assert_eq!(read, StoreRead::Current(DurationStore::new()));
+    assert!(keys_of(&read).is_some_and(|held| !held.contains(&unknown.exact.as_str())), "{read:?}");
+}
+
+/// The key here of a command with a filter value, whose exact and family keys are in one shard when `shared`, else in two.
+fn filtered_key(shared: bool) -> (String, DurationKey) {
+    (0..100_000)
+        .map(|number| format!("cargo nextest run -E mine{number}"))
+        .map(|command| (command.clone(), key_on(None, &command)))
+        .find(|(_, key)| (key.exact_shard() == key.family_shard()) == shared)
+        .expect("one filter value in 256 puts the two keys in one shard")
+}
+
+/// The text of each file of the store under `root`, by name.
+fn files(root: &Path) -> BTreeMap<String, String> {
+    entries(&store_folder(root))
+        .into_iter()
+        .map(|name| {
+            let text = fs::read_to_string(store_folder(root).join(&name)).expect("a shard reads");
+            (name, text)
+        })
+        .collect()
+}
+
+/// The names of the entries of `folder`, in order.
+fn entries(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .expect("the folder can be listed")
+        .map(|entry| entry.expect("an entry can be read").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// The wall seconds of the samples under the exact and the family key of `key`, each read from its own shard's file.
+fn walls(root: &Path, key: &DurationKey) -> [Vec<f64>; 2] {
+    [(key.exact_shard(), &key.exact), (key.family_shard(), &key.family)].map(|(shard, name)| {
+        let text = fs::read_to_string(shard_path(root, shard)).expect("the shard reads");
+        let file: Value = serde_json::from_str(&text).expect("the shard is JSON");
+        let samples = file["keys"][name]["samples"].as_array().expect("the key has a history");
+        samples.iter().map(|sample| sample["wall"].as_f64().expect("a wall time")).collect()
+    })
+}
+
+#[test]
+fn a_run_with_no_store_makes_none() {
+    let root = fresh_dir("duration_shards_no_store");
+
+    let recorded = record_run(&root, &filtered_key(false).1, ts(NOW), &passed(1.0), false);
+
+    assert_eq!(recorded, Ok(Recorded::NeedsRebuild(RebuildReason::Missing)));
+    assert_eq!(entries(&root), Vec::<String>::new(), "only a finished rebuild makes the store's folder");
+}
+
+#[test]
+fn a_run_rewrites_only_the_shards_of_its_two_keys() {
+    let root = fresh_dir("duration_shards_two_rewritten");
+    let key = filtered_key(false).1;
+    let others: Vec<DurationKey> = (0..40).map(|number| key_on(None, &format!("echo {number}"))).collect();
+    write_runs(&root, &others.iter().chain([&key]).collect::<Vec<_>>());
+    let two = [key.exact_shard(), key.family_shard()].map(|shard| shard_path(&root, shard));
+    // Pretty, so a rewrite of any other shard changes its bytes.
+    for name in entries(&store_folder(&root)) {
+        let path = store_folder(&root).join(name);
+        if !two.contains(&path) {
+            let text = fs::read_to_string(&path).expect("a shard reads");
+            let shard: Value = serde_json::from_str(&text).expect("a shard is JSON");
+            let pretty = serde_json::to_string_pretty(&shard).expect("a shard prints");
+            fs::write(&path, pretty).expect("a shard can be written");
+        }
+    }
+    let before = files(&root);
+
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+
+    let after = files(&root);
+    let changed: Vec<&String> = after
+        .iter()
+        .filter(|(name, text)| before.get(*name) != Some(text))
+        .map(|(name, _)| name)
+        .collect();
+    let mut expected = [key.exact_shard(), key.family_shard()].map(|shard| format!("{shard}.json"));
+    expected.sort_unstable();
+    assert_eq!(changed, expected.iter().collect::<Vec<_>>());
+    assert_eq!(after.len(), before.len(), "no file comes or goes");
+}
+
+#[test]
+fn a_failed_run_counts_under_a_key_that_is_there_and_makes_none() {
+    let root = fresh_dir("duration_shards_failed_run");
+    let known = filtered_key(false).1;
+    // In a shard that is there, so a new key would show in its file.
+    let unknown = (0..100_000)
+        .map(|number| key_on(None, &format!("echo {number}")))
+        .find(|key| key.exact_shard() == known.exact_shard())
+        .expect("one command in 256 is in a given shard");
+    write_runs(&root, &[&known]);
+    let before = files(&root);
+
+    assert_eq!(record_run(&root, &unknown, ts(NOW), &failed(1.0), false), Ok(Recorded::Written));
+    assert_eq!(files(&root), before, "a failure of an unknown key changes nothing");
+
+    assert_eq!(record_run(&root, &known, ts(NOW), &failed(1.0), false), Ok(Recorded::Written));
+    let read = read_store(&root, &known);
+    let failures = [&known.exact, &known.family].map(|name| match &read {
+        StoreRead::Current(store) => store.history(name).map(|history| history.failed),
+        _ => None,
+    });
+    assert_eq!(failures, [Some(1), Some(1)], "{read:?}");
+}
+
+#[test]
+fn a_rebuild_files_failed_runs_as_live_filing_does() {
+    let live = fresh_dir("duration_shards_failures_live");
+    let rebuilt_root = fresh_dir("duration_shards_failures_rebuilt");
+    write_store(&live, &DurationStore::new()).expect("an empty store can be written");
+    let runs = [
+        ("2026-10-03T01:00:00Z", "cargo nextest run -E one", failed(1.0)),
+        ("2026-10-03T02:00:00Z", "cargo nextest run -E two", passed(2.0)),
+        ("2026-10-03T03:00:00Z", "cargo nextest run -E one", failed(3.0)),
+        ("2026-10-03T04:00:00Z", "cargo nextest run -E two", failed(4.0)),
+    ];
+    let mut lines = Vec::new();
+    for (time, command, facts) in runs {
+        lines.push(local_release(time, ROOT, command, facts).line());
+        record_run(&live, &key_on(None, command), ts(time), &facts, false).expect("the run is filed");
+    }
+    write_lines(&rebuilt_root.join("events.jsonl"), &lines);
+
+    let rebuilt = rebuild_store(&rebuilt_root, Some(TEMP), ts(NOW), lookup);
+
+    let two = key_on(None, "cargo nextest run -E two");
+    assert_eq!(
+        rebuilt.store.keys().collect::<Vec<_>>(),
+        names(&[&two]),
+        "a key of failures alone is not made"
+    );
+    assert_eq!(
+        rebuilt.store.history(&two.family).map(|history| history.failed),
+        Some(2),
+        "the family key counts the failures that came once it was there"
+    );
+    assert_eq!(read_all_shards(&live), StoreRead::Current(rebuilt.store));
+}
+
+#[test]
+fn two_keys_in_one_shard_are_both_filed() {
+    let root = fresh_dir("duration_shards_shared");
+    let key = filtered_key(true).1;
+    write_store(&root, &DurationStore::new()).expect("an empty store can be written");
+
+    for wall in [1.0, 2.0] {
+        assert_eq!(record_run(&root, &key, ts(NOW), &passed(wall), false), Ok(Recorded::Written));
+    }
+
+    assert_eq!(walls(&root, &key), [[1.0, 2.0], [1.0, 2.0]]);
+    assert_eq!(files(&root).len(), 1);
+}
+
+#[test]
+fn a_gate_killed_between_its_two_writes_leaves_a_usable_store() {
+    let root = fresh_dir("duration_shards_killed_between_writes");
+    let key = filtered_key(false).1;
+    write_store(&root, &DurationStore::new()).expect("an empty store can be written");
+    record_run(&root, &key, ts(NOW), &passed(1.0), false).expect("the run is filed");
+    let family = shard_path(&root, key.family_shard());
+    let old = fs::read(&family).expect("the family shard reads");
+    record_run(&root, &key, ts(NOW), &passed(2.0), false).expect("the run is filed");
+    // As the gate leaves it when it is killed with only the exact shard written.
+    fs::write(&family, old).expect("the family shard can be put back");
+
+    assert!(matches!(read_store(&root, &key), StoreRead::Current(_)));
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(3.0), false), Ok(Recorded::Written));
+
+    assert_eq!(
+        walls(&root, &key),
+        [vec![1.0, 2.0, 3.0], vec![1.0, 3.0]],
+        "only the family key lost the run"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_failed_exact_write_leaves_the_family_shard_alone() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Read and write sharing without delete sharing: the file reads, and nothing can replace it.
+    const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    let root = fresh_dir("duration_shards_failed_exact_write");
+    let key = filtered_key(false).1;
+    write_runs(&root, &[&key]);
+    let exact = shard_path(&root, key.exact_shard());
+    let family = shard_path(&root, key.family_shard());
+    let before = fs::read(&family).expect("the family shard reads");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .open(&exact)
+        .expect("the exact shard opens");
+
+    let failure = record_run(&root, &key, ts(NOW), &passed(2.0), false);
+
+    assert!(matches!(&failure, Err(StoreError::Write(error)) if error.path == exact), "{failure:?}");
+    assert_eq!(fs::read(&family).expect("the family shard reads"), before);
+    drop(held);
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+    assert_eq!(walls(&root, &key), [[1.0, 2.0], [1.0, 2.0]]);
+}
+
+/// A journal lock that runs its step as it is taken, as what another gate did just before.
+struct LockAfter<F: Fn()>(F);
+
+impl<F: Fn()> JournalLock for LockAfter<F> {
+    type Guard<'a>
+        = ()
+    where
+        Self: 'a;
+
+    fn name(&self) -> &str {
+        LOCK_NAME
+    }
+
+    fn acquire(&self, _timeout: Duration) -> Result<Held<()>, LockError> {
+        (self.0)();
+        Ok(Held { guard: (), abandoned: false })
+    }
+}
+
+#[test]
+fn a_whole_rebuild_goes_in_with_the_runs_released_since_and_leaves_no_stage() {
+    let root = fresh_dir("duration_shards_whole_rebuild");
+    let (command, key) = filtered_key(false);
+    let journal = root.join("events.jsonl");
+    write_lines(&journal, &[local_release("2026-10-03T01:00:00Z", ROOT, &command, passed(1.0)).line()]);
+    // A stage an earlier gate of the same pid left, with a shard of its own.
+    let stage = root.join(format!("durations-2.{}.tmp", ME.pid));
+    fs::create_dir_all(&stage).expect("an old stage can be made");
+    fs::write(stage.join("stray.json"), "stray").expect("an old stage can hold a file");
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    append_journal(&root, &local_release("2026-10-03T02:00:00Z", ROOT, &command, passed(2.0)).line());
+    let during = || assert!(!store_folder(&root).exists(), "the store is not there before it is whole");
+
+    let swap = swap_rebuilt(&root, &LockAfter(during), &rebuilt, ts(NOW), ME).expect("the swap runs");
+
+    assert_eq!(swap.outcome, Swapped::Replaced);
+    assert_eq!(walls(&root, &key), [[1.0, 2.0], [1.0, 2.0]]);
+    assert_eq!(files(&root).len(), 2, "the old stage's file is not in the store");
+    assert_eq!(entries(&root), ["durations-2", "events.jsonl"]);
+}
+
+#[test]
+fn a_busy_lock_leaves_no_stage_folder() {
+    let root = fresh_dir("duration_shards_busy_lock");
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+
+    let swap = swap_rebuilt(&root, &FakeLock::Busy, &rebuilt, ts(NOW), ME);
+
+    assert!(matches!(swap, Err(StoreError::Lock(_))), "{swap:?}");
+    assert_eq!(entries(&root), Vec::<String>::new());
+}
+
+#[test]
+fn a_store_that_came_during_a_whole_rebuild_is_kept_even_with_a_torn_shard() {
+    let root = fresh_dir("duration_shards_came_meanwhile");
+    let key = filtered_key(false).1;
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let came = || {
+        write_runs(&root, &[&key]);
+        fs::write(shard_path(&root, key.family_shard()), "torn").expect("a shard can be torn");
+    };
+
+    let swap = swap_rebuilt(&root, &LockAfter(came), &rebuilt, ts(NOW), ME).expect("the swap runs");
+
+    assert_eq!(swap.outcome, Swapped::Kept, "a folder that is there is never swapped");
+    assert_eq!(entries(&root), ["durations-2"]);
+    let files = files(&root);
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        files[&format!("{}.json", key.family_shard())],
+        "torn",
+        "the torn shard is left to a repair"
+    );
+}
+
+#[test]
+fn this_build_s_store_is_used_beside_a_newer_one() {
+    let root = fresh_dir("duration_shards_beside_newer");
+    let key = filtered_key(false).1;
+    fs::create_dir_all(root.join("durations-3")).expect("a newer build's folder can be made");
+    assert_eq!(read_store(&root, &key), StoreRead::Newer);
+    assert_eq!(read_all_shards(&root), StoreRead::Newer);
+
+    write_runs(&root, &[&key]);
+
+    assert_eq!(keys_of(&read_store(&root, &key)), Some(names(&[&key])));
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+}
+
+#[test]
+fn a_corrupt_family_shard_is_repaired_alone_with_each_run_counted_once() {
+    let root = fresh_dir("duration_shards_repair");
+    let (command, key) = filtered_key(false);
+    let healthy = (0..1_000)
+        .map(|number| key_on(None, &format!("echo {number}")))
+        .find(|other| ![key.exact_shard(), key.family_shard()].contains(&other.exact_shard()))
+        .expect("most commands are in other shards");
+    // The healthy command's run is in no journal, so a rebuild of its shard would lose it.
+    write_runs(&root, &[&healthy]);
+    let family = shard_path(&root, key.family_shard());
+    let release = |time: &str, wall: f64| {
+        append_journal(&root, &local_release(time, ROOT, &command, passed(wall)).line());
+        record_run(&root, &key, ts(time), &passed(wall), false)
+    };
+    write_lines(&root.join("events.jsonl"), &[]);
+    assert_eq!(release("2026-10-03T01:00:00Z", 1.0), Ok(Recorded::Written));
+    fs::write(&family, "torn").expect("the family shard can be torn");
+
+    let filed = release("2026-10-03T02:00:00Z", 2.0);
+
+    let error = match filed {
+        Ok(Recorded::NeedsRebuild(RebuildReason::Invalid(error))) => Some(error),
+        _ => None,
+    }
+    .expect("the torn shard is said");
+    assert_eq!(error.path, family);
+    assert_eq!(read_store(&root, &key), StoreRead::NeedsRebuild(RebuildReason::Invalid(error)));
+    assert!(
+        matches!(read_store(&root, &healthy), StoreRead::Current(_)),
+        "another command's shards still serve"
+    );
+
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    assert!(matches!(release("2026-10-03T03:00:00Z", 3.0), Ok(Recorded::NeedsRebuild(_))));
+    let mut before = files(&root);
+    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+
+    assert_eq!(swap.outcome, Swapped::Replaced);
+    assert_eq!(walls(&root, &key), [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]], "each run once in each key");
+    let mut after = files(&root);
+    let name = format!("{}.json", key.family_shard());
+    assert!(before.remove(&name).is_some() && after.remove(&name).is_some());
+    assert_eq!(after, before, "every other shard is left as it was");
 }

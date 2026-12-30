@@ -1,6 +1,7 @@
-//! The learned durations: the expected-time line a gate says as it takes its slot, and `durations.json`, the store
+//! The learned durations: the expected-time line a gate says as it takes its slot, and the store
 //! each run's release is filed in, keyed by where the run ran, its class, its repo and its command.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,9 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::routing::{heavy_words_with_limit, routed_case};
-use crate::store_files::{STORE_FILE, edit_store, remove_store, ruin_store, store, store_path, store_text, write_newer_store, write_older_store};
+use crate::store_files::{
+    STORE_FOLDER, edit_store, remove_store, ruin_store, shard_path, store, store_path, store_text, tear, write_newer_store, write_older_store,
+};
 use crate::support::{
     Case, FAKE_TOOL, LOCAL_REASON, Outcome, USAGE, assert_in_order, critical_words, events, finish, git, git_init, heavy_words, latest_run_of,
     log_texts, none_words, run_words, shown, wait_for_file, wait_until, write_counts,
@@ -302,7 +305,18 @@ fn a_routed_run_that_falls_back_says_each_take_and_files_here() {
 fn a_store_that_cannot_be_written_is_said_once_and_keeps_the_runs_status() {
     let case = Case::new("durations-unwritten");
     quick_runs(&case, 1);
-    let path = store_path(&case.root());
+    // A failed run is filed only under a key with history, so its own is given one.
+    let path = edit_store(&case, |keys| {
+        let (quick, history) = keys
+            .iter()
+            .next()
+            .map(|(key, history)| (key.clone(), history.clone()))
+            .expect("the run is filed");
+        let failing = quick.replace(QUICK_KEY, " | fake-tool exit 3");
+        keys.insert(failing.clone(), history);
+        shard_path(&case, &failing)
+    });
+    let before = store_text(&case);
     // Held open with its delete not shared, the store still reads, but the write's move over it fails.
     let held = OpenOptions::new()
         .read(true)
@@ -317,7 +331,7 @@ fn a_store_that_cannot_be_written_is_said_once_and_keeps_the_runs_status() {
     let line = format!(r"(?m)^gate: could not write {} \(.+\)$", regex::escape(&shown(&path)));
     let said = Regex::new(&line).expect("the pattern is valid").find_iter(&failed.stderr).count();
     assert_eq!(said, 1, "{failed:?}");
-    assert_eq!(keys(&case).len(), 1, "the store is as it was");
+    assert_eq!(store_text(&case), before, "the store is as it was");
 }
 
 #[test]
@@ -425,21 +439,54 @@ fn a_cwd_outside_git_keys_on_its_full_path() {
 #[test]
 fn a_torn_store_says_once_and_runs_on() {
     let case = Case::new("durations-torn");
-    let path = store_path(&case.root());
     ruin_store(&case);
 
     let outcome = passing(case.gate(&run_words("out.log", &[], &QUICK)));
 
-    let line = format!(
-        r"\Agate: cannot read {} \(.+\); expected times are unavailable\n\z",
-        regex::escape(&shown(&path))
-    );
-    assert!(Regex::new(&line).expect("the pattern is valid").is_match(&outcome.stderr), "{outcome:?}");
+    assert_says_unreadable(&outcome, &shard_path(&case, &keys(&case)[0]));
     assert_eq!(
         samples(&history_ending(&case, QUICK_KEY)).len(),
         1,
         "the store is rebuilt from the journal"
     );
+}
+
+/// Asserts all `outcome` said on stderr is, once, that the shard file at `path` cannot be read.
+fn assert_says_unreadable(outcome: &Outcome, path: &Path) {
+    let line = format!(
+        r"\Agate: cannot read {} \(.+\); expected times are unavailable\n\z",
+        regex::escape(&shown(path))
+    );
+    assert!(Regex::new(&line).expect("the pattern is valid").is_match(&outcome.stderr), "{outcome:?}");
+}
+
+#[test]
+fn a_torn_family_shard_is_said_once_and_repaired_alone() {
+    let case = Case::new("durations-torn-family");
+    quick_runs(&case, 1);
+    let quick = keys(&case).remove(0);
+    let shard_of = |command: &str| shard_path(&case, &quick.replace(QUICK_KEY, &format!(" | fake-tool out {command}")));
+    let untouched = shard_path(&case, &quick);
+    // A flag whose two keys and the other command's are in three shards, as one pair in 256 shares one.
+    let (filter, any_filter) = (0..10_000)
+        .map(|number| (format!("--filter{number}=mine"), format!("--filter{number}=<filter>")))
+        .find(|(exact, family)| BTreeSet::from([shard_of(exact), shard_of(family), untouched.clone()]).len() == 3)
+        .expect("most flags have shards of their own");
+    let family = shard_of(&any_filter);
+    let run = || passing(case.gate(&run_words("out.log", &[], &[FAKE_TOOL, "out", &filter])));
+    assert_eq!(run().stderr, "", "the first run finds a current store");
+    let before = fs::read(&untouched).expect("the other command's shard reads");
+    tear(&family);
+
+    let outcome = run();
+
+    assert_says_unreadable(&outcome, &family);
+    for command in [&filter, &any_filter] {
+        assert_eq!(samples(&history_ending(&case, command)).len(), 2, "both runs count once under {command}");
+    }
+    assert_eq!(fs::read(&untouched).expect("the shard reads"), before, "another shard is left as it was");
+    assert!(!case.root().join("durations.rebuilding").exists(), "the rebuild marker is gone");
+    assert_eq!(run().stderr, "", "the repaired store is current");
 }
 
 #[test]
@@ -580,7 +627,6 @@ fn gate_expect_without_history_prints_no_history_and_exits_0() {
 #[test]
 fn gate_expect_with_a_torn_store_prints_no_history_and_says_why() {
     let case = Case::new("expect-torn");
-    let path = store_path(&case.root());
     ruin_store(&case);
     let torn = store_text(&case);
 
@@ -588,12 +634,12 @@ fn gate_expect_with_a_torn_store_prints_no_history_and_says_why() {
 
     assert_eq!((outcome.code, outcome.stdout.as_str()), (Some(0), "no history\n"), "{outcome:?}");
     let line = format!(
-        r"\Agate: cannot read {} \(.+\); expected times are unavailable\n\z",
-        regex::escape(&shown(&path))
+        r"\Agate: cannot read {}[0-9a-f]{{2}}\.json \(.+\); expected times are unavailable\n\z",
+        regex::escape(&format!("{}\\", shown(&store_path(&case.root()))))
     );
     assert!(Regex::new(&line).expect("the pattern is valid").is_match(&outcome.stderr), "{outcome:?}");
     assert_eq!(store_text(&case), torn, "the store is left as it was");
-    assert_eq!(case.root_entries(), [STORE_FILE], "nothing is rebuilt");
+    assert_eq!(case.root_entries(), [STORE_FOLDER], "nothing is rebuilt");
 }
 
 /// The entries of `case`'s state root, sorted.

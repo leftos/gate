@@ -16,6 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Map, Value};
 
 use crate::archive::archive_rolled_journal;
+use crate::duration_shards::sweep_old_stores;
 use crate::state::iso_utc;
 use crate::verdict::Verdict;
 
@@ -546,7 +547,8 @@ pub enum JournalNote {
         /// Why.
         reason: String,
     },
-    /// What the archive of the rolled journal said: lines it skipped, or why it could not archive or prune.
+    /// What a rollover's steps said: lines the archive skipped, why it could not archive or prune, or an old durations store
+    /// that could not be removed.
     Archive(String),
 }
 
@@ -903,9 +905,10 @@ fn balanced_entry(entry: &BalancedEntry, has_duration: bool) -> Value {
 
 /// Appends the line `build` returns and a line feed to `root`'s journal while holding `lock`, waiting [`JOURNAL_WAIT`]
 /// for it. Under the one hold it creates the root when it is missing, moves a journal at or above the cap over
-/// `events.1.jsonl` and archives the moved file's release lines at `now` ([`archive_rolled_journal`]), then appends, a
-/// line feed first when the journal's last byte is not one. A move that fails leaves the journal where it is and appends
-/// to it. A lock that is not taken, or a write that fails, leaves the line unwritten and says why.
+/// `events.1.jsonl` and archives the moved file's release lines at `now` ([`archive_rolled_journal`]), removes the
+/// durations stores no gate of this build reads, then appends, a line feed first when the journal's last byte is not one.
+/// A move that fails leaves the journal where it is and appends to it. A lock that is not taken, or
+/// a write that fails, leaves the line unwritten and says why.
 ///
 /// `build` is called once, with the lock's name when the lock was taken abandoned and `None` otherwise, so the line it
 /// returns carries `abandoned`; [`Appended::abandoned`] reports the abandoned acquisition either way.
@@ -968,7 +971,8 @@ pub fn append_line_then<L: JournalLock, T>(
     (appended, ran)
 }
 
-/// Moves a journal at or above the cap over `events.1.jsonl` and archives it, or notes why it could not be moved.
+/// Moves a journal at or above the cap over `events.1.jsonl`, archives it and removes the old durations stores, or notes why it
+/// could not be moved.
 fn roll(root: &Path, journal: &Path, now: Timestamp, notes: &mut Vec<JournalNote>) {
     let rolled = root.join(ROLLED_JOURNAL_FILE);
     let moved = match fs::metadata(journal) {
@@ -978,7 +982,10 @@ fn roll(root: &Path, journal: &Path, now: Timestamp, notes: &mut Vec<JournalNote
         Err(error) => Err(error),
     };
     match moved {
-        Ok(true) => notes.extend(archive_rolled_journal(root, now).into_iter().map(JournalNote::Archive)),
+        Ok(true) => {
+            let said = archive_rolled_journal(root, now).into_iter().chain(sweep_old_stores(root, now));
+            notes.extend(said.map(JournalNote::Archive));
+        }
         Ok(false) => {}
         Err(error) => notes.push(JournalNote::RollFailed {
             journal: journal.to_path_buf(),

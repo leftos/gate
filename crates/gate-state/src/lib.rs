@@ -12,6 +12,7 @@ mod claims;
 mod counts;
 mod cutover;
 mod drain;
+mod duration_rebuild;
 mod duration_shards;
 mod durations;
 mod journal;
@@ -36,12 +37,18 @@ pub use counts::{
 pub use cutover::link_no_replace;
 pub use cutover::{CountsCopy, copy_slot_counts_to_v1, write_cutover_flag};
 pub use drain::{PowerShellGate, PowerShellGates, PowerShellHold, PowerShellSlot, powershell_gates};
-pub use duration_shards::{Shard, read_store};
+#[doc(hidden)]
+pub use duration_rebuild::write_store;
+pub use duration_rebuild::{
+    REBUILDING_FILE, RebuildOwner, RebuildReads, Rebuilt, Swap, Swapped, abandon_rebuild, begin_rebuild, rebuild_store, rebuilding_path, swap_rebuilt,
+};
+pub use duration_shards::{
+    RebuildReason, Recorded, Shard, StoreError, StoreRead, StoreReadError, StoreWriteError, read_all_shards, read_store, record_run, shard_path,
+    store_folder,
+};
 pub use durations::{
-    DURATIONS_FILE, DurationKey, DurationStore, Estimate, KEY_VERSION, KeyHistory, KeyInputs, KeyPlace, NormalizedCommand, REBUILDING_FILE,
-    RebuildOwner, RebuildReads, RebuildReason, Rebuilt, Recorded, Sample, StoreError, StoreRead, StoreReadError, StoreWriteError, Swap, Swapped,
-    abandon_rebuild, begin_rebuild, duration_key, durations_path, normalize_for_durations, place_by_shape, read_all_shards, rebuild_store,
-    rebuilding_path, record_run, swap_rebuilt, write_store,
+    DurationKey, DurationStore, Estimate, KEY_VERSION, KeyHistory, KeyInputs, KeyPlace, NormalizedCommand, Sample, duration_key,
+    normalize_for_durations, place_by_shape,
 };
 pub use journal::{CommandSummary, History, HistoryRun, JournalCache, ReadWindow, RemoteTake, RunState, normalize_command, split_words};
 pub use journal_writer::{

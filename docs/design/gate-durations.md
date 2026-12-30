@@ -35,9 +35,11 @@ Each part is a sub-issue of CC-178. Part 1 comes first, part 2 next, and parts 3
   6. Filter values (`-Filter`, `--filter*`, `-t` except under `dotnet`, `-E`) are kept in the **exact key**; the **family key** replaces them with `<filter>`. A filter flag never takes a following word that starts with `-`.
   7. A key over 200 characters is cut to 200 plus 8 hex characters of its SHA-256.
 
+  A key's **shard** is the first two hex digits of the SHA-256 of its text without the place, taken before that cut, so a command's histories here and on every builder share a shard.
+
   The words are split, and written back, by the rules `gate_state::normalize_command` uses (`split_words` and `quote_word` in `journal.rs`, shared with `normalize_for_durations`): the C runtime's argument rules for the split, the word rules on each unquoted word, and `quote_arg_str`'s quoting for the output.
 
-  The normalise table in `crates/gate-state/tests/state/durations.rs` is the fixture for these rules. `keyVersion` in the summary names the rule set; a mismatch rebuilds the summary from the archive and the live journal.
+  The normalise table in `crates/gate-state/tests/state/durations.rs` is the fixture for these rules. `keyVersion` names the rule set, and so does the store's folder, `durations-<keyVersion>`, so a build with other rules keeps a store of its own, rebuilt from the archive and the live journal.
 - **Estimate.** p90 and p99 (nearest rank) of `wallSeconds` (and of `adjustedSeconds` for ceilings) over the last 30 passing runs or 14 days, whichever holds fewer runs. p50 is the median of the 5 most recent of those runs, so it follows a real change within three runs while one outlier cannot move it (Tsafrir et al. find recent runs predict better than a long history); p90 and p99 are raised to p50 when a slower recent stretch puts it above them.
 
   The adjusted p90 and p99 are not: p50 is a wall figure and the adjusted seconds are load-adjusted, so the two do not compare. Each is none unless at least 5 of the window's runs carry adjusted seconds. A key needs 5 passing runs.
@@ -51,11 +53,15 @@ Each part is a sub-issue of CC-178. Part 1 comes first, part 2 next, and parts 3
   A run carries a cold mark only when its builder work tree was one its own preflight laid out or one no command had started in yet (its `{Work}.ran` record missing): that routed run's `release` line says `"cold": true`, and the store files a passing cold run in its key's `cold` list, outside the samples the warm figures read (the cold gap above is the one reader of that list).
 
   Nothing else tells a cold run from a warm one reliably, and a cold run past its window is caught by the backfill overrun rule, which kills it once and bars its key for 24 h. The exact key is used when it qualifies. Otherwise the family key is used for lines, and for hints and backfill only when its p90 is at most 2x its p50. Failures are counted, never timed; a `transfer-timed-out` or `transfer-failed` run is neither.
-- **Store.** `durations.json` in the gate's state root, updated by the gate right after the `release` line, inside the journal mutex, written to a temp file and moved over the old one (the claim files' pattern). Hot-path readers take no lock.
+- **Store.** `durations-2\<00..ff>.json` in the gate's state root, one file for each shard that has keys, the folder's `2` being the key version. The gate updates it right after the `release` line, inside the journal mutex, rewriting only the shards of its exact and family keys, each written to a temp file and moved over the old one (the claim files' pattern). Hot-path readers take no lock and read only the shards of their command's keys.
 
-  Its shape is `{"v":1,"keyVersion":2,"keys":{"<key>":{"last":"<iso>","failed":N,"samples":[{"time","wall","adjusted","avgCores","peakCores"}],"cold":[…]}}}`, the `cold` list holding the same sample shape and left out when a key has none, at most 30 samples and 10 cold runs per key, and a key with no release in 14 days is pruned. ops-tower does not read it.
+  Each file is `{"v":1,"keyVersion":2,"keys":{"<key>":{"last":"<iso>","failed":N,"samples":[{"time","wall","adjusted","avgCores","peakCores"}],"cold":[…]}}}`, the `cold` list holding the same sample shape and left out when a key has none, at most 30 samples and 10 cold runs per key. A failed run is counted only under a key that has a history, so a command that has only ever failed has none. A key with no release in 14 days is pruned when its shard is written. ops-tower does not read it.
 
-  A missing, stale (`keyVersion`) or unreadable store needs a rebuild. One gate rebuilds at a time, holding the `durations.rebuilding` marker (`{"pid","start"}`) in the state root; a marker whose holder is dead, or that is unreadable, is taken over. The rebuild reads the live journal newest first, then the archives within 14 days, outside the journal mutex; then, under the mutex, it files the releases written since and swaps the store in.
+  A missing store, or a shard that is torn or of another format or key version, needs a rebuild. One gate rebuilds at a time, holding the `durations.rebuilding` marker (`{"pid","start"}`) in the state root; a marker whose holder is dead, or that is unreadable, is taken over.
+
+  The rebuild reads the live journal newest first, then the archives within 14 days, outside the journal mutex, then files the releases written since under the mutex. A missing store is staged in `durations-2.<pid>.tmp` and renamed into place, so `durations-2` is only ever whole; in a store that is there, only the shards that cannot be used are replaced.
+
+  A journal rollover removes `durations.json`, its temp files, the folders of lower key versions and leftover stage folders, each once unmodified for a day and only while `durations-2` exists.
 - **Lines.** When the gate takes its slot: `gate: expected about <mean> (usual <p50>, p90 <p90>, <n> runs)`, each figure in whole seconds, or in whole minutes from a mean of 90 s, and never below 1; or nothing for a command without history. `gate expect -- <command>` prints the same figure for the current folder, or `no history`, and exits 0 without queueing.
 
 ### Part 3: ETAs in wait lines, claims and tickets
@@ -119,10 +125,10 @@ Parts 2 to 5 are built in the Rust gate (GATE-7) after the local cutover, on the
 
   A `--slot none` run, and one a parent's slot covers or lends before it queues, has no key and is neither timed nor filed; one lent its parent's slot as it waits has read its estimate, and files nothing. A routed gate that runs beside the commit run whose slot covers it is keyed and filed for its run on the builder.
 - The expected-time line is said once the run's claim is written and the waiters woken: at a local light or heavy take, at a critical take after its holds line, at a routed run's remote take (keyed by the builder) and, for a fallback, a second time at its local take. Its figures are in [Output lines](../design.md#output-lines): `about` is the mean wall time over the estimate's window, `usual` the p50.
-- A release is filed by every slot-taking run that reaches a verdict, inside the journal hold of its `release` line, which is unchanged. A rebuild runs after the release, outside the hold, when a read found the store missing, stale or torn and the store is still so just before the claim; a rebuild leaves out `--slot none` runs, as live filing does. A store under a `keyVersion` above this build's is read as no history and is neither filed into nor rebuilt.
+- A release is filed by every slot-taking run that reaches a verdict, inside the journal hold of its `release` line, which is unchanged. A rebuild runs after the release, outside the hold, when a read found the store missing or a shard torn or of another version, and it is still so just before the claim; a rebuild leaves out `--slot none` runs, as live filing does. With only a store of a higher `keyVersion` there, this build reads no history, and neither files into one nor makes its own.
 - The `expected` field is optional in the v1 claim and ticket formats ([Claim](../design.md#claim), [Ticket](../design.md#ticket)), so part 3 fills it without a format change or a second drain. gate-state exposes it, and ops-tower is told by repo inbox that its ticket view can show it.
 
-  The run reads the durations store once, before it queues, and that read serves the ticket, the claim and the expected-time line; the routing decision reads it on its own, at most once, for the builders' scores, the local p50 and the usual time that refuses a long run no pattern matches together ([design.md, Routing](../design.md#routing)). The wait lines read other gates' live claims.
+  The run reads the shards of its command's keys once, before it queues, and that read serves the ticket, the claim and the expected-time line; the routing decision reads them on its own, at most once (and once more for the words a `--no-build` run drops here), for the builders' scores, the local p50 and the usual time that refuses a long run no pattern matches together ([design.md, Routing](../design.md#routing)). The wait lines read other gates' live claims.
 
   That usual time (`DurationStore::usual`) is the median of the newest 5 passing runs of the exact key in the window, from one run up, where the estimate needs 5.
 - `--timeout auto:<n>` resolves to `max(n, ceil(3 x adjusted p99))` as a floor and is never a learned kill time; a command with no adjusted p99 runs on `n`. `resolve_ceiling`, the raised-ceiling line, the ceiling hint and the hang hint are in `durations.rs`; the local hang hint is checked by `watch.rs` and the routed one by `remote/client.rs`.
@@ -134,4 +140,4 @@ Parts 2 to 5 are built in the Rust gate (GATE-7) after the local cutover, on the
 
 ## Not in v1
 
-From the brainstorm, left for later: shortest-expected-first ordering with aging, remote routing by expected time, a regression signal for the friction review, and slot-count tuning.
+From the brainstorm, left for later: shortest-expected-first ordering with aging, a regression signal for the friction review, and slot-count tuning.

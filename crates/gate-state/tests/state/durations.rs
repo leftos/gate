@@ -1,4 +1,4 @@
-//! The durations key and its normalised command, the estimate, the `durations.json` store, its rebuild from the journal
+//! The durations key and its normalised command, the estimate, the store, its rebuild from the journal
 //! and the archive with its marker and swap, and the append that runs a caller's step inside the journal hold.
 
 use std::cell::{Cell, RefCell};
@@ -15,8 +15,8 @@ use flate2::write::GzEncoder;
 use gate_state::{
     DurationKey, DurationStore, Held, JournalEvent, JournalIdentity, JournalLock, KEY_VERSION, KeyInputs, KeyPlace, LockError, RebuildOwner,
     RebuildReads, RebuildReason, Recorded, RemoteTag, RunFacts, RunTrace, StoreError, StoreRead, StoreReadError, Swapped, Verdict, append_line_then,
-    archive_rolled_journal, begin_rebuild, duration_key, durations_path, journal_line, normalize_for_durations, place_by_shape, read_all_shards,
-    read_store, rebuild_store, rebuilding_path, record_run, swap_rebuilt, write_store,
+    archive_rolled_journal, begin_rebuild, duration_key, journal_line, normalize_for_durations, place_by_shape, read_all_shards, read_store,
+    rebuild_store, rebuilding_path, record_run, shard_path, store_folder, swap_rebuilt, write_store,
 };
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
@@ -27,11 +27,11 @@ use crate::journal_write::{FakeLock, LOCK_NAME, fixed, fresh_dir};
 use crate::support::ts;
 
 /// The worktree root every in-git key of these tests strips.
-const ROOT: &str = "X:/work/repo.wt/slug";
+pub const ROOT: &str = "X:/work/repo.wt/slug";
 /// The system temp root the tests pass.
-const TEMP: &str = "X:/scratch/Temp";
+pub const TEMP: &str = "X:/scratch/Temp";
 /// The moment every estimate is made at.
-const NOW: &str = "2026-10-03T12:00:00Z";
+pub const NOW: &str = "2026-10-03T12:00:00Z";
 /// The build box of a routed run.
 const HOST: &str = "builder@build-box";
 
@@ -59,7 +59,7 @@ fn local_key(command: &str) -> DurationKey {
     key_in(&in_repo(""), command)
 }
 
-fn passed(wall: f64) -> RunFacts {
+pub fn passed(wall: f64) -> RunFacts {
     RunFacts {
         wall_seconds: wall,
         adjusted_seconds: Some(wall * 2.0),
@@ -70,7 +70,7 @@ fn passed(wall: f64) -> RunFacts {
     }
 }
 
-fn failed(wall: f64) -> RunFacts {
+pub fn failed(wall: f64) -> RunFacts {
     RunFacts {
         verdict: Verdict::Failed,
         ..passed(wall)
@@ -898,12 +898,20 @@ fn a_missing_store_reads_as_no_history_silently() {
     assert_eq!(read, StoreRead::NeedsRebuild(RebuildReason::Missing));
 }
 
+/// Writes `text` as the shard of `command`'s one key in the store under `root`, whose folder is made when it is not there; its
+/// path.
+fn seed_shard(root: &Path, command: &str, text: &str) -> PathBuf {
+    fs::create_dir_all(store_folder(root)).expect("the store's folder can be made");
+    let path = shard_path(root, local_key(command).exact_shard());
+    fs::write(&path, text).expect("a shard can be seeded");
+    path
+}
+
 #[test]
 fn a_torn_store_asks_for_a_rebuild_with_its_reason() {
     let root = fresh_dir("durations_torn_store");
-    let path = durations_path(&root);
-    let torn = r#"{"v":1,"keyVersion":1,"keys":{"local::repo | cargo b"#;
-    fs::write(&path, torn).expect("a torn store can be seeded");
+    let torn = r#"{"v":1,"keyVersion":2,"keys":{"local::repo | cargo b"#;
+    let path = seed_shard(&root, "cargo build", torn);
 
     let error = invalid(&root).expect("a torn store does not read");
 
@@ -922,44 +930,46 @@ fn a_torn_store_asks_for_a_rebuild_with_its_reason() {
 }
 
 #[test]
-fn an_unknown_format_version_asks_for_a_rebuild() {
-    let root = fresh_dir("durations_unknown_format_version");
-    fs::write(durations_path(&root), r#"{"v":2,"keyVersion":1,"keys":{}}"#).expect("a newer store can be seeded");
+fn an_unknown_format_or_key_version_asks_for_a_rebuild() {
+    for (name, text, reason) in [
+        ("format", r#"{"v":2,"keyVersion":2,"keys":{}}"#, "format version 2 is not 1"),
+        ("no_format", r#"{"keyVersion":2,"keys":{}}"#, "no format version"),
+        ("key", r#"{"v":1,"keyVersion":1,"keys":{}}"#, "key version 1 is not 2"),
+        ("no_key", r#"{"v":1,"keys":{}}"#, "no key version"),
+    ] {
+        let root = fresh_dir(&format!("durations_unknown_version_{name}"));
+        seed_shard(&root, "cargo build", text);
 
-    let error = invalid(&root).expect("a store of another format does not read");
+        let error = invalid(&root).expect("a shard of another version does not read");
 
-    assert_eq!(error.reason, "format version 2 is not 1");
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
-    assert_eq!(swap.outcome, Swapped::Replaced);
-    assert_eq!(current(&root), Some(DurationStore::new()), "the rebuild replaces it");
+        assert_eq!(error.reason, reason);
+        let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+        let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+        assert_eq!(swap.outcome, Swapped::Replaced);
+        assert_eq!(current(&root), Some(DurationStore::new()), "the rebuild replaces it");
+    }
 }
 
 #[test]
-fn a_key_version_mismatch_asks_for_a_rebuild() {
-    let root = fresh_dir("durations_key_version_mismatch");
-    let path = durations_path(&root);
-    let stale = r#"{"v":1,"keyVersion":0,"keys":{}}"#;
-    fs::write(&path, stale).expect("a stale store can be seeded");
+fn an_older_store_reads_as_missing_and_stays_untouched() {
+    let root = fresh_dir("durations_older_store");
+    let old = [root.join("durations.json"), root.join("durations-1").join("00.json")];
+    let text = r#"{"v":1,"keyVersion":1,"keys":{}}"#;
+    fs::create_dir_all(root.join("durations-1")).expect("an older store's folder can be made");
+    for path in &old {
+        fs::write(path, text).expect("an older store can be seeded");
+    }
     let key = local_key("cargo build");
 
-    assert_eq!(read_store(&root, &key), StoreRead::NeedsRebuild(RebuildReason::Stale));
-    assert_eq!(
-        record_run(&root, &key, ts(NOW), &passed(1.0), false),
-        Ok(Recorded::NeedsRebuild(RebuildReason::Stale))
-    );
-    assert_eq!(
-        fs::read_to_string(&path).expect("the store can be read"),
-        stale,
-        "a stale store is left for the rebuild"
-    );
-
-    fs::remove_file(&path).expect("the stale store can be removed");
+    assert_eq!(read_store(&root, &key), StoreRead::NeedsRebuild(RebuildReason::Missing));
     assert_eq!(
         record_run(&root, &key, ts(NOW), &passed(1.0), false),
         Ok(Recorded::NeedsRebuild(RebuildReason::Missing))
     );
-    assert!(!path.exists(), "a missing store is left for the rebuild");
+    assert!(!store_folder(&root).exists(), "a missing store is left for the rebuild");
+    for path in &old {
+        assert_eq!(fs::read_to_string(path).expect("the older store reads"), text, "{}", path.display());
+    }
 
     write_store(&root, &DurationStore::new()).expect("an empty store can be written");
     assert_eq!(record_run(&root, &key, ts(NOW), &passed(1.0), false), Ok(Recorded::Written));
@@ -968,21 +978,11 @@ fn a_key_version_mismatch_asks_for_a_rebuild() {
 }
 
 #[test]
-fn a_store_of_key_version_1_needs_a_rebuild() {
-    let root = fresh_dir("durations_key_version_1");
-    fs::write(durations_path(&root), r#"{"v":1,"keyVersion":1,"keys":{}}"#).expect("an old store can be seeded");
-
-    assert_eq!(
-        read_store(&root, &local_key("cargo build")),
-        StoreRead::NeedsRebuild(RebuildReason::Stale),
-        "a store without the cold list was made by another rule set"
-    );
-}
-
-#[test]
 fn a_newer_key_version_is_left_alone() {
     let root = fresh_dir("durations_newer_key_version");
-    let path = durations_path(&root);
+    let folder = root.join(format!("durations-{}", KEY_VERSION + 1));
+    fs::create_dir_all(&folder).expect("a newer build's folder can be made");
+    let path = folder.join("00.json");
     let newer = format!(r#"{{"v":1,"keyVersion":{},"keys":{{}}}}"#, KEY_VERSION + 1);
     fs::write(&path, &newer).expect("a newer build's store can be seeded");
     let key = local_key("cargo build");
@@ -996,8 +996,9 @@ fn a_newer_key_version_is_left_alone() {
     assert_eq!(
         swap.outcome,
         Swapped::Kept,
-        "a rebuild begun before the newer store came does not replace it"
+        "a rebuild begun before the newer store came makes none beside it"
     );
+    assert!(!store_folder(&root).exists(), "no store of this build's is made");
     assert_eq!(
         fs::read_to_string(&path).expect("the store can be read"),
         newer,
@@ -1005,14 +1006,40 @@ fn a_newer_key_version_is_left_alone() {
     );
 }
 
+/// A command whose one key is in the shard of `command`'s, or in another when `shared` is false.
+fn command_near(command: &str, shared: bool) -> String {
+    let shard = local_key(command).exact_shard();
+    (0..100_000)
+        .map(|number| format!("cargo near{number}"))
+        .find(|near| (local_key(near).exact_shard() == shard) == shared)
+        .expect("one command in 256 is in a given shard")
+}
+
 #[test]
-fn a_key_with_no_release_in_14_days_is_pruned() {
+fn a_run_prunes_the_keys_with_no_release_in_14_days_of_its_shard() {
     let root = fresh_dir("durations_key_pruned");
-    let old = local_key("cargo old");
-    let failing = local_key("cargo failing");
     let new = local_key("cargo new");
+    let old = local_key(&command_near("cargo new", true));
+    let elsewhere = local_key(&command_near("cargo new", false));
     let mut store = DurationStore::new();
     store.record(&old, days_before_now(15), &passed(1.0), false);
+    store.record(&elsewhere, days_before_now(15), &passed(1.0), false);
+    write_store(&root, &store).expect("the store can be seeded");
+
+    assert_eq!(record_run(&root, &new, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+
+    let kept = current(&root).expect("the store is current");
+    let mut names = [elsewhere.exact.as_str(), new.exact.as_str()];
+    names.sort_unstable();
+    assert_eq!(kept.keys().collect::<Vec<_>>(), names, "a shard no run files in is left as it is");
+}
+
+#[test]
+fn a_failure_within_14_days_keeps_a_key() {
+    let root = fresh_dir("durations_failure_keeps_key");
+    let new = local_key("cargo new");
+    let failing = local_key(&command_near("cargo new", true));
+    let mut store = DurationStore::new();
     store.record(&failing, days_before_now(15), &passed(1.0), false);
     store.record(&failing, days_before_now(1), &failed(1.0), false);
     write_store(&root, &store).expect("the store can be seeded");
@@ -1020,16 +1047,11 @@ fn a_key_with_no_release_in_14_days_is_pruned() {
     assert_eq!(record_run(&root, &new, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
 
     let kept = current(&root).expect("the store is current");
-    assert_eq!(
-        kept.keys().collect::<Vec<_>>(),
-        [failing.exact.as_str(), new.exact.as_str()],
-        "a failure within 14 days keeps a key"
-    );
     assert_eq!(kept.history(&failing.exact).map(|history| history.last), Some(days_before_now(1)));
 }
 
 /// A release line as the gate writes it.
-struct Release<'a> {
+pub struct Release<'a> {
     time: &'a str,
     cwd: &'a str,
     command: &'a str,
@@ -1040,7 +1062,7 @@ struct Release<'a> {
 }
 
 impl Release<'_> {
-    fn line(&self) -> String {
+    pub fn line(&self) -> String {
         let identity = JournalIdentity {
             pid: 4242,
             process_start: ts("2026-10-01T00:00:00Z"),
@@ -1068,7 +1090,7 @@ impl Release<'_> {
     }
 }
 
-fn local_release<'a>(time: &'a str, cwd: &'a str, command: &'a str, facts: RunFacts) -> Release<'a> {
+pub fn local_release<'a>(time: &'a str, cwd: &'a str, command: &'a str, facts: RunFacts) -> Release<'a> {
     Release {
         time,
         cwd,
@@ -1085,12 +1107,12 @@ fn build_at(time: &str, wall: f64) -> String {
     local_release(time, ROOT, "cargo build", passed(wall)).line()
 }
 
-fn write_lines(path: &Path, lines: &[String]) {
+pub fn write_lines(path: &Path, lines: &[String]) {
     let text: String = lines.iter().flat_map(|line| [line.as_str(), "\n"]).collect();
     fs::write(path, text).expect("a journal file can be seeded");
 }
 
-fn append_journal(root: &Path, line: &str) {
+pub fn append_journal(root: &Path, line: &str) {
     let mut journal = OpenOptions::new()
         .append(true)
         .create(true)
@@ -1112,7 +1134,7 @@ fn write_archive(root: &Path, name: &str, lines: &[String]) {
 
 /// The git lookup of the rebuild tests: the worktree root and one folder under it are in the repo; git places nothing
 /// else, as for a folder that no longer exists.
-fn lookup(cwd: &Path) -> Option<KeyPlace> {
+pub fn lookup(cwd: &Path) -> Option<KeyPlace> {
     match cwd.to_string_lossy().replace('\\', "/").as_str() {
         ROOT => Some(in_repo("")),
         "X:/work/repo.wt/slug/crates/a" => Some(in_repo("crates/a")),
@@ -1223,7 +1245,7 @@ fn a_key_without_cold_runs_is_written_as_before() {
     store.record(&key, minutes_before_now(2), &passed(10.0), false);
     write_store(&root, &store).expect("the store can be written");
 
-    let text = fs::read_to_string(durations_path(&root)).expect("the store can be read");
+    let text = fs::read_to_string(shard_path(&root, key.exact_shard())).expect("the store can be read");
     assert!(!text.contains("\"cold\""), "a key with no cold runs gains no `cold` key: {text}");
 
     let mut mixed = DurationStore::new();
@@ -1388,7 +1410,7 @@ fn rebuild_swap_is_skipped_when_the_store_was_written_meanwhile() {
     assert_eq!((kept.outcome, kept.notes.len()), (Swapped::Kept, 0));
     assert_eq!(current(&root), Some(meanwhile), "the store written meanwhile is kept");
 
-    fs::write(durations_path(&root), r#"{"v":1,"keyVersion":0,"keys":{}}"#).expect("a stale store can be seeded");
+    fs::remove_dir_all(store_folder(&root)).expect("the store can be removed");
     append_journal(&root, &build_at("2026-10-03T02:00:00Z", 11.0));
     let replaced = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
     assert_eq!(replaced.outcome, Swapped::Replaced);
@@ -1396,7 +1418,7 @@ fn rebuild_swap_is_skipped_when_the_store_was_written_meanwhile() {
     assert_eq!(
         walls_of(&swapped, "local::repo | cargo build"),
         [10.0, 11.0],
-        "a stale store is replaced by the rebuilt one with the runs released since"
+        "a missing store is made of the rebuilt one with the runs released since"
     );
 
     let busy = swap_rebuilt(&root, &FakeLock::Busy, &rebuilt, ts(NOW), ME);
@@ -1551,8 +1573,8 @@ fn a_run_released_during_a_rebuild_from_a_main_checkout_subfolder_keys_by_its_re
 #[test]
 fn a_store_that_cannot_be_opened_is_no_history_without_a_rebuild() {
     let root = fresh_dir("durations_store_cannot_be_opened");
-    let path = durations_path(&root);
-    fs::create_dir_all(&path).expect("a folder can stand where the store goes");
+    let path = shard_path(&root, local_key("cargo build").exact_shard());
+    fs::create_dir_all(&path).expect("a folder can stand where the shard goes");
 
     let read = read_store(&root, &local_key("cargo build"));
 
@@ -1598,7 +1620,7 @@ fn marker(root: &Path) -> Value {
 }
 
 /// The gate that rebuilds in most tests.
-const ME: RebuildOwner = RebuildOwner { pid: 1, start_ms: 10 };
+pub const ME: RebuildOwner = RebuildOwner { pid: 1, start_ms: 10 };
 
 fn gate(pid: u32, start_ms: u64) -> RebuildOwner {
     RebuildOwner { pid, start_ms }

@@ -1,6 +1,6 @@
 //! The learned durations as a run uses them: the key its runs are filed under, the expected-time line it says as it
-//! takes a slot, its release filed in `durations.json` in the hold of its `release` line, and the store rebuilt from
-//! the journal once the run has released when its reads found the store missing, stale or torn.
+//! takes a slot, its release filed in the durations store in the hold of its `release` line, and what of the store
+//! its reads found missing or corrupt rebuilt from the journal once the run has released.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,8 +12,8 @@ pub(crate) use gate_router::balance::span_text;
 use gate_router::balance::{in_minutes, span_in};
 use gate_state::{
     DurationKey, DurationStore, Estimate, JournalLock, KeyInputs, KeyPlace, RebuildOwner, RebuildReason, Rebuilt, Recorded, RunFacts, StoreError,
-    StoreRead, StoreReadError, abandon_rebuild, begin_rebuild, duration_key, durations_path, place_by_shape, read_all_shards, read_store,
-    rebuild_store, record_run, swap_rebuilt,
+    StoreRead, StoreReadError, abandon_rebuild, begin_rebuild, duration_key, place_by_shape, read_all_shards, read_store, rebuild_store, record_run,
+    store_folder, swap_rebuilt,
 };
 use gate_win32::Interrupt;
 use jiff::Timestamp;
@@ -366,7 +366,7 @@ pub(crate) struct RunDurations {
     critical: bool,
     owner: RebuildOwner,
     git: GitLimits,
-    /// Whether a read of the store found it missing, stale or torn, so the run rebuilds it once it has released.
+    /// Whether a read of the store found it missing or a shard of it corrupt, so the run rebuilds that once it has released.
     rebuild: bool,
     /// The store as the run's one read, for its command, found it.
     store: StoreSeen,
@@ -378,7 +378,7 @@ enum StoreSeen {
     /// Not read yet.
     Unread,
     Current(DurationStore),
-    /// Missing, stale, torn, unreadable or a newer build's: no estimates this run.
+    /// Missing, corrupt, unreadable or a newer build's: no estimates this run.
     NotCurrent,
 }
 
@@ -477,9 +477,9 @@ impl RunDurations {
         })
     }
 
-    /// Says what filing the release found: a store that cannot be read or written, each once a run; a store that
-    /// needs a rebuild is rebuilt once the run has released ([`RunDurations::rebuild`]), and one the release was filed
-    /// in, made current since the run's read, needs none.
+    /// Says what filing the release found: a store that cannot be read or written, each once a run; a store or a shard
+    /// that needs a rebuild is rebuilt once the run has released ([`RunDurations::rebuild`]), and one the release was
+    /// filed in, made current since the run's read, needs none.
     pub(crate) fn filed(&mut self, filed: Result<Recorded, StoreError>, console: &mut Console) {
         match filed {
             Ok(Recorded::Written) => self.rebuild = false,
@@ -537,7 +537,7 @@ impl RunDurations {
             Err(error) => {
                 console.err(&format!(
                     "gate: cannot rebuild {} ({error}); expected times are unavailable",
-                    durations_path(&self.root).display()
+                    store_folder(&self.root).display()
                 ));
                 false
             }
@@ -581,7 +581,7 @@ impl RunDurations {
         }
         let (path, reason) = match error {
             StoreError::Write(error) => (error.path.clone(), error.reason.clone()),
-            StoreError::Lock(_) | StoreError::Marker { .. } => (durations_path(&self.root), error.to_string()),
+            StoreError::Lock(_) | StoreError::Marker { .. } => (store_folder(&self.root), error.to_string()),
         };
         console.err(&format!("gate: could not write {} ({reason})", path.display()));
     }
@@ -613,7 +613,7 @@ mod tests {
     use gate_router::Place;
     use gate_state::{
         DurationKey, DurationStore, Estimate, Held, JournalLock, KeyInputs, KeyPlace, LockError, RebuildOwner, RunFacts, Verdict, duration_key,
-        durations_path, place_by_shape, rebuilding_path, write_store,
+        place_by_shape, rebuilding_path, store_folder, write_store,
     };
     use jiff::{SignedDuration, Timestamp};
     use serde_json::json;
@@ -1103,7 +1103,7 @@ mod tests {
         rebuilding(&root.0).rebuild_unless(&FreeLock, || raised.get(), place, &mut console);
 
         assert_eq!(asked.get(), 1, "no folder is placed once the Ctrl+C came");
-        assert!(!durations_path(&root.0).exists(), "nothing is swapped in");
+        assert!(!store_folder(&root.0).exists(), "nothing is swapped in");
         assert!(!rebuilding_path(&root.0).exists(), "the claim is given up");
         assert_eq!(console.take_notes(), Vec::<String>::new(), "an interrupted rebuild says nothing");
     }

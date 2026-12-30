@@ -3308,7 +3308,7 @@ mod tests {
         BuilderOs, CarriedSibling, Config, CrossBlocked, CrossTarget, Facts, FolderId, FolderSends, GitignoredInput, LocalReason, PinRefusal, Place,
         Route, SiblingFolder, SiblingRoot, Target,
     };
-    use gate_state::{DurationKey, DurationStore, KeyInputs, KeyPlace, RunFacts, StateRoot, Verdict, duration_key, durations_path, write_store};
+    use gate_state::{DurationKey, DurationStore, KeyInputs, KeyPlace, RunFacts, StateRoot, Verdict, duration_key, shard_path, write_store};
     use jiff::{SignedDuration, Timestamp};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -5508,9 +5508,11 @@ mod tests {
         store
     }
 
-    /// Replaces `root`'s durations store with bytes that are no store.
-    fn ruin_store(root: &ResolvedRoot) {
-        fs::write(durations_path(&root.path), b"not a durations store").expect("the store file can be written");
+    /// Replaces the shard of `cargo build` from `place`, whose two keys are one, in `root`'s durations store with bytes that
+    /// are none.
+    fn ruin_store(root: &ResolvedRoot, place: &Place) {
+        let shard = store_key(place, None, "cargo build").exact_shard();
+        fs::write(shard_path(&root.path, shard), b"not a durations store").expect("the shard can be written");
     }
 
     #[test]
@@ -5526,7 +5528,7 @@ mod tests {
         write_store(&local_first.0.path, &durations_store(&place)).expect("the store can be written");
         let reader = FigureReader::of(&request, &local_first.0, &gate);
         assert_eq!(reader.local_p50(&place), Some(3.0), "the local p50 of five passing runs");
-        ruin_store(&local_first.0);
+        ruin_store(&local_first.0, &place);
         assert_eq!(
             learned(&reader, &["win-1", "win-2"]),
             vec![
@@ -5554,7 +5556,7 @@ mod tests {
             }],
             "the learned figure of the first read"
         );
-        ruin_store(&learned_first.0);
+        ruin_store(&learned_first.0, &place);
         assert_eq!(reader.local_p50(&place), Some(3.0), "the local p50 comes from the first read");
 
         // A store missing at the first ask stays none after it is written.

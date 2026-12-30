@@ -11,9 +11,11 @@ use std::time::Duration;
 use flate2::read::GzDecoder;
 use gate_router::balance::{Balanced, BalancedEntry};
 use gate_state::{
-    FallbackReason, HeavyLight, Held, JOURNAL_CAP_BYTES, JournalEvent, JournalIdentity, JournalLock, JournalNote, LockError, MachineSnapshot,
-    OtherClaim, RemoteTag, RoutingFacts, RunFacts, RunTrace, StageFacts, StageOutcome, TracedChild, Verdict, append_line, journal_line,
+    DurationStore, FallbackReason, HeavyLight, Held, JOURNAL_CAP_BYTES, JournalEvent, JournalIdentity, JournalLock, JournalNote, LockError,
+    MachineSnapshot, OtherClaim, RemoteTag, RoutingFacts, RunFacts, RunTrace, StageFacts, StageOutcome, TracedChild, Verdict, append_line,
+    journal_line, store_folder, write_store,
 };
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
 use crate::support::{keys, ts};
@@ -1454,6 +1456,67 @@ fn roll_replaces_an_existing_events_1() {
 
     assert!(appended.written && appended.notes.is_empty(), "{appended:?}");
     assert_eq!(fs::read_to_string(root.join("events.1.jsonl")).expect("the journal was rolled"), seed);
+}
+
+/// Makes the entries of `root` that older and newer builds' durations stores and stages leave there, each a file or a folder
+/// holding one; the names of those a sweep removes, then of those it never does.
+fn seed_other_stores(root: &Path) -> ([&'static str; 5], [&'static str; 4]) {
+    let old = [
+        "durations.json",
+        "durations.json.12.0.tmp",
+        "durations-1",
+        "durations-1.12.tmp",
+        "durations-2.12.tmp",
+    ];
+    let kept = ["durations-3", "durations-3.12.tmp", "durations-old", "durations.rebuilding"];
+    for name in old.iter().chain(&kept) {
+        let path = root.join(name);
+        if name.starts_with("durations.") {
+            fs::write(path, "{}").expect("a file can be seeded");
+        } else {
+            fs::create_dir_all(&path).expect("a folder can be made");
+            fs::write(path.join("00.json"), "{}").expect("a folder can hold a file");
+        }
+    }
+    (old, kept)
+}
+
+/// Rolls the journal of `root` over with an append at `now`, asserting it has nothing to say.
+fn roll_at(root: &Path, now: Timestamp) {
+    fs::write(root.join("events.jsonl"), text(&seed_lines(JOURNAL_CAP_BYTES))).expect("the journal can be seeded");
+    let appended = append_line(root, &FakeLock::Free, fixed(r#"{"event":"take"}"#), now);
+    assert!(appended.written && appended.notes.is_empty(), "{appended:?}");
+}
+
+/// Those of `names` that stand under `root`.
+fn standing<'a>(root: &Path, names: &[&'a str]) -> Vec<&'a str> {
+    names.iter().copied().filter(|name| root.join(name).exists()).collect()
+}
+
+#[test]
+fn a_rollover_removes_the_old_durations_stores_left_alone_for_a_day() {
+    let root = fresh_dir("a_rollover_removes_the_old_durations_stores");
+    let (old, kept) = seed_other_stores(&root);
+    let two_days_on = Timestamp::now() + SignedDuration::from_hours(48);
+
+    roll_at(&root, two_days_on);
+    assert_eq!(standing(&root, &old), old, "nothing is removed before this build has a store");
+
+    write_store(&root, &DurationStore::new()).expect("this build's store can be written");
+    roll_at(&root, Timestamp::now());
+    assert_eq!(standing(&root, &old), old, "an older gate still running keeps the store it just wrote");
+
+    roll_at(&root, two_days_on + SignedDuration::from_hours(1));
+
+    assert_eq!(standing(&root, &old), Vec::<&str>::new());
+    assert_eq!(standing(&root, &kept), kept, "a newer build's store, and what is none, are left");
+    assert!(store_folder(&root).is_dir(), "this build's store is never swept, however old");
+    let left: Vec<String> = fs::read_dir(&root)
+        .expect("the root can be listed")
+        .map(|entry| entry.expect("an entry can be read").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("durations-1") || name.starts_with("durations-2."))
+        .collect();
+    assert_eq!(left, Vec::<String>::new(), "no folder is left half removed");
 }
 
 #[test]

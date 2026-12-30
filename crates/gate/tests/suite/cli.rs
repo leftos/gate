@@ -3,7 +3,7 @@
 use std::fs;
 
 use crate::install::checked_in;
-use crate::store_files::STORE_FILE;
+use crate::store_files::STORE_FOLDER;
 use crate::support::{Case, FAKE_TOOL, Outcome, USAGE, assert_in_order, shown};
 
 #[test]
@@ -312,5 +312,5 @@ fn valid_run_runs_its_command_and_exits_with_its_status() {
     assert!(case.folder().join("out.log").is_file(), "the log is in the working folder");
     let entries = case.root_entries();
     assert!(entries.iter().any(|entry| entry == "events.jsonl"), "events.jsonl in {entries:?}");
-    assert!(entries.iter().any(|entry| entry == STORE_FILE), "{STORE_FILE} in {entries:?}");
+    assert!(entries.iter().any(|entry| entry == STORE_FOLDER), "{STORE_FOLDER} in {entries:?}");
 }

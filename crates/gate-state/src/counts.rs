@@ -292,6 +292,11 @@ pub(crate) fn write_replacing(path: &Path, text: &str) -> io::Result<()> {
     replace_with(path, WRITE_ATTEMPTS, |file| file.write_all(text.as_bytes()), no_flush)
 }
 
+/// [`write_replacing`] for a `path` whose folder must be there already: a missing one fails the write and is never made.
+pub(crate) fn write_replacing_here(path: &Path, text: &str) -> io::Result<()> {
+    replace_beside(path, WRITE_ATTEMPTS, |file| file.write_all(text.as_bytes()), no_flush)
+}
+
 /// [`write_replacing`], flushing the temp file to disk before the move: for a file that must outlive a power loss, such
 /// as the slot-counts files and the cutover flag.
 pub(crate) fn write_replacing_synced(path: &Path, text: &str) -> io::Result<()> {
@@ -361,6 +366,16 @@ fn replace_with(
     {
         fs::create_dir_all(folder)?;
     }
+    replace_beside(path, attempts, stage, flush)
+}
+
+/// [`replace_with`] in the folder of `path` as it is, which is not made.
+fn replace_beside(
+    path: &Path,
+    attempts: u32,
+    stage: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    flush: impl FnOnce(&fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let (temp, mut file) = new_temp(path)?;
     if let Err(error) = stage(&mut file).and_then(|()| flush(&file)) {
         drop(file);

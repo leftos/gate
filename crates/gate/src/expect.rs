@@ -1,4 +1,4 @@
-//! `gate expect`: the expected time of a command run in the current folder, read from `durations.json` with no lock, for
+//! `gate expect`: the expected time of a command run in the current folder, read from the durations store with no lock, for
 //! each place with history of it. A reader only: it queues for nothing, takes no slot or mutex, writes no journal line
 //! and neither writes nor rebuilds the store.
 
@@ -19,7 +19,7 @@ const NO_HISTORY: &str = "no history";
 /// Prints, on stdout, the expected-time line of `request`'s command run in the working directory for each place the
 /// store under the state root `root` has an estimate for, or `no history`, and returns the exit status: 0, or 1 when the
 /// working directory cannot be read, whatever the store holds. A store that cannot be read is no history, said on
-/// stderr; a missing one, one of another key version or of a newer build is no history, said by nothing.
+/// stderr; a missing one, or only one of another key version, is no history, said by nothing.
 pub(crate) fn expect(request: &ExpectRequest, root: &Path, console: &mut Console) -> u8 {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd.to_string_lossy().into_owned(),
@@ -53,7 +53,7 @@ pub(crate) fn expect(request: &ExpectRequest, root: &Path, console: &mut Console
 }
 
 /// The histories `root`'s store holds of `here`'s command, here and on every builder, when it is current; `None` for one
-/// that is missing, of another key version or cannot be read, the last said on stderr.
+/// that is missing, of a newer build's or cannot be read, the last said on stderr.
 fn current_store(root: &Path, here: &KeyInputs<'_>, console: &mut Console) -> Option<DurationStore> {
     match read_store(root, &duration_key(here)) {
         StoreRead::Current(store) => Some(store),
@@ -61,7 +61,7 @@ fn current_store(root: &Path, here: &KeyInputs<'_>, console: &mut Console) -> Op
             console.err(&unreadable_line(&error));
             None
         }
-        StoreRead::NeedsRebuild(RebuildReason::Missing | RebuildReason::Stale) | StoreRead::Newer => None,
+        StoreRead::NeedsRebuild(RebuildReason::Missing) | StoreRead::Newer => None,
     }
 }
 
