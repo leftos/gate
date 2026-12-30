@@ -159,8 +159,10 @@ fn check_section(edit: &Edit<'_>) -> Result<(), EditRefusal> {
     Ok(())
 }
 
-/// Makes the edit on the file's value: its lines, and whether the list changed.
+/// Makes the edit on the file's value: its lines, and whether the list changed. A remove that leaves the list empty
+/// takes the repo's key too where [`drops_when_emptied`] says so.
 fn apply(file: &mut Value, edit: &Edit<'_>) -> Result<(Vec<String>, bool), EditRefusal> {
+    let drops = drops_when_emptied(file, edit.section, edit.repo);
     let (scope, prefix) = scope_of(file, edit)?;
     let label_of = |repo: &str| format!("{prefix}{}.{}", edit.section, escaped(repo));
     let Some(list) = list_of(scope, edit, &prefix)? else {
@@ -194,12 +196,37 @@ fn apply(file: &mut Value, edit: &Edit<'_>) -> Result<(Vec<String>, bool), EditR
         changed |= matches!((edit.verb, held), (EditVerb::Add, false) | (EditVerb::Remove, true));
         lines.push(format!("remote: {label}: {line}"));
     }
-    if edit.verb == EditVerb::Remove && edit.section == "repos" && items.is_empty() {
+    if edit.verb == EditVerb::Remove && drops && items.is_empty() {
         drop_list(scope, edit.section, edit.repo);
         lines.push(format!("remote: {label}: removed the empty list"));
         changed = true;
     }
     Ok((lines, changed))
+}
+
+/// Whether `repo`'s list in `section` goes with its last pattern: in every section but `outputs`, where an empty list
+/// reads as an absent one. An absent `outputs` list lets a routed dotnet build bring its bin back and an empty one
+/// brings nothing back, so it goes only when no `repos` list names the repo and nothing reads it.
+fn drops_when_emptied(file: &Value, section: &str, repo: &str) -> bool {
+    section != "outputs" || !repos_names(file, repo)
+}
+
+/// Whether the top-level `repos` or any `builders` entry's `repos` names `repo`, in any letter case.
+fn repos_names(file: &Value, repo: &str) -> bool {
+    let Some(top) = file.as_object() else {
+        return false;
+    };
+    let names = |scope: &Map<String, Value>| {
+        key_of(scope, "repos")
+            .and_then(|key| scope.get(&key))
+            .and_then(Value::as_object)
+            .is_some_and(|table| key_of(table, repo).is_some())
+    };
+    names(top)
+        || key_of(top, "builders")
+            .and_then(|key| top.get(&key))
+            .and_then(Value::as_array)
+            .is_some_and(|entries| entries.iter().filter_map(Value::as_object).any(names))
 }
 
 /// The object the edit's section lives in, the top level or the named `builders` entry, and the prefix its lines carry.

@@ -229,6 +229,85 @@ fn removing_the_last_repos_pattern_of_a_builder_deletes_its_key() {
 }
 
 #[test]
+fn removing_the_last_pattern_of_a_list_that_reads_as_absent_deletes_the_repo_key() {
+    for (section, pattern) in [
+        ("first", "pwsh *"),
+        ("noOutputs", "cargo clippy*"),
+        ("failureOutputs", "TestResults/**"),
+        ("inputs", "fixtures/**"),
+        ("siblings", "lib"),
+    ] {
+        let added = add(BASE, section, "gate", &[pattern]).expect(section);
+        let edited = remove(&added.text, section, "gate", &[pattern]).expect(section);
+        assert_eq!(
+            edited.lines,
+            [
+                format!("remote: {section}.gate: - {pattern}"),
+                format!("remote: {section}.gate: removed the empty list")
+            ],
+            "{section}"
+        );
+        assert_eq!(value(&edited.text)[section], serde_json::json!({}), "{section}");
+    }
+}
+
+#[test]
+fn removing_the_last_outputs_glob_of_a_repo_no_repos_lists_deletes_the_key() {
+    let added = add(BASE, "outputs", "nowhere", &["out/**"]).expect("the edit is made");
+    let edited = remove(&added.text, "outputs", "nowhere", &["out/**"]).expect("the edit is made");
+    assert_eq!(
+        edited.lines,
+        ["remote: outputs.nowhere: - out/**", "remote: outputs.nowhere: removed the empty list"]
+    );
+    assert_eq!(keys(&value(&edited.text)["outputs"]), ["gate"]);
+}
+
+#[test]
+fn removing_from_an_already_empty_outputs_list_of_a_repo_no_repos_lists_deletes_the_key() {
+    let file = r#"{"host": "builder@example", "repos": {"gate": ["x"]}, "outputs": {"nowhere": []}}"#;
+    let edited = remove(file, "outputs", "nowhere", &["out/**"]).expect("the edit is made");
+    assert!(edited.changed);
+    assert_eq!(
+        edited.lines,
+        [
+            "remote: outputs.nowhere: absent (no out/**)",
+            "remote: outputs.nowhere: removed the empty list"
+        ]
+    );
+    assert_eq!(value(&edited.text)["outputs"], serde_json::json!({}));
+}
+
+#[test]
+fn removing_the_last_outputs_glob_of_a_repo_a_builder_s_repos_lists_keeps_an_empty_list() {
+    let added = add(NEW_BUILDER_LIST, "outputs", "Other", &["out/**"]).expect("the edit is made");
+    let edited = remove(&added.text, "outputs", "Other", &["out/**"]).expect("the edit is made");
+    assert_eq!(edited.lines, ["remote: outputs.Other: - out/**"]);
+    assert_eq!(value(&edited.text)["outputs"]["Other"], serde_json::json!([]));
+}
+
+#[test]
+fn removing_the_last_failure_outputs_glob_of_a_builder_deletes_its_key() {
+    let added = edit(
+        NEW_BUILDER_LIST,
+        EditVerb::Add,
+        "failureOutputs",
+        Some("two@example"),
+        "gate",
+        &["logs/**"],
+    )
+    .expect("the edit is made");
+    let edited = edit(&added.text, EditVerb::Remove, "failureOutputs", Some("two@example"), "gate", &["logs/**"]).expect("the edit is made");
+    assert_eq!(
+        edited.lines,
+        [
+            "remote: builders[1].failureOutputs.gate: - logs/**",
+            "remote: builders[1].failureOutputs.gate: removed the empty list"
+        ]
+    );
+    assert_eq!(value(&edited.text)["builders"][1]["failureOutputs"], serde_json::json!({}));
+}
+
+#[test]
 fn removing_the_only_repo_of_a_routed_builder_is_refused() {
     let refusal = edit(BUILDERS, EditVerb::Remove, "repos", Some("two@example"), "gate", &["y*"]).expect_err("refused");
     assert_eq!(
@@ -261,7 +340,11 @@ fn a_critical_pattern_is_added_and_removed_and_a_builder_has_no_such_section() {
     assert_eq!(edited.lines, ["remote: critical.gate: + bench *"]);
     assert_eq!(value(&edited.text)["critical"]["gate"], serde_json::json!(["bench *"]));
     let removed = edit(&edited.text, EditVerb::Remove, "critical", None, "gate", &["bench *"]).expect("the edit is made");
-    assert_eq!(removed.lines, ["remote: critical.gate: - bench *"]);
+    assert_eq!(
+        removed.lines,
+        ["remote: critical.gate: - bench *", "remote: critical.gate: removed the empty list"]
+    );
+    assert_eq!(value(&removed.text)["critical"], serde_json::json!({}));
     assert_eq!(
         edit(NEW_BUILDER_LIST, EditVerb::Add, "critical", Some("two@example"), "gate", &["bench *"]),
         Err(EditRefusal::NotABuilderSection("critical".to_owned()))
@@ -292,7 +375,14 @@ fn a_carried_folder_glob_is_added_and_a_bad_one_refused() {
     assert_eq!(edited.lines, ["remote: carriedFolders.gate: + .tmp/mocks/*-src"]);
     assert_eq!(value(&edited.text)["carriedFolders"]["gate"], serde_json::json!([".tmp/mocks/*-src"]));
     let removed = remove(&edited.text, "carriedFolders", "gate", &[".tmp/mocks/*-src"]).expect("the edit is made");
-    assert_eq!(removed.lines, ["remote: carriedFolders.gate: - .tmp/mocks/*-src"]);
+    assert_eq!(
+        removed.lines,
+        [
+            "remote: carriedFolders.gate: - .tmp/mocks/*-src",
+            "remote: carriedFolders.gate: removed the empty list"
+        ]
+    );
+    assert_eq!(value(&removed.text)["carriedFolders"], serde_json::json!({}));
 
     for bad in ["/abs", r".tmp\mocks", "../x", "./x", "a//b", "**/x", "a/**"] {
         let refusal = add(BASE, "carriedFolders", "gate", &[bad]).expect_err(bad).to_string();
@@ -513,7 +603,7 @@ fn a_bad_entry_ahead_of_an_edit_in_its_table_is_compared_by_identity() {
     for table in &SOFT_TABLES {
         let file = with_list(table.section, &format!("[{}]", json_str(table.bad)));
         let edited = remove(&file, table.section, "gate", &[table.bad]).expect(table.section);
-        assert_eq!(value(&edited.text)[table.section]["gate"], serde_json::json!([]), "{}", table.section);
+        assert_eq!(value(&edited.text)[table.section], serde_json::json!({}), "{}", table.section);
 
         let file = with_list(table.section, &format!("[{}, {}]", json_str(table.bad), table.other_bad_json));
         let edited = remove(&file, table.section, "gate", &[table.bad]).expect(table.section);
@@ -698,8 +788,15 @@ fn a_first_pattern_is_added_and_removed_in_a_builder_entry() {
     );
 
     let removed = edit(&edited.text, EditVerb::Remove, "first", Some("two@example"), "gate", &["y*"]).expect("the edit is made");
-    assert_eq!(removed.lines, ["remote: builders[1].first.gate: - y*"]);
-    assert_eq!(removed.text, builders_laid_out(Some("[]")), "the list is left empty");
+    assert_eq!(
+        removed.lines,
+        [
+            "remote: builders[1].first.gate: - y*",
+            "remote: builders[1].first.gate: removed the empty list"
+        ]
+    );
+    let emptied = builders_laid_out(None).replace("\"y*\"\n        ]\n      }\n", "\"y*\"\n        ]\n      },\n      \"first\": {}\n");
+    assert_eq!(removed.text, emptied, "the section is left an empty object");
 }
 
 /// A file holding every kind of JSON value outside the list an edit touches, laid out as the rewrite lays it out.

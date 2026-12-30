@@ -913,7 +913,9 @@ A section's entries are the patterns of a command-matching list, the folder name
 
 With `--builder <host>` (a `builders` entry matched by host in ASCII case) the list is the entry's own, and only `repos`, `first`, `outputs` and `failureOutputs` exist there. The flat lists (`warmup`, `hooks`, `commits`, `sendBuild`) are not edited by it. A repo key and a section name match in any letter case, not ASCII's alone, as the router matches them, and keep their spelling; a missing repo or section is appended at the end.
 
-Removing the last pattern of a `repos` list, at the top level or in a builder entry, deletes the repo's key too, since an empty `repos` list matches nothing and says nothing. A remove from a `repos` list that is already empty deletes the key the same way, whatever pattern it names. In every other section it leaves `[]` and keeps the key, since an empty list there means something an absent one does not (an empty `outputs` list brings nothing back).
+Removing the last entry of a list, at the top level or in a builder entry, deletes the repo's key too, since an empty list reads as an absent one. A remove from a list that is already empty deletes the key the same way, whatever pattern it names. The section stays, as an empty object.
+
+`outputs` is the exception, since an empty list there brings nothing back and an absent one lets the built-in globs apply. Its emptied list stays `[]` while a `repos` list names the repo, the top-level one or any builder entry's, and goes with its key once none does.
 
 The file is rewritten as it stood: key order, indent (spaces or tabs), line ending, byte order mark and final newline are kept, and a file holding comments or trailing commas is refused, since a rewrite would drop them.
 
@@ -923,7 +925,7 @@ A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `critica
 
 A write that changes the file first makes a backup beside it, `remote.json.bak-[<tag>-]<yyyyMMddTHHmmssZ>` (UTC; `-2` to `-99` is appended when the name is taken), created new before the replace. `--tag` names the backup (1 to 40 of `A-Za-z0-9_-`) and is for `add` only. A no-op or a `--dry-run` makes no backup and writes nothing.
 
-Output on stdout, one line per pattern: `remote: <section>.<repo>: + <pattern>`, `remote: <section>.<repo>: - <pattern>`, `remote: <section>.<repo>: unchanged (already has <pattern>)` or `remote: <section>.<repo>: absent (no <pattern>)`, with `builders[<n>].<section>.<repo>` for a builder's list. A remove that deletes a `repos` key adds `remote: <section>.<repo>: removed the empty list`.
+Output on stdout, one line per pattern: `remote: <section>.<repo>: + <pattern>`, `remote: <section>.<repo>: - <pattern>`, `remote: <section>.<repo>: unchanged (already has <pattern>)` or `remote: <section>.<repo>: absent (no <pattern>)`, with `builders[<n>].<section>.<repo>` for a builder's list. A remove that deletes a repo's key adds `remote: <section>.<repo>: removed the empty list`.
 
 Then `remote: backup <path>` and `remote: wrote <path>`, or `remote: dry run; nothing written`. Adding a present pattern or removing an absent one is not an error (exit 0).
 
