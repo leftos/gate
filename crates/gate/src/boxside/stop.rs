@@ -6,9 +6,11 @@
 //! finds no job, and never another run's. It takes no lock.
 
 use std::io;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gate_args::BoxSeams;
 use gate_win32::{Job, NamedEvent, OpenedJob};
 use gate_wire::Payload;
 
@@ -22,6 +24,10 @@ pub(crate) const STOPPED: u32 = 124;
 const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How often it looks.
 const POLL: Duration = Duration::from_millis(100);
+/// The kill-misses seam's failure of a kill's first ending.
+const MISSED: &str = "--test-box-kill-misses makes the kill's first ending fail (test seam only)";
+/// `--test-box-kill-misses`, set once before the box's verb runs ([`set_kill_misses`]).
+static KILL_MISSES: OnceLock<bool> = OnceLock::new();
 /// The status of a stop that left processes behind or failed.
 const FAILED_STATUS: u32 = 1;
 
@@ -186,6 +192,31 @@ pub(crate) fn terminate_and_wait(job: &impl StoppableJob) -> io::Result<Ending> 
         if late.is_none() {
             late = terminated.err();
         }
+    }
+}
+
+/// Makes the first ending of every kill do nothing and fail when `seams` says so; called once, before the box's verb runs.
+pub(crate) fn set_kill_misses(seams: &BoxSeams) {
+    if let Some(misses) = seams.kill_misses {
+        KILL_MISSES.get_or_init(|| misses);
+    }
+}
+
+/// The first ending of a kill: [`terminate_and_wait`], or the failure `--test-box-kill-misses` puts in its place.
+fn first_ending(job: &impl StoppableJob) -> io::Result<Ending> {
+    if KILL_MISSES.get() == Some(&true) {
+        return Err(io::Error::other(MISSED));
+    }
+    terminate_and_wait(job)
+}
+
+/// Ends every process of `job` for a kill ([`terminate_and_wait`]), and once more at once when the first ending failed or
+/// left processes: before the drain and every line, which wait for a client that may take no more output. How the last
+/// ending went.
+pub(crate) fn end_for_kill(job: &impl StoppableJob) -> io::Result<Ending> {
+    match first_ending(job) {
+        Ok(ending) if ending.left == 0 => Ok(ending),
+        _ => terminate_and_wait(job),
     }
 }
 

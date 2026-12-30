@@ -3,21 +3,24 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::{Deref, DerefMut};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use gate_win32::StoppableProcess;
 use gate_wire::stamp::{Tag, is_process_line, unstamped};
 use serde_json::{Value, json};
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 use super::fixtures::SUITE_GIT_LONG_MS;
 use crate::support::{
-    Case, GIT_REDIRECTS, Outcome, Running, StderrCloser, shown, start_with_closable_stderr, start_with_closed_stdout, start_with_stdin,
+    Case, GIT_REDIRECTS, HANG_GUARD, Outcome, Running, StderrCloser, shown, start_with_closable_stderr, start_with_closed_stdout, start_with_stdin,
 };
 
 pub(super) const BOX_USAGE: &str = concat!(
@@ -326,4 +329,166 @@ pub(super) fn passed(outcome: &Outcome) -> Vec<&str> {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(!outcome.stderr.lines().any(|line| line.starts_with("gate: ")), "{outcome:?}");
     lines(&outcome.stdout)
+}
+
+/// Which of a box's two output streams a case leaves unread, as a stalled connection leaves it.
+#[derive(Clone, Copy)]
+pub(super) enum Unread {
+    Stdout,
+    Stderr,
+}
+
+impl Unread {
+    /// The fake-tool step that floods the stream.
+    pub(super) fn flooding_step(self) -> &'static str {
+        match self {
+            Unread::Stdout => "lines",
+            Unread::Stderr => "err-lines",
+        }
+    }
+}
+
+/// How many lines a flooding step is given: far more than any case reads.
+pub(super) const FLOOD_LINES: &str = "10000000";
+
+/// The text of a flood's lines.
+pub(super) fn flood() -> String {
+    "flood ".repeat(15)
+}
+
+/// The bytes waiting in a box's unread stream that say it is about full: std gives a child's pipe a buffer of 64 KiB, and
+/// a line of the flood is far shorter than the 4 KiB left out here.
+const ABOUT_FULL: u32 = 60 * 1024;
+
+/// The bytes the box wrote to its stream `pipe` that no one has read yet.
+fn unread_in(pipe: &impl AsRawHandle) -> u32 {
+    let mut waiting = 0;
+    // SAFETY: the pipe is borrowed open for the whole call; no buffer is given, so nothing is copied or taken out of it,
+    // and `waiting` is writable.
+    let peeked = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &raw mut waiting,
+            std::ptr::null_mut(),
+        )
+    };
+    // A pipe whose box has gone holds nothing more to wait for.
+    if peeked == 0 { 0 } else { waiting }
+}
+
+/// What a box said on the stream left unread and on the other one, and what the look made with the first about full
+/// found, `None` when the box ended before that.
+struct ReadLate {
+    left: Vec<u8>,
+    other: Vec<u8>,
+    looked: Option<bool>,
+}
+
+/// Reads `other` as the box `child` writes it and leaves `left` unread until it is about full and `look` has run, or
+/// until the box has ended; then reads `left` to its end.
+fn read_late(child: &mut Child, mut left: impl Read + AsRawHandle, mut other: impl Read + Send + 'static, look: impl FnOnce() -> bool) -> ReadLate {
+    let others = thread::spawn(move || {
+        let mut said = Vec::new();
+        other.read_to_end(&mut said).expect("the box's other stream is read");
+        said
+    });
+    let deadline = Instant::now() + HANG_GUARD;
+    let mut flooded = false;
+    while !flooded && child.try_wait().expect("the box can be waited for").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the box neither filled its unread stream nor ended within the hang guard"
+        );
+        thread::sleep(Duration::from_millis(5));
+        flooded = unread_in(&left) >= ABOUT_FULL;
+    }
+    let looked = flooded.then(look);
+    let mut said = Vec::new();
+    left.read_to_end(&mut said).expect("the box's unread stream is read");
+    ReadLate {
+        left: said,
+        other: others.join().expect("the other stream's reader does not panic"),
+        looked,
+    }
+}
+
+/// Whether the process whose pid is in `pid_file` ended within the hang guard.
+fn process_ended(pid_file: &Path) -> bool {
+    let pid = fs::read_to_string(pid_file).expect("the flooding process wrote its pid before it flooded");
+    // A process already gone has none to open.
+    StoppableProcess::open(pid.trim().parse().expect("the pid file holds a pid"))
+        .expect("the flooding process is looked for")
+        .is_none_or(|process| process.wait(HANG_GUARD).expect("the flooding process can be waited for"))
+}
+
+/// The box `call` with its stream `unread` left unread, as a stalled connection leaves it, while a process of its run,
+/// which writes its pid to `pid_file`, floods that stream: the box's readers block in their write, holding its output
+/// lock. With the stream about full, `hold` runs, and what it gives is held until the flooding process has ended; only
+/// then is the stream read and the box waited for. `None` when the box ended before the stream was about full: it ended
+/// the process first.
+pub(super) fn ended_while_unread<H>(case: &Case, call: BoxCall, (unread, pid_file): (Unread, &Path), hold: impl FnOnce() -> H) -> Option<Outcome> {
+    let BoxCall { mut command, request } = call;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the box starts");
+    send_request(&mut child.stdin.take().expect("stdin is piped"), &request);
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let look = || {
+        let held = hold();
+        let ended = process_ended(pid_file);
+        drop(held);
+        if !ended {
+            // Ends the run through its job, so a box that never ends the process leaves nothing running.
+            gate_box(case, "stop", &request, None);
+        }
+        ended
+    };
+    let (raw_stdout, raw_stderr, ended) = match unread {
+        Unread::Stdout => {
+            let read = read_late(&mut child, stdout, stderr, look);
+            (read.left, read.other, read.looked)
+        }
+        Unread::Stderr => {
+            let read = read_late(&mut child, stderr, stdout, look);
+            (read.other, read.left, read.looked)
+        }
+    };
+    let code = child.wait().expect("the box ends once its output is read").code();
+    let outcome = read_back(&Outcome {
+        code,
+        stdout: String::from_utf8_lossy(&raw_stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&raw_stderr).into_owned(),
+        raw_stdout,
+    });
+    assert!(
+        ended != Some(false),
+        "the process due to be ended ran on while the box's output was unread; the box said {}",
+        unflooded(&outcome)
+    );
+    ended.map(|_| outcome)
+}
+
+/// The stderr of `outcome` without the flood's lines, for a failure's message.
+pub(super) fn unflooded(outcome: &Outcome) -> String {
+    let kept: Vec<&str> = outcome.stderr.lines().filter(|line| !line.starts_with("flood ")).collect();
+    kept.join("\n")
+}
+
+/// What `run` gives the first time it gives something: a run whose process was ended before it filled the unread stream
+/// proves nothing, so a fresh one is made, up to the hang guard.
+pub(super) fn first_flooded<T>(mut run: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        if let Some(proof) = run() {
+            return proof;
+        }
+        assert!(Instant::now() < deadline, "no run proved its case until the hang guard");
+    }
 }

@@ -12,7 +12,7 @@ use crate::boxside::forward::{DRAIN, Forwarders};
 use crate::boxside::preflight;
 use crate::boxside::run::{Beat, CLOSED_STATUS, FAILED_STATUS, Launched, Of, StopSignal, WAIT_STEP, end_job, failed};
 use crate::boxside::stamping;
-use crate::boxside::stop::{Ending, terminate_and_wait};
+use crate::boxside::stop::{Ending, end_for_kill, terminate_and_wait};
 use crate::console::Console;
 use crate::remote::{peak_commit_line, status_line};
 use crate::resolve::{self, Environment};
@@ -35,11 +35,13 @@ use crate::boxside::run::{One, ended_whole, not_started};
 /// before the readers drain, so a leftover holding its output open costs no drain time, and before the outputs are
 /// listed. Under the box's ceiling, a command that passes it has its job ended, the readers drain, then the ceiling
 /// says the kill, and the run goes on as [`Ran::Killed`]; the ceiling's clock stops as the wait ends, and its adjusted
-/// line is said once the readers drained, but for a client gone or a wait that failed. A command that exited by itself
+/// line is said once the readers drained, but for a client gone or a wait that failed. The failures the ceiling met while
+/// it watched are said then too, first, but for a client gone ([`Ceiling::say_failures`]). A command that exited by itself
 /// has its whole exit code said in the status line after that, under a ceiling or not ([`status_line`]). The most memory
 /// the job had committed at once is said once the readers drained ([`say_peak_commit`]): right before the status line of
-/// a command that exited, and before the kill is said of one that was killed. Between the look that finds a kill and the
-/// end of the job nothing is written, so a client that takes no more output cannot keep the command from being ended.
+/// a command that exited, and before the kill is said of one that was killed. The looks for a kill write nothing and wait
+/// for no output lock, and neither does anything between the look that finds one and the last end of the job, a second
+/// after a first that failed included, so a client that takes no more output cannot keep the command from being ended.
 /// That look hands over the ceiling with the kill, so a kill is always said by the ceiling that found it.
 pub(super) fn watch(started: Started<'_, '_>, console: &mut Console) -> Result<Ran, u32> {
     watch_of(started, Of::Run, console)
@@ -72,8 +74,8 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
     ) {
         Ok(forwarders) => forwarders,
         Err(error) => {
-            let status = failed(console, &format!("cannot start reading the command's output: {error}"));
-            end_job(job, console);
+            let status = ended_and_failed(job, &format!("cannot start reading the command's output: {error}"), console);
+            say_failures(ceiling.as_ref(), console);
             return Err(status);
         }
     };
@@ -87,8 +89,8 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
     // No stop is looked for: a stop ends the command through its job, and the status it ends with passes.
     let waited = watched.wait(
         None,
-        |console| {
-            let kill = ceiling.as_mut()?.look(console)?;
+        |_| {
+            let kill = ceiling.as_mut()?.look()?;
             ceiling.take().map(|ceiling| (kill, ceiling))
         },
         console,
@@ -103,8 +105,8 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
             if watched.drained(console).is_err() {
                 return Ok(Ran::Gone);
             }
-            if let Some(ceiling) = ceiling.as_ref().filter(|_| for_the_run) {
-                ceiling.ended(console);
+            if let Some(ceiling) = &ceiling {
+                ceiling.ended(for_the_run, console);
             }
             // ssh passes on only the low byte of the box's exit, so the whole code goes to the client as a line.
             if for_the_run {
@@ -116,13 +118,24 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
         WaitEnd::Killed((kill, ceiling)) => {
             let ceiling = ceiling.closed();
             beat.adjusted.set(ceiling.adjusted_seconds());
-            Ok(killed(watched, kill, for_the_run.then_some((&ceiling, nonce)), beat, console))
+            Ok(killed(watched, kill, (&ceiling, for_the_run.then_some(nonce)), beat, console))
         }
         WaitEnd::ClientGone => {
             watched.client_gone(console);
             Ok(Ran::Gone)
         }
-        WaitEnd::Failed { status, .. } => Err(watched.wait_failed(status, console)),
+        WaitEnd::Failed { status, .. } => {
+            let status = watched.wait_failed(status, console);
+            say_failures(ceiling.as_ref(), console);
+            Err(status)
+        }
+    }
+}
+
+/// Says the failures `ceiling` kept ([`Ceiling::say_failures`]); nothing for a command under none.
+fn say_failures(ceiling: Option<&Ceiling<'_>>, console: &mut Console) {
+    if let Some(ceiling) = ceiling {
+        ceiling.say_failures(console);
     }
 }
 
@@ -149,32 +162,30 @@ pub(in crate::boxside) enum Ran {
     Killed(Kill),
 }
 
-/// The box's ceiling found the command of `watched` past a limit for `kill`: its job is ended and the readers drain
-/// ([`Watched::killed`]), a client gone meanwhile answered as [`Ran::Gone`], with no kill said; a job that still
-/// holds processes, or could not be ended, is ended once more. Nothing is written before the job is ended, so the
-/// command's end waits on no client. Then, for the ceiling and the run's nonce of `told`, the job's peak committed
-/// memory is said, unless the job could not be ended ([`say_peak_commit`]), and the ceiling says the kill, a note first
-/// when the job was still not ended: the client reads little past the kill tag, so the peak comes before it. The run
-/// goes on as [`Ran::Killed`], a kill whatever the ending left. With no `told`, a stage preparation's kill, nothing is
-/// said here: [`ended_whole`] says what the ending left.
+/// The box's ceiling found the command of `watched` past a limit for `kill`: its job is ended, once more when it still
+/// holds processes or could not be ended, and the readers drain ([`Watched::killed`]), a client gone meanwhile answered as
+/// [`Ran::Gone`], with no kill said. Nothing is written before the last of those ends, so the command's end waits on no
+/// client. Then the failures `ceiling` kept are said ([`Ceiling::say_failures`]) and, for a run, whose `nonce` is given,
+/// the job's peak committed memory, unless the job could not be ended ([`say_peak_commit`]), and the ceiling says the
+/// kill, a note first when the job was still not ended: the client reads little past the kill tag, so the peak comes
+/// before it. The run goes on as [`Ran::Killed`], a kill whatever the ending left. With no `nonce`, a stage preparation's
+/// kill, only the kept failures are said here: [`ended_whole`] says what the ending left.
 /// `--test-box-kill-leaves` stands in for what that last ending leaves.
-fn killed(watched: Watched<'_>, kill: Kill, told: Option<(&Ceiling<'_>, &str)>, beat: &Beat<'_>, console: &mut Console) -> Ran {
+fn killed(watched: Watched<'_>, kill: Kill, (ceiling, nonce): (&Ceiling<'_>, Option<&str>), beat: &Beat<'_>, console: &mut Console) -> Ran {
     let job = watched.job;
-    let seams = beat.seams;
-    let ending = match watched.killed(console) {
-        // The client went while the readers drained, before the kill was said: the closed connection is said instead.
-        Err(_) => return Ran::Gone,
-        Ok(Ok(ending)) if ending.left == 0 && seams.kill_leaves.is_none() => Ok(ending),
-        Ok(_) => terminate_and_wait(job),
+    // The client went while the readers drained, before the kill was said: the closed connection is said instead.
+    let Ok(ending) = watched.killed(console) else {
+        return Ran::Gone;
     };
-    let ending = match seams.kill_leaves {
+    let ending = match beat.seams.kill_leaves {
         Some(left) => Ok(Ending {
             left: usize::try_from(left).unwrap_or(usize::MAX),
             late: None,
         }),
         None => ending,
     };
-    if let Some((ceiling, nonce)) = told {
+    ceiling.say_failures(console);
+    if let Some(nonce) = nonce {
         if ending.is_ok() {
             say_peak_commit(job, beat, nonce, console);
         }
@@ -326,11 +337,7 @@ impl Watched<'_> {
                 // git's step ends its own job and says a terminate that failed with its own line.
                 let status = match self.watching {
                     Watching::Git => FAILED_STATUS,
-                    Watching::Command | Watching::Restore | Watching::Packages => {
-                        let status = failed(console, &why);
-                        end_job(self.job, console);
-                        status
-                    }
+                    Watching::Command | Watching::Restore | Watching::Packages => ended_and_failed(self.job, &why, console),
                 };
                 Some(WaitEnd::Failed { status, why })
             }
@@ -357,13 +364,13 @@ impl Watched<'_> {
         Ok(())
     }
 
-    /// The box's ceiling found the process past a limit: its job is ended first, then the readers drain as
-    /// [`Forwarders::drain`] does — up to [`DRAIN`], and past it up to its hang guard for a reader that is only
-    /// behind; how the ending went, which the ceiling says. A write to the box's own output that failed meanwhile
-    /// answers [`CLOSED_STATUS`], and a leftover process still holding the output open is said, as
-    /// [`Watched::drained`] does.
+    /// The box's ceiling found the process past a limit: its job is ended first, and once more at once when it still
+    /// holds processes or could not be ended ([`end_for_kill`]). Then the readers drain as [`Forwarders::drain`] does — up
+    /// to [`DRAIN`], and past it up to its hang guard for a reader that is only behind; how the last ending went, which the
+    /// ceiling says. A write to the box's own output that failed meanwhile answers [`CLOSED_STATUS`], and a leftover
+    /// process still holding the output open is said, as [`Watched::drained`] does.
     pub(in crate::boxside) fn killed(self, console: &mut Console) -> Result<io::Result<Ending>, u32> {
-        let ending = terminate_and_wait(self.job);
+        let ending = end_for_kill(self.job);
         let drained = self.forwarders.drain(DRAIN);
         if drained.client_gone {
             return Err(closed_connection(self.job, ending, console));
@@ -395,6 +402,19 @@ impl Watched<'_> {
         }
         status
     }
+}
+
+/// Ends the job of a process the box can no longer watch, once more at once when the first ending failed or left
+/// processes ([`end_for_kill`]), then says the box's own failure `problem` and what the ending left: nothing is written
+/// while the job may still run, so a client that takes no more output cannot keep it alive. Status 1.
+fn ended_and_failed(job: &Job, problem: &str, console: &mut Console) -> u32 {
+    let ending = end_for_kill(job);
+    let status = failed(console, problem);
+    match ending {
+        Ok(ending) => ending.say(job.name(), console),
+        Err(error) => stamping::err(console, &format!("gate: and could not terminate the job {}: {error}", job.name())),
+    }
+    status
 }
 
 /// The answer to a run whose client closed the connection, its job's `ending` already decided and its readers already

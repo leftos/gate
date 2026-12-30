@@ -71,6 +71,7 @@ pub(crate) fn answer(request: &BoxRequest, console: &mut Console) -> u32 {
     let seams = &request.seams;
     // Before any verb runs git, so every git step of this box takes the seam's bound.
     preflight::set_git_limit(seams);
+    stop::set_kill_misses(seams);
     // Before any verb touches a file, so this box, unlike the PC, waits while Windows is short of memory.
     short_memory::wait_here(seams);
     match request.verb {

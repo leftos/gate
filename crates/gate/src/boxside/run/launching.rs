@@ -116,7 +116,7 @@ pub(super) fn command(request: &Request<'_>, one: &One<'_>, beat: &Beat<'_>, con
         spoken: escaped(&one.words.join(" ")),
         nonce: request.nonce,
     };
-    let ceiling = Ceiling::begin(spec, &job, beat.lock, beat.seams, console).map(|ceiling| ceiling.rewriting(reading.as_ref(), console));
+    let ceiling = Ceiling::begin(spec, &job, beat.lock, beat.seams).map(|ceiling| ceiling.rewriting(reading.as_ref()));
     let started = Started {
         job: &job,
         launched,

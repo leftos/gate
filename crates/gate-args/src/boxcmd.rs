@@ -15,7 +15,8 @@
 //! wait lasts `n` ms), `--test-box-sampler-fail true|false`, `--test-box-free-percent <1-100>`,
 //! `--test-box-drain-lease-ms <n>`, `--test-box-drain-lapse-ms <n>`, `--test-box-drain-lock-ms <n>`, `--test-box-now <unix s>`,
 //! `--test-box-lock-wait-ms <n>`, `--test-box-drain-readable-only true|false`,
-//! `--test-box-kill-leaves <n>`, `--test-box-start-shift-ms <i64>`, `--test-probe-limit-ms <n>`, `--test-probe-drain-ms <n>`,
+//! `--test-box-kill-leaves <n>`, `--test-box-kill-misses true|false` (the Windows box's alone),
+//! `--test-box-start-shift-ms <i64>`, `--test-probe-limit-ms <n>`, `--test-probe-drain-ms <n>`,
 //! `--test-box-desktop <fault>`, `--test-box-desktop-session <state>`, `--test-box-desktop-mutex <name>`, `--test-box-desktop-ms <n>`,
 //! `--test-box-desktop-message-ms <n>` and `--test-box-register ok|fail`, `--test-box-root-walk-stop <folder>`,
 //! `--test-box-git-limit <step>:<ms>`, `--test-box-git-armed-by <path>`, `--test-box-git-long-ms <ms>`, `--test-box-gone-reached <path>`,
@@ -302,6 +303,9 @@ enum Seam {
     /// `--test-box-kill-leaves <n>`: how many processes the ending of a job the ceiling killed, and of the
     /// Windows box's dotnet tool restore's job, reports left.
     KillLeaves,
+    /// `--test-box-kill-misses true|false`: the first ending of a job the Windows box's ceiling killed, and of a git step's
+    /// job the box ends, does nothing and fails.
+    KillMisses,
     /// `--test-box-start-shift-ms <i64>`: how far `gate box run` shifts its recorded start, earlier when positive.
     StartShiftMs,
     /// `--test-probe-limit-ms <n>`: how long the preflight's tool probes may take together.
@@ -400,6 +404,7 @@ impl Seam {
             "--test-box-now" => Some(Seam::Now),
             "--test-box-drain-readable-only" => Some(Seam::DrainReadableOnly),
             "--test-box-kill-leaves" => Some(Seam::KillLeaves),
+            "--test-box-kill-misses" => Some(Seam::KillMisses),
             "--test-box-start-shift-ms" => Some(Seam::StartShiftMs),
             "--test-probe-limit-ms" => Some(Seam::ProbeLimitMs),
             "--test-probe-drain-ms" => Some(Seam::ProbeDrainMs),
@@ -460,6 +465,7 @@ impl Seam {
             Seam::Now => "--test-box-now",
             Seam::DrainReadableOnly => "--test-box-drain-readable-only",
             Seam::KillLeaves => "--test-box-kill-leaves",
+            Seam::KillMisses => "--test-box-kill-misses",
             Seam::StartShiftMs => "--test-box-start-shift-ms",
             Seam::ProbeLimitMs => "--test-probe-limit-ms",
             Seam::ProbeDrainMs => "--test-probe-drain-ms",
@@ -532,7 +538,7 @@ fn seams(words: &mut Peekable<impl Iterator<Item = OsString>>, problems: &mut Ve
 /// probe limit, the probe drain, the desktop waits, the desktop message limit and the long git steps' bound, a step and
 /// whole milliseconds above 0 after its last `:` for the git limit, `fail-before` for the console, `refused` for the
 /// token, any path for the park, the git bound's arm and the gone mark, whole bytes above 0 for the outputs, the inputs
-/// and the LFS budgets, `true` or `false` for the sampler's failure, a whole percent from 1 to 100 for the free share, a
+/// and the LFS budgets, `true` or `false` for the sampler's failure and for the kill that misses, a whole percent from 1 to 100 for the free share, a
 /// whole count above 0 for the processes a kill leaves, a signed whole number of milliseconds the clock can shift by for
 /// the run's start shift, one of the desktop faults for the desktop, one of the session states for the desktop session,
 /// 1 to 64 letters, digits and `-` for the desktop mutex, `ok` or `fail` for the registration, any key path for the netfx
@@ -572,6 +578,7 @@ fn set_seam(seams: &mut BoxSeams, seam: Seam, value: Result<Option<String>, Prob
             };
         }
         Seam::KillLeaves => seams.kill_leaves = Some(crate::values::above_zero(name, &value)?),
+        Seam::KillMisses => seams.kill_misses = Some(crate::values::true_or_false(name, &value)?),
         Seam::StartShiftMs => seams.start_shift_ms = Some(crate::values::start_shift_ms(name, &value)?),
         Seam::ProbeLimitMs => seams.probe_limit_ms = Some(crate::values::above_zero(name, &value)?),
         Seam::ProbeDrainMs => seams.probe_drain_ms = Some(crate::values::above_zero(name, &value)?),

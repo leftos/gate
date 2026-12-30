@@ -931,7 +931,7 @@ fn the_remote_snapshot_age_seam_takes_whole_milliseconds_above_0_with_the_transp
 #[cfg(feature = "test-seams")]
 #[test]
 fn box_seams_of_the_ceiling_refuse_a_bad_missing_or_repeated_value() {
-    let rows: [(&[&str], &[&str]); 15] = [
+    let rows: [(&[&str], &[&str]); 18] = [
         (
             &["box", "--test-box-kill-leaves", "0", "run", "--stdin"],
             &["gate: --test-box-kill-leaves must be a whole number above 0, got '0'"],
@@ -949,6 +949,18 @@ fn box_seams_of_the_ceiling_refuse_a_bad_missing_or_repeated_value() {
             &["gate: --test-box-kill-leaves is given twice"],
         ),
         (&["box", "run", "--test-box-kill-leaves", "1", "--stdin"], &[BOX_USAGE]),
+        (
+            &["box", "--test-box-kill-misses", "maybe", "run", "--stdin"],
+            &["gate: --test-box-kill-misses takes true or false, got 'maybe'"],
+        ),
+        (
+            &["box", "--test-box-kill-misses=", "run", "--stdin"],
+            &["gate: --test-box-kill-misses needs a value"],
+        ),
+        (
+            &["box", "--test-box-kill-misses", "true", "--test-box-kill-misses=false", "run", "--stdin"],
+            &["gate: --test-box-kill-misses is given twice"],
+        ),
         (
             &["box", "--test-box-sample-ms", "0", "run", "--stdin"],
             &["gate: --test-box-sample-ms must be a whole number above 0, got '0'"],
@@ -1011,6 +1023,8 @@ fn box_seams_of_the_ceiling_are_read_before_the_verb() {
             "--test-box-free-percent",
             "5",
             "--test-box-kill-leaves=3",
+            "--test-box-kill-misses",
+            "true",
             "run",
             "--stdin"
         ]),
@@ -1021,6 +1035,7 @@ fn box_seams_of_the_ceiling_are_read_before_the_verb() {
                 sampler_fail: true,
                 free_percent: Some(5),
                 kill_leaves: Some(3),
+                kill_misses: Some(true),
                 ..BoxSeams::default()
             },
             root: None,
@@ -2130,6 +2145,7 @@ fn box_seam_console_and_park_launch_are_unknown_words_without_the_feature() {
         ("--test-box-sampler-fail", "true"),
         ("--test-box-free-percent", "5"),
         ("--test-box-kill-leaves", "1"),
+        ("--test-box-kill-misses", "true"),
         ("--test-box-drain-lease-ms", "500"),
         ("--test-box-drain-lapse-ms", "60000"),
         ("--test-box-drain-lock-ms", "50"),

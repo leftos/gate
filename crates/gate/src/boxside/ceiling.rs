@@ -38,8 +38,9 @@ pub(super) struct Spec<'a> {
     pub(super) nonce: &'a str,
 }
 
-/// The watch of one command under the box's ceiling: the pure watch, the job it reads, the lock its lines take, and
-/// when it samples next.
+/// The watch of one command under the box's ceiling: the pure watch, the job it reads, the lock its end lines take, and
+/// when it samples next. While it watches it writes nothing and takes no output lock, so a client that takes no more
+/// output cannot keep a look from finding the kill: a failure met meanwhile is kept, for [`Ceiling::say_failures`].
 pub(super) struct Ceiling<'a> {
     watch: Watch,
     /// The end of a critical run's command, looked at before the watch's own.
@@ -55,6 +56,8 @@ pub(super) struct Ceiling<'a> {
     nonce: &'a str,
     /// The ceiling reading the command reads, rewritten after each sample; `None` when it is given none.
     reading: Option<&'a CeilingReading>,
+    /// The lines of the failures met while watching, in order, not said yet.
+    failures: Vec<String>,
 }
 
 /// Where a sample's system times come from.
@@ -100,14 +103,13 @@ impl<'a> Ceiling<'a> {
     /// The watch of the command just started in `job`, beginning now, or `None` for a run with no ceiling; a critical run
     /// always has one ([`Wall`]). Its machine
     /// is every core of the builder at normal priority, as a heavy local gate's. A first read that fails is the
-    /// sampler's failure, said under `lock`: from then on only the backstop is read.
-    pub(super) fn begin(spec: Spec<'a>, job: &'a Job, lock: &'a OutputLock, seams: &BoxSeams, console: &mut Console) -> Option<Ceiling<'a>> {
+    /// sampler's failure, kept with an unreadable processor count's: from then on only the backstop is read. The command
+    /// is already running, so nothing is said here and `lock`, which the end lines take, is not taken.
+    pub(super) fn begin(spec: Spec<'a>, job: &'a Job, lock: &'a OutputLock, seams: &BoxSeams) -> Option<Ceiling<'a>> {
         let wall = spec.hold_left.map(|left| Wall::of(spec.timeout, left));
         let timeout = wall.map(Wall::seconds).or(spec.timeout)?;
-        let processors = {
-            let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            crate::wait::processors(console)
-        };
+        let mut failures = Vec::new();
+        let processors = processors(&mut failures);
         let machine = crate::watch::machine(Slot::Heavy, processors);
         let config = Config {
             timeout,
@@ -146,6 +148,7 @@ impl<'a> Ceiling<'a> {
             spoken: spec.spoken,
             nonce: spec.nonce,
             reading: None,
+            failures,
         };
         if let Sampler::Synthetic(synthetic) = &mut ceiling.sampler {
             synthetic.job_cpu = job_cpu;
@@ -153,7 +156,7 @@ impl<'a> Ceiling<'a> {
         ceiling.next = ceiling.period;
         if let Err(error) = first {
             let line = ceiling.watch.sampler_failed(&error.to_string());
-            ceiling.say(console, &[line]);
+            ceiling.failures.push(line);
         }
         Some(ceiling)
     }
@@ -161,22 +164,22 @@ impl<'a> Ceiling<'a> {
     /// This watch, rewriting the command's ceiling reading `reading` after each sample, when it has one. A first read
     /// that already failed rewrites it at once, its seconds `null`, rather than a period later; the command, already
     /// running, may read `0.0` before this write. A watch whose sampler reads writes nothing here, its reading already
-    /// saying `0.0`.
-    pub(super) fn rewriting(mut self, reading: Option<&'a CeilingReading>, console: &mut Console) -> Self {
+    /// saying `0.0`. A write that failed is kept.
+    pub(super) fn rewriting(mut self, reading: Option<&'a CeilingReading>) -> Self {
         self.reading = reading;
         // The command is already running and may hold the file, so the move is retried.
         if let Some(reading) = reading.filter(|_| self.watch.sampler_has_failed()) {
-            reading.rewrite_retried(None, |line| self.say(console, &[line.to_owned()]));
+            reading.rewrite_retried(None, |line| self.failures.push(line.to_owned()));
         }
         self
     }
 
     /// One look while the command runs: a sample once its period has passed, then the kill that holds now, if any.
-    pub(super) fn look(&mut self, console: &mut Console) -> Option<Kill> {
+    pub(super) fn look(&mut self) -> Option<Kill> {
         let began = self.started.elapsed();
         if began >= self.next {
             self.next = began + self.period;
-            self.take_sample(began, console);
+            self.take_sample(began);
         }
         let ran = self.started.elapsed();
         match self.wall {
@@ -232,12 +235,26 @@ impl<'a> Ceiling<'a> {
         }
     }
 
-    /// The command exited and its readers drained: says the load-adjusted seconds under the box's output lock, unless
-    /// the sampler failed.
-    pub(super) fn ended(&self, console: &mut Console) {
-        if let Some(line) = self.adjusted() {
+    /// The command exited and its readers drained: says the failures kept ([`Ceiling::say_failures`]), then, when it is
+    /// the run's own command (`for_the_run`), the load-adjusted seconds under the box's output lock, unless the sampler
+    /// failed.
+    pub(super) fn ended(&self, for_the_run: bool, console: &mut Console) {
+        self.say_failures(console);
+        if let Some(line) = self.adjusted().filter(|_| for_the_run) {
             let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
             stamping::protocol(console, &line);
+        }
+    }
+
+    /// Says the failures met while watching, in one hold of the box's output lock, so no other line lands between them:
+    /// called once the command's job is ended and its readers drained, before its end's own lines.
+    pub(super) fn say_failures(&self, console: &mut Console) {
+        if self.failures.is_empty() {
+            return;
+        }
+        let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        for line in &self.failures {
+            stamping::err(console, line);
         }
     }
 
@@ -253,18 +270,18 @@ impl<'a> Ceiling<'a> {
     }
 
     /// Takes the sample whose reads begin at `began`, or, once the sampler has failed, brings the watch's wall time up
-    /// to it; a sample that fails is the sampler's failure, said. The ceiling reading is then rewritten with the seconds
-    /// the clock reached, `null` once the sampler has failed.
-    fn take_sample(&mut self, began: Duration, console: &mut Console) {
-        self.sample_once(began, console);
+    /// to it; a sample that fails is the sampler's failure, kept. The ceiling reading is then rewritten with the seconds
+    /// the clock reached, `null` once the sampler has failed, a write that failed kept too.
+    fn take_sample(&mut self, began: Duration) {
+        self.sample_once(began);
         if let Some(reading) = self.reading {
             // Both figures of the reading come from the sample just taken.
-            reading.rewrite(self.adjusted_seconds(), |line| self.say(console, &[line.to_owned()]));
+            reading.rewrite(self.adjusted_seconds(), |line| self.failures.push(line.to_owned()));
         }
     }
 
     /// The pass of [`Ceiling::take_sample`] that moves the clock.
-    fn sample_once(&mut self, began: Duration, console: &mut Console) {
+    fn sample_once(&mut self, began: Duration) {
         if self.watch.sampler_has_failed() {
             self.watch.wall_only(began, false);
             return;
@@ -273,7 +290,7 @@ impl<'a> Ceiling<'a> {
             Ok(sample) => self.watch.sample(&sample),
             Err(error) => {
                 let line = self.watch.sampler_failed(&error.to_string());
-                self.say(console, &[line]);
+                self.failures.push(line);
                 self.watch.wall_only(began, false);
             }
         }
@@ -305,14 +322,17 @@ impl<'a> Ceiling<'a> {
             waiting: None,
         })
     }
+}
 
-    /// Says `lines` on stderr in one hold of the box's output lock, so no other line lands between them.
-    fn say(&self, console: &mut Console, lines: &[String]) {
-        let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        for line in lines {
-            stamping::err(console, line);
-        }
-    }
+/// The machine's logical processors; a count that cannot be read is taken as 1, its line added to `failures`.
+fn processors(failures: &mut Vec<String>) -> usize {
+    std::thread::available_parallelism().map_or_else(
+        |error| {
+            failures.push(format!("gate: cannot read the processor count: {error}; counting 1"));
+            1
+        },
+        std::num::NonZero::get,
+    )
 }
 
 /// The system's times and the job's CPU at the command's start, as `sampler` reads them.

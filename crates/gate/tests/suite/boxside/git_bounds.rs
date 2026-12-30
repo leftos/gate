@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::calls::{
-    Folders, QUIET_HEARTBEAT_MS, ReadBack, bare_box_call, box_call, ended_within, gate_box, passed, path_for_run, path_with_git, payload,
+    Folders, QUIET_HEARTBEAT_MS, ReadBack, Unread, bare_box_call, box_call, ended_while_unread, ended_within, first_flooded, gate_box, passed,
+    path_for_run, path_with_git, payload, unflooded,
 };
 use super::fixtures::{ARMED_LIMIT_MS, PARKED_GIT_GUARD, field, pair_payload, pair_snapshot, renamed, run_box, snapshot, wait_until_gone};
 use super::stubs::{
@@ -238,6 +239,47 @@ fn box_run_names_the_processes_a_bounded_git_step_still_ran() {
     assert!(outcome.stderr.lines().any(|line| line.starts_with(&named)), "{named}: {outcome:?}");
     wait_until_gone(pid);
     wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// Asserts that a box run with `seams` before its verb, its stderr unread while its checkout floods it, has the checkout
+/// ended at its bound, and says what it still ran and then the step's failure once the output moves again.
+fn assert_bound_ends_a_flooding_checkout(name: &str, seams: &[&str]) {
+    let (outcome, pid) = first_flooded(|| {
+        let case = Case::new(name);
+        let flooding = case.folder().join("flooding");
+        let (payload, path) = run_with_git_doing(&case, &[("checkout", Does::Flood(&flooding))]);
+        let limit = format!("checkout:{ARMED_LIMIT_MS}");
+        let armed = shown(&flooding);
+        let mut words = vec!["box", "--test-box-git-limit", &limit, "--test-box-git-armed-by", &armed];
+        words.extend_from_slice(seams);
+        words.push("run");
+        let mut call = box_call(&case, &words, &self::payload(&payload));
+        call.env("PATH", path);
+        let outcome = ended_while_unread(&case, call, (Unread::Stderr, &flooding), || ())?;
+        Some((outcome, parked_pid_ended(&flooding)))
+    });
+
+    let said = unflooded(&outcome);
+    assert_eq!(outcome.code, Some(1), "{said}");
+    let place = |start: &str| said.lines().position(|line| line.starts_with(start));
+    let named = place(&format!("gate: remote git checkout still ran at its bound: fake-tool.exe pid {pid}, "));
+    let failed = place("gate: remote checkout failed: git did not answer within 2 s");
+    assert!(named.is_some() && named < failed, "what still ran, then the step's failure: {said}");
+    assert!(!said.contains("could not stop job"), "the step was ended: {said}");
+}
+
+/// A git step the bound ends is ended while the box's stderr is unread: what the step still ran is listed before the end
+/// and said after it, so a client that takes no more output keeps no hung step running.
+#[test]
+fn a_git_step_s_bound_ends_it_while_the_box_s_stderr_is_unread() {
+    assert_bound_ends_a_flooding_checkout("box_run_git_bound_unread", &[]);
+}
+
+/// A git step whose first ending failed is ended once more at once, not after the drain and its lines, which wait for a
+/// client that takes no more output.
+#[test]
+fn a_git_step_s_second_end_waits_on_no_write_while_the_box_s_stderr_is_unread() {
+    assert_bound_ends_a_flooding_checkout("box_run_git_kill_misses", &["--test-box-kill-misses", "true"]);
 }
 
 /// `--test-box-git-long-ms` bounds a long git step no `--test-box-git-limit` names: the parked checkout is ended at

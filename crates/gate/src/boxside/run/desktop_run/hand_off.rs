@@ -255,7 +255,7 @@ pub(super) fn hand_off(here: &Here<'_, '_>, console: &mut Console) -> Result<Ran
         spoken: escaped(&here.one.words.join(" ")),
         nonce: here.request.nonce,
     };
-    let ceiling = Ceiling::begin(spec, &job, beat.lock, beat.seams, console);
+    let ceiling = Ceiling::begin(spec, &job, beat.lock, beat.seams);
     let started = Started {
         job: &job,
         launched,

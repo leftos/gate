@@ -27,7 +27,8 @@
 //! reads it the same way until its text holds `"adjusted_s":null`, and prints `env-file-null: <path> never read null`
 //! and ends the run 1 when it has not after 300 s; both read a refused read again until their bound;
 //! `bytes <hex>` writes the bytes the hex digits spell to stdout as they are, with no line feed added; `lines <n> <text>` prints n lines on
-//! stdout, the i-th `<text><i>` counting from 1; `pid` prints `pid <its own pid>` on stdout; `session` prints
+//! stdout, the i-th `<text><i>` counting from 1, and `err-lines <n> <text>` prints them on stderr;
+//! `pid` prints `pid <its own pid>` on stdout; `session` prints
 //! `session <its session id>`, `priority` prints `priority 0x<its priority class>` from `GetPriorityClass`, and
 //! `cwd` prints `cwd <its working folder>`, each on stdout; `mark <path>` adds the line `run` to the file at the path,
 //! creating it when missing, so a case can count how many times its command ran;
@@ -157,7 +158,7 @@ fn run(args: &[OsString]) -> Result<i32, String> {
                 stdout.flush().map_err(|error| write_failed(&error))?;
                 writeln!(io::stderr().lock(), "{}", operand(&mut steps, "err")?).map_err(|error| write_failed(&error))?;
             }
-            "lines" => lines(&mut steps, &mut stdout)?,
+            "lines" => lines("lines", &mut steps, &mut stdout)?,
             "sleep" => {
                 let text = operand(&mut steps, "sleep")?;
                 let ms: u64 = text.parse().map_err(|_| format!("sleep takes milliseconds, got '{text}'"))?;
@@ -239,7 +240,7 @@ fn run(args: &[OsString]) -> Result<i32, String> {
 /// The steps a stand-in for the box's MSYS keeper and the command watching it take: `echo`, `swallow`, `pid-to` and
 /// `alive`; `commit`, which does nothing, so a copy named `git.exe` stands in for `git commit`; and `hook-impl`, which
 /// marks `local-hooks.ran` beside this program and says `fake-tool: hook-impl ran` on stderr, its words after it
-/// skipped; and the later steps `commit-mib`, `run-each` and `desktop-name-to`; any other step is unknown.
+/// skipped; and the later steps `commit-mib`, `run-each`, `desktop-name-to` and `err-lines`; any other step is unknown.
 fn keeper_step<'a>(step: &str, steps: &mut impl Iterator<Item = &'a OsString>, stdout: &mut impl Write) -> Result<(), String> {
     match step {
         "commit" => Ok(()),
@@ -257,6 +258,7 @@ fn keeper_step<'a>(step: &str, steps: &mut impl Iterator<Item = &'a OsString>, s
         "commit-mib" => commit_mib(&operand(steps, "commit-mib")?),
         "run-each" => run_each(&operand(steps, "run-each")?),
         "desktop-name-to" => desktop_name_to(&operand(steps, "desktop-name-to")?),
+        "err-lines" => lines(step, steps, &mut io::stderr().lock()),
         other => Err(format!("unknown step '{other}'")),
     }
 }
@@ -548,13 +550,14 @@ fn token(stdout: &mut impl Write) -> Result<(), String> {
     .map_err(|error| write_failed(&error))
 }
 
-/// The `lines <n> <text>` step: prints n lines on stdout, the i-th `<text><i>` counting from 1.
-fn lines<'a>(steps: &mut impl Iterator<Item = &'a OsString>, stdout: &mut impl Write) -> Result<(), String> {
-    let text = operand(steps, "lines")?;
-    let count: u32 = text.parse().map_err(|_| format!("lines takes a count, got '{text}'"))?;
-    let line = operand(steps, "lines")?;
+/// The `lines <n> <text>` step, or its twin `err-lines`, as `name` says: prints n lines on `out`, the i-th
+/// `<text><i>` counting from 1.
+fn lines<'a>(name: &str, steps: &mut impl Iterator<Item = &'a OsString>, out: &mut impl Write) -> Result<(), String> {
+    let text = operand(steps, name)?;
+    let count: u32 = text.parse().map_err(|_| format!("{name} takes a count, got '{text}'"))?;
+    let line = operand(steps, name)?;
     for number in 1..=count {
-        writeln!(stdout, "{line}{number}").map_err(|error| write_failed(&error))?;
+        writeln!(out, "{line}{number}").map_err(|error| write_failed(&error))?;
     }
     Ok(())
 }

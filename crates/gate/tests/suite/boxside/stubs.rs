@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::calls::{BoxCall, ReadBack, bare_box_call, box_call, ended_within, git_folder, path_for_run, payload};
+use super::calls::{BoxCall, FLOOD_LINES, ReadBack, Unread, bare_box_call, box_call, ended_within, flood, git_folder, path_for_run, payload};
 use super::fixtures::{PARKED_GIT_GUARD, counter, counter_lines, field, run_box, snapshot};
 use crate::support::{Case, FAKE_TOOL, GATE, Outcome, Running, box_payload, shown};
 
@@ -28,6 +28,9 @@ pub(super) enum Does<'a> {
     Park(&'a Path),
     /// Runs the real git the first time and parks as [`Does::Park`] does from the second time on.
     ParkSecond(&'a Path),
+    /// Starts fake-tool, which writes its pid to the path and floods stderr, so with the box's stderr unread only the
+    /// box's end of the step ends it.
+    Flood(&'a Path),
     /// Makes `<go>.parked`, waits for the go file `go`, then makes `<go>.ran` and runs the real git: a case sees the step
     /// ran to its end after the go.
     WaitFor(&'a Path),
@@ -67,6 +70,12 @@ pub(super) fn stub_git_doing(stub: &Path, rules: &[(&str, Does<'_>)]) {
                     park(parked)
                 )
             }
+            Does::Flood(pid) => format!(
+                "\"{FAKE_TOOL}\" pid-to \"{}\" {} {FLOOD_LINES} \"{}\"\r\nexit /b 1\r\n",
+                shown(pid),
+                Unread::Stderr.flooding_step(),
+                flood()
+            ),
             Does::WaitFor(go) => format!(
                 concat!(
                     "echo.>\"{parked}\"\r\n:wait{at}\r\nif exist \"{go}\" goto went{at}\r\nping -n 2 127.0.0.1 >nul\r\ngoto wait{at}\r\n",

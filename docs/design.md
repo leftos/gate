@@ -5152,7 +5152,7 @@ The box seams go in any order before the verb, each also as `--<seam>=<value>`. 
 
 The box's ceiling has three seams: `--test-box-sample-ms <n>` replaces the 5 s sample period, in milliseconds, `--test-box-sampler-fail true|false` makes every sample fail (`true`), so only the backstop watches and no adjusted line is said, and `--test-box-free-percent <1-100>` makes the samples find that share of the machine free, so the load-adjusted clock runs at that share of wall time.
 
-`--test-box-kill-leaves <n>` stands in for the number of processes the last ending of a ceiling or backstop kill leaves (a whole number above 0), so the box says its note for a job that is still not ended. It stands in the same way for the ending of the Windows box's dotnet tool restore job.
+`--test-box-kill-leaves <n>` stands in for the number of processes the last ending of a ceiling or backstop kill leaves (a whole number above 0), so the box says its note for a job that is still not ended; only the count it says is replaced, and the job is ended as ever. It stands in the same way for the ending of the Windows box's dotnet tool restore job. `--test-box-kill-misses true|false`, the Windows box's alone, makes the first ending of a ceiling or backstop kill, and of a git step the box ends, do nothing and fail (`true`), so the box ends the job a second time.
 
 `--test-box-git-limit <step>:<ms>` replaces the bound of the one git step it names (as the box's lines name it, `checkout`, `git init --bare`, `push lib`) with `ms` milliseconds, every other step keeping its own; a value that is not `<step>:<ms>` with `ms` a whole number above 0 is `gate: --test-box-git-limit must be <step>:<ms>, got '<value>'`.
 
@@ -5282,7 +5282,9 @@ Built verbs:
 
   A git that does not answer in time is ended with its process tree and the step says `gate: remote <step> failed: git did not answer within <n> s` and exits 1 (a sync-back step says it in the `gate: remote sync-back failed: <message>` form, after the command). A git that cannot be waited on says `gate: remote <step> failed: cannot wait for git: <error>`.
 
-  A git step that ends with processes left in its job says a line naming the step, and one whose job could not be terminated says `gate: remote could not stop job git <step>: <error>`.
+  A git step that ends with processes left in its job says a line naming the step, and one whose job could not be terminated says `gate: remote could not stop job git <step>: <error>`. The box ends the job a second time at once when the first ending failed or left processes, so either line is said only of the second.
+
+  At its bound the box reads what the step's job still runs before it ends it, and says the `gate: remote git <step> still ran …` lines, or `gate: remote could not list job git <step>: <error>`, only once it is ended: after git's drained output and any `could not stop job` line, before the step's failure line.
 
   While a git step waits, the box probes stderr, so a client that is gone ends it: the run exits 255, a `git clean` after a failed checkout included. A `git clean` that exits 255 by itself is the clean's failure (`gate: remote clean failed (status 255)`), not a gone client.
 
@@ -5407,19 +5409,23 @@ Built verbs:
 
   Its kill line is `gate: TIMED OUT on <host> after <n> s (wall <w> s, machine free <p>% on average); killed <command> and its children`, preceded by `gate: a critical run may hold a builder for 600 s; ended` when the 600 s ended it, with the tag `timed-out` and exit 124. When the 600 s are over before a command starts, it is not started: `gate: a critical run may hold a builder for 600 s; they passed before the command started`, and the run fails with status 1.
 
-  At a kill the box writes nothing of its own before the job is ended. It ends the job and drains the command's output first, then says, in order, the peak commit line, the kill line, `gate-remote-killed: <nonce> timed-out|backstop` and the adjusted line `gate-remote-adjusted: <nonce> <s.sss>`, and exits 124. It makes no back commit (`refs/gate-back/<key>`).
+  At a kill the box writes nothing of its own before the job is ended. It ends the job and drains the command's output first, then says, in order, any failure lines kept while it watched (below), the peak commit line, the kill line, `gate-remote-killed: <nonce> timed-out|backstop` and the adjusted line `gate-remote-adjusted: <nonce> <s.sss>`, and exits 124. It makes no back commit (`refs/gate-back/<key>`).
 
   After a ceiling kill (`timed-out`), while at least the larger of 60 s and the ceiling remains before the box's estimate of the client's backstop (its own `run` start plus 5 x the payload's `Timeout` plus 60 s), when outputs were asked and the failed run's set is not empty, it then packs that set as a failed command's ([Outputs](#the-box-side)) and says its `gate-remote-outputs-size:` and `gate-remote-outputs:` lines after the tag, even when the kill left a process running; the status stays 124 whatever the pack gives.
 
   A backstop kill, or a ceiling kill past that margin, packs nothing and says no outputs line, so the client's own backstop never cuts a pack short.
 
-  When ending the job fails or leaves processes, the box tries once more to end it. If the job is still not ended, it says, before the kill line, `gate: note: the box's ceiling|backstop kill left <n> process(es) running in job <job>` (or `gate: note: the box's ceiling|backstop kill could not end job <job>: <error>`), then the kill line, the tag and the adjusted line as on any kill, and exits 124: the run is still a kill. A job that could not be ended has no peak commit line.
+  When ending the job fails or leaves processes, the box tries once more to end it, at once, before it drains or says anything, so a client that goes during the drain has had both tries.
+
+  If the job is still not ended, it says, before the kill line, `gate: note: the box's ceiling|backstop kill left <n> process(es) running in job <job>` (or `gate: note: the box's ceiling|backstop kill could not end job <job>: <error>`), then the kill line, the tag and the adjusted line as on any kill, and exits 124: the run is still a kill. A job that could not be ended has no peak commit line.
 
   A drain that ends with the output still held open says `gate: remote command's output is still held open by a leftover process; stopped reading`; the drain's rule is under "Output is forwarded" below. A client gone during the kill drain gets the box's client-gone status, not a kill.
 
   The PC journals a tagged kill with the tag's verdict whatever its log holds, applies no sync-back and fetches no outputs. A command's own exit 124 (no tag) is an ordinary status with a sync-back.
 
   `gate-remote-adjusted: <nonce> <s.sss>` is also said as any watched command exits, once its output has drained, unless the sampler failed. A failed sample says `gate: sampler failed: <message>; watching by wall time only` and only the backstop is read from then on.
+
+  The box keeps that line, `gate: cannot write the ceiling reading …` and `gate: cannot read the processor count: …` when they are met while the command is watched, so no look for a kill waits on the client. It says them once the command has ended and its output is drained, before the adjusted, peak commit and kill lines; after a failed wait they follow that wait's own lines, and a gone client is told none.
 
   `gate-remote-status: <nonce> <code>` is said once per command that exits by itself, after its drained output and after any adjusted line: a run and each warm-up command. It is never said for a stage preparation, a kill, a gone client, a failed wait or a command that never started.
 

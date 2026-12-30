@@ -1,19 +1,16 @@
 //! A box run's load-adjusted ceiling, and the lines that say how its command ended.
 
 use std::fs;
-use std::io::Read;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{ChildStdout, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gate_win32::StoppableProcess;
 use regex::Regex;
 use serde_json::{Value, json};
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-use super::calls::{BoxCall, box_call, gate_box, payload, read_back, send_request};
+use super::calls::{FLOOD_LINES, Unread, box_call, ended_while_unread, first_flooded, flood, payload, unflooded};
 use super::fixtures::{
     ENDLESS, HALF_WRITTEN, adjusted_seconds, after_checkout, back_none_said, backdated, field, has_ref, killed_mid_write, lines_starting,
     peak_commit_said, peak_left_out, ran_next, run_box, run_box_with_seams, snapshot, started_line, status_said,
@@ -327,117 +324,90 @@ fn a_command_the_box_s_ceiling_kills_has_its_peak_commit_said_before_the_kill_ta
     wait_until_closed(Path::new(field(&payload, "Lock")));
 }
 
-/// The bytes waiting in a box's unread stdout that say it is about full: std gives a child's pipe a buffer of 64 KiB, and
-/// a line of the flood is far shorter than the 4 KiB left out here.
-const ABOUT_FULL: u32 = 60 * 1024;
-
-/// The bytes the box wrote to its stdout `pipe` that no one has read yet.
-fn unread_in(pipe: &ChildStdout) -> u32 {
-    let mut waiting = 0;
-    // SAFETY: the pipe is borrowed open for the whole call; no buffer is given, so nothing is copied or taken out of it,
-    // and `waiting` is writable.
-    let peeked = unsafe {
-        PeekNamedPipe(
-            pipe.as_raw_handle(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            &raw mut waiting,
-            std::ptr::null_mut(),
-        )
-    };
-    // A pipe whose box has gone holds nothing more to wait for.
-    if peeked == 0 { 0 } else { waiting }
+/// One `box run` under a ceiling of `timeout` seconds, `seams` before its verb, whose stream `unread` its command floods
+/// while no one reads it ([`ended_while_unread`]), what `hold` makes of the payload held until the command has ended: its
+/// payload and outcome, `None` when the ceiling killed the command before the stream was about full.
+fn killed_while_unread<H>(name: &str, unread: Unread, timeout: u64, seams: &[&str], hold: impl FnOnce(&Value) -> H) -> Option<(Value, Outcome)> {
+    let case = Case::new(name);
+    let pid_file = case.folder().join("command.pid");
+    let (pid_word, flood) = (shown(&pid_file), flood());
+    let command = [FAKE_TOOL, "pid-to", &pid_word, unread.flooding_step(), FLOOD_LINES, &flood];
+    let mut payload = box_payload(&case, "k", &command);
+    payload["Timeout"] = json!(timeout);
+    payload["Host"] = json!("builder");
+    snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
+    let mut words = vec!["box", "--test-box-sample-ms", "20", "--test-box-free-percent", "100"];
+    words.extend_from_slice(seams);
+    words.push("run");
+    let call = box_call(&case, &words, &self::payload(&payload));
+    let outcome = ended_while_unread(&case, call, (unread, &pid_file), || hold(&payload))?;
+    Some((payload, outcome))
 }
 
-/// One `box run` of `payload` under its ceiling whose stdout is left unread, as a stalled connection leaves it, while its
-/// command, which writes its pid to `pid_file`, floods it: the box's readers block in their write, holding its output
-/// lock. The command's process is waited for with stdout still unread, and only then is the output read and the box
-/// waited for. `None` when the box ended before its stdout was about full: the ceiling killed the command first.
-fn flooded_past_its_ceiling(case: &Case, payload: &Value, pid_file: &Path) -> Option<Outcome> {
-    let seams = ["box", "--test-box-sample-ms", "20", "--test-box-free-percent", "100", "run"];
-    let BoxCall { mut command, request } = box_call(case, &seams, &self::payload(payload));
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the box starts");
-    send_request(&mut child.stdin.take().expect("stdin is piped"), &request);
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let errors = thread::spawn(move || {
-        let mut said = Vec::new();
-        stderr.read_to_end(&mut said).expect("the box's stderr is read");
-        said
-    });
-
-    let deadline = Instant::now() + HANG_GUARD;
-    let mut flooded = false;
-    while !flooded && child.try_wait().expect("the box can be waited for").is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the box neither filled its stdout nor ended within the hang guard"
-        );
-        thread::sleep(Duration::from_millis(5));
-        flooded = unread_in(&stdout) >= ABOUT_FULL;
-    }
-    let ended = !flooded || {
-        let pid = fs::read_to_string(pid_file).expect("the command wrote its pid before it flooded");
-        // A command already gone has no process to open.
-        StoppableProcess::open(pid.parse().expect("the pid file holds a pid"))
-            .expect("the command is looked for")
-            .is_none_or(|command| command.wait(HANG_GUARD).expect("the command can be waited for"))
-    };
-    if !ended {
-        // Ends the command through its job, so a box that never kills it leaves nothing running.
-        gate_box(case, "stop", &self::payload(payload), None);
-    }
-    let mut raw_stdout = Vec::new();
-    stdout.read_to_end(&mut raw_stdout).expect("the box's stdout is read");
-    let code = child.wait().expect("the box ends once its output is read").code();
-    let outcome = read_back(&Outcome {
-        code,
-        stdout: String::from_utf8_lossy(&raw_stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&errors.join().expect("the stderr reader does not panic")).into_owned(),
-        raw_stdout,
-    });
-    assert!(
-        ended,
-        "the command past its ceiling was never ended while the box's output was unread; the box said {}",
-        outcome.stderr
-    );
-    flooded.then_some(outcome)
+/// Asserts that `outcome` is the ceiling kill of the run of `payload`, its peak commit said before the kill tag.
+fn assert_killed_with_its_peak(outcome: &Outcome, payload: &Value) {
+    let said = unflooded(outcome);
+    assert_eq!(outcome.code, Some(124), "{said}");
+    let (at, bytes) = peak_commit_said(outcome, payload);
+    assert!(bytes > 0, "the job held a process: {said}");
+    assert!(at < place_of(outcome, "gate-remote-killed:"), "before the kill tag: {said}");
 }
 
 /// The end of a killed command waits on no write to the client: a connection that takes no more output keeps neither the
 /// ceiling's kill nor the end of the job, and what the box says of the kill comes once the output moves again.
 #[test]
 fn a_ceiling_kill_ends_the_command_while_the_box_s_output_is_unread() {
+    let (payload, outcome) = first_flooded(|| killed_while_unread("box_run_ceiling_kill_unread", Unread::Stdout, 1, &[], |_| ()));
+
+    assert_killed_with_its_peak(&outcome, &payload);
+}
+
+/// A kill whose first ending failed ends the job once more at once, not after the drain and its line: with the box's
+/// stderr unread, the drain gives up on its readers and that line waits for the client.
+#[test]
+fn a_ceiling_kill_s_second_end_waits_on_no_write_while_the_box_s_stderr_is_unread() {
+    let seams = ["--test-box-kill-misses", "true"];
+    let (payload, outcome) = first_flooded(|| killed_while_unread("box_run_ceiling_kill_misses", Unread::Stderr, 1, &seams, |_| ()));
+
+    assert_killed_with_its_peak(&outcome, &payload);
+    assert!(
+        lines_starting(&outcome, "gate: note:").is_empty(),
+        "the second ending left nothing: {}",
+        unflooded(&outcome)
+    );
+}
+
+/// The ceiling reading file of the work folder of `payload`, opened so that nothing can replace it while it is held.
+fn held_reading(payload: &Value) -> fs::File {
+    let path = format!("{}.ceiling", field(payload, "Work"));
     let deadline = Instant::now() + HANG_GUARD;
     loop {
-        let case = Case::new("box_run_ceiling_kill_unread");
-        let pid_file = case.folder().join("command.pid");
-        let pid_word = shown(&pid_file);
-        let flood = "flood ".repeat(15);
-        let mut payload = box_payload(&case, "k", &[FAKE_TOOL, "pid-to", &pid_word, "lines", "10000000", &flood]);
-        payload["Timeout"] = json!(1);
-        payload["Host"] = json!("builder");
-        snapshot(&case, &mut payload, &[("a.txt", "a\n")]);
-
-        // A command starved past its ceiling before it filled the pipe proves nothing here, so a fresh one is run.
-        if let Some(outcome) = flooded_past_its_ceiling(&case, &payload, &pid_file) {
-            assert_eq!(outcome.code, Some(124), "{}", outcome.stderr);
-            let (at, bytes) = peak_commit_said(&outcome, &payload);
-            assert!(bytes > 0, "the job held a process: {}", outcome.stderr);
-            assert!(at < place_of(&outcome, "gate-remote-killed:"), "before the kill tag: {}", outcome.stderr);
-            return;
+        // An open that meets the box's own rewrite is refused for a moment.
+        match fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path) {
+            Ok(held) => return held,
+            Err(error) => assert!(Instant::now() < deadline, "the ceiling reading {path} cannot be held: {error}"),
         }
-        assert!(
-            Instant::now() < deadline,
-            "every command was killed before it filled the box's stdout, until the hang guard"
-        );
+        thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// A ceiling reading that cannot be rewritten is said with the kill's lines: said as it failed, its line would wait for a
+/// client that takes no more output, and the kill behind it. A run killed before a failed rewrite was collected proves
+/// nothing: it says no such line, or, for its last rewrite, one collected as the reading ends, after the kill's lines.
+#[test]
+fn a_ceiling_reading_that_cannot_be_rewritten_delays_no_kill_while_the_box_s_stderr_is_unread() {
+    const FAILED: &str = "gate: cannot write the ceiling reading ";
+    let proves = |outcome: &Outcome| {
+        let place = |start: &str| outcome.stderr.lines().position(|line| line.starts_with(start));
+        // A run that says no peak commit line was not the kill, so it is kept for the asserts to fail on.
+        place(FAILED).is_some_and(|failed| place("gate-remote-peak-commit:").is_none_or(|peak| failed < peak))
+    };
+    let (payload, outcome) = first_flooded(|| {
+        killed_while_unread("box_run_ceiling_reading_unread", Unread::Stderr, 10, &[], held_reading).filter(|(_, outcome)| proves(outcome))
+    });
+
+    assert_killed_with_its_peak(&outcome, &payload);
+    assert_eq!(lines_starting(&outcome, FAILED).len(), 1, "said once: {}", unflooded(&outcome));
 }
 
 /// How long the case below goes on with fresh runs while the box's 1 s ceiling kills each command before it wrote its

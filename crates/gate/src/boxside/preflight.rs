@@ -52,7 +52,7 @@ use crate::boxside::reboot;
 use crate::boxside::run::{self, FILE_FLAG_OPEN_REPARSE_POINT, Stamp, StopSignal, WaitEnd, Watched, Watching};
 use crate::boxside::slots;
 use crate::boxside::stamping;
-use crate::boxside::stop::terminate_and_wait;
+use crate::boxside::stop::end_for_kill;
 use crate::boxside::volume::stuck_event_name;
 use crate::console::Console;
 use crate::environment::Variables;
@@ -2083,10 +2083,11 @@ fn git_ran(
     } else {
         failure
     };
-    if bounded {
-        still_ran(&job, &job_name(step), shared.lock, console);
-    }
-    Err(ended(&job, forwarders, failure, step, shared.lock, console))
+    // Listed while it runs, and said only once the step is ended, so its end waits on no client.
+    let hung = if bounded { still_ran(&job, &job_name(step)) } else { Vec::new() };
+    let failure = ended(&job, forwarders, failure, step, shared.lock, console);
+    say_hung(&hung, shared.lock, console);
+    Err(failure)
 }
 
 /// The bound of a git step's wait: counted from the step's start, or, for the step `--test-box-git-armed-by` arms, only
@@ -2156,12 +2157,13 @@ fn waited(watched: &Watched<'_>, bound: &mut Bound, signal: Option<&StopSignal<'
     }
 }
 
-/// `failure`, the end of the git step `step` whose wait did not end in git's exit, once its whole job is ended and its
-/// forwarders drained, so no line of git's comes after the box's next one. A job that still holds processes, or could
+/// `failure`, the end of the git step `step` whose wait did not end in git's exit, once its whole job is ended, once
+/// more at once when the first ending failed or left processes ([`end_for_kill`]), and its forwarders drained, so no
+/// line of git's comes after the box's next one. A job that still holds processes, or could
 /// not be ended, is said under `lock` naming the step, as a lost connection's job is said
 /// ([`crate::boxside::stop::Ending::say`]).
 fn ended(job: &Job, forwarders: Forwarders, failure: GitFailure, step: GitStep<'_>, lock: &OutputLock, console: &mut Console) -> GitFailure {
-    let ending = terminate_and_wait(job);
+    let ending = end_for_kill(job);
     drained(forwarders);
     let name = job_name(step);
     let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2180,20 +2182,24 @@ fn job_name(step: GitStep<'_>) -> String {
     format!("git {}", step.name.strip_prefix("git ").unwrap_or(step.name))
 }
 
-/// Says under `lock`, before the job of the git step `name` its bound ended is terminated, each process `job` still
-/// ran ([`still_ran_lines`]), so a hung step names what hung; a job or a process snapshot that could not be read is
-/// said instead ([`could_not_list`]), and the step is ended all the same.
-fn still_ran(job: &Job, name: &str, lock: &OutputLock, console: &mut Console) {
+/// The lines naming each process `job` still runs ([`still_ran_lines`]), read before the job of the git step `name` its
+/// bound ended is terminated, so a hung step names what hung; for a job or a process snapshot that could not be read,
+/// the line saying so ([`could_not_list`]), and the step is ended all the same.
+fn still_ran(job: &Job, name: &str) -> Vec<String> {
     let listed_at = Timestamp::now();
     let listed = job
         .process_ids()
         .and_then(|pids| Win32ProcessTable.try_snapshot_without_command_lines().map(|snapshot| (pids, snapshot)));
-    let lines = match listed {
+    match listed {
         Ok((pids, snapshot)) => still_ran_lines(name, pids, &ProcessTree::new(snapshot), listed_at, Timestamp::now()),
         Err(error) => vec![could_not_list(name, &error)],
-    };
+    }
+}
+
+/// Says the lines `hung` of [`still_ran`] under `lock`, once the step's job is ended.
+fn say_hung(hung: &[String], lock: &OutputLock, console: &mut Console) {
     let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    for line in &lines {
+    for line in hung {
         stamping::err(console, line);
     }
 }

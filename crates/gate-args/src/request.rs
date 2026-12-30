@@ -135,6 +135,9 @@ pub struct BoxSeams {
     /// How many processes the ending of a job `gate box run`'s ceiling killed, and of its dotnet tool restore's job,
     /// reports left, in place of what the job holds after it; `None` without the feature.
     pub kill_leaves: Option<u64>,
+    /// Whether the first ending of a job the Windows box's ceiling killed, and of its git steps' jobs, does nothing and
+    /// fails; `None` without the feature.
+    pub kill_misses: Option<bool>,
     /// How far, in milliseconds, `gate box run` shifts the start it records, earlier when positive and later when
     /// negative, which moves its estimate of the PC's backstop as far; `None` without the feature.
     pub start_shift_ms: Option<i64>,
