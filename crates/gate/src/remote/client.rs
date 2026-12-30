@@ -6150,8 +6150,8 @@ impl Reader {
     /// line and no-back-commit line, matched on the line as it came, are kept but never passed on. The box's checkout line,
     /// stamped and tagged `gat`, is never passed on either: the PC's line for it is passed on and kept in its place,
     /// under the box's stamp. Every other line is read once without its stamp: the log gets it as it came, stamped `gat`
-    /// now when it came with none, and the console and what is kept get its text. A process line is logged alone: it is
-    /// neither echoed nor kept, and marks no progress. The box's word that it waits for the work folder reaches the
+    /// now when it came with none, and the console and what is kept get its text. A process line or a load line of the
+    /// box's is logged alone ([`Self::logged_alone`]). The box's word that it waits for the work folder reaches the
     /// console even in a call whose lines are only logged ([`Self::lifted`]).
     fn line_ended(&mut self, bytes: &[u8], shared: &Shared) -> bool {
         if self.reading.capped && watchdog::too_long(bytes) {
@@ -6177,8 +6177,7 @@ impl Reader {
             return true;
         }
         let read = stamp::unstamped(&line);
-        if read.tag == Some(Tag::Gat) && stamp::is_process_line(read.text) {
-            self.passed(&line, None, true, shared);
+        if self.logged_alone(&line, &read, shared) {
             return true;
         }
         self.mark_line(shared);
@@ -6193,6 +6192,38 @@ impl Reader {
         // Only the box's own stamp tells its line from a copy of it the command printed on the same stream.
         heard.cross_not_brought_back |= self.error && read.tag == Some(Tag::Gat) && is_cross_not_brought_back(read.text);
         true
+    }
+
+    /// Logs the line `line`, read as `read`, when it is one the box says for the log alone, a process line or a load
+    /// line under its own `gat` tag: it is neither echoed nor kept. A load line marks the call's progress, as output does;
+    /// a process line marks none. A load line is logged past the log cap too ([`Self::logged_uncharged`]); an attempt that
+    /// ends before its command starts has its log rebuilt from the kept lines, so that builder's load and process lines go.
+    /// `false` for any other line, which is left to the caller.
+    fn logged_alone(&mut self, line: &str, read: &Unstamped<'_>, shared: &Shared) -> bool {
+        if read.tag != Some(Tag::Gat) {
+            return false;
+        }
+        let load = crate::load::is_load_line(read.text);
+        if !load && !stamp::is_process_line(read.text) {
+            return false;
+        }
+        if load {
+            self.mark_line(shared);
+            self.logged_uncharged(line, shared);
+        } else {
+            self.passed(line, None, true, shared);
+        }
+        true
+    }
+
+    /// Writes `line` and its line end to the log, neither charged to the log cap nor stopped by it: for the box's load
+    /// lines, too few to unbound the log. A cut line ends with its own line end, so the line starts on its own.
+    fn logged_uncharged(&mut self, line: &str, shared: &Shared) {
+        if let Some(log) = &mut self.log
+            && let Err(error) = log.write(&format!("{line}\n"))
+        {
+            held(&shared.heard).failed(format!("cannot write to the log: {error}"));
+        }
     }
 
     /// Whether a call whose lines are only logged still shows the line `read`: the box's word that it waits for the work
@@ -12831,6 +12862,60 @@ mod tests {
             assert_eq!(marked, [false, false, false, true], "only the command's line marks the call's progress");
             let heard = held(&shared.heard);
             assert_eq!(heard.first_error.as_deref(), Some("said there"), "no process line is kept");
+        }
+
+        #[test]
+        fn a_run_call_marks_progress_for_the_box_s_load_line_and_does_not_keep_it() {
+            let at = stamp::now();
+            let text = "gate: load at start: other gates: none";
+            let said = [Tag::Gat, Tag::Err].map(|tag| stamp::stamped(&at, tag, text));
+            let shared = Shared::new();
+            shared.progress.last_byte.store(UNMARKED, Ordering::Relaxed);
+            let chunks: VecDeque<Vec<u8>> = said.into_iter().map(|line| format!("{line}\n").into_bytes()).collect();
+            let mut stream = Chunks {
+                left: chunks,
+                shared: &shared,
+                seen: Vec::new(),
+            };
+
+            relay(&mut stream, Reader::new(true, run_reading(), None), &shared);
+
+            let marked: Vec<bool> = stream.seen.iter().map(|(marked, _)| *marked).collect();
+            assert_eq!(marked, [false, true, true], "a load line marks the call's progress");
+            let kept = std::mem::take(&mut *held(&shared.heard)).kept.into_lines();
+            assert_eq!(kept, [text], "only the command's copy is kept");
+        }
+
+        #[test]
+        fn the_box_s_load_line_is_logged_after_the_log_cap_cut_a_line_and_a_process_line_is_not() {
+            let at = stamp::now();
+            let load = stamp::stamped(&at, Tag::Gat, "gate: load at end: other gates: none");
+            let spawn = stamp::stamped(&at, Tag::Gat, &stamp::spawn_text(7, Some(3), Some("tool.exe")));
+            // One line in several pieces, the first under the cap and the whole past it: the cut falls mid-line.
+            let stderr = format!("{}\n{load}\n{spawn}\n", "x".repeat(3 * super::LINE_CAP));
+            let reading = Reading {
+                log_cap: u64::try_from(2 * super::LINE_CAP).expect("the cap fits"),
+                ..run_reading()
+            };
+            let log = crate::test_support::temp_dir().join(format!("gate-client-{}-load-after-cap.log", std::process::id()));
+            let shared = Shared::new();
+            let file = std::fs::File::create(&log).expect("the log can be made");
+
+            relay(stderr.as_bytes(), Reader::new(true, reading, Some(file)), &shared);
+
+            let logged = std::fs::read_to_string(&log).expect("the log reads");
+            std::fs::remove_file(&log).expect("the log can be removed");
+            let lines: Vec<&str> = logged.lines().collect();
+            assert_eq!(lines.len(), 3, "the line cut short, the cut line and the load line: {:?}", lines.get(1..));
+            assert!(lines[0].ends_with('x'), "the cut fell inside a line");
+            assert!(
+                stamp::unstamped(lines[1]).text.starts_with("gate: the builder's output passed "),
+                "{}",
+                lines[1]
+            );
+            assert_eq!(lines[2], load);
+            let kept = std::mem::take(&mut *held(&shared.heard)).kept.into_lines();
+            assert!(kept.iter().all(|line| !line.contains("load at")), "no load line is kept");
         }
     }
 

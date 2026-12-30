@@ -1785,6 +1785,8 @@ A claim's texts are cut as the claim's writer cuts them and escaped. The box end
 
 The lines start `gate: load at start` or `gate: load at end`: `… over <s> s: <n> of <m> cores busy outside this gate`, the busiest processes outside the run's own, `…:   unattributed <n> cores`, the GPU's 3D use per adapter (a macOS builder says `…: GPU use is not read on macOS`), and the builder's other slot claims (`…: other gate holds slot <n>: <claim>` or `…: other gates: none`). A figure that cannot be read becomes a line saying so, and fails nothing.
 
+The PC writes them to its log alone, as the block of a local `--alone` run is kept off the console ([Routing](#routing), the run call).
+
 No start window is said when less than its length is left of the 600 s or a stop came, and no end window when no start window was said, the run was stopped or its client is gone. No other run says either.
 
 **The PC's side.** Such a run routes when its command matches the repo's `critical` table of [remote.json](#remotejson) and an ordinary pattern of its builder ([Routing](#routing), Pinned run). It takes a remote slot of that builder's pool and nothing of this PC's machine: no critical request, barrier or claim of kind `critical`. It never runs here.
@@ -4182,6 +4184,8 @@ A command that names none of those, whose first positional word is a folder that
     The client matches those protocol lines on the raw line, before any unstamping, so a command's own line, stamped by the box, never reads as one; the checkout lines alone are matched with their stamp, which must be tagged `gat`.
 
     Every other line is unstamped once before it is read: the log gets the line as it came, a line that came with no stamp (an older box's, a setup call's) stamped `gat` on arrival, and the console and the lines the client holds get its text alone. A process line is logged and nothing else: it is neither echoed nor held, and it never marks the call's progress, so the stall watch of a routed run sees only the box's other lines and its heartbeats. The client's own lines in the log are `gat`.
+
+    A load line of a critical run, under the box's own `gat` stamp, is logged alone in the same way, but it marks the call's progress. It is not charged to the log cap and is written after the cap is spent. An attempt that ends before its command starts has its log rebuilt from the held lines, so that builder's load and process lines go.
 
     The kill tag `gate-remote-killed: <nonce> timed-out|backstop` is said by the box just after its own kill line, and the client counts a box kill only on this run's tag with a status 124 (a status 124 alone is also what a stopped job or the command itself may end with). The client takes the run's verdict from the tag's kind, never from the log's last kill line.
 

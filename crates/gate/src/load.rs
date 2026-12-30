@@ -71,6 +71,13 @@ struct Sample {
     claims: Vec<ClaimLine>,
 }
 
+/// Whether `text` is a line of a load block: it starts with [`When::prefix`] of either window, then a colon or a space.
+pub(crate) fn is_load_line(text: &str) -> bool {
+    [When::Start, When::End]
+        .iter()
+        .any(|when| text.strip_prefix(when.prefix()).is_some_and(|rest| rest.starts_with([':', ' '])))
+}
+
 /// Measures the machine's load over `measuring`'s window and gathers its lines as notes for the log, never said on the
 /// console: the window's whole cost is its length. The lines gathered, so the log's tail can leave them out.
 pub(crate) fn log_load(when: When, measuring: &Measuring<'_>, processors: usize, console: &mut Console) -> Vec<String> {
@@ -448,6 +455,20 @@ mod tests {
                 "gate: load at start: other gate 42 holds heavy 2: cargo test",
             ]
         );
+    }
+
+    #[test]
+    fn every_line_of_a_load_block_is_a_load_line_and_no_other_text_is() {
+        let mut sampled = sample(vec![process("cargo.exe", 7, 1.5)], Ok(0.125));
+        sampled.claims = vec![ClaimLine::Unreadable("bad".to_owned())];
+        for when in [When::Start, When::End] {
+            for line in lines(when, &sampled) {
+                assert!(is_load_line(&line), "{line}");
+            }
+        }
+        for text in ["gate: load at noon", "xgate: load at start", "gate: load at startled", ""] {
+            assert!(!is_load_line(text), "{text}");
+        }
     }
 
     #[test]

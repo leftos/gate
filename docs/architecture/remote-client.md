@@ -55,7 +55,7 @@ The PC's side of a routed run: the client, its calls, waits, retries and fallbac
 
   `watchdog.rs` is the client's pure rules for when a call is killed, its kill line, the watchdog's tick, the stall window and the 64 KiB line cap.
 
-  `client.rs` runs the calls in anonymous kill-on-close jobs and holds the watch, the stop and Ctrl+C. Its reader of a run call matches the protocol lines raw, unstamps every other line once, logs the line as it came (a line with no stamp stamped `gat`), shows the console its text, and marks no progress for a process line.
+  `client.rs` runs the calls in anonymous kill-on-close jobs and holds the watch, the stop and Ctrl+C. Its reader of a run call matches the protocol lines raw, unstamps every other line once, logs the line as it came (a line with no stamp stamped `gat`), shows the console its text, and marks no progress for a process line. A process line and a critical run's load line go to the log alone (`logged_alone`).
 
 ## Deep docs
 

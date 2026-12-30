@@ -325,6 +325,25 @@ fn a_critical_run_waits_for_a_real_box_to_empty_then_runs_alone_there() {
     assert!(!root.join("slots").join("64.json").exists(), "its claim went with it");
 }
 
+#[test]
+fn a_critical_run_on_a_real_box_logs_the_box_s_load_lines_and_says_none_on_the_console() {
+    let case = critical_client_case("critical-builder-load");
+    let root = case.folder().join("builder");
+    fs::create_dir_all(&root).expect("the builder root can be made");
+    fs::write(root.join("slots.json"), r#"{"v":1,"slots":1}"#).expect("the count file can be written");
+    let steps = ssh_steps(&case, "ssh", &["ok"; 10]);
+
+    let outcome = finish(holding_gate(&case, &steps, &[]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let log = log_texts(&case.folder().join("critical.log"));
+    for start in ["gate: load at start", "gate: load at end"] {
+        assert!(log.lines().any(|line| line.starts_with(start)), "no {start:?} in the log: {log}");
+    }
+    assert!(!outcome.stdout.contains("gate: load at"), "{outcome:?}");
+    assert!(!outcome.stderr.contains("gate: load at"), "{outcome:?}");
+}
+
 /// Refused at its preflight, then at its run call, once the box had taken that call: the run waits again both times and
 /// its command runs once.
 #[test]
