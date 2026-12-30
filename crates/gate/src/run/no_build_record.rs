@@ -16,7 +16,7 @@ use crate::console::{Console, Say};
 use crate::dotnet_projects;
 use crate::nesting::{Nesting, enclosing_of};
 use crate::no_build::{self, NothingBack, NothingBackStep, RoutedCommand, Unfound, Worktree};
-use crate::remote::{RemoteOutcome, git, hold_records};
+use crate::remote::{RemoteOutcome, git, hold_records, vetoed_in};
 use crate::worktree_record;
 
 use super::report::dropped_line;
@@ -58,7 +58,7 @@ pub(super) fn alone_refused(local: Option<&HereWords>, console: &mut Console) ->
     };
     console.err(&format!(
         "gate: refused: --no-build cannot stand: {reason}; an --alone run measures the command as given, so build first \
-         (a passing local build of the project clears the record) and run it again"
+         (a passing build of the project here or on a builder clears the record) and run it again"
     ));
     true
 }
@@ -162,8 +162,8 @@ impl Run<'_> {
 
     /// The words a dotnet `--no-build` command of `words` runs in the worktree `root` finds, and why the word was
     /// dropped, `None` when it is kept: each exact `--no-build` word of a dotnet command that builds dropped
-    /// ([`without_no_build`]) when the worktree has a nothing-back record or a project without
-    /// `obj\project.assets.json` ([`Run::no_build_reason`]), else the words as given. `root` is asked once the words have
+    /// ([`without_no_build`]) when the worktree has an unfinished outputs install, a nothing-back record or a project
+    /// without `obj\project.assets.json` ([`Run::no_build_reason`]), else the words as given. `root` is asked once the words have
     /// one to drop, so a command that drops nothing pays no git call ([`Run::worktree`]).
     pub(super) fn no_build_words<S: Say>(
         &self,
@@ -209,7 +209,8 @@ impl Run<'_> {
 
     /// Why a dotnet `--no-build` run of `words` in the worktree at `root` drops the word, `None` when it keeps it: kept
     /// when the worktree's built-here record says the last build of what the words build ran here under their settings
-    /// ([`no_build::last_build_ran_here`], the rule a routed run is kept here by); else dropped when the worktree has a
+    /// ([`no_build::last_build_ran_here`], the rule a routed run is kept here by); else dropped when the worktree's
+    /// outputs-from record names an install that did not finish, or cannot be read ([`vetoed_in`]); else dropped when the worktree has a
     /// nothing-back record that does not list the project the words name as built here
     /// ([`no_build::named_project_key`]) under the configuration, framework and runtime the words set
     /// ([`BuildSettings::same_as`]), or a project it builds has no `obj\project.assets.json`
@@ -222,6 +223,10 @@ impl Run<'_> {
         if no_build::last_build_ran_here(&self.root.path, root, words).is_some() {
             return None;
         }
+        let settings = build_settings(words);
+        if let Some(reason) = vetoed_in(&self.root.path, &work_folder_key(root), settings.configuration.as_deref()) {
+            return Some(reason);
+        }
         let path = v1::nothing_back_path(&self.root.path, &work_folder_key(root));
         let record = no_build::read_record(&path).unwrap_or_else(|error| {
             console.say(&format!("gate: cannot read {}: {error}", path.display()));
@@ -231,7 +236,6 @@ impl Run<'_> {
                 built: Vec::new(),
             })
         });
-        let settings = build_settings(words);
         let record = record.filter(|record| {
             let built = no_build::named_project_key(words, Path::new(root)).is_some_and(|key| record.built.contains(&key));
             let same_settings = built && record.settings.same_as(&settings);

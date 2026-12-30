@@ -22,7 +22,7 @@ use crate::run::{is_within, resolved};
 use crate::worktree_record::read_regular_within;
 
 /// The builder a drop line names when the nothing-back record names none that can be read and used.
-const UNKNOWN_HOST: &str = "the builder";
+pub(crate) const UNKNOWN_HOST: &str = "the builder";
 /// The git call that lists a worktree's tracked project files, run at its root.
 const PROJECT_LISTING: [&str; 6] = ["ls-files", "-z", "--", "*.csproj", "*.fsproj", "*.vbproj"];
 /// The git call that gives the working folder's worktree root and its place below that root.

@@ -1,14 +1,16 @@
 //! What a routed run reads from and writes to the record of the outputs the PC holds of its worktree
 //! ([`v1::OutputsFrom`]): whether it asks for every output that differs from the PC's, and its claim that it brought
-//! them all back. Every read and rewrite of the record is made under the worktree's records lock ([`hold_records`]).
+//! them all back; and whether an unfinished install in it vetoes a `--no-build` run or a send of the PC's build. Every
+//! rewrite of the record, with the read it is made from, is made under the worktree's records lock ([`hold_records`]); the
+//! veto alone reads it without ([`vetoed_in`]), as the record is replaced whole by one move.
 
 use std::path::Path;
 
-use gate_router::{BuildSettings, BuildTarget, build_settings, dotnet_builds, names_bin_folder, sdk_build_target, without_no_build};
+use gate_router::{BuildSettings, BuildTarget, build_settings, dotnet_builds, is_usable_host, names_bin_folder, sdk_build_target, without_no_build};
 use gate_state::v1::{self, OutputsFrom, OutputsFromRead, Unfinished, Whole};
 
 use super::{Brought, Ran, Sent, clear_pending, pending};
-use crate::no_build::named_project_key;
+use crate::no_build::{UNKNOWN_HOST, named_project_key};
 use crate::outputs::glob::Globs;
 use crate::outputs::hash::sha256_of;
 use crate::remote::client::Attempt;
@@ -204,6 +206,38 @@ pub(in crate::remote) fn settings_of(entry: &Unfinished) -> BuildSettings {
     }
 }
 
+/// Why a `--no-build` run or send of `configuration` does not trust the PC's `bin` folders, `None` when it does: `record`
+/// names an install that did not finish of any build but one of another configuration ([`touches`]), and the reason
+/// names the builder of the last such entry, or [`UNKNOWN_HOST`] for no usable host and for a record that cannot be read.
+fn vetoed(record: &OutputsFromRead, configuration: Option<&str>) -> Option<String> {
+    let host = match record {
+        OutputsFromRead::Record(record) => {
+            let entry = record.mixed.iter().rfind(|entry| touches(entry, configuration))?;
+            Some(entry.host.as_str()).filter(|host| is_usable_host(host)).unwrap_or(UNKNOWN_HOST)
+        }
+        OutputsFromRead::Unreadable => UNKNOWN_HOST,
+        OutputsFromRead::Missing | OutputsFromRead::Alias(_) => return None,
+    };
+    Some(format!("an outputs install from {host} did not finish"))
+}
+
+/// [`vetoed`] over the outputs-from record of the worktree of the work-folder key `key`, under the state root `state`. No lock
+/// is taken: the record is replaced whole by one move, and a local run must not wait here.
+pub(crate) fn vetoed_in(state: &Path, key: &str, configuration: Option<&str>) -> Option<String> {
+    vetoed(&v1::outputs_from_read(&v1::outputs_from_path(state, key)), configuration)
+}
+
+/// Whether the unfinished install `entry` may have left the bins of `configuration` half installed: unless both name a
+/// configuration and the two differ, ignoring letter case. What a command built is not known, so its entry always may.
+/// Framework, runtime and project are not compared, since a referenced project's bins are half installed too.
+fn touches(entry: &Unfinished, configuration: Option<&str>) -> bool {
+    let another = matches!(
+        (&entry.configuration, configuration),
+        (Some(named), Some(asked)) if named.to_lowercase() != asked.to_lowercase()
+    );
+    entry.build.starts_with(COMMAND) || !another
+}
+
 /// What a run that brought its outputs back whole claims.
 struct Claim<'c> {
     whole: Whole,
@@ -322,7 +356,9 @@ fn up_to_bins(glob: &str) -> Vec<String> {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test that cannot read its folder must fail loudly")]
 mod tests {
-    use super::{BuildSettings, Claim, OutputsFrom, Read, Unfinished, Whole, build_kind, full_send, is_whole_of, reaches_bin};
+    use super::{
+        BuildSettings, Claim, OutputsFrom, OutputsFromRead, Read, Unfinished, Whole, build_kind, full_send, is_whole_of, reaches_bin, vetoed,
+    };
 
     fn words(text: &str) -> Vec<String> {
         text.split(' ').map(str::to_owned).collect()
@@ -386,6 +422,62 @@ mod tests {
             ..record(Vec::new())
         };
         assert!(!is_whole_of(&none, "mac-1", "app-1a2b3c4d"), "no whole set");
+    }
+
+    #[test]
+    fn an_unfinished_install_vetoes_every_configuration_but_another_one() {
+        let of = |entries: Vec<Unfinished>| OutputsFromRead::Record(record(entries));
+        let one = || of(vec![unfinished("tree")]);
+        let without = || {
+            of(vec![Unfinished {
+                configuration: None,
+                ..unfinished("tree")
+            }])
+        };
+        let on = |host: &str, configuration: &str| Unfinished {
+            host: host.to_owned(),
+            configuration: Some(configuration.to_owned()),
+            ..unfinished("tree")
+        };
+        let builder = Some("builder");
+        for (name, read, configuration, host) in [
+            ("no entry", of(Vec::new()), Some("Release"), None),
+            ("the same configuration", one(), Some("Release"), builder),
+            ("another letter case", one(), Some("rELEASE"), builder),
+            ("another configuration", one(), Some("Debug"), None),
+            ("an entry that names none", without(), Some("Debug"), builder),
+            ("a run that sets none", one(), None, builder),
+            (
+                "a command of another configuration",
+                of(vec![unfinished("command 00")]),
+                Some("Debug"),
+                builder,
+            ),
+            (
+                "the last that vetoes",
+                of(vec![on("first", "Release"), on("last", "Release")]),
+                Some("Release"),
+                Some("last"),
+            ),
+            (
+                "one of another configuration",
+                of(vec![on("first", "Release"), on("last", "Debug")]),
+                Some("Release"),
+                Some("first"),
+            ),
+            (
+                "an unusable host",
+                of(vec![on("-oProxy", "Release")]),
+                Some("Release"),
+                Some("the builder"),
+            ),
+            ("unreadable", OutputsFromRead::Unreadable, Some("Release"), Some("the builder")),
+            ("missing", OutputsFromRead::Missing, Some("Release"), None),
+            ("a bare alias", OutputsFromRead::Alias("builder".to_owned()), Some("Release"), None),
+        ] {
+            let expected = host.map(|host| format!("an outputs install from {host} did not finish"));
+            assert_eq!(vetoed(&read, configuration), expected, "{name}");
+        }
     }
 
     #[test]

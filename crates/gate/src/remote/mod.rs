@@ -26,6 +26,7 @@ use gate_wire::{ROOT_BUSY, ROOT_STATUS, ROOT_UNSAFE};
 use crate::commit::forward::Checked;
 use crate::durations::Usual;
 
+pub(crate) use carried::{Sibling, carried};
 #[cfg(feature = "test-seams")]
 pub(crate) use client::local_transport;
 pub(crate) use client::{
@@ -33,8 +34,6 @@ pub(crate) use client::{
     their_version, unnamed, warm_of,
 };
 pub(crate) use retry::SSH_FAILED;
-
-pub(crate) use carried::{Sibling, carried};
 
 mod carried;
 pub(crate) mod channel;
@@ -50,6 +49,7 @@ mod install;
 pub(crate) mod launch;
 pub(crate) mod lfs;
 mod outputs;
+pub(crate) use outputs::from::vetoed_in;
 pub(crate) mod parity;
 pub(crate) mod payload;
 mod retry;

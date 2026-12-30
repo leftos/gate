@@ -4859,7 +4859,7 @@ fn an_alone_no_build_that_would_drop_its_word_is_refused() {
     assert!(
         outcome.stderr.contains(
             "gate: refused: --no-build cannot stand: the last build ran on builder and brought nothing back; an --alone run measures \
-             the command as given, so build first (a passing local build of the project clears the record) and run it again"
+             the command as given, so build first (a passing build of the project here or on a builder clears the record) and run it again"
         ),
         "{outcome:?}"
     );

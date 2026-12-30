@@ -2233,19 +2233,19 @@ impl Attempt<'_, '_> {
         Ok(())
     }
 
-    /// Why `plan`'s send is not made while the last build's outputs are not back here: the worktree's nothing-back record
-    /// stands, read as a run here reads it ([`no_build::read_record`]), and names no configuration or the run's own,
-    /// the last folder of [`SendPlan::bin`], in any letter case; a record that cannot be read counts as standing. The
-    /// PC's `bin` would then be older than the builder's build, and the run takes the drop. `None` with no record, one
-    /// of another configuration, and for a send planned because the run's last build ran here
-    /// ([`SendPlan::built_here`]) whose entry still stands ([`Attempt::built_here_stands`]): every routed build removes
-    /// the built-here record before it runs, so its standing entry says a build here came after the last routed one.
+    /// Why `plan`'s send is not made, the PC's `bin` maybe old or half installed: an outputs install of the configuration did not finish, or the
+    /// nothing-back record ([`no_build::read_record`]) names no configuration or the run's own (the last folder of [`SendPlan::bin`], in any
+    /// letter case) or cannot be read. `None` with neither, and for a send planned as the run's last build ran here
+    /// ([`SendPlan::built_here`]) whose entry still stands ([`Attempt::built_here_stands`]), as every routed build removes it first.
     fn outputs_not_back(&self, plan: &SendPlan) -> Option<String> {
         if plan.built_here && self.built_here_stands(plan) {
             return None;
         }
-        let path = v1::nothing_back_path(self.call.state_dir, self.call.base_key());
         let configuration = plan.bin.rsplit('/').next().unwrap_or_default().to_lowercase();
+        if let Some(why) = from::vetoed_in(self.call.state_dir, self.call.base_key(), Some(&configuration)) {
+            return Some(why);
+        }
+        let path = v1::nothing_back_path(self.call.state_dir, self.call.base_key());
         let standing = || format!("the last build's outputs are not back: {} stands", path.display());
         match no_build::read_record(&path) {
             Ok(None) => None,

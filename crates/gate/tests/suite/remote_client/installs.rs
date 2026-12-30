@@ -10,9 +10,10 @@ use gate_win32::{AcquireError, NamedMutex, OwnedMutexGuard};
 use serde_json::{Value, json};
 
 use crate::remote_client::{
-    BIN, DROPPED_NO_BUILD_LINE, HOST, NO_BUILD_RELEASE_TEST, PATIENT, PC_SDKS_ANSWERING, Tuned, base_key, client_gate_tuned, data_glob_case,
-    dotnet_here, held_run, last_request, outputs_case, outputs_from, park_reached, pending_marker, plant_outputs_from, sent_build_case,
-    two_projects_case, worktree_text, worktree_waiting, wrapped_dotnet, write, write_remote_json,
+    BIN, COMPILING_DOTNET, DROPPED_NO_BUILD_LINE, HOST, NO_BUILD_RELEASE_TEST, PATIENT, PC_SDKS_ANSWERING, SENT_TEST, Tuned, base_key,
+    build_not_sent, built_here_record, client_gate_tuned, data_glob_case, dotnet_gate, dotnet_here, held_run, last_request, outputs_case,
+    outputs_from, park_reached, pending_marker, plant_outputs_from, sent_build_case, two_projects_case, worktree_text, worktree_waiting,
+    wrapped_dotnet, write, write_remote_json,
 };
 use crate::support::{Case, Go, assert_in_order, calls, finish, shown, ssh_steps, start};
 
@@ -144,15 +145,20 @@ fn a_run_that_packs_nothing_claims_nothing_once_the_record_moved_during_its_call
 /// The routed run of `command` in `case`, logging to `{name}.log`, killed once its install is opened, before its first
 /// file moves.
 fn killed_once_opened(case: &Case, name: &str, command: &[&str]) {
+    killed_at(case, name, "install-opened", command);
+}
+
+/// The routed run of `command` in `case`, logging to `{name}.log`, killed once its install is at `point`.
+fn killed_at(case: &Case, name: &str, point: &str, command: &[&str]) {
     let park = Go(case.folder().join("ssh").join(format!("park-{name}")));
-    let parked = format!("install-opened:{}", shown(park.path()));
+    let parked = format!("{point}:{}", shown(park.path()));
     let steps = ssh_steps(case, name, &["ok"; 4]);
     let tuned = Tuned {
         extra: &[&PATIENT[..], &PC_SDKS_ANSWERING, &["--test-remote-park", &parked]].concat(),
         ..Tuned::default()
     };
     let run = start(client_gate_tuned(case, &format!("{name}.log"), &steps, &tuned, command));
-    run.wait_until("the opened install", || park_reached(&park).exists());
+    run.wait_until("the parked install", || park_reached(&park).exists());
     run.kill();
 }
 
@@ -377,4 +383,108 @@ fn a_build_here_makes_no_record_of_the_outputs() {
     dotnet_here(&case, "local", &["build", r"A\A.csproj", "-c", "Release"]);
 
     assert!(!outputs_from_path(&case.root(), &base_key(&case)).exists());
+}
+
+/// The routed build of project A in a [`two_projects_case`].
+const BUILD_A: [&str; 5] = [r".\dotnet.cmd", "build", r"A\A.csproj", "-c", "Release"];
+
+/// The `--no-build` test of project A, as [`dotnet_here`] takes its words.
+const TEST_A: [&str; 5] = ["test", r"A\A.csproj", "-c", "Release", "--no-build"];
+
+/// Asserts that the `--no-build` test of A here drops its word for the unfinished install, and builds: it records A as
+/// built here, and so removes the record of the outputs.
+fn assert_builds_first(case: &Case) {
+    let tested = dotnet_here(case, "tested", &TEST_A);
+
+    let said = format!("gate: dropped --no-build: an outputs install from {HOST} did not finish; building on a heavy slot");
+    assert!(tested.stderr.lines().any(|line| line == said), "{tested:?}");
+    assert!(built_here_record(case).exists(), "the words built: {tested:?}");
+    assert!(
+        !outputs_from_path(&case.root(), &base_key(case)).exists(),
+        "the build here clears it: {tested:?}"
+    );
+}
+
+#[test]
+fn a_no_build_run_here_builds_first_after_a_killed_install() {
+    let case = two_projects_case("client-install-veto-local");
+    killed_once_opened(&case, "killed", &BUILD_A);
+
+    assert_builds_first(&case);
+}
+
+#[test]
+fn a_no_build_run_here_builds_first_after_an_install_killed_between_its_moves() {
+    let case = two_projects_case("client-install-veto-moved");
+    let one_bin = COMPILING_DOTNET.strip_suffix("exit /b 0\r\n").expect("the stand-in ends with its exit");
+    let two_bins = format!("{one_bin}type \"%~dp2%~n2.cs\"> \"%~dp2bin\\Release\\%~n2.pdb\"\r\nexit /b 0\r\n");
+    write(&case, "dotnet.cmd", &two_bins);
+    killed_at(&case, "killed", "install-moved", &BUILD_A);
+
+    assert_builds_first(&case);
+}
+
+#[test]
+fn a_no_build_run_here_builds_first_after_a_script_s_killed_install() {
+    let case = two_projects_case("client-install-veto-script");
+    killed_once_opened(&case, "killed", &[r".\tool.exe", "write", r"bin\new.txt", "built"]);
+
+    assert_builds_first(&case);
+}
+
+/// The kill comes before the first move and leaves every file as it was, the PC's build among them, so the record of the
+/// unfinished install alone stops the send.
+#[test]
+fn a_killed_install_stops_the_send_of_the_pc_s_build() {
+    let case = sent_build_case("client-install-veto-send", None);
+    let build = [
+        r".\dotnet.exe",
+        "test",
+        "write",
+        r"bin\new.txt",
+        "built",
+        "argv",
+        "App.csproj",
+        "-c",
+        "Release",
+    ];
+    killed_once_opened(&case, "killed", &build);
+    let steps = ssh_steps(&case, "second", &["ok"; 4]);
+
+    let outcome = finish(dotnet_gate(&case, "second.log", &steps, &SENT_TEST));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "nothing sent: {outcome:?}");
+    let why = format!("an outputs install from {HOST} did not finish");
+    assert!(build_not_sent(&case, "second.log", &why), "{outcome:?}");
+    assert_eq!(
+        outcome.stderr.lines().filter(|line| *line == DROPPED_NO_BUILD_LINE).count(),
+        1,
+        "{outcome:?}"
+    );
+    assert!(
+        !outcome.stdout.lines().any(|line| line == "--no-build"),
+        "the builder dropped it: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_killed_install_of_another_configuration_leaves_no_build_its_word() {
+    let case = two_projects_case("client-install-veto-debug");
+    killed_once_opened(&case, "killed", &BUILD_A);
+
+    let tested = dotnet_here(&case, "tested", &["test", r"A\A.csproj", "-c", "Debug", "--no-build"]);
+
+    assert!(!tested.stderr.contains("dropped --no-build"), "{tested:?}");
+}
+
+#[test]
+fn a_build_here_after_a_killed_install_leaves_no_build_its_word() {
+    let case = two_projects_case("client-install-veto-built-since");
+    killed_once_opened(&case, "killed", &BUILD_A);
+    dotnet_here(&case, "built", &["build", r"A\A.csproj", "-c", "Release"]);
+
+    let tested = dotnet_here(&case, "tested", &TEST_A);
+
+    assert!(!tested.stderr.contains("dropped --no-build"), "{tested:?}");
 }
