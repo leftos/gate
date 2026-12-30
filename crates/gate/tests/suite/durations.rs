@@ -13,6 +13,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::routing::{heavy_words_with_limit, routed_case};
+use crate::store_files::{STORE_FILE, edit_store, remove_store, ruin_store, store, store_path, store_text, write_newer_store, write_older_store};
 use crate::support::{
     Case, FAKE_TOOL, LOCAL_REASON, Outcome, USAGE, assert_in_order, critical_words, events, finish, git, git_init, heavy_words, latest_run_of,
     log_texts, none_words, run_words, shown, wait_for_file, wait_until, write_counts,
@@ -52,14 +53,6 @@ fn said_runs(stderr: &str) -> u64 {
         .collect();
     assert_eq!(found.len(), 1, "one expected-time line in:\n{stderr}");
     found[0]
-}
-
-/// The store `case`'s gates wrote, `None` when there is none.
-fn store(case: &Case) -> Option<Value> {
-    match fs::read_to_string(case.root().join("durations.json")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        read => Some(serde_json::from_str(&read.expect("the store can be read")).expect("the store is JSON")),
-    }
 }
 
 /// The keys of `case`'s store.
@@ -309,7 +302,7 @@ fn a_routed_run_that_falls_back_says_each_take_and_files_here() {
 fn a_store_that_cannot_be_written_is_said_once_and_keeps_the_runs_status() {
     let case = Case::new("durations-unwritten");
     quick_runs(&case, 1);
-    let path = case.root().join("durations.json");
+    let path = store_path(&case.root());
     // Held open with its delete not shared, the store still reads, but the write's move over it fails.
     let held = OpenOptions::new()
         .read(true)
@@ -341,7 +334,7 @@ fn a_rebuild_leaves_out_none_slot_runs_as_live_filing_does() {
         1,
         "the store the light run rebuilt holds it alone"
     );
-    fs::remove_file(case.root().join("durations.json")).expect("the store can be removed");
+    remove_store(&case);
     passing(case.gate(&run_words("out.log", &[], &[FAKE_TOOL, "out", "hi"])));
     assert_eq!(
         samples(&history_ending(&case, QUICK_KEY)).len(),
@@ -432,8 +425,8 @@ fn a_cwd_outside_git_keys_on_its_full_path() {
 #[test]
 fn a_torn_store_says_once_and_runs_on() {
     let case = Case::new("durations-torn");
-    let path = case.root().join("durations.json");
-    fs::write(&path, r#"{"v":1,"keyVersion":1,"keys":{"#).expect("a torn store can be written");
+    let path = store_path(&case.root());
+    ruin_store(&case);
 
     let outcome = passing(case.gate(&run_words("out.log", &[], &QUICK)));
 
@@ -464,7 +457,7 @@ fn a_none_slot_run_says_nothing_and_records_nothing() {
 fn a_missing_store_is_rebuilt_from_the_journal() {
     let case = Case::new("durations-rebuilt");
     quick_runs(&case, 5);
-    fs::remove_file(case.root().join("durations.json")).expect("the store can be removed");
+    remove_store(&case);
 
     let silent = passing(case.gate(&run_words("out.log", &[], &QUICK)));
 
@@ -518,21 +511,20 @@ fn gate_expect_prints_the_figure_here() {
 fn gate_expect_prints_each_builder_that_has_history() {
     let case = Case::new("expect-builders");
     quick_runs(&case, 5);
-    let mut seeded = store(&case).expect("the store was written");
-    let keys = seeded["keys"].as_object_mut().expect("the store holds its keys");
-    let (local, history) = keys
-        .iter()
-        .next()
-        .map(|(key, history)| (key.clone(), history.clone()))
-        .expect("the runs are filed");
-    // The key after `local`: its empty class, its folder and its command.
-    let rest = local.strip_prefix("local").expect("the runs were filed here").to_owned();
-    keys.insert(format!("remote:me@beta{rest}"), history.clone());
-    keys.insert(format!("remote:alpha{rest}"), history.clone());
-    keys.insert(format!("remote:gamma:crit{}", &rest[1..]), history.clone());
-    keys.insert(format!("remote:delta{}", rest.replace(QUICK_KEY, " | fake-tool exit 1")), history);
-    let path = case.root().join("durations.json");
-    fs::write(&path, seeded.to_string()).expect("the store can be seeded");
+    let local = edit_store(&case, |keys| {
+        let (local, history) = keys
+            .iter()
+            .next()
+            .map(|(key, history)| (key.clone(), history.clone()))
+            .expect("the runs are filed");
+        // The key after `local`: its empty class, its folder and its command.
+        let rest = local.strip_prefix("local").expect("the runs were filed here").to_owned();
+        keys.insert(format!("remote:me@beta{rest}"), history.clone());
+        keys.insert(format!("remote:alpha{rest}"), history.clone());
+        keys.insert(format!("remote:gamma:crit{}", &rest[1..]), history.clone());
+        keys.insert(format!("remote:delta{}", rest.replace(QUICK_KEY, " | fake-tool exit 1")), history);
+        local
+    });
 
     let outcome = expect_quick(&case, &[]);
 
@@ -553,8 +545,7 @@ fn gate_expect_prints_each_builder_that_has_history() {
         "here, then each builder with history of this command and class, in host order"
     );
 
-    seeded["keys"].as_object_mut().expect("the store holds its keys").remove(&local);
-    fs::write(&path, seeded.to_string()).expect("the store can be seeded");
+    edit_store(&case, |keys| keys.remove(&local));
     let builders_only = expect_quick(&case, &[]);
     assert_eq!(
         builders_only.stdout,
@@ -575,27 +566,23 @@ fn gate_expect_without_history_prints_no_history_and_exits_0() {
     quick_runs(&case, 1);
     assert_no_history(&finish(case.gate(&["expect", "--", FAKE_TOOL, "out", "hi"])));
 
-    fs::write(case.root().join("durations.json"), r#"{"v":1,"keyVersion":999,"keys":{}}"#).expect("a newer store can be written");
+    write_newer_store(&case);
     assert_no_history(&expect_quick(&case, &[]));
 
-    let older = r#"{"v":1,"keyVersion":0,"keys":{}}"#;
-    fs::write(case.root().join("durations.json"), older).expect("an older store can be written");
+    write_older_store(&case);
+    let older = store_text(&case);
     let entries = sorted_entries(&case);
     assert_no_history(&expect_quick(&case, &[]));
     assert_eq!(sorted_entries(&case), entries, "an older store is not rebuilt");
-    assert_eq!(
-        fs::read_to_string(case.root().join("durations.json")).expect("the store reads"),
-        older,
-        "an older store is left as it was"
-    );
+    assert_eq!(store_text(&case), older, "an older store is left as it was");
 }
 
 #[test]
 fn gate_expect_with_a_torn_store_prints_no_history_and_says_why() {
     let case = Case::new("expect-torn");
-    let path = case.root().join("durations.json");
-    let torn = r#"{"v":1,"keyVersion":1,"keys":{"#;
-    fs::write(&path, torn).expect("a torn store can be written");
+    let path = store_path(&case.root());
+    ruin_store(&case);
+    let torn = store_text(&case);
 
     let outcome = expect_quick(&case, &[]);
 
@@ -605,8 +592,8 @@ fn gate_expect_with_a_torn_store_prints_no_history_and_says_why() {
         regex::escape(&shown(&path))
     );
     assert!(Regex::new(&line).expect("the pattern is valid").is_match(&outcome.stderr), "{outcome:?}");
-    assert_eq!(fs::read_to_string(&path).expect("the store reads"), torn, "the store is left as it was");
-    assert_eq!(case.root_entries(), ["durations.json"], "nothing is rebuilt");
+    assert_eq!(store_text(&case), torn, "the store is left as it was");
+    assert_eq!(case.root_entries(), [STORE_FILE], "nothing is rebuilt");
 }
 
 /// The entries of `case`'s state root, sorted.
@@ -623,7 +610,7 @@ fn gate_expect_queues_nothing_and_writes_nothing() {
     quick_runs(&case, 5);
     let entries = sorted_entries(&case);
     let journal = fs::read(case.root().join("events.jsonl")).expect("the journal was written");
-    let durations = fs::read(case.root().join("durations.json")).expect("the store was written");
+    let durations = store_text(&case);
     let root = StateRoot::new(&shown(&case.root()), None);
     let mutexes =
         [KernelObject::LightSlot(0), KernelObject::Journal].map(|object| NamedMutex::open(&root.object_name(object)).expect("the mutex opens"));
@@ -643,11 +630,7 @@ fn gate_expect_queues_nothing_and_writes_nothing() {
         journal,
         "no journal line"
     );
-    assert_eq!(
-        fs::read(case.root().join("durations.json")).expect("the store reads"),
-        durations,
-        "no store write"
-    );
+    assert_eq!(store_text(&case), durations, "no store write");
     assert!(!case.local_app_data().exists(), "nor is the default state root made");
 }
 
@@ -925,13 +908,13 @@ fn a_waiter_says_when_the_first_holder_frees_its_slot() {
     );
     five_runs(&case, &holder);
     // Every run of the holder's key took 240 s, so its usual run time is 4 min.
-    let mut seeded = store(&case).expect("the store was written");
-    for history in seeded["keys"].as_object_mut().expect("the store holds its keys").values_mut() {
-        for sample in history["samples"].as_array_mut().expect("a history holds its samples") {
-            sample["wall"] = Value::from(240.0);
+    edit_store(&case, |keys| {
+        for history in keys.values_mut() {
+            for sample in history["samples"].as_array_mut().expect("a history holds its samples") {
+                sample["wall"] = Value::from(240.0);
+            }
         }
-    }
-    fs::write(case.root().join("durations.json"), seeded.to_string()).expect("the store can be seeded");
+    });
 
     let queued = hold_and_queue(&case, &holder, &waiter);
 
@@ -1056,18 +1039,23 @@ fn a_routed_runs_claim_and_ticket_carry_the_builders_key() {
     assert_expected(&ticket["expected"], &key, 5);
 }
 
+/// Rewrites the history of the one key of `case`'s store that ends with `ending`.
+fn edit_history(case: &Case, ending: &str, edit: impl FnOnce(&mut Value)) {
+    edit_store(case, |keys| {
+        let mut matching: Vec<&mut Value> = keys
+            .iter_mut()
+            .filter(|(key, _)| key.ends_with(ending))
+            .map(|(_, history)| history)
+            .collect();
+        assert_eq!(matching.len(), 1, "one key ends with {ending:?}");
+        edit(matching.remove(0));
+    });
+}
+
 /// Rewrites every sample of the one key of `case`'s store ending with `ending` to `wall` wall seconds and `adjusted`
 /// load-adjusted seconds, none when `adjusted` is `None`.
 pub(crate) fn seed(case: &Case, ending: &str, wall: f64, adjusted: Option<f64>) {
-    let mut seeded = store(case).expect("the store was written");
-    let keys = seeded["keys"].as_object_mut().expect("the store holds its keys");
-    let matching: Vec<&mut Value> = keys
-        .iter_mut()
-        .filter(|(key, _)| key.ends_with(ending))
-        .map(|(_, history)| history)
-        .collect();
-    assert_eq!(matching.len(), 1, "one key ends with {ending:?}");
-    for history in matching {
+    edit_history(case, ending, |history| {
         for sample in history["samples"].as_array_mut().expect("a history holds its samples") {
             let sample = sample.as_object_mut().expect("a sample is an object");
             sample.insert("wall".to_owned(), Value::from(wall));
@@ -1076,8 +1064,7 @@ pub(crate) fn seed(case: &Case, ending: &str, wall: f64, adjusted: Option<f64>) 
                 None => sample.remove("adjusted"),
             };
         }
-    }
-    fs::write(case.root().join("durations.json"), seeded.to_string()).expect("the store can be seeded");
+    });
 }
 
 /// The warm samples an estimate needs, gate-state's `MIN_RUNS`, which is private to that crate: a case's one cold run
@@ -1089,14 +1076,6 @@ const WARM_SAMPLES: usize = 5;
 /// seconds, none when `adjusted` is `None`, keeping the sample's every other field. A fresh case's first routed run is
 /// cold and files its sample there, so one routed run makes the history an estimate needs.
 pub(crate) fn seed_warm(case: &Case, ending: &str, wall: f64, adjusted: Option<f64>) {
-    let mut seeded = store(case).expect("the store was written");
-    let keys = seeded["keys"].as_object_mut().expect("the store holds its keys");
-    let matching: Vec<&mut Value> = keys
-        .iter_mut()
-        .filter(|(key, _)| key.ends_with(ending))
-        .map(|(_, history)| history)
-        .collect();
-    assert_eq!(matching.len(), 1, "one key ends with {ending:?}");
     let warm = |sample: &Value| {
         let mut sample = sample.clone();
         let fields = sample.as_object_mut().expect("a sample is an object");
@@ -1107,7 +1086,7 @@ pub(crate) fn seed_warm(case: &Case, ending: &str, wall: f64, adjusted: Option<f
         };
         sample
     };
-    for history in matching {
+    edit_history(case, ending, |history| {
         let cold = history["cold"]
             .as_array()
             .and_then(|cold| cold.first())
@@ -1115,8 +1094,7 @@ pub(crate) fn seed_warm(case: &Case, ending: &str, wall: f64, adjusted: Option<f
             .expect("the one cold run filed a sample");
         let samples: Vec<Value> = (0..WARM_SAMPLES).map(|_| warm(&cold)).collect();
         *history["samples"].as_array_mut().expect("a history holds its samples") = samples;
-    }
-    fs::write(case.root().join("durations.json"), seeded.to_string()).expect("the store can be seeded");
+    });
 }
 
 /// The command [`held_run`] runs, held on the go file `go`, and the ending of its key.

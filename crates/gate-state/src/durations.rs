@@ -2,7 +2,8 @@
 //! takes, and `<root>\durations.json`, the store of each key's recent passing runs, failure count and newest release.
 //!
 //! The store is written by [`record_run`] inside the journal hold (through
-//! [`append_line_then`](crate::append_line_then)) and read with no lock by [`read_store`]. When it is missing, stale or
+//! [`append_line_then`](crate::append_line_then)) and read with no lock, whole by [`read_all_shards`] or for one command
+//! by [`read_store`](crate::read_store). When it is missing, stale or
 //! unreadable, one gate at a time ([`begin_rebuild`]) rebuilds it from the journal and the archive ([`rebuild_store`])
 //! outside the hold, and [`swap_rebuilt`] puts it in place under the journal lock after filing the runs released
 //! meanwhile. Nothing here runs git: the caller supplies where a run's folder sits ([`KeyPlace`]), and a folder git
@@ -21,6 +22,7 @@ use serde_json::Value;
 
 use crate::archive::{ARCHIVE_DIR, archive_stamp, release_lines};
 use crate::counts::write_replacing;
+use crate::duration_shards::Shard;
 use crate::journal::{ELIDED, FileIdentity, file_identity, is_worktrees_folder, nearest_rank, quote_word, split_words, worktree_path};
 use crate::journal_writer::{JOURNAL_FILE, JOURNAL_WAIT, JournalLock, LockError, ROLLED_JOURNAL_FILE, RunFacts};
 use crate::root::root_hash;
@@ -163,13 +165,40 @@ pub struct NormalizedCommand {
     pub family: String,
 }
 
-/// The keys a run is filed under: `{place}:{class}:{folder} | {normalised command}`.
+/// The keys a run is filed under: `{place}:{class}:{folder} | {normalised command}`, made by [`duration_key`]. The shard of
+/// each is that of its text without the place, taken before a long key is cut, so a command has the same shards here and
+/// on every builder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DurationKey {
     /// The key with the command's filter values kept.
     pub exact: String,
     /// The key with the command's filter values replaced; the same as `exact` for a command without filters.
     pub family: String,
+    exact_shard: Shard,
+    family_shard: Shard,
+    /// The exact key's whole text without its place, `{class}:{folder} | {command}`.
+    exact_text: String,
+    /// The family key's whole text without its place.
+    family_text: String,
+}
+
+impl DurationKey {
+    /// The shard of the exact key.
+    #[must_use]
+    pub fn exact_shard(&self) -> Shard {
+        self.exact_shard
+    }
+
+    /// The shard of the family key.
+    #[must_use]
+    pub fn family_shard(&self) -> Shard {
+        self.family_shard
+    }
+
+    /// The exact and the family key's whole texts without their place.
+    pub(crate) fn texts(&self) -> [&str; 2] {
+        [&self.exact_text, &self.family_text]
+    }
 }
 
 /// The keys of a run: `place` is `local` or `remote:{host}`, `class` is `crit` for a critical gate or empty, `folder` is
@@ -180,11 +209,21 @@ pub fn duration_key(inputs: &KeyInputs<'_>) -> DurationKey {
     let command = normalize_for_durations(inputs.command, inputs.folder.worktree_root(), inputs.temp_root);
     let place = inputs.remote_host.map_or_else(|| "local".to_owned(), |host| format!("remote:{host}"));
     let class = if inputs.critical { "crit" } else { "" };
-    let prefix = format!("{place}:{class}:{} | ", inputs.folder.folder());
+    let folder = inputs.folder.folder();
+    let [exact_text, family_text] = [command.exact, command.family].map(|command| format!("{class}:{folder} | {command}"));
     DurationKey {
-        exact: capped(format!("{prefix}{}", command.exact)),
-        family: capped(format!("{prefix}{}", command.family)),
+        exact: placed_key(&place, &exact_text),
+        family: placed_key(&place, &family_text),
+        exact_shard: Shard::of(&exact_text),
+        family_shard: Shard::of(&family_text),
+        exact_text,
+        family_text,
     }
+}
+
+/// The key of `text`, a key's whole text without its place, under `place`.
+pub(crate) fn placed_key(place: &str, text: &str) -> String {
+    capped(format!("{place}:{text}"))
 }
 
 /// `key` cut to [`KEY_CAP`] characters plus 8 hex digits of its SHA-256 when it is longer.
@@ -558,6 +597,11 @@ impl DurationStore {
         self.keys.retain(|_, history| history.last >= start);
     }
 
+    /// Drops the keys `wanted` does not want.
+    pub(crate) fn retain_keys(&mut self, wanted: impl Fn(&str) -> bool) {
+        self.keys.retain(|key, _| wanted(key));
+    }
+
     /// The history of the key `key`, as the store holds it.
     #[must_use]
     pub fn history(&self, key: &str) -> Option<&KeyHistory> {
@@ -735,10 +779,10 @@ pub enum StoreError {
     },
 }
 
-/// Reads `root`'s store, taking no lock: a store under this key version, why it needs a rebuild, or why it cannot be read
-/// now.
+/// Reads the whole of `root`'s store, every key, taking no lock: a store under this key version, why it needs a rebuild, or
+/// why it cannot be read now. A caller that needs one command's keys reads them with [`read_store`](crate::read_store).
 #[must_use]
-pub fn read_store(root: &Path) -> StoreRead {
+pub fn read_all_shards(root: &Path) -> StoreRead {
     let path = durations_path(root);
     let parsed = match fs::read_to_string(&path) {
         Ok(text) => parse_store(&text),
@@ -805,7 +849,7 @@ pub enum Recorded {
 ///
 /// The store could not be written.
 pub fn record_run(root: &Path, key: &DurationKey, time: Timestamp, facts: &RunFacts, cold: bool) -> Result<Recorded, StoreError> {
-    match read_store(root) {
+    match read_all_shards(root) {
         StoreRead::Current(mut store) => {
             store.record(key, time, facts, cold);
             store.prune(time);
@@ -1255,7 +1299,7 @@ pub fn swap_rebuilt<L: JournalLock>(root: &Path, lock: &L, rebuilt: &Rebuilt, no
 /// [`swap_rebuilt`] up to the marker's removal.
 fn swap_holding<L: JournalLock>(root: &Path, lock: &L, rebuilt: &Rebuilt, now: Timestamp) -> Result<Swap, StoreError> {
     let _held = lock.acquire(JOURNAL_WAIT)?;
-    if matches!(read_store(root), StoreRead::Current(_) | StoreRead::Newer) {
+    if matches!(read_all_shards(root), StoreRead::Current(_) | StoreRead::Newer) {
         return Ok(Swap {
             outcome: Swapped::Kept,
             notes: Vec::new(),

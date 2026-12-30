@@ -12,8 +12,8 @@ pub(crate) use gate_router::balance::span_text;
 use gate_router::balance::{in_minutes, span_in};
 use gate_state::{
     DurationKey, DurationStore, Estimate, JournalLock, KeyInputs, KeyPlace, RebuildOwner, RebuildReason, Rebuilt, Recorded, RunFacts, StoreError,
-    StoreRead, StoreReadError, abandon_rebuild, begin_rebuild, duration_key, durations_path, place_by_shape, read_store, rebuild_store, record_run,
-    swap_rebuilt,
+    StoreRead, StoreReadError, abandon_rebuild, begin_rebuild, duration_key, durations_path, place_by_shape, read_all_shards, read_store,
+    rebuild_store, record_run, swap_rebuilt,
 };
 use gate_win32::Interrupt;
 use jiff::Timestamp;
@@ -248,12 +248,22 @@ pub(crate) fn unreadable_line(error: &StoreReadError) -> String {
     )
 }
 
+/// The histories the durations store under the state root `root` holds, read now with no lock, of the command `command`, a
+/// critical run's when `critical`, of the folder the routing decision placed at `place`: its keys here and on every
+/// builder. `None` for a store that is missing, not current or cannot be read.
+pub(crate) fn command_store(root: &Path, place: &Place, command: &str, critical: bool) -> Option<DurationStore> {
+    match read_store(root, &here_key(place, command, critical)) {
+        StoreRead::Current(store) => Some(store),
+        StoreRead::NeedsRebuild(_) | StoreRead::Unavailable(_) | StoreRead::Newer => None,
+    }
+}
+
 /// The learned seconds of the command `command`, a critical run's when `critical`, of the folder the routing decision
 /// placed at `place`, on each builder of `aliases`, in order: the figure the expected-time line says as `about` (the
 /// estimate's mean) with the estimate's cold gap, under the key place `remote:<alias>`, read as
 /// [`RunDurations::estimate`] reads it, the exact key else the family key. The figures come from `store`, the
-/// decision's one read of the store; `None` (a store that is missing, not current or cannot be read) gives neither
-/// figure for any builder, and a key without an estimate neither for its builder.
+/// decision's one read of the store for the command; `None` (a store that is missing, not current or cannot be read)
+/// gives neither figure for any builder, and a key without an estimate neither for its builder.
 pub(crate) fn builder_durations(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool, aliases: &[&str]) -> Vec<Learned> {
     let Some(store) = store else {
         return vec![Learned::default(); aliases.len()];
@@ -292,8 +302,8 @@ pub(crate) struct Learned {
 /// The learned p50, in seconds, of the command `command`, a critical run's when `critical`, run here from the folder
 /// the routing decision placed at `place`: the key a local run files under ([`RunDurations::key`] with no build box),
 /// counted only from that exact key with at least five passing runs in the window, never from its family key. The
-/// figure comes from `store`, the decision's one read of the store; `None` (a store that is missing, not current or
-/// cannot be read) gives `None`, as does a key with fewer runs.
+/// figure comes from `store`, the decision's one read of the store for the command; `None` (a store that is missing, not
+/// current or cannot be read) gives `None`, as does a key with fewer runs.
 pub(crate) fn local_p50(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool) -> Option<f64> {
     store?
         .estimate(&here_key(place, command, critical), Timestamp::now())
@@ -326,8 +336,8 @@ pub(crate) enum LocalUsual {
 
 /// How long the command `command`, a critical run's when `critical`, usually takes here from the folder the routing
 /// decision placed at `place`: the median of the last passing runs of its exact key, from one up
-/// ([`DurationStore::usual`]). The figure comes from `store`, the decision's one read of the store, `None` for one that
-/// is missing, not current or cannot be read.
+/// ([`DurationStore::usual`]). The figure comes from `store`, a read of the store for that command ([`command_store`]), `None`
+/// for one that is missing, not current or cannot be read.
 pub(crate) fn local_usual(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool) -> LocalUsual {
     let Some(store) = store else {
         return LocalUsual::Unknown;
@@ -358,7 +368,7 @@ pub(crate) struct RunDurations {
     git: GitLimits,
     /// Whether a read of the store found it missing, stale or torn, so the run rebuilds it once it has released.
     rebuild: bool,
-    /// The store as the run's one read found it.
+    /// The store as the run's one read, for its command, found it.
     store: StoreSeen,
     said: Said,
 }
@@ -432,10 +442,11 @@ impl RunDurations {
         self.store(console)?.estimate(&key, Timestamp::now())
     }
 
-    /// The store as the run read it once, read now on the first call; `None` when it was not current.
+    /// The histories of the run's command here and on every builder, as the run read them once, read now on the first call;
+    /// `None` when the store was not current.
     fn store(&mut self, console: &mut Console) -> Option<&DurationStore> {
         if matches!(self.store, StoreSeen::Unread) {
-            self.store = match read_store(&self.root) {
+            self.store = match read_store(&self.root, &self.key(None)) {
                 StoreRead::Current(store) => StoreSeen::Current(store),
                 StoreRead::NeedsRebuild(reason) => {
                     self.needs_rebuild(reason, console);
@@ -516,7 +527,7 @@ impl RunDurations {
     /// still not current nor a newer build's, read again with no lock, and the claim is this run's. Another gate's live
     /// claim, or a marker another process holds open, is a quiet no; a claim that fails otherwise is said.
     fn claim_rebuild(&mut self, lock: &impl JournalLock, console: &mut Console) -> bool {
-        if !std::mem::take(&mut self.rebuild) || matches!(read_store(&self.root), StoreRead::Current(_) | StoreRead::Newer) {
+        if !std::mem::take(&mut self.rebuild) || matches!(read_all_shards(&self.root), StoreRead::Current(_) | StoreRead::Newer) {
             return false;
         }
         // A holder whose liveness cannot be read is taken for live: its rebuild is never taken over under it.

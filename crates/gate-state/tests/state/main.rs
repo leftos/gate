@@ -7,6 +7,7 @@ mod counts;
 mod critical;
 mod cutover;
 mod drain;
+mod duration_shards;
 mod durations;
 mod fixtures;
 mod journal;

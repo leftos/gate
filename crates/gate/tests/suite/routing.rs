@@ -21,6 +21,7 @@ use crate::launch::{HIDDEN_LINE, hidden_desktop_named};
 use crate::nesting::{LOOK_OFTEN, commit_with_hook_gate, end_parent, first_event, marked, orphaned_as, spawned, test_marker, wait_for_line_of};
 
 use crate::remote_client::{PREK_SHIM, STAGE_COMMIT, Tuned, client_case, client_gate, client_gate_tuned, fallbacks, trying_the_folder_once};
+use crate::store_files::{edit_store, remove_store, ruin_store, store, store_text, write_newer_store};
 use crate::support::{
     Case, DenyEntry, FAKE_TOOL, GATE, Go, Junction, LOCAL_REASON, Outcome, Running, UNTIL_KILLED, assert_in_order, beside, calls, copy_tool,
     critical_words, events, finish, git, git_init, heavy_words, hold_folder_mutex, latest_run_of, log_texts, none_words, nothing_back,
@@ -7563,8 +7564,7 @@ fn a_drain_wait_is_left_out_of_the_release_s_held_and_wall_seconds_and_the_durat
         f64::from(passed) <= left.ceil(),
         "the passed line counts from the admission: {passed} s of {left} s: {outcome:?}"
     );
-    let store: Value =
-        serde_json::from_str(&fs::read_to_string(case.root().join("durations.json")).expect("the store was written")).expect("the store is JSON");
+    let store = store(&case).expect("the store was written");
     let walls: Vec<f64> = store["keys"]
         .as_object()
         .expect("the store holds its keys")
@@ -8036,24 +8036,22 @@ fn seed_both(case: &Case, first: f64, next: f64) {
         )));
         assert_eq!(outcome.code, Some(0), "{outcome:?}");
     }
-    let path = case.root().join("durations.json");
-    let mut store: Value = serde_json::from_str(&fs::read_to_string(&path).expect("the store was written")).expect("the store is JSON");
-    let keys = store["keys"].as_object_mut().expect("the store holds its keys");
-    let prefix = format!("remote:{SLOT_FIRST}");
-    let (key, history) = keys
-        .iter()
-        .find(|(key, _)| key.starts_with(&prefix))
-        .map(|(key, history)| (key.clone(), history.clone()))
-        .expect("the runs are filed on the first builder");
-    let rest = key.strip_prefix(&prefix).expect("the key starts with its place").to_owned();
-    for (place, wall) in [(SLOT_FIRST, first), (HOST, next)] {
-        let mut seeded = history.clone();
-        for sample in seeded["samples"].as_array_mut().expect("a history holds its samples") {
-            sample["wall"] = Value::from(wall);
+    edit_store(case, |keys| {
+        let prefix = format!("remote:{SLOT_FIRST}");
+        let (key, history) = keys
+            .iter()
+            .find(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, history)| (key.clone(), history.clone()))
+            .expect("the runs are filed on the first builder");
+        let rest = key.strip_prefix(&prefix).expect("the key starts with its place").to_owned();
+        for (place, wall) in [(SLOT_FIRST, first), (HOST, next)] {
+            let mut seeded = history.clone();
+            for sample in seeded["samples"].as_array_mut().expect("a history holds its samples") {
+                sample["wall"] = Value::from(wall);
+            }
+            keys.insert(format!("remote:{place}{rest}"), seeded);
         }
-        keys.insert(format!("remote:{place}{rest}"), seeded);
-    }
-    fs::write(&path, store.to_string()).expect("the store can be seeded");
+    });
 }
 
 /// Seeds the proof that the case's `command` is faster here than on every one of `builders`: files five passing routed
@@ -8067,30 +8065,28 @@ pub(crate) fn seed_faster_here(case: &Case, command: &[&str], builders: &[&str],
         let outcome = finish(case.gate(&routed_words(&log, &steps, &["--builder", builders[0]], command)));
         assert_eq!(outcome.code, Some(0), "{outcome:?}");
     }
-    let path = case.root().join("durations.json");
-    let mut store: Value = serde_json::from_str(&fs::read_to_string(&path).expect("the store was written")).expect("the store is JSON");
-    let keys = store["keys"].as_object_mut().expect("the store holds its keys");
-    let prefix = format!("remote:{}", builders[0]);
-    let (key, history) = keys
-        .iter()
-        .find(|(key, _)| key.starts_with(&prefix))
-        .map(|(key, history)| (key.clone(), history.clone()))
-        .expect("the runs are filed on the first builder");
-    let rest = key.strip_prefix(&prefix).expect("the key starts with its place").to_owned();
-    let seeded = |wall: f64| {
-        let mut seeded = history.clone();
-        let samples = seeded["samples"].as_array_mut().expect("a history holds its samples");
-        assert!(samples.len() >= 5, "five passing runs are proof: {samples:?}");
-        for sample in samples {
-            sample["wall"] = Value::from(wall);
+    edit_store(case, |keys| {
+        let prefix = format!("remote:{}", builders[0]);
+        let (key, history) = keys
+            .iter()
+            .find(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, history)| (key.clone(), history.clone()))
+            .expect("the runs are filed on the first builder");
+        let rest = key.strip_prefix(&prefix).expect("the key starts with its place").to_owned();
+        let seeded = |wall: f64| {
+            let mut seeded = history.clone();
+            let samples = seeded["samples"].as_array_mut().expect("a history holds its samples");
+            assert!(samples.len() >= 5, "five passing runs are proof: {samples:?}");
+            for sample in samples {
+                sample["wall"] = Value::from(wall);
+            }
+            seeded
+        };
+        keys.insert(format!("local{rest}"), seeded(here));
+        for builder in builders {
+            keys.insert(format!("remote:{builder}{rest}"), seeded(there));
         }
-        seeded
-    };
-    keys.insert(format!("local{rest}"), seeded(here));
-    for builder in builders {
-        keys.insert(format!("remote:{builder}{rest}"), seeded(there));
-    }
-    fs::write(&path, store.to_string()).expect("the store can be seeded");
+    });
 }
 
 /// The words of a light run of a [`routed_case`] that calls the scripted client of `steps`, with the routing git guards.
@@ -8499,23 +8495,21 @@ fn a_faster_builder_wins_over_a_warm_one_more_than_twice_as_slow() {
 /// Rewrites the case's store, as [`seed_both`] left it, so the command's key on `builder` holds `runs` passing cold
 /// runs of `wall` seconds, each a copy of its newest warm sample.
 fn seed_cold(case: &Case, builder: &str, wall: f64, runs: usize) {
-    let path = case.root().join("durations.json");
-    let mut store: Value = serde_json::from_str(&fs::read_to_string(&path).expect("the store was written")).expect("the store is JSON");
-    let keys = store["keys"].as_object_mut().expect("the store holds its keys");
-    let prefix = format!("remote:{builder}:");
-    let history = keys
-        .iter_mut()
-        .find(|(key, _)| key.starts_with(&prefix))
-        .map(|(_, history)| history)
-        .expect("the builder's runs are seeded");
-    let mut sample = history["samples"]
-        .as_array()
-        .and_then(|samples| samples.last())
-        .cloned()
-        .expect("a seeded history holds its samples");
-    sample["wall"] = Value::from(wall);
-    history["cold"] = Value::from(vec![sample; runs]);
-    fs::write(&path, store.to_string()).expect("the store can be seeded");
+    edit_store(case, |keys| {
+        let prefix = format!("remote:{builder}:");
+        let history = keys
+            .iter_mut()
+            .find(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, history)| history)
+            .expect("the builder's runs are seeded");
+        let mut sample = history["samples"]
+            .as_array()
+            .and_then(|samples| samples.last())
+            .cloned()
+            .expect("a seeded history holds its samples");
+        sample["wall"] = Value::from(wall);
+        history["cold"] = Value::from(vec![sample; runs]);
+    });
 }
 
 #[test]
@@ -9146,20 +9140,18 @@ fn a_drain_marker_on_any_listed_builder_holds_the_several_pool_limit_off() {
 /// Sets the adjusted seconds of every sample of the [`balanced_run`] command's runs on `place` to `adjusted`, the case's
 /// store seeded by [`seed_both`].
 fn seed_adjusted(case: &Case, place: &str, adjusted: f64) {
-    let path = case.root().join("durations.json");
-    let mut store: Value = serde_json::from_str(&fs::read_to_string(&path).expect("the store was written")).expect("the store is JSON");
-    let keys = store["keys"].as_object_mut().expect("the store holds its keys");
-    let first = format!("remote:{SLOT_FIRST}");
-    let rest = keys
-        .keys()
-        .find_map(|key| key.strip_prefix(&first))
-        .expect("the runs are filed on the first builder")
-        .to_owned();
-    let history = keys.get_mut(&format!("remote:{place}{rest}")).expect("the place's runs are seeded");
-    for sample in history["samples"].as_array_mut().expect("a history holds its samples") {
-        sample["adjusted"] = Value::from(adjusted);
-    }
-    fs::write(&path, store.to_string()).expect("the store can be seeded");
+    edit_store(case, |keys| {
+        let first = format!("remote:{SLOT_FIRST}");
+        let rest = keys
+            .keys()
+            .find_map(|key| key.strip_prefix(&first))
+            .expect("the runs are filed on the first builder")
+            .to_owned();
+        let history = keys.get_mut(&format!("remote:{place}{rest}")).expect("the place's runs are seeded");
+        for sample in history["samples"].as_array_mut().expect("a history holds its samples") {
+            sample["adjusted"] = Value::from(adjusted);
+        }
+    });
 }
 
 #[test]
@@ -9271,38 +9263,25 @@ const LONG_NO_PATTERN: &str = "long, no pattern";
 /// The options of the run that seeds a command's history here.
 const SEED_HERE: [&str; 3] = ["--local", "--reason", "seeds the history"];
 
-/// The case's durations store.
-fn durations_store(case: &Case) -> PathBuf {
-    case.root().join("durations.json")
-}
-
 /// Files one passing run of `command` here in the case's durations store, then rewrites its wall seconds to `wall`, the
 /// history a command that usually takes that long here has.
 pub(crate) fn seed_run_here(case: &Case, command: &[&str], wall: f64) {
-    let path = durations_store(case);
-    let read = || -> Option<Value> {
-        let text = fs::read_to_string(&path).ok()?;
-        Some(serde_json::from_str(&text).expect("the store is JSON"))
-    };
-    let known: Vec<String> = read().map_or_else(Vec::new, |store| {
+    let known: Vec<String> = store(case).map_or_else(Vec::new, |store| {
         store["keys"].as_object().expect("the store holds its keys").keys().cloned().collect()
     });
     let outcome = finish(case.gate(&heavy_words_with_limit("seed.log", &SEED_HERE, command)));
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    let mut store = read().expect("the store was written");
-    let mut seeded = 0;
-    for (key, history) in store["keys"].as_object_mut().expect("the store holds its keys") {
-        if known.contains(key) {
-            continue;
+    edit_store(case, |keys| {
+        let mut seeded = 0;
+        for (key, history) in keys.iter_mut().filter(|(key, _)| !known.contains(key)) {
+            assert!(key.starts_with("local:"), "the run is filed here: {key}");
+            for sample in history["samples"].as_array_mut().expect("a history holds its samples") {
+                sample["wall"] = Value::from(wall);
+                seeded += 1;
+            }
         }
-        assert!(key.starts_with("local:"), "the run is filed here: {key}");
-        for sample in history["samples"].as_array_mut().expect("a history holds its samples") {
-            sample["wall"] = Value::from(wall);
-            seeded += 1;
-        }
-    }
-    assert_eq!(seeded, 1, "one passing run is filed: {store:#}");
-    fs::write(&path, store.to_string()).expect("the store can be seeded");
+        assert_eq!(seeded, 1, "one passing run is filed: {keys:#?}");
+    });
 }
 
 /// A [`routed_case`] whose repo is listed with no pattern that matches its commands, its durations store holding one short
@@ -9497,11 +9476,11 @@ fn a_long_run_runs_here_when_a_fact_the_refusal_needs_is_unknown() {
     run("new-no-file", "no routing file");
 
     list_no_match(&case);
-    for (marker, text) in [("torn", "{"), ("newer", r#"{"v":1,"keyVersion":999,"keys":{}}"#)] {
-        fs::write(durations_store(&case), text).expect("the store can be written");
-        run(marker, "a store that cannot be used");
-    }
-    fs::remove_file(durations_store(&case)).expect("the store can be removed");
+    ruin_store(&case);
+    run("torn", "a store that cannot be used");
+    write_newer_store(&case);
+    run("newer", "a store that cannot be used");
+    remove_store(&case);
     run("no-store", "no store");
 }
 
@@ -9567,7 +9546,7 @@ fn a_long_heavy_dropped_no_build_run_with_a_short_history_of_its_own_words_runs_
     dotnet_cmd(&case);
     tracked_project(&case, "app/App.csproj", false);
     seed_run_here(&case, &NO_BUILD_TEST, 20.0);
-    let store = fs::read_to_string(durations_store(&case)).expect("the store reads");
+    let store = store_text(&case);
     assert!(!store.contains("--no-build"), "the seeding run is filed under the words it ran: {store}");
     list_no_match(&case);
 
@@ -9584,7 +9563,7 @@ fn a_long_heavy_dropped_no_build_run_with_a_history_of_the_no_build_words_alone_
     dotnet_cmd(&case);
     // No project lacks its assets file yet, so this run keeps its word.
     seed_run_here(&case, &NO_BUILD_TEST, 1.0);
-    let store = fs::read_to_string(durations_store(&case)).expect("the store reads");
+    let store = store_text(&case);
     assert!(store.contains("--no-build"), "the seeding run is filed with its word: {store}");
     tracked_project(&case, "app/App.csproj", false);
     list_no_match(&case);

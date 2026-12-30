@@ -28,10 +28,6 @@ pub(crate) fn expect(request: &ExpectRequest, root: &Path, console: &mut Console
             return FAILED_STATUS;
         }
     };
-    let Some(store) = current_store(root, console) else {
-        console.out(NO_HISTORY);
-        return 0;
-    };
     let folder = folder_place(&cwd, &TestSeams::default());
     let temp_root = temp_root();
     let command = gate_args::command_text(&request.command);
@@ -41,6 +37,10 @@ pub(crate) fn expect(request: &ExpectRequest, root: &Path, console: &mut Console
         critical: matches!(request.slot, Slot::Critical),
         temp_root: temp_root.as_deref(),
         command: &command,
+    };
+    let Some(store) = current_store(root, &here, console) else {
+        console.out(NO_HISTORY);
+        return 0;
     };
     let lines = expected_lines(&store, &here, Timestamp::now());
     if lines.is_empty() {
@@ -52,10 +52,10 @@ pub(crate) fn expect(request: &ExpectRequest, root: &Path, console: &mut Console
     0
 }
 
-/// `root`'s store when it is current; `None` for one that is missing, of another key version or cannot be read, the
-/// last said on stderr.
-fn current_store(root: &Path, console: &mut Console) -> Option<DurationStore> {
-    match read_store(root) {
+/// The histories `root`'s store holds of `here`'s command, here and on every builder, when it is current; `None` for one
+/// that is missing, of another key version or cannot be read, the last said on stderr.
+fn current_store(root: &Path, here: &KeyInputs<'_>, console: &mut Console) -> Option<DurationStore> {
+    match read_store(root, &duration_key(here)) {
         StoreRead::Current(store) => Some(store),
         StoreRead::NeedsRebuild(RebuildReason::Invalid(error)) | StoreRead::Unavailable(error) => {
             console.err(&unreadable_line(&error));

@@ -45,6 +45,7 @@ mod slots;
 mod ssh_guard;
 mod stall;
 mod stop_tree;
+mod store_files;
 mod support;
 mod syncback_conversions;
 mod syncback_quarantine;

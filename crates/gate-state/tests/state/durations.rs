@@ -15,8 +15,8 @@ use flate2::write::GzEncoder;
 use gate_state::{
     DurationKey, DurationStore, Held, JournalEvent, JournalIdentity, JournalLock, KEY_VERSION, KeyInputs, KeyPlace, LockError, RebuildOwner,
     RebuildReads, RebuildReason, Recorded, RemoteTag, RunFacts, RunTrace, StoreError, StoreRead, StoreReadError, Swapped, Verdict, append_line_then,
-    archive_rolled_journal, begin_rebuild, duration_key, durations_path, journal_line, normalize_for_durations, place_by_shape, read_store,
-    rebuild_store, rebuilding_path, record_run, swap_rebuilt, write_store,
+    archive_rolled_journal, begin_rebuild, duration_key, durations_path, journal_line, normalize_for_durations, place_by_shape, read_all_shards,
+    read_store, rebuild_store, rebuilding_path, record_run, swap_rebuilt, write_store,
 };
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
@@ -94,7 +94,7 @@ fn record_walls(store: &mut DurationStore, key: &DurationKey, walls: &[f64]) {
 
 /// The store under `root` when it reads as current.
 fn current(root: &Path) -> Option<DurationStore> {
-    match read_store(root) {
+    match read_all_shards(root) {
         StoreRead::Current(store) => Some(store),
         StoreRead::NeedsRebuild(_) | StoreRead::Unavailable(_) | StoreRead::Newer => None,
     }
@@ -102,7 +102,7 @@ fn current(root: &Path) -> Option<DurationStore> {
 
 /// Why the store under `root` does not read, when it does not.
 fn invalid(root: &Path) -> Option<StoreReadError> {
-    match read_store(root) {
+    match read_all_shards(root) {
         StoreRead::NeedsRebuild(RebuildReason::Invalid(error)) => Some(error),
         _ => None,
     }
@@ -893,7 +893,7 @@ fn odd_release_values_are_not_samples() {
 fn a_missing_store_reads_as_no_history_silently() {
     let root = fresh_dir("durations_missing_store");
 
-    let read = read_store(&root);
+    let read = read_store(&root, &local_key("cargo build"));
 
     assert_eq!(read, StoreRead::NeedsRebuild(RebuildReason::Missing));
 }
@@ -943,7 +943,7 @@ fn a_key_version_mismatch_asks_for_a_rebuild() {
     fs::write(&path, stale).expect("a stale store can be seeded");
     let key = local_key("cargo build");
 
-    assert_eq!(read_store(&root), StoreRead::NeedsRebuild(RebuildReason::Stale));
+    assert_eq!(read_store(&root, &key), StoreRead::NeedsRebuild(RebuildReason::Stale));
     assert_eq!(
         record_run(&root, &key, ts(NOW), &passed(1.0), false),
         Ok(Recorded::NeedsRebuild(RebuildReason::Stale))
@@ -973,7 +973,7 @@ fn a_store_of_key_version_1_needs_a_rebuild() {
     fs::write(durations_path(&root), r#"{"v":1,"keyVersion":1,"keys":{}}"#).expect("an old store can be seeded");
 
     assert_eq!(
-        read_store(&root),
+        read_store(&root, &local_key("cargo build")),
         StoreRead::NeedsRebuild(RebuildReason::Stale),
         "a store without the cold list was made by another rule set"
     );
@@ -987,7 +987,7 @@ fn a_newer_key_version_is_left_alone() {
     fs::write(&path, &newer).expect("a newer build's store can be seeded");
     let key = local_key("cargo build");
 
-    assert_eq!(read_store(&root), StoreRead::Newer, "no history, no rebuild and nothing to say");
+    assert_eq!(read_store(&root, &key), StoreRead::Newer, "no history, no rebuild and nothing to say");
     assert_eq!(record_run(&root, &key, ts(NOW), &passed(1.0), false), Ok(Recorded::Newer));
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
     let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
@@ -1554,7 +1554,7 @@ fn a_store_that_cannot_be_opened_is_no_history_without_a_rebuild() {
     let path = durations_path(&root);
     fs::create_dir_all(&path).expect("a folder can stand where the store goes");
 
-    let read = read_store(&root);
+    let read = read_store(&root, &local_key("cargo build"));
 
     let error = match read {
         StoreRead::Unavailable(error) => Some(error),

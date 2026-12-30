@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::store_files::store_path;
 use crate::support::{Case, FAKE_TOOL, assert_in_order, run_words, shown, start, wait_for_journal_line};
 
 fn let_go(go: &Path) {
@@ -53,7 +54,7 @@ fn a_gate_says_its_problem_lines_while_it_runs() {
         "gate: cannot write the claim {}: ",
         shown(&root.join("slots").join("gate-light-slot-0.json"))
     );
-    let rebuild = format!("gate: cannot rebuild {} (", shown(&root.join("durations.json")));
+    let rebuild = format!("gate: cannot rebuild {} (", shown(&store_path(&root)));
 
     running.wait_for_stderr(&claim);
     assert!(running.is_running(), "the lines are said while the gate holds");

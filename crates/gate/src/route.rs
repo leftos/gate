@@ -41,7 +41,7 @@ use crate::resolve::{self, Environment, ResolvedRoot};
 use crate::slots::{BuilderPool, Survey, ThisGate};
 use crate::{durations, wait, warm, worktree_record};
 use gate_inputs::names::PATH_DEPTH_LIMIT;
-use gate_state::{DurationStore, JournalEvent, StoreRead, read_store, v1};
+use gate_state::{DurationStore, JournalEvent, v1};
 
 /// The `notRouted` value of a heavy or light gate its caller kept here with `--local`.
 const LOCAL_FLAG: &str = "--local";
@@ -1645,8 +1645,8 @@ pub(crate) struct FigureReader<'a> {
     command: Option<String>,
     /// Whether the run is a critical gate's, which its durations key.
     critical: bool,
-    /// The durations store as this reader's first read of it found it, kept for every later ask of the decision: the
-    /// current store, or `None` when it is missing, not current or cannot be read.
+    /// The histories of `command` here and on every builder, as this reader's first read of the durations store found them,
+    /// kept for every later ask of the decision; `None` when the store is missing, not current or cannot be read.
     store: OnceCell<Option<DurationStore>>,
 }
 
@@ -1656,18 +1656,23 @@ impl<'a> FigureReader<'a> {
     /// identity cannot be read, as the run then has no durations.
     fn local_p50(&self, place: &Place) -> Option<f64> {
         let command = self.command.as_deref()?;
-        durations::local_p50(self.store(), place, command, self.critical)
+        durations::local_p50(self.store(place, command), place, command, self.critical)
     }
 
     /// How long the run's command, or the words `dropped` it runs here in its place, usually takes here, for the worktree at
-    /// `place` ([`durations::local_usual`], from the decision's one read of the store); unknown when the gate's journal
-    /// identity cannot be read, as the run then has no durations.
+    /// `place` ([`durations::local_usual`]): the run's own from the decision's one read of the store, the dropped words' from a
+    /// read of their own, as the decision's holds the run's command alone. Unknown when the gate's journal identity cannot be
+    /// read, as the run then has no durations.
     fn local_usual(&self, place: &Place, dropped: Option<&[String]>) -> LocalUsual {
         let Some(own) = self.command.as_deref() else {
             return LocalUsual::Unknown;
         };
-        let dropped = dropped.map(|words| gate_args::command_text(&words.iter().map(OsString::from).collect::<Vec<_>>()));
-        durations::local_usual(self.store(), place, dropped.as_deref().unwrap_or(own), self.critical)
+        let Some(words) = dropped else {
+            return durations::local_usual(self.store(place, own), place, own, self.critical);
+        };
+        let command = gate_args::command_text(&words.iter().map(OsString::from).collect::<Vec<_>>());
+        let store = durations::command_store(&self.root.path, place, &command, self.critical);
+        durations::local_usual(store.as_ref(), place, &command, self.critical)
     }
 
     /// The reader of the figures of `request`'s run, the gate `gate` under the state root `root`.
@@ -1681,14 +1686,12 @@ impl<'a> FigureReader<'a> {
         }
     }
 
-    /// The durations store as this decision's first read of it found it, read now on the first ask and kept for every
-    /// later one: the current store, or `None` when it is missing, not current or cannot be read.
-    fn store(&self) -> Option<&DurationStore> {
+    /// The histories of `command`, the run's own, of the worktree at `place`, which one decision never changes, as this
+    /// decision's first read of the durations store found them ([`durations::command_store`]), read now on the first ask and
+    /// kept for every later one.
+    fn store(&self, place: &Place, command: &str) -> Option<&DurationStore> {
         self.store
-            .get_or_init(|| match read_store(&self.root.path) {
-                StoreRead::Current(store) => Some(store),
-                StoreRead::NeedsRebuild(_) | StoreRead::Unavailable(_) | StoreRead::Newer => None,
-            })
+            .get_or_init(|| durations::command_store(&self.root.path, place, command, self.critical))
             .as_ref()
     }
 
@@ -1697,7 +1700,7 @@ impl<'a> FigureReader<'a> {
     /// of the store; none when the gate's journal identity cannot be read, as the run then has no durations.
     fn learned(&self, place: &Place, aliases: &[&str]) -> Vec<durations::Learned> {
         match &self.command {
-            Some(command) => durations::builder_durations(self.store(), place, command, self.critical, aliases),
+            Some(command) => durations::builder_durations(self.store(place, command), place, command, self.critical, aliases),
             None => vec![durations::Learned::default(); aliases.len()],
         }
     }
