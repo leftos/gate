@@ -1052,9 +1052,9 @@ pub struct UsedTool {
 )]
 pub struct RemoteRun {
     /// The builder this run goes to: the command's pick, the first builder listing the repo with a pattern that matches
-    /// (each `builders` entry, then `host`), a builder first for the command with a free slot ahead, then in score
-    /// order, the top builder's last free slots spared for a builder with room ([`balance::ranked_with_first`]), a held
-    /// work folder and then file order breaking ties.
+    /// (each `builders` entry, then `host`), a builder first for the command with a free slot or a trial ahead, then in
+    /// score order, the top builder's last free slots spared for a builder with room ([`balance::ranked_with_first`]), a
+    /// held work folder and then file order breaking ties.
     pub builder: Builder,
     /// The worktree root as git gives it.
     pub root: String,
@@ -1136,19 +1136,19 @@ pub struct RemoteRun {
     /// read it.
     pub source_revision: Option<String>,
     /// The builders the run may try next when it falls back, in the order it would try them: each `builders` entry
-    /// listing the repo, then `host`, a builder first for the command with a free slot ahead, then in score order, the
-    /// top builder's last free slots spared for a builder with room ([`balance::ranked_with_first`]), a held work folder
-    /// and then file order breaking ties, minus the builder this
-    /// run goes to, each one a pattern of whose own list the command matched, held
-    /// by its alias alone. A caller that falls back builds a candidate's run when it tries it ([`later_run`]); nothing is
-    /// built here.
+    /// listing the repo, then `host`, a builder first for the command with a free slot or a trial ahead, then in score
+    /// order, the top builder's last free slots spared for a builder with room ([`balance::ranked_with_first`]), a held
+    /// work folder and then file order breaking ties, minus the builder this run goes to, each one a pattern of whose own
+    /// list the command matched, held by its alias alone. A caller that falls back builds a candidate's run when it tries
+    /// it ([`later_run`]); nothing is built here.
     pub later: Vec<LaterCandidate>,
     /// Every builder the decision scored, when it scored two or more from figures the facts read
     /// ([`Facts::builder_figures`], [`balance::ranked_with_first`]): the builder this run goes to first, then every other
-    /// in rank order, a builder first for the command with a free slot ahead, then score order, the top builder's last
-    /// free slots spared for a builder with room ([`balance::ranked_with_first`]), each with its score and figures. `None` for a run pinned with `--builder`, a command only one builder may
-    /// run, a decision whose facts read no figures (a light run's reroute by a critical request, `gate warm`), and a
-    /// later candidate's run ([`later_run`]).
+    /// in rank order, a builder first for the command with a free slot or a trial ahead, then score order, the top
+    /// builder's last free slots spared for a builder with room ([`balance::ranked_with_first`]), each with its score and
+    /// figures. `None` for a run pinned with `--builder`, a command only one builder may run, a decision whose facts read
+    /// no figures (a light run's reroute by a critical request, `gate warm`), and a later candidate's run
+    /// ([`later_run`]).
     pub balanced: Option<Balanced>,
     /// The cross build the macOS builder runs after the passing command, so its outputs come back built for Windows:
     /// set only for a direct `dotnet build`, or `dotnet test` without `--no-build`, of a repo the builder's entry
@@ -3595,8 +3595,8 @@ fn why_skipped(here: Here) -> String {
 }
 
 /// The builders the run may try next after the `chosen` one, in the order it would try them: the decision's score
-/// `order` ([`scored`]), a free first builder ahead, the top builder's last free slots spared for a builder with room
-/// and ties broken as [`balance::ranked_with_first`] ranks them, minus the chosen builder. No fact is asked.
+/// `order` ([`scored`]), a free first builder or a trial ahead, the top builder's last free slots spared for a builder
+/// with room and ties broken as [`balance::ranked_with_first`] ranks them, minus the chosen builder. No fact is asked.
 fn later_candidates(order: &[(Builder, String)], chosen: &Builder) -> Vec<LaterCandidate> {
     order
         .iter()
@@ -4391,6 +4391,7 @@ fn scored(candidates: Vec<Candidate>, place: &Place, words: &[String], facts: &d
             free: figures[rank.index].free_slots,
             cold: !figures[rank.index].holds_folder,
             spared: rank.spared,
+            trial: rank.trial,
         })
         .collect();
     let balanced = Balanced {
@@ -4445,8 +4446,12 @@ fn proven_faster_here(local_p50: Option<f64>, scores: Option<&Scores>, chosen: &
 
 /// The scored builders as the run that goes to `chosen` tells them ([`RemoteRun::balanced`]): the chosen builder first,
 /// then every other in score order. The chosen builder is never said spared ([`BalancedEntry::spared`]), as the run
-/// takes its slot after all.
+/// takes its slot after all, and no other is said a trial ([`BalancedEntry::trial`]), as a run a steer-off turned away
+/// from the trial builder tries nothing there.
 fn picked_first(mut balanced: Balanced, chosen: &Builder) -> Balanced {
+    for entry in &mut balanced.entries {
+        entry.trial = entry.trial && entry.alias == chosen.alias;
+    }
     if let Some(at) = balanced.entries.iter().position(|entry| entry.alias == chosen.alias) {
         let mut pick = balanced.entries.remove(at);
         pick.spared = false;

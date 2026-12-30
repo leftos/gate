@@ -4464,6 +4464,35 @@ fn a_stale_gate_hands_a_refused_run_to_the_installed_gate() {
     assert_handed_over(&case, pid, &outcome, (&bin, &start, &words));
 }
 
+/// A run handed over on its trial counts no trial of its own: the installed gate's run counts the one it makes.
+#[test]
+fn a_stale_gate_that_hands_a_trial_over_counts_none() {
+    allow_breakaway();
+    let case = crate::routing::trial_case("client-handover-trial", None);
+    write(&case, ".gitignore", CLIENT_IGNORED);
+    fs::create_dir_all(case.folder().join("ssh")).expect("the stand-in's folder can be made");
+    // The learned runs are those of the command the stale gate runs.
+    crate::store_files::edit_store(&case, |keys| {
+        *keys = std::mem::take(keys)
+            .into_iter()
+            .map(|(key, history)| (key.replace("ran there", "ran here"), history))
+            .collect();
+    });
+    let bin = install_fake_gate(&case, OTHER_BUILD, Some("7"));
+    let (gate, start, words) = stale_gate(&case, &[]);
+
+    let (pid, outcome) = finish_with_pid(gate);
+
+    assert_handed_over(&case, pid, &outcome, (&bin, &start, &words));
+    let said = format!("gate: balanced to {HOST}: about 2 min, 4 free, trial (");
+    assert!(outcome.stderr.contains(&said), "the run was a trial: {outcome:?}");
+    let release = crate::routing::release_of(&case, pid);
+    let entries = release["balanced"].as_array().expect("the release keeps the scored builders");
+    assert_eq!(entries.len(), 2, "{release}");
+    assert!(entries.iter().all(|entry| entry.get("trial").is_none()), "{release}");
+    assert_eq!(crate::routing::counted_on(&case, HOST), [], "no missed trial is counted");
+}
+
 #[test]
 fn a_pinned_stale_gate_hands_its_run_over_too() {
     let case = client_case("client-handover-pinned");

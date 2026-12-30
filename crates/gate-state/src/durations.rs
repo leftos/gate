@@ -502,6 +502,38 @@ pub(crate) enum Outcome {
     Failed,
 }
 
+/// What tells how a run is filed beside its outcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RunMarks {
+    /// Whether its work tree was one its own preflight laid out: a passing run is then filed apart from the samples the
+    /// estimate reads.
+    pub cold: bool,
+    /// Whether it ran on a builder it went to as a trial, one without a learned duration beside one that has it, or stands
+    /// for a trial that builder missed ([`missed_trial`]): a failure then makes the keys that are not there, so every trial
+    /// counts and those of a command that never passes there end.
+    pub trial: bool,
+}
+
+impl RunMarks {
+    /// The marks of the failure a missed trial counts ([`missed_trial`]).
+    pub(crate) const MISSED_TRIAL: RunMarks = RunMarks { cold: false, trial: true };
+}
+
+/// Whether a run of `facts` is one the store counts, as a sample or a failure: its verdict is known and no transfer's, and
+/// a passing run has a finite wall time.
+#[must_use]
+pub fn is_counted(facts: &RunFacts) -> bool {
+    Outcome::of_run(Timestamp::UNIX_EPOCH, facts).is_some()
+}
+
+/// The builder of the trial a run missed: the builder `trial` its decision sent it to as one, unless the run was
+/// `counted` ([`is_counted`]) on that very builder, `ran_on` being where it was released, `None` for here. A missed trial
+/// counts one failure on its builder ([`record_missed_trial`](crate::record_missed_trial)), so every trial counts once.
+#[must_use]
+pub fn missed_trial<'a>(trial: Option<&'a str>, ran_on: Option<&str>, counted: bool) -> Option<&'a str> {
+    trial.filter(|trial| !(counted && ran_on == Some(*trial)))
+}
+
 impl Outcome {
     /// How a run with `verdict` counts: `None` for an unknown verdict, a transfer that timed out or one that failed, or a
     /// passing run with no finite wall time.
@@ -532,22 +564,24 @@ pub(crate) fn sample(time: Timestamp, wall: Option<f64>, adjusted: Option<f64>, 
     })
 }
 
-/// Files `outcome`, of a run released at `time`, under the key `name` of `histories`: a passing run as a sample, or as a cold
-/// run's when `cold`, the key then trimmed to the window ending at `time`; a failed one as a count on a key that is there,
-/// since a key of failures alone would never time anything. Either way `time` becomes the key's newest release when it is
-/// newer. Whether it was filed: false for a failed run of a key that is not there.
-pub(crate) fn file_under(histories: &mut Histories, name: &str, time: Timestamp, outcome: &Outcome, cold: bool) -> bool {
+/// Files `outcome`, of a run released at `time`, under the key `name` of `histories` as its `marks` say: a passing run as
+/// a sample, or as a cold run's when it was cold, the key then trimmed to the window ending at `time`; a failed one as a
+/// count on a key that is there, since a key of failures alone would never time anything, or, when it was a trial, missed
+/// or not, on one made for it, since the count is what ends the trials. Either way `time` becomes the key's newest release when it is
+/// newer. Whether it was filed: false for a failed run, no trial, of a key that is not there.
+pub(crate) fn file_under(histories: &mut Histories, name: &str, time: Timestamp, outcome: &Outcome, marks: RunMarks) -> bool {
     let history = match outcome {
         Outcome::Failed => {
-            let Some(history) = histories.get_mut(name) else {
+            if !marks.trial && !histories.contains_key(name) {
                 return false;
-            };
+            }
+            let history = histories.entry(name.to_owned()).or_insert_with(|| KeyHistory::new(time));
             history.failed += 1;
             history
         }
         Outcome::Passed(sample) => {
             let history = histories.entry(name.to_owned()).or_insert_with(|| KeyHistory::new(time));
-            let runs = if cold { &mut history.cold } else { &mut history.samples };
+            let runs = if marks.cold { &mut history.cold } else { &mut history.samples };
             runs.push(sample.clone());
             history.trim(time);
             history
@@ -583,19 +617,20 @@ impl DurationStore {
 
     /// Files a run released at `time` under the key's exact and family keys: a passing run as a sample, or as a cold
     /// run's when `cold`, then each key trimmed to the window ending at `time`; any other known verdict as a failure of
-    /// each of the two that has a history. Either way `time` becomes the key's newest release when it is newer. A run with
-    /// an unknown verdict, or a passing run with no finite wall time, is not filed.
+    /// each of the two that has a history, the run never being a trial ([`RunMarks::trial`]). Either way `time` becomes the
+    /// key's newest release when it is newer. A run with an unknown verdict, or a passing run with no finite wall time, is
+    /// not filed.
     pub fn record(&mut self, key: &DurationKey, time: Timestamp, facts: &RunFacts, cold: bool) {
         if let Some(outcome) = Outcome::of_run(time, facts) {
-            self.file(key, time, &outcome, cold);
+            self.file(key, time, &outcome, RunMarks { cold, trial: false });
         }
     }
 
     /// Files `outcome` under the key's exact and family keys ([`file_under`]).
-    pub(crate) fn file(&mut self, key: &DurationKey, time: Timestamp, outcome: &Outcome, cold: bool) {
+    pub(crate) fn file(&mut self, key: &DurationKey, time: Timestamp, outcome: &Outcome, marks: RunMarks) {
         for (shard, name) in key.names() {
             let mut histories = self.shards.remove(&shard).unwrap_or_default();
-            file_under(&mut histories, name, time, outcome, cold);
+            file_under(&mut histories, name, time, outcome, marks);
             if !histories.is_empty() {
                 self.shards.insert(shard, histories);
             }
@@ -620,6 +655,15 @@ impl DurationStore {
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         let keys: BTreeSet<&str> = self.shards.values().flat_map(BTreeMap::keys).map(String::as_str).collect();
         keys.into_iter()
+    }
+
+    /// How many runs the family key of `key` counts at `now`: the passing and cold runs it keeps and its failures; 0
+    /// without a history, or with one whose newest release is more than 14 days before `now`.
+    #[must_use]
+    pub fn family_runs(&self, key: &DurationKey, now: Timestamp) -> u64 {
+        self.history(&key.family)
+            .filter(|history| history.last >= window_start(now))
+            .map_or(0, |history| (history.samples.len() + history.cold.len()) as u64 + history.failed)
     }
 
     /// The estimate for `key` at `now`, from the exact key when its window holds 5 passing runs, else from the family

@@ -21,7 +21,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::counts::{WRITE_ATTEMPTS, remove_if_present, with_retry, write_replacing_here};
-use crate::durations::{DurationKey, DurationStore, Histories, KEY_VERSION, Outcome, drop_idle, file_under};
+use crate::durations::{DurationKey, DurationStore, Histories, KEY_VERSION, Outcome, RunMarks, drop_idle, file_under};
 use crate::journal_writer::{LockError, RunFacts};
 
 /// What a store folder's name starts with, its key version following.
@@ -407,24 +407,41 @@ pub enum Recorded {
 /// Files a run released at `time` in the shards of its exact and its family key in `root`'s store, the step a gate runs
 /// inside the journal hold once its `release` line is written. Each of the two that can be used drops its keys with no
 /// release in the 14 days before `time`, takes the run and is written back, the exact key's first, unless the run is not
-/// filed in it: a failed run is counted only under a key that has a history. `cold` files a passing run apart from the
-/// samples the estimate reads. A store or a shard that needs a rebuild is left for [`rebuild_store`](crate::rebuild_store).
+/// filed in it: a failed run is counted only under a key that has a history, unless `marks` say it was a trial, which
+/// makes the key ([`RunMarks`]). A store or a shard that needs a rebuild is left for [`rebuild_store`](crate::rebuild_store).
 ///
 /// # Errors
 ///
 /// A shard could not be written; the ones after it are then left as they were.
-pub fn record_run(root: &Path, key: &DurationKey, time: Timestamp, facts: &RunFacts, cold: bool) -> Result<Recorded, StoreError> {
+pub fn record_run(root: &Path, key: &DurationKey, time: Timestamp, facts: &RunFacts, marks: RunMarks) -> Result<Recorded, StoreError> {
+    file_in_shards(root, key, time, Outcome::of_run(time, facts).as_ref(), marks)
+}
+
+/// Counts the trial a run released at `time` missed ([`missed_trial`](crate::missed_trial)) as one failure under the exact
+/// and the family key of `key`, the command's on the trial's builder, as [`record_run`] files a failed trial: a key that is
+/// not there is made. The step a gate runs in the same journal hold, after the run's own filing.
+///
+/// # Errors
+///
+/// A shard could not be written; the ones after it are then left as they were.
+pub fn record_missed_trial(root: &Path, key: &DurationKey, time: Timestamp) -> Result<Recorded, StoreError> {
+    file_in_shards(root, key, time, Some(&Outcome::Failed), RunMarks::MISSED_TRIAL)
+}
+
+/// Files `outcome`, of a run released at `time`, in the shards of `key` as [`record_run`] says; `None`, a run that does not
+/// count, writes nothing but still tells what the store is.
+fn file_in_shards(root: &Path, key: &DurationKey, time: Timestamp, outcome: Option<&Outcome>, marks: RunMarks) -> Result<Recorded, StoreError> {
     if let Some(recorded) = not_filed(look_for_store(root)) {
         return Ok(recorded);
     }
     let mut loaded = load(root, key.shards());
-    if let Some(outcome) = Outcome::of_run(time, facts) {
+    if let Some(outcome) = outcome {
         for shard in key.shards() {
             let Some(mut histories) = loaded.shards.remove(&shard) else {
                 continue;
             };
             let names = key.names().filter(|(of, _)| *of == shard).map(|(_, name)| name);
-            if prune_and_file(&mut histories, names, time, &outcome, cold) {
+            if prune_and_file(&mut histories, names, time, outcome, marks) {
                 write_shard(root, shard, &histories)?;
             }
         }
@@ -443,11 +460,11 @@ fn not_filed(folder: StoreFolder) -> Option<Recorded> {
 }
 
 /// Drops the idle keys of `histories` and files the run under each of `names`; whether any took it.
-fn prune_and_file<'a>(histories: &mut Histories, names: impl Iterator<Item = &'a str>, time: Timestamp, outcome: &Outcome, cold: bool) -> bool {
+fn prune_and_file<'a>(histories: &mut Histories, names: impl Iterator<Item = &'a str>, time: Timestamp, outcome: &Outcome, marks: RunMarks) -> bool {
     drop_idle(histories, time);
     let mut filed = false;
     for name in names {
-        filed |= file_under(histories, name, time, outcome, cold);
+        filed |= file_under(histories, name, time, outcome, marks);
     }
     filed
 }

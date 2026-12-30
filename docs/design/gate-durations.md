@@ -51,14 +51,22 @@ Each part is a sub-issue of CC-178. Part 1 comes first, part 2 next, and parts 3
 
   The estimate also carries a **cold gap** (`Estimate.cold_gap`, set in `estimate_of`): the median (`gate_router::balance::median`) of the `wallSeconds` of the key's cold runs inside the 14-day read-time window, minus that estimate's mean, clamped at 0. It needs at least 3 such cold runs (`MIN_COLD_RUNS`) and a warm estimate to subtract, and comes from the same key as the warm figure, exact else family.
 
-  The routed-run scorer charges it for a builder not known to hold the work folder (`builder_durations` returns it with the duration from its one store read).
+  The routed-run scorer charges it for a builder not known to hold the work folder (`builder_durations` returns it with the duration and the builder's run count from its one store read).
 
   A run carries a cold mark only when its builder work tree was one its own preflight laid out or one no command had started in yet (its `{Work}.ran` record missing): that routed run's `release` line says `"cold": true`, and the store files a passing cold run in its key's `cold` list, outside the samples the warm figures read (the cold gap above is the one reader of that list).
 
-  Nothing else tells a cold run from a warm one reliably, and a cold run past its window is caught by the backfill overrun rule, which kills it once and bars its key for 24 h. The exact key is used when it qualifies. Otherwise the family key is used for lines, and for hints and backfill only when its p90 is at most 2x its p50. Failures are counted, never timed; a `transfer-timed-out` or `transfer-failed` run is neither.
+  Nothing else tells a cold run from a warm one reliably, and a cold run past its window is caught by the backfill overrun rule, which kills it once and bars its key for 24 h. The exact key is used when it qualifies. Otherwise the family key is used for lines, and for hints and backfill only when its p90 is at most 2x its p50. Failures are counted, never timed; a `transfer-timed-out` or `transfer-failed` run is neither, though a trial it missed counts (the Store bullet below).
 - **Store.** `durations-3\<00..ff>.json` in the gate's state root, one file for each shard that has keys, the folder's `3` being the key version. The gate updates it right after the `release` line, inside the journal mutex, rewriting only the shards of its exact and family keys, each written to a temp file and moved over the old one (the claim files' pattern). Hot-path readers take no lock and read only the shards of their command's keys.
 
-  Each file is `{"v":1,"keyVersion":3,"keys":{"<key>":{"last":"<iso>","failed":N,"samples":[{"time","wall","adjusted","avgCores","peakCores"}],"cold":[…]}}}`, the `cold` list holding the same sample shape and left out when a key has none, at most 30 samples and 10 cold runs per key. A failed run is counted only under a key that has a history, so a command that has only ever failed has none. A key with no release in 14 days is pruned when its shard is written. ops-tower does not read it.
+  Each file is `{"v":1,"keyVersion":3,"keys":{"<key>":{"last":"<iso>","failed":N,"samples":[{"time","wall","adjusted","avgCores","peakCores"}],"cold":[…]}}}`, the `cold` list holding the same sample shape and left out when a key has none, at most 30 samples and 10 cold runs per key.
+
+  A failed run is counted only under a key that has a history, so a command that has only ever failed has none, except for a trial ([design.md](../design.md#routing), Which builder): a failure filed for one makes the exact and family keys and counts there.
+
+  A trial counts once at the run's release. One that ended on its builder with a counted verdict (`is_counted`) is filed as that run. Any other (`missed_trial`: refused, run elsewhere after a fallback, a transfer that failed or timed out, no verdict) is one failure on the trial builder's keys (`record_missed_trial`), and the run's own result is filed where it ran. A release whose run went on in the installed gate, or fell back under a commit run, carries no mark, so it counts none.
+
+  A run that journals no release counts nothing. A rebuild applies the same condition, reading the trial builder from the release's `balanced` entry marked `trial`. `DurationStore::family_runs`, a builder's count for the trial rule, is the family key's samples, cold runs and failures, and 0 once the key's newest release is over 14 days old.
+
+  A key with no release in 14 days is pruned when its shard is written. ops-tower does not read it.
 
   A missing store, or a shard that is torn or of another format or key version, needs a rebuild. One gate rebuilds at a time, holding the `durations.rebuilding` marker (`{"pid","start"}`) in the state root; a marker whose holder is dead, or that is unreadable, is taken over.
 

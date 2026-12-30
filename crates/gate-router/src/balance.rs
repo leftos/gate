@@ -2,7 +2,9 @@
 //! the caller gives for it ([`BuilderFigures`]), a held work folder and then file order breaking an exact tie
 //! ([`order`], [`ranked`]), a builder `first` for the command with a free slot going before all of them
 //! ([`ranked_with_first`]), and a top builder down to its last [`SPARE_SLOTS`] free slots giving way to one with more
-//! room whose expected finish is at most [`SPARE_SHARE`] times its own, so they stay for runs with no other builder;
+//! room whose expected finish is at most [`SPARE_SHARE`] times its own, so they stay for runs with no other builder, or,
+//! before either of those two, a builder without a learned duration beside one that has it going first as a trial until it
+//! has one or [`TRIAL_RUNS`] runs are counted there;
 //! and the compare that keeps a light run here when its learned local p50 is under
 //! [`FASTER_HERE_SHARE`] of the expected finish of the builder it would go to, made from figures of this very command
 //! ([`faster_here`]).
@@ -23,6 +25,8 @@ pub struct BuilderFigures {
     /// The learned seconds, non-negative and finite, a cold run of this command on the builder takes over `duration`;
     /// `None` when it has none.
     pub cold_gap: Option<f64>,
+    /// How many runs of similar commands, passing, cold or failed, the PC has counted on the builder; 0 without any.
+    pub runs: u64,
 }
 
 /// The figures every builder gets when the caller knows nothing to tell them apart: a free slot, no wait, no learned
@@ -34,13 +38,15 @@ pub const ALIKE: BuilderFigures = BuilderFigures {
     exact: false,
     holds_folder: true,
     cold_gap: None,
+    runs: 0,
 };
 
 /// The indexes of `figures`, best first: by expected finish, the queue wait plus the duration plus, for a builder that
 /// holds no work folder for the worktree, its learned cold gap, else the duration once more. A builder without a
 /// duration is given the median of the others' (for an even count the mean of the two middle ones); when no builder
 /// has one, the queue wait alone decides. An exact tie goes to a builder that holds a work folder first, then keeps the
-/// given (file) order, as the sort is stable. Every queue wait, duration and cold gap is non-negative and finite.
+/// given (file) order, as the sort is stable. A trial and the spare then move a builder to the front, as
+/// [`ranked_with_first`] says. Every queue wait, duration and cold gap is non-negative and finite.
 #[must_use]
 pub fn order(figures: &[BuilderFigures]) -> Vec<usize> {
     ranked(figures).ranks.into_iter().map(|rank| rank.index).collect()
@@ -62,6 +68,9 @@ pub struct Rank {
     /// Whether the run passed this builder over to spare its last free slots ([`SPARE_SLOTS`]) for runs with no other
     /// builder.
     pub spared: bool,
+    /// Whether the run goes to this builder first as a trial, to learn a duration it has none of
+    /// ([`ranked_with_first`]); at most one builder of a decision.
+    pub trial: bool,
 }
 
 /// The most free slots a top builder can have and still be spared for one with more ([`ranked_with_first`]).
@@ -69,6 +78,10 @@ pub const SPARE_SLOTS: u32 = 2;
 
 /// The share of the spared builder's expected finish up to which, inclusive, a builder with room is taken in its place.
 pub const SPARE_SHARE: f64 = 1.5;
+
+/// How many counted runs of similar commands ([`BuilderFigures::runs`]) end the trials of a builder that still has no
+/// duration, so a command that always fails there is not sent for ever.
+pub const TRIAL_RUNS: u64 = 5;
 
 /// The builders of one decision's figures, best first, each with its score ([`ranked`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -94,7 +107,10 @@ pub fn ranked(figures: &[BuilderFigures]) -> Ranking {
 /// builder with no free slot ranks by that chain like any other, even when its queue wait reads 0. A top builder that
 /// is no free first builder and has 1 to [`SPARE_SLOTS`] free slots is spared ([`Rank::spared`]) for the best builder
 /// after it with more free slots and an expected finish at most [`SPARE_SHARE`] times its own, which moves to the front
-/// ahead of it. Each score stays the builder's own.
+/// ahead of it. With no free first builder, the best ranked builder due a trial ([`Rank::trial`]) goes to the front
+/// instead, whatever the scores, and none is spared: one without a duration while another has one, with more than
+/// [`SPARE_SLOTS`] free slots, a held work folder and fewer than [`TRIAL_RUNS`] counted runs. Each score stays the
+/// builder's own.
 #[must_use]
 pub fn ranked_with_first(figures: &[BuilderFigures], first: &[bool]) -> Ranking {
     let usable = |seconds: f64| seconds.is_finite() && seconds >= 0.0;
@@ -114,7 +130,11 @@ pub fn ranked_with_first(figures: &[BuilderFigures], first: &[bool]) -> Ranking 
         let warm_first = figures[right].holds_folder.cmp(&figures[left].holds_folder);
         first_ahead.then(scores[left].total_cmp(&scores[right])).then(warm_first)
     });
-    let spared = spare_last_slots(&mut indexes, figures, &scores, free_first);
+    let trial = trial_first(&mut indexes, figures, free_first);
+    let spared = match trial {
+        Some(_) => None,
+        None => spare_last_slots(&mut indexes, figures, &scores, free_first),
+    };
     let all_exact = fill.is_some() && figures.iter().all(|builder| builder.duration.is_none() || builder.exact);
     let exact = |index: usize| match figures[index].duration {
         Some(_) => figures[index].exact,
@@ -127,12 +147,31 @@ pub fn ranked_with_first(figures: &[BuilderFigures], first: &[bool]) -> Ranking 
             seconds: scores[index],
             exact: exact(index),
             spared: spared == Some(index),
+            trial: trial == Some(index),
         })
         .collect();
     Ranking {
         ranks,
         has_duration: fill.is_some(),
     }
+}
+
+/// Moves to the front of the sorted `indexes` the first builder due a trial, whatever its score, every other index keeping
+/// its place in order: one without a duration while another has one, with more than [`SPARE_SLOTS`] free slots, a held
+/// work folder and fewer than [`TRIAL_RUNS`] counted runs. Its index, also when it was at the front already; `None`, the
+/// order left as sorted, when no builder is due one or any is a free first builder (`free_first`).
+fn trial_first(indexes: &mut Vec<usize>, figures: &[BuilderFigures], free_first: impl Fn(usize) -> bool) -> Option<usize> {
+    let learned = figures.iter().any(|builder| builder.duration.is_some());
+    if !learned || indexes.iter().any(|&index| free_first(index)) {
+        return None;
+    }
+    let due = |builder: &BuilderFigures| {
+        builder.duration.is_none() && builder.free_slots > SPARE_SLOTS && builder.holds_folder && builder.runs < TRIAL_RUNS
+    };
+    let position = indexes.iter().position(|&index| due(&figures[index]))?;
+    let trial = indexes.remove(position);
+    indexes.insert(0, trial);
+    Some(trial)
 }
 
 /// Moves to the front of the sorted `indexes` the first builder after the top one with more than [`SPARE_SLOTS`] free
@@ -157,7 +196,8 @@ fn spare_last_slots(indexes: &mut Vec<usize>, figures: &[BuilderFigures], scores
 pub struct Balanced {
     /// The builder the run goes to first, then every other in rank order: a builder first for the command with a free
     /// slot ahead ([`ranked_with_first`]), then score order, the pick being a builder ranked ahead of a spared one
-    /// ([`BalancedEntry::spared`]) when the run spared the top builder's last free slots.
+    /// ([`BalancedEntry::spared`]) when the run spared the top builder's last free slots, or a builder on trial
+    /// ([`BalancedEntry::trial`]) whatever its score.
     pub entries: Vec<BalancedEntry>,
     /// Whether the scores include a duration ([`Ranking::has_duration`]); the same for every builder of a decision.
     pub has_duration: bool,
@@ -176,6 +216,17 @@ pub struct BalancedEntry {
     pub cold: bool,
     /// Whether the run passed this builder over to spare its last free slots ([`Rank::spared`]).
     pub spared: bool,
+    /// Whether the run goes to this builder as a trial ([`Rank::trial`]); never of a builder other than the pick.
+    pub trial: bool,
+}
+
+impl Balanced {
+    /// Clears the trial mark of every entry, for a run whose trial counts nowhere: the release then tells no trial.
+    pub fn end_trial(&mut self) {
+        for entry in &mut self.entries {
+            entry.trial = false;
+        }
+    }
 }
 
 impl BalancedEntry {
@@ -284,7 +335,7 @@ pub fn median(mut durations: Vec<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuilderFigures, Rank, faster_here, order, ranked, ranked_with_first};
+    use super::{Balanced, BalancedEntry, BuilderFigures, Rank, faster_here, order, ranked, ranked_with_first};
 
     fn figures(queue_wait: f64, duration: Option<f64>, holds_folder: bool) -> BuilderFigures {
         BuilderFigures {
@@ -294,6 +345,7 @@ mod tests {
             exact: duration.is_some(),
             holds_folder,
             cold_gap: None,
+            runs: 0,
         }
     }
 
@@ -310,7 +362,8 @@ mod tests {
                 index: 1,
                 seconds: 120.0,
                 exact: true,
-                spared: false
+                spared: false,
+                trial: false
             },
             "the cold 100 s builder pays its 20 s gap, not 100 s more, and beats the warm 150 s one"
         );
@@ -328,7 +381,8 @@ mod tests {
                 index: 0,
                 seconds: 105.0,
                 exact: true,
-                spared: false
+                spared: false,
+                trial: false
             }],
             "the wait and the duration alone"
         );
@@ -430,7 +484,8 @@ mod tests {
                 index: 1,
                 seconds: 600.0,
                 exact: true,
-                spared: false
+                spared: false,
+                trial: false
             },
             "it keeps its own score"
         );
@@ -482,7 +537,8 @@ mod tests {
                 index: 1,
                 seconds: 10.0,
                 exact: true,
-                spared: false
+                spared: false,
+                trial: false
             })
         );
         assert_eq!(
@@ -491,7 +547,8 @@ mod tests {
                 index: 0,
                 seconds: 20.0,
                 exact: true,
-                spared: false
+                spared: false,
+                trial: false
             }),
             "compared with the chosen builder, not the best"
         );
@@ -542,7 +599,8 @@ mod tests {
                 index: 0,
                 seconds: 12.0,
                 exact: true,
-                spared: false
+                spared: false,
+                trial: false
             }),
             "the cold 6 s builder finishes at 12 s"
         );
@@ -554,7 +612,8 @@ mod tests {
                 index: 0,
                 seconds: 15.0,
                 exact: true,
-                spared: false
+                spared: false,
+                trial: false
             }),
             "the queue wait counts"
         );
@@ -569,6 +628,7 @@ mod tests {
             exact: true,
             holds_folder,
             cold_gap: None,
+            runs: 0,
         }
     }
 
@@ -589,13 +649,15 @@ mod tests {
                     index: 1,
                     seconds: 751.0,
                     exact: true,
-                    spared: false
+                    spared: false,
+                    trial: false
                 },
                 Rank {
                     index: 0,
                     seconds: 587.0,
                     exact: true,
-                    spared: true
+                    spared: true,
+                    trial: false
                 }
             ],
             "751 s with room is within 1.5 times 587 s on its last two slots; each keeps its own score"
@@ -666,5 +728,70 @@ mod tests {
     fn the_spare_keeps_the_others_in_score_order() {
         let given = [with_free(2, 500.0, true), with_free(1, 550.0, true), with_free(6, 700.0, true)];
         assert_eq!(order_and_spared(&given), (vec![2, 0, 1], vec![0]));
+    }
+
+    #[test]
+    fn an_ended_trial_leaves_the_rest_of_the_balanced_value() {
+        let entry = |alias: &str, spared: bool, trial: bool| BalancedEntry {
+            alias: alias.to_owned(),
+            tenths: 100,
+            free: 6,
+            cold: true,
+            spared,
+            trial,
+        };
+        let value = |trial: bool| Balanced {
+            entries: vec![entry("win-1", false, trial), entry("win-2", true, false)],
+            has_duration: true,
+        };
+        let mut ended = value(true);
+        ended.end_trial();
+        assert_eq!(ended, value(false));
+    }
+
+    #[test]
+    fn a_builder_without_a_duration_gets_a_trial() {
+        /// A case's name, its figures, the builders first for it, the order and the trial.
+        type Row<'a> = (&'a str, &'a [BuilderFigures], &'a [bool], &'a [usize], Option<usize>);
+        let known = with_free(6, 10.0, true);
+        let unknown = BuilderFigures {
+            duration: None,
+            exact: false,
+            ..known
+        };
+        let after = |runs: u64| BuilderFigures { runs, ..unknown };
+        let free = |free_slots: u32, of: BuilderFigures| BuilderFigures { free_slots, ..of };
+        let cold = BuilderFigures {
+            holds_folder: false,
+            ..unknown
+        };
+        let rows: [Row; 13] = [
+            ("as given", &[known, unknown], &[], &[1, 0], Some(1)),
+            ("the unknown one listed first", &[unknown, known], &[], &[0, 1], Some(0)),
+            ("4 runs", &[known, after(4)], &[], &[1, 0], Some(1)),
+            ("5 runs", &[known, after(5)], &[], &[0, 1], None),
+            ("3 free slots", &[known, free(3, unknown)], &[], &[1, 0], Some(1)),
+            ("2 free slots", &[known, free(2, unknown)], &[], &[0, 1], None),
+            ("no folder held", &[known, cold], &[], &[0, 1], None),
+            ("no duration anywhere", &[unknown, unknown], &[], &[0, 1], None),
+            ("the known one free and first", &[known, unknown], &[true, false], &[0, 1], None),
+            ("the unknown one free and first", &[known, unknown], &[false, true], &[1, 0], None),
+            ("the known one on its last two slots", &[free(2, known), unknown], &[], &[1, 0], Some(1)),
+            ("two unknown ones", &[known, unknown, unknown], &[], &[1, 0, 2], Some(1)),
+            (
+                "the known one first but full",
+                &[free(0, known), unknown],
+                &[true, false],
+                &[1, 0],
+                Some(1),
+            ),
+        ];
+        for (name, given, first, order, trial) in rows {
+            let ranks = ranked_with_first(given, first).ranks;
+            assert_eq!(ranks.iter().map(|rank| rank.index).collect::<Vec<_>>(), order, "{name}");
+            let trials: Vec<usize> = ranks.iter().filter(|rank| rank.trial).map(|rank| rank.index).collect();
+            assert_eq!(trials, trial.into_iter().collect::<Vec<_>>(), "{name}");
+            assert!(ranks.iter().all(|rank| !rank.spared), "{name}: {ranks:?}");
+        }
     }
 }

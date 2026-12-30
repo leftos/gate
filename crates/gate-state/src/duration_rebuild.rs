@@ -13,7 +13,8 @@ use std::time::SystemTime;
 
 use flate2::read::GzDecoder;
 use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::archive::{ARCHIVE_DIR, archive_stamp, release_lines};
 use crate::counts::{WRITE_ATTEMPTS, with_retry};
@@ -22,7 +23,8 @@ use crate::duration_shards::{
     store_folder,
 };
 use crate::durations::{
-    Beside, DurationStore, KeyInputs, KeyPlace, Outcome, duration_key, iso_time, place_by_shape, sample, under_root, window_start,
+    Beside, DurationStore, KeyInputs, KeyPlace, Outcome, RunMarks, duration_key, iso_time, missed_trial, place_by_shape, sample, under_root,
+    window_start,
 };
 use crate::journal::{FileIdentity, file_identity};
 use crate::journal_writer::{JOURNAL_FILE, JOURNAL_WAIT, JournalLock, ROLLED_JOURNAL_FILE};
@@ -242,6 +244,9 @@ struct ReleaseLine {
     #[serde(default)]
     cold: bool,
     host: Option<String>,
+    /// The builder the run's decision sent it to as a trial, from the line's `balanced` ([`trial_builder`]).
+    #[serde(default, rename = "balanced", deserialize_with = "trial_builder")]
+    trial_builder: Option<String>,
     wall_seconds: Option<f64>,
     adjusted_seconds: Option<f64>,
     avg_cores: Option<f64>,
@@ -249,7 +254,30 @@ struct ReleaseLine {
     verdict: Option<String>,
 }
 
+/// The builder of the entry marked `trial` in a release line's `balanced` value; `None` without one, also in a value of
+/// another shape, which so never costs the release.
+fn trial_builder<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let balanced = Value::deserialize(deserializer)?;
+    let trial = balanced
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["trial"] == true));
+    Ok(trial.and_then(|entry| entry["builder"].as_str()).map(str::to_owned))
+}
+
 impl ReleaseLine {
+    /// The builder the run was released on; `None` for a run here.
+    fn ran_on(&self) -> Option<&str> {
+        self.host.as_deref().filter(|_| self.remote)
+    }
+
+    /// How the run is filed: a trial when the builder it ran on is the one it went to as a trial, never when it ran here.
+    fn marks(&self) -> RunMarks {
+        RunMarks {
+            cold: self.cold,
+            trial: self.trial_builder.is_some() && self.trial_builder.as_deref() == self.ran_on(),
+        }
+    }
+
     fn outcome(&self) -> Option<Outcome> {
         let verdict = self.verdict.as_deref().and_then(Verdict::named)?;
         let cores = (self.avg_cores, self.peak_cores);
@@ -321,7 +349,8 @@ impl Releases {
         }
     }
 
-    /// Files the runs oldest first under the keys their folders give, placed by `place_of`. A `--slot none` run took no
+    /// Files the runs oldest first under the keys their folders give, placed by `place_of`, each with the trial it
+    /// missed ([`missed_trial`]) as one failure of that builder. A `--slot none` run took no
     /// slot, and is left out as a live run leaves it out.
     fn file_into(&mut self, store: &mut DurationStore, temp_root: Option<&str>, mut place_of: impl FnMut(&str) -> KeyPlace) {
         let mut runs = std::mem::take(&mut self.runs);
@@ -330,18 +359,27 @@ impl Releases {
             if run.kind == NO_SLOT {
                 continue;
             }
-            let Some(outcome) = run.outcome() else {
+            let outcome = run.outcome();
+            let missed = missed_trial(run.trial_builder.as_deref(), run.ran_on(), outcome.is_some());
+            if outcome.is_none() && missed.is_none() {
                 continue;
-            };
+            }
             let place = place_of(&run.cwd);
-            let key = duration_key(&KeyInputs {
-                folder: &place,
-                remote_host: run.host.as_deref().filter(|_| run.remote),
-                critical: run.kind == CRITICAL,
-                temp_root,
-                command: &run.command,
-            });
-            store.file(&key, run.time, &outcome, run.cold);
+            let key = |remote_host: Option<&str>| {
+                duration_key(&KeyInputs {
+                    folder: &place,
+                    remote_host,
+                    critical: run.kind == CRITICAL,
+                    temp_root,
+                    command: &run.command,
+                })
+            };
+            if let Some(outcome) = outcome {
+                store.file(&key(run.ran_on()), run.time, &outcome, run.marks());
+            }
+            if missed.is_some() {
+                store.file(&key(missed), run.time, &Outcome::Failed, RunMarks::MISSED_TRIAL);
+            }
         }
     }
 }

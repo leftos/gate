@@ -847,6 +847,7 @@ fn two_balanced(has_duration: bool) -> Balanced {
                 free: 1,
                 cold: false,
                 spared: false,
+                trial: false,
             },
             BalancedEntry {
                 alias: "host".to_owned(),
@@ -854,6 +855,7 @@ fn two_balanced(has_duration: bool) -> Balanced {
                 free: 0,
                 cold: true,
                 spared: false,
+                trial: false,
             },
         ],
         has_duration,
@@ -939,6 +941,24 @@ fn a_release_line_writes_spared_only_for_a_spared_builder() {
         line.contains(r#"{"builder":"host","expectedSeconds":125.0,"free":0,"cold":true,"spared":true}"#),
         "spared follows cold: {line}"
     );
+}
+
+/// A release line's `balanced` entry writes `"trial": true` for a trial builder and no `trial` key for any other.
+#[test]
+fn a_release_line_writes_trial_only_for_a_trial_builder() {
+    let mut balanced = two_balanced(true);
+    balanced.entries[0].trial = true;
+    let event = release_routed(RoutingFacts {
+        balanced: Some(balanced),
+        ..RoutingFacts::default()
+    });
+    let line = journal_line(&identity(), ts(NOW), &event, None, None);
+
+    assert!(
+        line.contains(r#"{"builder":"mac-1","expectedSeconds":40.4,"free":1,"cold":false,"trial":true}"#),
+        "trial follows cold: {line}"
+    );
+    assert!(parsed(&line)["balanced"][1].get("trial").is_none(), "{line}");
 }
 
 /// A queue line writes the sent words after `pinned`, and writes no field for none.

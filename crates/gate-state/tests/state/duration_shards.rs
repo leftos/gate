@@ -7,10 +7,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use gate_state::{
-    DurationKey, DurationStore, Held, JournalLock, KeyInputs, KeyPlace, LockError, RebuildReason, Recorded, RunFacts, StoreError, StoreRead, SwapBy,
-    Swapped, Verdict, read_all_shards, read_store, rebuild_store, record_run, root_hash, shard_path, store_folder, swap_rebuilt, write_store,
+    DurationKey, DurationStore, Held, JournalLock, KeyInputs, KeyPlace, LockError, RebuildReason, Recorded, RunFacts, RunMarks, StoreError,
+    StoreRead, SwapBy, Swapped, Verdict, is_counted, missed_trial, read_all_shards, read_store, rebuild_store, record_missed_trial, record_run,
+    root_hash, shard_path, store_folder, swap_rebuilt, write_store,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::durations::{ME, NOW, ROOT, TEMP, append_journal, failed, local_release, lookup, no_pair, passed, write_lines};
 use crate::journal_write::{FakeLock, LOCK_NAME, fresh_dir};
@@ -18,6 +19,8 @@ use crate::support::ts;
 
 /// The alias of a build box.
 const HOST: &str = "win-1";
+/// The alias of another build box.
+const OTHER: &str = "win-2";
 
 /// The key of `command` on `remote_host`, or here when it is `None`, at the root of a worktree of `repo`.
 fn key_on(remote_host: Option<&str>, command: &str) -> DurationKey {
@@ -209,7 +212,7 @@ fn walls(root: &Path, key: &DurationKey) -> [Vec<f64>; 2] {
 fn a_run_with_no_store_makes_none() {
     let root = fresh_dir("duration_shards_no_store");
 
-    let recorded = record_run(&root, &filtered_key(false).1, ts(NOW), &passed(1.0), false);
+    let recorded = record_run(&root, &filtered_key(false).1, ts(NOW), &passed(1.0), RunMarks::default());
 
     assert_eq!(recorded, Ok(Recorded::NeedsRebuild(RebuildReason::Missing)));
     assert_eq!(entries(&root), Vec::<String>::new(), "only a finished rebuild makes the store's folder");
@@ -234,7 +237,7 @@ fn a_run_rewrites_only_the_shards_of_its_two_keys() {
     }
     let before = files(&root);
 
-    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), RunMarks::default()), Ok(Recorded::Written));
 
     let after = files(&root);
     let changed: Vec<&String> = after
@@ -260,10 +263,16 @@ fn a_failed_run_counts_under_a_key_that_is_there_and_makes_none() {
     write_runs(&root, &[&known]);
     let before = files(&root);
 
-    assert_eq!(record_run(&root, &unknown, ts(NOW), &failed(1.0), false), Ok(Recorded::Written));
+    assert_eq!(
+        record_run(&root, &unknown, ts(NOW), &failed(1.0), RunMarks::default()),
+        Ok(Recorded::Written)
+    );
     assert_eq!(files(&root), before, "a failure of an unknown key changes nothing");
 
-    assert_eq!(record_run(&root, &known, ts(NOW), &failed(1.0), false), Ok(Recorded::Written));
+    assert_eq!(
+        record_run(&root, &known, ts(NOW), &failed(1.0), RunMarks::default()),
+        Ok(Recorded::Written)
+    );
     let read = read_store(&root, &known);
     let failures = [&known.exact, &known.family].map(|name| match &read {
         StoreRead::Current(store) => store.history(name).map(|history| history.failed),
@@ -286,7 +295,7 @@ fn a_rebuild_files_failed_runs_as_live_filing_does() {
     let mut lines = Vec::new();
     for (time, command, facts) in runs {
         lines.push(local_release(time, ROOT, command, facts).line());
-        record_run(&live, &key_on(None, command), ts(time), &facts, false).expect("the run is filed");
+        record_run(&live, &key_on(None, command), ts(time), &facts, RunMarks::default()).expect("the run is filed");
     }
     write_lines(&rebuilt_root.join("events.jsonl"), &lines);
 
@@ -306,6 +315,172 @@ fn a_rebuild_files_failed_runs_as_live_filing_does() {
     assert_eq!(read_all_shards(&live), StoreRead::Current(rebuilt.store));
 }
 
+/// What the store under `root` counts under each of `key`'s two keys: its samples, its cold runs and its failures.
+fn counted(root: &Path, key: &DurationKey) -> [Option<(usize, usize, u64)>; 2] {
+    let read = read_store(root, key);
+    assert!(matches!(read, StoreRead::Current(_)), "the store reads: {read:?}");
+    [&key.exact, &key.family].map(|name| {
+        let history = match &read {
+            StoreRead::Current(store) => store.history(name),
+            _ => None,
+        };
+        history.map(|history| (history.samples.len(), history.cold.len(), history.failed))
+    })
+}
+
+#[test]
+fn a_failed_trial_makes_the_keys_and_counts() {
+    let root = fresh_dir("duration_shards_failed_trial");
+    let key = filtered_key(false).1;
+    write_store(&root, &DurationStore::new()).expect("an empty store can be written");
+    let fail = |trial: bool| record_run(&root, &key, ts(NOW), &failed(1.0), RunMarks { cold: false, trial });
+
+    assert_eq!(fail(false), Ok(Recorded::Written));
+    assert_eq!(counted(&root, &key), [None, None], "a failed run that is no trial makes nothing");
+
+    assert_eq!(fail(true), Ok(Recorded::Written));
+    assert_eq!(counted(&root, &key), [Some((0, 0, 1)); 2], "the trial makes both keys");
+
+    assert_eq!(fail(false), Ok(Recorded::Written));
+    assert_eq!(counted(&root, &key), [Some((0, 0, 2)); 2], "a later failure counts under them");
+}
+
+/// Files in `root`, as a live gate does, the release at `time` of a run of `command`: where it `ran` (here for `None`),
+/// the builder its decision sent it to as a trial, and its facts, `None` for one that reached no verdict.
+fn file_live(root: &Path, command: &str, time: &str, (ran, trial, facts): (Option<&str>, Option<&str>, Option<RunFacts>)) {
+    if let Some(facts) = &facts {
+        let marks = RunMarks {
+            cold: false,
+            trial: trial.is_some() && ran == trial,
+        };
+        record_run(root, &key_on(ran, command), ts(time), facts, marks).expect("the run is filed");
+    }
+    if let Some(missed) = missed_trial(trial, ran, facts.as_ref().is_some_and(is_counted)) {
+        record_missed_trial(root, &key_on(Some(missed), command), ts(time)).expect("the missed trial is filed");
+    }
+}
+
+#[test]
+fn a_missed_trial_counts_a_failure_as_live_filing_does() {
+    const COMMAND: &str = "cargo nextest run -E one";
+    const TIME: &str = "2026-10-03T01:00:00Z";
+    let marked = json!([{ "builder": HOST, "trial": true }, { "builder": OTHER }]);
+    let unmarked = json!([{ "builder": HOST }, { "builder": OTHER }]);
+    let lost = RunFacts {
+        verdict: Verdict::TransferFailed,
+        ..passed(1.0)
+    };
+    let (sample, failure) = (Some((1, 0, 0)), Some((0, 0, 1)));
+    // A case's name, where the run was released, whether `HOST` was its trial, its facts, and what each key of the place it
+    // ran on and of `HOST` then counts.
+    let cases = [
+        ("passed on the trial builder", Some(HOST), true, Some(passed(1.0)), sample, sample),
+        ("failed on it", Some(HOST), true, Some(failed(1.0)), failure, failure),
+        ("a failed transfer from it", Some(HOST), true, Some(lost), failure, failure),
+        ("no verdict on it", Some(HOST), true, None, failure, failure),
+        ("passed on another builder", Some(OTHER), true, Some(passed(1.0)), sample, failure),
+        ("passed here", None, true, Some(passed(1.0)), sample, failure),
+        ("no trial, passed on another builder", Some(OTHER), false, Some(passed(1.0)), sample, None),
+    ];
+    for (index, (name, ran, is_trial, facts, own, on_trial)) in cases.into_iter().enumerate() {
+        let live = fresh_dir(&format!("duration_shards_missed_live_{index}"));
+        let rebuilt_root = fresh_dir(&format!("duration_shards_missed_rebuilt_{index}"));
+        write_store(&live, &DurationStore::new()).expect("an empty store can be written");
+        let line = local_release(TIME, ROOT, COMMAND, facts.unwrap_or(passed(1.0))).on(ran).line();
+        let mut line: Value = serde_json::from_str(&line).expect("a line is JSON");
+        line["balanced"] = if is_trial { marked.clone() } else { unmarked.clone() };
+        if facts.is_none() {
+            line["verdict"] = Value::Null;
+            line["wallSeconds"] = Value::Null;
+        }
+        write_lines(&rebuilt_root.join("events.jsonl"), &[line.to_string()]);
+        file_live(&live, COMMAND, TIME, (ran, is_trial.then_some(HOST), facts));
+
+        let rebuilt = rebuild_store(&rebuilt_root, Some(TEMP), ts(NOW), lookup, no_pair);
+
+        assert_eq!(counted(&live, &key_on(ran, COMMAND)), [own; 2], "{name}: where it ran");
+        assert_eq!(counted(&live, &key_on(Some(HOST), COMMAND)), [on_trial; 2], "{name}: the trial builder");
+        assert_eq!(read_all_shards(&live), StoreRead::Current(rebuilt.store), "{name}");
+    }
+
+    let root = fresh_dir("duration_shards_missed_twice");
+    let key = filtered_key(false).1;
+    let others: Vec<DurationKey> = (0..20).map(|number| key_on(None, &format!("echo {number}"))).collect();
+    write_runs(&root, &others.iter().collect::<Vec<_>>());
+    let elsewhere = || {
+        let own = [key.exact_shard(), key.family_shard()].map(|shard| format!("{shard}.json"));
+        let mut files = files(&root);
+        files.retain(|name, _| !own.contains(name));
+        files
+    };
+    let before = elsewhere();
+    for count in 1..=2 {
+        assert_eq!(record_missed_trial(&root, &key, ts(NOW)), Ok(Recorded::Written));
+        assert_eq!(counted(&root, &key), [Some((0, 0, count)); 2], "each missed trial counts once");
+    }
+    assert!(!before.is_empty() && elsewhere() == before, "no other shard changes");
+}
+
+#[test]
+fn a_rebuild_files_a_failed_trial_as_live_filing_does() {
+    const COMMAND: &str = "cargo nextest run -E one";
+    let ours = r#"[{"builder":"win-1","free":6,"cold":false,"trial":true},{"builder":"win-2","free":6,"cold":false}]"#;
+    let theirs = r#"[{"builder":"win-2","free":6,"cold":false,"trial":true},{"builder":"win-1","free":6,"cold":false}]"#;
+    let both = [passed(1.0), failed(1.0)];
+    let failure = [failed(1.0)];
+    // A case's name, the builder it ran on, its release lines' `balanced`, the builder that marks a trial, its runs, and the
+    // samples, cold runs and failures each key of the builder it ran on then counts.
+    let cases = [
+        ("the host's entry", Some(HOST), ours, Some(HOST), &failure[..], Some((0, 0, 1))),
+        ("another builder's entry", Some(HOST), theirs, Some(OTHER), &failure, None),
+        ("a run here", None, ours, Some(HOST), &failure, None),
+        ("a text", Some(HOST), r#""win-1""#, None, &both, Some((1, 0, 1))),
+        (
+            "an object",
+            Some(HOST),
+            r#"{"builder":"win-1","trial":true}"#,
+            None,
+            &both,
+            Some((1, 0, 1)),
+        ),
+        (
+            "entries of other shapes",
+            Some(HOST),
+            r#"[7,{"builder":7,"trial":true},{"builder":"win-1","trial":"x"}]"#,
+            None,
+            &both,
+            Some((1, 0, 1)),
+        ),
+    ];
+    for (index, (name, host, balanced, trial, runs, expected)) in cases.into_iter().enumerate() {
+        let live = fresh_dir(&format!("duration_shards_trial_live_{index}"));
+        let rebuilt_root = fresh_dir(&format!("duration_shards_trial_rebuilt_{index}"));
+        write_store(&live, &DurationStore::new()).expect("an empty store can be written");
+        let key = key_on(host, COMMAND);
+        let mut lines = Vec::new();
+        for (time, facts) in ["2026-10-03T01:00:00Z", "2026-10-03T02:00:00Z"].into_iter().zip(runs) {
+            let line = local_release(time, ROOT, COMMAND, *facts).on(host).line();
+            let open = line.strip_suffix('}').expect("a line is an object");
+            lines.push(format!("{open},\"balanced\":{balanced}}}"));
+            file_live(&live, COMMAND, time, (host, trial, Some(*facts)));
+        }
+        write_lines(&rebuilt_root.join("events.jsonl"), &lines);
+
+        let rebuilt = rebuild_store(&rebuilt_root, Some(TEMP), ts(NOW), lookup, no_pair);
+
+        assert!(rebuilt.notes.is_empty(), "{name}: no line is dropped: {:?}", rebuilt.notes);
+        assert_eq!(counted(&live, &key), [expected; 2], "{name}");
+        if let Some(missed) = trial.filter(|trial| host != Some(*trial)) {
+            assert_eq!(
+                counted(&live, &key_on(Some(missed), COMMAND)),
+                [Some((0, 0, 1)); 2],
+                "{name}: the missed trial counts"
+            );
+        }
+        assert_eq!(read_all_shards(&live), StoreRead::Current(rebuilt.store), "{name}");
+    }
+}
+
 #[test]
 fn two_keys_in_one_shard_are_both_filed() {
     let root = fresh_dir("duration_shards_shared");
@@ -313,7 +488,10 @@ fn two_keys_in_one_shard_are_both_filed() {
     write_store(&root, &DurationStore::new()).expect("an empty store can be written");
 
     for wall in [1.0, 2.0] {
-        assert_eq!(record_run(&root, &key, ts(NOW), &passed(wall), false), Ok(Recorded::Written));
+        assert_eq!(
+            record_run(&root, &key, ts(NOW), &passed(wall), RunMarks::default()),
+            Ok(Recorded::Written)
+        );
     }
 
     assert_eq!(walls(&root, &key), [[1.0, 2.0], [1.0, 2.0]]);
@@ -325,15 +503,15 @@ fn a_gate_killed_between_its_two_writes_leaves_a_usable_store() {
     let root = fresh_dir("duration_shards_killed_between_writes");
     let key = filtered_key(false).1;
     write_store(&root, &DurationStore::new()).expect("an empty store can be written");
-    record_run(&root, &key, ts(NOW), &passed(1.0), false).expect("the run is filed");
+    record_run(&root, &key, ts(NOW), &passed(1.0), RunMarks::default()).expect("the run is filed");
     let family = shard_path(&root, key.family_shard());
     let old = fs::read(&family).expect("the family shard reads");
-    record_run(&root, &key, ts(NOW), &passed(2.0), false).expect("the run is filed");
+    record_run(&root, &key, ts(NOW), &passed(2.0), RunMarks::default()).expect("the run is filed");
     // As the gate leaves it when it is killed with only the exact shard written.
     fs::write(&family, old).expect("the family shard can be put back");
 
     assert!(matches!(read_store(&root, &key), StoreRead::Current(_)));
-    assert_eq!(record_run(&root, &key, ts(NOW), &passed(3.0), false), Ok(Recorded::Written));
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(3.0), RunMarks::default()), Ok(Recorded::Written));
 
     assert_eq!(
         walls(&root, &key),
@@ -361,12 +539,12 @@ fn a_failed_exact_write_leaves_the_family_shard_alone() {
         .open(&exact)
         .expect("the exact shard opens");
 
-    let failure = record_run(&root, &key, ts(NOW), &passed(2.0), false);
+    let failure = record_run(&root, &key, ts(NOW), &passed(2.0), RunMarks::default());
 
     assert!(matches!(&failure, Err(StoreError::Write(error)) if error.path == exact), "{failure:?}");
     assert_eq!(fs::read(&family).expect("the family shard reads"), before);
     drop(held);
-    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), RunMarks::default()), Ok(Recorded::Written));
     assert_eq!(walls(&root, &key), [[1.0, 2.0], [1.0, 2.0]]);
 }
 
@@ -456,7 +634,7 @@ fn this_build_s_store_is_used_beside_a_newer_one() {
     write_runs(&root, &[&key]);
 
     assert_eq!(keys_of(&read_store(&root, &key)), Some(names(&[&key])));
-    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(2.0), RunMarks::default()), Ok(Recorded::Written));
 }
 
 #[test]
@@ -472,7 +650,7 @@ fn a_corrupt_family_shard_is_repaired_alone_with_each_run_counted_once() {
     let family = shard_path(&root, key.family_shard());
     let release = |time: &str, wall: f64| {
         append_journal(&root, &local_release(time, ROOT, &command, passed(wall)).line());
-        record_run(&root, &key, ts(time), &passed(wall), false)
+        record_run(&root, &key, ts(time), &passed(wall), RunMarks::default())
     };
     write_lines(&root.join("events.jsonl"), &[]);
     assert_eq!(release("2026-10-03T01:00:00Z", 1.0), Ok(Recorded::Written));

@@ -45,12 +45,12 @@ pub use duration_rebuild::{
     swap_rebuilt,
 };
 pub use duration_shards::{
-    RebuildReason, Recorded, Shard, StoreError, StoreRead, StoreReadError, StoreWriteError, read_all_shards, read_store, record_run, shard_path,
-    store_folder,
+    RebuildReason, Recorded, Shard, StoreError, StoreRead, StoreReadError, StoreWriteError, read_all_shards, read_store, record_missed_trial,
+    record_run, shard_path, store_folder,
 };
 pub use durations::{
-    Beside, DurationKey, DurationStore, Estimate, KEY_VERSION, KeyHistory, KeyInputs, KeyPlace, NormalizedCommand, Sample, duration_key,
-    normalize_for_durations, place_by_shape,
+    Beside, DurationKey, DurationStore, Estimate, KEY_VERSION, KeyHistory, KeyInputs, KeyPlace, NormalizedCommand, RunMarks, Sample, duration_key,
+    is_counted, missed_trial, normalize_for_durations, place_by_shape,
 };
 pub use journal::{CommandSummary, History, HistoryRun, JournalCache, ReadWindow, RemoteTake, RunState, normalize_command, split_words};
 pub use journal_writer::{

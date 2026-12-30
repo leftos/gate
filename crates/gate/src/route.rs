@@ -540,7 +540,8 @@ fn balanced_line(balanced: &Balanced) -> Option<String> {
 /// A scored builder's figures as the balanced line says them: `about {score}` (a span by [`durations::span_text`])
 /// when the decision's scores include a duration (`has_duration`), else `no history`; then `, {n} free`, or `, full`
 /// with no free slot; then `, spared` when the run passed it over to spare its last free slots
-/// ([`BalancedEntry::spared`]); then `, cold` when it is not known to hold the worktree's work folder.
+/// ([`BalancedEntry::spared`]), or `, trial` when it goes to it as a trial ([`BalancedEntry::trial`]), never both; then
+/// `, cold` when it is not known to hold the worktree's work folder.
 fn balanced_figures(entry: &BalancedEntry, has_duration: bool) -> String {
     let expected = if has_duration {
         format!("about {}", durations::span_text(entry.seconds()))
@@ -553,8 +554,9 @@ fn balanced_figures(entry: &BalancedEntry, has_duration: bool) -> String {
         ", full".to_owned()
     };
     let spared = if entry.spared { ", spared" } else { "" };
+    let trial = if entry.trial { ", trial" } else { "" };
     let cold = if entry.cold { ", cold" } else { "" };
-    format!("{expected}{free}{spared}{cold}")
+    format!("{expected}{free}{spared}{trial}{cold}")
 }
 
 /// What a light gate held back behind a critical request does once its command is asked again as heavy
@@ -1708,7 +1710,7 @@ impl<'a> FigureReader<'a> {
     /// The figures of each of `builders`, in order, for the run of the worktree at `place`: the free slots
     /// of each builder's remote pool on this PC and the wait for one, read now ([`wait::pools_now`], every pool probed
     /// before the other gates' tickets and claims are read once for all of them, and [`wait::queue_wait`]), the run's
-    /// learned duration and cold gap on it ([`durations::builder_durations`], from the decision's one read of the
+    /// learned duration, cold gap and run count on it ([`durations::builder_durations`], from the decision's one read of the
     /// store), and whether the worktree record of the run's work-folder key lists it among the builders holding a work
     /// folder; none is listed when there is no record or it cannot be read. Each problem in reading the pools is kept
     /// once among `notes`, for the log.
@@ -1733,6 +1735,7 @@ impl<'a> FigureReader<'a> {
                 exact: learned.exact,
                 holds_folder: holding.contains(&builder.alias),
                 cold_gap: learned.cold_gap,
+                runs: learned.runs,
             })
             .collect()
     }
@@ -3341,6 +3344,7 @@ mod tests {
             free,
             cold,
             spared: false,
+            trial: false,
         }
     }
 
@@ -3382,6 +3386,24 @@ mod tests {
         assert_eq!(
             balanced_line(&cold).as_deref(),
             Some("gate: balanced to mac: about 13 min, 6 free, cold (win about 10 min, 2 free, spared, cold)")
+        );
+    }
+
+    #[test]
+    fn a_trial_builder_says_trial_in_the_balanced_line() {
+        let trial = |cold: bool| BalancedEntry {
+            trial: true,
+            ..entry("win", 100, 6, cold)
+        };
+        let warm = balanced(true, vec![trial(false), entry("mac", 100, 6, false)]);
+        assert_eq!(
+            balanced_line(&warm).as_deref(),
+            Some("gate: balanced to win: about 10 s, 6 free, trial (mac about 10 s, 6 free)")
+        );
+        let cold = balanced(true, vec![trial(true), entry("mac", 100, 6, false)]);
+        assert_eq!(
+            balanced_line(&cold).as_deref(),
+            Some("gate: balanced to win: about 10 s, 6 free, trial, cold (mac about 10 s, 6 free)")
         );
     }
 
@@ -5537,11 +5559,13 @@ mod tests {
                     duration: Some(10.0),
                     exact: true,
                     cold_gap: None,
+                    runs: 5,
                 },
                 durations::Learned {
                     duration: Some(20.0),
                     exact: true,
                     cold_gap: None,
+                    runs: 5,
                 },
             ],
             "the learned figures come from the first read"
@@ -5557,6 +5581,7 @@ mod tests {
                 duration: Some(10.0),
                 exact: true,
                 cold_gap: None,
+                runs: 5,
             }],
             "the learned figure of the first read"
         );

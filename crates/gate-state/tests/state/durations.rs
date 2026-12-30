@@ -13,7 +13,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use gate_state::{
     Beside, DurationKey, DurationStore, Held, JournalEvent, JournalIdentity, JournalLock, KEY_VERSION, KeyInputs, KeyPlace, LockError, RebuildOwner,
-    RebuildReads, RebuildReason, Recorded, RemoteTag, RunFacts, RunTrace, StoreError, StoreRead, StoreReadError, SwapBy, Swapped, Verdict,
+    RebuildReads, RebuildReason, Recorded, RemoteTag, RunFacts, RunMarks, RunTrace, StoreError, StoreRead, StoreReadError, SwapBy, Swapped, Verdict,
     append_line_then, archive_rolled_journal, begin_rebuild, duration_key, journal_line, place_by_shape, read_all_shards, read_store, rebuild_store,
     rebuilding_path, record_run, shard_path, store_folder, swap_rebuilt, write_store,
 };
@@ -776,6 +776,37 @@ fn failures_are_counted_not_timed() {
 }
 
 #[test]
+fn family_runs_counts_passes_cold_runs_and_failures() {
+    let filtered = |filter: &str| local_key(&format!("cargo nextest run -E {filter}"));
+    let mut store = DurationStore::new();
+    let asked = filtered("asked");
+    assert_eq!(store.family_runs(&asked, ts(NOW)), 0, "no history");
+
+    store.record(&filtered("a"), minutes_before_now(5), &passed(1.0), false);
+    store.record(&filtered("b"), minutes_before_now(4), &passed(2.0), false);
+    store.record(&filtered("a"), minutes_before_now(3), &passed(9.0), true);
+    store.record(&filtered("b"), minutes_before_now(2), &failed(1.0), false);
+    store.record(&filtered("c"), minutes_before_now(1), &failed(1.0), false);
+
+    assert_eq!(
+        store.family_runs(&asked, ts(NOW)),
+        5,
+        "two passes, a cold run and two failures of the family"
+    );
+    assert_eq!(
+        store.family_runs(&local_key("cargo build"), ts(NOW)),
+        0,
+        "another command's family has none"
+    );
+
+    let mut idle = DurationStore::new();
+    idle.record(&asked, days_before_now(14), &passed(1.0), false);
+    assert_eq!(idle.family_runs(&asked, ts(NOW)), 1, "a newest release at the window's start counts");
+    let later = ts(NOW) + SignedDuration::from_secs(1);
+    assert_eq!(idle.family_runs(&asked, later), 0, "a key idle for more than 14 days has none");
+}
+
+#[test]
 fn a_transfer_that_timed_out_leaves_the_history_unchanged() {
     let key = local_key("cargo build");
     let mut store = DurationStore::new();
@@ -936,7 +967,7 @@ fn a_torn_store_asks_for_a_rebuild_with_its_reason() {
     assert_ne!(error.reason, "", "a torn store says why");
     assert_eq!(error.to_string(), format!("cannot read {} ({})", path.display(), error.reason));
     assert_eq!(
-        record_run(&root, &local_key("cargo build"), ts(NOW), &passed(1.0), false),
+        record_run(&root, &local_key("cargo build"), ts(NOW), &passed(1.0), RunMarks::default()),
         Ok(Recorded::NeedsRebuild(RebuildReason::Invalid(error)))
     );
     assert_eq!(
@@ -980,7 +1011,7 @@ fn an_older_store_reads_as_missing_and_stays_untouched() {
 
     assert_eq!(read_store(&root, &key), StoreRead::NeedsRebuild(RebuildReason::Missing));
     assert_eq!(
-        record_run(&root, &key, ts(NOW), &passed(1.0), false),
+        record_run(&root, &key, ts(NOW), &passed(1.0), RunMarks::default()),
         Ok(Recorded::NeedsRebuild(RebuildReason::Missing))
     );
     assert!(!store_folder(&root).exists(), "a missing store is left for the rebuild");
@@ -989,7 +1020,7 @@ fn an_older_store_reads_as_missing_and_stays_untouched() {
     }
 
     write_store(&root, &DurationStore::new()).expect("an empty store can be written");
-    assert_eq!(record_run(&root, &key, ts(NOW), &passed(1.0), false), Ok(Recorded::Written));
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(1.0), RunMarks::default()), Ok(Recorded::Written));
     let store = current(&root).expect("the store is current after a run wrote it");
     assert_eq!(walls_of(&store, &key.exact), [1.0]);
 }
@@ -1005,7 +1036,7 @@ fn a_newer_key_version_is_left_alone() {
     let key = local_key("cargo build");
 
     assert_eq!(read_store(&root, &key), StoreRead::Newer, "no history, no rebuild and nothing to say");
-    assert_eq!(record_run(&root, &key, ts(NOW), &passed(1.0), false), Ok(Recorded::Newer));
+    assert_eq!(record_run(&root, &key, ts(NOW), &passed(1.0), RunMarks::default()), Ok(Recorded::Newer));
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
     let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
@@ -1043,7 +1074,7 @@ fn a_run_prunes_the_keys_with_no_release_in_14_days_of_its_shard() {
     store.record(&elsewhere, days_before_now(15), &passed(1.0), false);
     write_store(&root, &store).expect("the store can be seeded");
 
-    assert_eq!(record_run(&root, &new, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+    assert_eq!(record_run(&root, &new, ts(NOW), &passed(2.0), RunMarks::default()), Ok(Recorded::Written));
 
     let kept = current(&root).expect("the store is current");
     let mut names = [elsewhere.exact.as_str(), new.exact.as_str()];
@@ -1061,7 +1092,7 @@ fn a_failure_within_14_days_keeps_a_key() {
     store.record(&failing, days_before_now(1), &failed(1.0), false);
     write_store(&root, &store).expect("the store can be seeded");
 
-    assert_eq!(record_run(&root, &new, ts(NOW), &passed(2.0), false), Ok(Recorded::Written));
+    assert_eq!(record_run(&root, &new, ts(NOW), &passed(2.0), RunMarks::default()), Ok(Recorded::Written));
 
     let kept = current(&root).expect("the store is current");
     assert_eq!(kept.history(&failing.exact).map(|history| history.last), Some(days_before_now(1)));
@@ -1078,7 +1109,12 @@ pub struct Release<'a> {
     cold: bool,
 }
 
-impl Release<'_> {
+impl<'a> Release<'a> {
+    /// The line of the same run on the builder `host`, or here when it is `None`.
+    pub fn on(self, host: Option<&'a str>) -> Self {
+        Release { host, ..self }
+    }
+
     pub fn line(&self) -> String {
         let identity = JournalIdentity {
             pid: 4242,
@@ -1660,7 +1696,7 @@ fn a_store_that_cannot_be_opened_is_no_history_without_a_rebuild() {
     assert_eq!(error.path, path);
     assert_ne!(error.reason, "", "it says why");
     assert_eq!(
-        record_run(&root, &local_key("cargo build"), ts(NOW), &passed(1.0), false),
+        record_run(&root, &local_key("cargo build"), ts(NOW), &passed(1.0), RunMarks::default()),
         Ok(Recorded::Unavailable(error)),
         "the run is not recorded and no rebuild is asked for"
     );

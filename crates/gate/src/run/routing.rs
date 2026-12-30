@@ -124,7 +124,8 @@ impl<'a> Run<'a> {
     }
 
     /// Puts a gate that routed beside a commit run ([`Run::route_beside_commit`]) back under that run's slot as it falls
-    /// back here, with no durations, which it opened for its run on the builder. One that drops its `--no-build`
+    /// back here, with no durations, which it opened for its run on the builder, and so with no trial left to count, in the
+    /// store or a rebuild of it ([`Balanced::end_trial`](gate_router::balance::Balanced::end_trial)). One that drops its `--no-build`
     /// (`dropped` holds the words it runs) where the commit's slot does not cover a heavy gate runs as heavy
     /// ([`Run::run_as_heavy`]), as such a run here from the start does. One the commit's slot then covers says and
     /// journals its cover now, before its plan, so its journal ends whatever comes next. Any other run is left as it is.
@@ -134,6 +135,9 @@ impl<'a> Run<'a> {
         };
         self.nesting = nesting;
         self.durations = None;
+        if let Some(balanced) = &mut self.routing.balanced {
+            balanced.end_trial();
+        }
         let uncovered_heavy = nesting.covering().is_some_and(|parent| !covers(parent.held, Slot::Heavy));
         if let Some(words) = dropped
             && uncovered_heavy
@@ -268,11 +272,20 @@ impl Run<'_> {
         self.durations.as_mut()?.estimate(host, console)
     }
 
+    /// The builder the run's decision sent it to as a trial, wherever the run ended up: the alias of the balanced entry
+    /// marked so, until the release takes the routing facts.
+    fn trial_builder(&self) -> Option<String> {
+        let balanced = self.routing.balanced.as_ref()?;
+        balanced.entries.iter().find(|entry| entry.trial).map(|entry| entry.alias.clone())
+    }
+
     /// Journals the run's `release` line of `slots`, held `held_seconds`, with how the run `ended` and the run's remote
     /// tag, and files the run in the durations store in the same hold of the journal mutex when it took a slot of its own
-    /// and reached a verdict.
+    /// and reached a verdict. A trial its decision sent it on that it missed, refused there or ended without a counted
+    /// verdict, counts there in the same hold ([`gate_state::missed_trial`]).
     pub(super) fn write_release(&mut self, slots: Vec<String>, held_seconds: f64, ended: Option<&Ended>, console: &mut Console) {
         let facts = ended.and_then(|ended| ended.facts);
+        let trial = self.trial_builder();
         let routing = if self.routing.is_empty() {
             None
         } else {
@@ -292,12 +305,14 @@ impl Run<'_> {
         let filing = self
             .durations
             .as_ref()
-            .and_then(|durations| durations.filing(remote.map(|tag| tag.host.as_str()), facts, self.cold));
+            .and_then(|durations| durations.filing(remote.map(|tag| tag.host.as_str()), facts, self.cold, trial.as_deref()));
         let filed = self
             .journal
             .write_then(&release, remote, console, |time| filing.as_ref().map(|filing| filing.file(time)));
         if let (Some(durations), Some(Some(filed))) = (&mut self.durations, filed) {
-            durations.filed(filed, console);
+            for filed in filed {
+                durations.filed(filed, console);
+            }
         }
     }
 

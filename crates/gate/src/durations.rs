@@ -16,8 +16,8 @@ pub(crate) use gate_router::balance::span_text;
 use gate_router::balance::{in_minutes, span_in};
 use gate_state::{
     Beside, DurationKey, DurationStore, Estimate, JournalLock, KeyInputs, KeyPlace, RebuildOwner, RebuildReason, Rebuilt, Recorded, RunFacts,
-    StoreError, StoreRead, StoreReadError, SwapBy, abandon_rebuild, begin_rebuild, duration_key, place_by_shape, read_all_shards, read_store,
-    rebuild_store, record_run, store_folder, swap_rebuilt,
+    RunMarks, StoreError, StoreRead, StoreReadError, SwapBy, abandon_rebuild, begin_rebuild, duration_key, is_counted, missed_trial, place_by_shape,
+    read_all_shards, read_store, rebuild_store, record_missed_trial, record_run, store_folder, swap_rebuilt,
 };
 use gate_win32::Interrupt;
 use jiff::Timestamp;
@@ -355,7 +355,8 @@ pub(crate) fn command_store(root: &Path, place: &Place, command: &str, critical:
 /// [`DurationStore::score_estimate`] gives under the key place `remote:<alias>`, from 3 passing runs of the exact key,
 /// else of the family key. The figures come from `store`, the decision's one read of the store for the command; `None`
 /// (a store that is missing, not current or cannot be read) gives neither figure for any builder, and a key with fewer
-/// runs neither for its builder.
+/// runs neither for its builder. Every builder also gets its family key's run count ([`DurationStore::family_runs`]), 0
+/// without a `store`.
 pub(crate) fn builder_durations(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool, aliases: &[&str]) -> Vec<Learned> {
     let Some(store) = store else {
         return vec![Learned::default(); aliases.len()];
@@ -373,11 +374,13 @@ pub(crate) fn builder_durations(store: Option<&DurationStore>, place: &Place, co
                 temp_root: temp_root.as_deref(),
                 command,
             });
-            store.score_estimate(&key, now).map_or_else(Learned::default, |estimate| Learned {
-                duration: Some(estimate.mean),
-                exact: !estimate.family,
-                cold_gap: estimate.cold_gap,
-            })
+            let estimate = store.score_estimate(&key, now);
+            Learned {
+                duration: estimate.as_ref().map(|estimate| estimate.mean),
+                exact: estimate.as_ref().is_some_and(|estimate| !estimate.family),
+                cold_gap: estimate.and_then(|estimate| estimate.cold_gap),
+                runs: store.family_runs(&key, now),
+            }
         })
         .collect()
 }
@@ -392,6 +395,9 @@ pub(crate) struct Learned {
     /// The seconds a cold run takes over `duration`, from the same key's cold runs ([`Estimate::cold_gap`]); `None`
     /// without one.
     pub(crate) cold_gap: Option<f64>,
+    /// How many runs of similar commands the store counts on the builder ([`DurationStore::family_runs`]), also of a key
+    /// with too few for a score.
+    pub(crate) runs: u64,
 }
 
 /// The learned p50, in seconds, of the command `command`, a critical run's when `critical`, run here from the folder
@@ -560,15 +566,26 @@ impl RunDurations {
         }
     }
 
-    /// What files the run's release on the builder whose alias is `remote_host` in the journal hold, or `None` when the
-    /// run reached no verdict; `cold` files a passing cold run apart from the samples the estimate reads.
-    pub(crate) fn filing(&self, remote_host: Option<&str>, facts: Option<RunFacts>, cold: bool) -> Option<Filing> {
-        let facts = facts?;
+    /// What files the run's release on the builder whose alias is `remote_host` in the journal hold: the run itself, when it
+    /// reached a verdict, `cold` filing a passing one apart from the samples the estimate reads, and the `trial` builder its
+    /// decision sent it to as a trial, when the run missed it ([`missed_trial`]). `None` when there is neither.
+    pub(crate) fn filing(&self, remote_host: Option<&str>, facts: Option<RunFacts>, cold: bool, trial: Option<&str>) -> Option<Filing> {
+        let missed = missed_trial(trial, remote_host, facts.as_ref().is_some_and(is_counted));
+        if facts.is_none() && missed.is_none() {
+            return None;
+        }
+        let marks = RunMarks {
+            cold,
+            trial: trial.is_some() && trial == remote_host,
+        };
         Some(Filing {
             root: self.root.clone(),
-            key: self.key(remote_host),
-            facts,
-            cold,
+            own: facts.map(|facts| OwnFiling {
+                key: self.key(remote_host),
+                facts,
+                marks,
+            }),
+            missed: missed.map(|builder| self.key(Some(builder))),
         })
     }
 
@@ -691,16 +708,27 @@ impl RunDurations {
 /// A release to file in the store, inside the journal hold of its line.
 pub(crate) struct Filing {
     root: PathBuf,
+    /// The run where it ran; `None` when it reached no verdict.
+    own: Option<OwnFiling>,
+    /// The command's key on the builder whose trial the run missed.
+    missed: Option<DurationKey>,
+}
+
+/// A run to file under its own key.
+struct OwnFiling {
     key: DurationKey,
     facts: RunFacts,
-    /// Whether the run was cold: its builder work tree was one its own preflight laid out.
-    cold: bool,
+    /// Whether the run was cold and whether it was a trial.
+    marks: RunMarks,
 }
 
 impl Filing {
-    /// Files the release, its line written at `time`: no git, no journal read.
-    pub(crate) fn file(&self, time: Timestamp) -> Result<Recorded, StoreError> {
-        record_run(&self.root, &self.key, time, &self.facts, self.cold)
+    /// Files the release, its line written at `time`, the run's own outcome first and then the trial it missed, which is
+    /// tried also when the first could not be written; what each did, in that order. No git, no journal read.
+    pub(crate) fn file(&self, time: Timestamp) -> Vec<Result<Recorded, StoreError>> {
+        let own = self.own.as_ref().map(|own| record_run(&self.root, &own.key, time, &own.facts, own.marks));
+        let missed = self.missed.as_ref().map(|key| record_missed_trial(&self.root, key, time));
+        own.into_iter().chain(missed).collect()
     }
 }
 
@@ -1426,6 +1454,7 @@ mod tests {
                     duration: Some(10.0),
                     exact: true,
                     cold_gap: Some(30.0),
+                    runs: 8,
                 },
                 Learned::default(),
             ],
@@ -1466,10 +1495,14 @@ mod tests {
                     duration: Some(10.0),
                     exact: true,
                     cold_gap: None,
+                    runs: 3,
                 },
-                Learned::default(),
+                Learned {
+                    runs: 2,
+                    ..Learned::default()
+                },
             ],
-            "three runs give a builder a figure, two give none"
+            "three runs give a builder a figure, two give none but are counted"
         );
     }
 

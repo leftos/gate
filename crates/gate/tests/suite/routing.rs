@@ -8591,7 +8591,7 @@ fn balanced_lines(outcome: &Outcome) -> Vec<&str> {
 }
 
 /// The `release` line of the gate `pid`.
-fn release_of(case: &Case, pid: u32) -> Value {
+pub(crate) fn release_of(case: &Case, pid: u32) -> Value {
     own(case, pid)
         .into_iter()
         .find(|event| event["event"] == "release")
@@ -8619,6 +8619,114 @@ fn a_balanced_run_says_the_pick_and_journals_every_candidate() {
             { "builder": HOST, "expectedSeconds": 40.0, "free": 1, "cold": false },
             { "builder": SLOT_FIRST, "expectedSeconds": 100.0, "free": 1, "cold": false },
         ])
+    );
+}
+
+/// A [`balance_case`] whose builders have four remote slots each on this PC and both hold the worktree's work folder,
+/// where the [`balanced_run`] command took 100 s on [`SLOT_FIRST`] and has no passing run on [`HOST`], only the
+/// `failed` runs given, or no history at all.
+pub(crate) fn trial_case(name: &str, failed: Option<u64>) -> Case {
+    let case = balance_case(name);
+    let routing = json!({
+        "host": HOST,
+        "slots": 4,
+        "repos": { repo(&case): ["*tool*"] },
+        "builders": [{ "host": SLOT_FIRST, "os": "windows", "slots": 4, "repos": { repo(&case): ["*tool*"] } }],
+    });
+    write_remote_json(&case, &routing.to_string());
+    seed_both(&case, 100.0, 100.0);
+    edit_store(&case, |keys| {
+        let prefix = format!("remote:{HOST}:");
+        keys.retain(|key, _| failed.is_some() || !key.starts_with(&prefix));
+        for (_, history) in keys.iter_mut().filter(|(key, _)| key.starts_with(&prefix)) {
+            history["samples"] = json!([]);
+            history["failed"] = Value::from(failed);
+        }
+    });
+    plant_worktree_record(&case, &[SLOT_FIRST, HOST]);
+    case
+}
+
+/// The failures and the number of samples of each key the case's store holds for `builder`.
+pub(crate) fn counted_on(case: &Case, builder: &str) -> Vec<(u64, usize)> {
+    let kept = store(case).expect("the store is there");
+    let prefix = format!("remote:{builder}:");
+    let histories = kept["keys"].as_object().expect("the store holds its keys").iter();
+    histories
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, history)| {
+            let samples = history["samples"].as_array().expect("a history holds its samples");
+            (history["failed"].as_u64().expect("a history counts its failures"), samples.len())
+        })
+        .collect()
+}
+
+#[test]
+fn a_builder_without_history_gets_a_trial_and_a_failed_one_counts() {
+    let case = trial_case("routing-trial-failed", None);
+    let steps = shown(&stub(&case, &["status 1"]));
+    let running = case.start(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "ran there"]));
+    let pid = running.id();
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_eq!(took_on(&case, pid), [HOST], "{outcome:?}");
+    assert_eq!(
+        balanced_lines(&outcome),
+        [format!(
+            "gate: balanced to {HOST}: about 2 min, 4 free, trial ({SLOT_FIRST} about 2 min, 4 free)"
+        )],
+        "{outcome:?}"
+    );
+    assert_eq!(
+        release_of(&case, pid)["balanced"],
+        json!([
+            { "builder": HOST, "expectedSeconds": 100.0, "free": 4, "cold": false, "trial": true },
+            { "builder": SLOT_FIRST, "expectedSeconds": 100.0, "free": 4, "cold": false },
+        ])
+    );
+    assert_eq!(
+        counted_on(&case, HOST),
+        [(1, 0)],
+        "the failed trial makes the builder's key: one failure, no sample"
+    );
+}
+
+#[test]
+fn a_refused_trial_counts_once_and_the_next_builder_runs_the_command() {
+    let case = trial_case("routing-trial-refused", None);
+    assert_eq!(counted_on(&case, SLOT_FIRST), [(0, 5)], "the seeded runs");
+    let steps = shown(&stub(
+        &case,
+        &[&format!("on {HOST}"), "refuse tools", &format!("on {SLOT_FIRST}"), "status 0"],
+    ));
+    let running = case.start(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "ran there"]));
+    let pid = running.id();
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(took_on(&case, pid), [HOST, SLOT_FIRST], "{outcome:?}");
+    let release = release_of(&case, pid);
+    assert_eq!(release["host"], SLOT_FIRST, "{release}");
+    assert_eq!(counted_on(&case, HOST), [(1, 0)], "the refused trial counts one failure");
+    assert_eq!(counted_on(&case, SLOT_FIRST), [(0, 6)], "the run is a sample where it passed");
+}
+
+#[test]
+fn five_counted_runs_end_the_trials() {
+    let case = trial_case("routing-trial-ended", Some(5));
+
+    let (pid, outcome, call) = balanced_run(&case, "out.log");
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(took_on(&case, pid), [SLOT_FIRST], "{outcome:?}");
+    assert_eq!(call["host"], SLOT_FIRST, "{call}");
+    assert_eq!(
+        balanced_lines(&outcome),
+        [format!(
+            "gate: balanced to {SLOT_FIRST}: about 2 min, 4 free ({HOST} about 2 min, 4 free)"
+        )],
+        "{outcome:?}"
     );
 }
 

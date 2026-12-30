@@ -46,9 +46,14 @@ impl Run<'_> {
     /// unless a Ctrl+C came, lets the log go, drops this gate's notes and starts that gate with the words and in the
     /// folder the gate was invoked with ([`Run::invoked`]), marked with this gate's build, on this console, and waits for
     /// it. Its whole exit code; a Ctrl+C before the start ends the run as interrupted, saying so and writing the log
-    /// with the notes held, and a gate that cannot be started or waited for fails it, saying so.
+    /// with the notes held, and a gate that cannot be started or waited for fails it, saying so. The release tells no
+    /// trial ([`Balanced::end_trial`](gate_router::balance::Balanced::end_trial)), as the installed gate's own release
+    /// counts the one it makes.
     pub(super) fn hand_over(mut self, hold: Hold, log_guard: OwnedMutexGuard, handover: HandOver, console: &mut Console) -> u32 {
         let HandOver { installed, .. } = handover;
+        if let Some(balanced) = &mut self.routing.balanced {
+            balanced.end_trial();
+        }
         self.release(hold, None, console);
         if self.host.interrupt.is_some_and(Interrupt::is_raised) {
             console.err("gate: interrupted before handing the run to the installed gate");

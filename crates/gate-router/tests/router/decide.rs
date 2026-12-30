@@ -223,6 +223,7 @@ fn a_light_gate_with_no_local_history_routes() {
         free: 1,
         cold: false,
         spared: false,
+        trial: false,
     };
     assert_eq!(
         run.balanced,
@@ -5572,6 +5573,7 @@ fn figures(queue_wait: f64, duration: Option<f64>) -> BuilderFigures {
         exact: duration.is_some(),
         holds_folder: true,
         cold_gap: None,
+        runs: 0,
     }
 }
 
@@ -5820,6 +5822,81 @@ fn a_spared_builder_the_steer_off_picks_is_not_said_spared() {
     );
 }
 
+/// Figures of a builder with six free slots, its learned `duration` and a work folder held.
+fn roomy_figures(duration: Option<f64>) -> BuilderFigures {
+    BuilderFigures {
+        free_slots: 6,
+        ..figures(0.0, duration)
+    }
+}
+
+#[test]
+fn a_trial_builder_is_picked_and_marked_in_the_balanced_value() {
+    let builders = r#"[{"host": "win-1", "os": "windows", "repos": {"yaat": ["*"]}},
+        {"host": "win-2", "os": "windows", "repos": {"yaat": ["*"]}},
+        {"host": "win-3", "os": "windows", "repos": {"yaat": ["*"]}}]"#;
+    let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, builders))
+        .with_figures("win-1", roomy_figures(Some(10.0)))
+        .with_figures("win-2", roomy_figures(Some(300.0)))
+        .with_figures("win-3", roomy_figures(None));
+    let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
+    assert_eq!(run.builder.alias, "win-3", "the builder without a duration goes first");
+    assert_eq!(later_aliases(&run), ["win-1", "win-2"], "the others keep their order");
+    let trial = BalancedEntry {
+        trial: true,
+        ..entry("win-3", 1550, 6, false)
+    };
+    assert_eq!(
+        run.balanced,
+        Some(with_durations(vec![trial, entry("win-1", 100, 6, false), entry("win-2", 3000, 6, false)])),
+        "each keeps its own score, the trial's the median 155 s"
+    );
+}
+
+#[test]
+fn a_trial_builder_the_steer_off_takes_away_is_no_trial() {
+    let builders = r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": ["dotnet *"]}},
+        {"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["dotnet *"]}}]"#;
+    let facts = windows_only_facts(r#"{"other": ["*"]}"#, builders, false)
+        .with_figures("mac-1", roomy_figures(None))
+        .with_figures("win-2", roomy_figures(Some(587.0)));
+    let plain = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
+    assert_eq!(plain.builder.alias, "mac-1", "without the backslash word the Mac gets its trial");
+    let run = routed(decide(&heavy(&words(&["dotnet", "build", r"src\Duel.sln"])), &facts));
+    assert_eq!(run.builder.alias, "win-2", "the backslash word takes the trial's Mac away");
+    assert_eq!(
+        run.balanced,
+        Some(with_durations(vec![entry("win-2", 5870, 6, false), entry("mac-1", 5870, 6, false)])),
+        "no builder is said a trial"
+    );
+}
+
+#[test]
+fn a_light_gate_proven_faster_here_stays_here_with_a_trial_builder() {
+    let facts = FakeFacts {
+        local_p50: Some(9.0),
+        ..FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
+    }
+    .with_figures("win-2", roomy_figures(Some(14.0)))
+    .with_figures("win-3", roomy_figures(None));
+    let command = words(&["dotnet", "build"]);
+    assert_eq!(
+        decide(&light(&command), &facts),
+        Route::Local {
+            reason: Some(LocalReason::FasterHere {
+                here_tenths: 90,
+                builder: "win-3".to_owned(),
+                there_tenths: 140,
+            })
+        }
+    );
+    assert_eq!(
+        routed(decide(&heavy(&command), &facts)).builder.alias,
+        "win-3",
+        "a heavy gate goes on trial"
+    );
+}
+
 #[test]
 fn a_routed_run_with_two_capable_builders_asks_their_figures_once() {
     let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS));
@@ -5890,6 +5967,7 @@ fn entry(alias: &str, tenths: u64, free: u32, cold: bool) -> BalancedEntry {
         free,
         cold,
         spared: false,
+        trial: false,
     }
 }
 
@@ -5910,6 +5988,7 @@ fn the_balanced_value_lists_the_pick_then_the_others_in_score_order() {
         exact: true,
         holds_folder: false,
         cold_gap: None,
+        runs: 0,
     };
     let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, builders))
         .with_figures("win-1", figures(0.0, Some(300.0)))
