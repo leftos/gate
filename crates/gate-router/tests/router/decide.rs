@@ -5569,6 +5569,7 @@ fn figures(queue_wait: f64, duration: Option<f64>) -> BuilderFigures {
         free_slots: u32::from(queue_wait <= 0.0),
         queue_wait,
         duration,
+        exact: duration.is_some(),
         holds_folder: true,
         cold_gap: None,
     }
@@ -5906,6 +5907,7 @@ fn the_balanced_value_lists_the_pick_then_the_others_in_score_order() {
         free_slots: 2,
         queue_wait: 0.0,
         duration: Some(100.0),
+        exact: true,
         holds_folder: false,
         cold_gap: None,
     };

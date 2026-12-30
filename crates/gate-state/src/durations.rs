@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::duration_family::{ARGS, FILES, FILES_FLAGS, FILTER, family_words};
 use crate::duration_shards::Shard;
 use crate::journal::{ELIDED, is_worktrees_folder, nearest_rank, quote_word, split_words, worktree_path};
 use crate::journal_writer::RunFacts;
@@ -19,7 +20,7 @@ use crate::verdict::Verdict;
 
 /// The rules that make the keys and that file runs under them, named by the store's folder; a change to either bumps it, so
 /// a build with other rules keeps a store of its own.
-pub const KEY_VERSION: u64 = 2;
+pub const KEY_VERSION: u64 = 3;
 /// How many of a key's newest passing runs the estimate looks at, at most.
 const WINDOW_RUNS: usize = 30;
 /// How many of a key's newest passing cold runs it keeps, at most.
@@ -28,22 +29,16 @@ const COLD_RUNS: usize = 10;
 const WINDOW_AGE: SignedDuration = SignedDuration::from_hours(14 * 24);
 /// How many passing runs in the window a key needs for an estimate.
 const MIN_RUNS: usize = 5;
+/// How many passing runs in the window a key needs for a builder's score.
+const MIN_SCORE_RUNS: usize = 3;
 /// How many passing cold runs in the window a key needs for a cold gap.
 const MIN_COLD_RUNS: usize = 3;
 /// How many of the newest runs the usual time is the median of.
 const RECENT_RUNS: usize = 5;
 /// The characters a key keeps before its hash is appended.
 const KEY_CAP: usize = 200;
-/// The flags whose next word is a filter value, besides `-t` (not under `dotnet`), `-Filter` (any case) and `--filter*`.
-const FILTER_FLAGS: [&str; 1] = ["-E"];
-/// The flags whose following words, up to the next one starting with `-`, name files.
-const FILES_FLAGS: [&str; 2] = ["--include", "--files"];
 /// What a commit hash becomes.
 const SHA: &str = "<sha>";
-/// What the words naming files become.
-const FILES: &str = "<files>";
-/// What a filter value becomes in the family key.
-const FILTER: &str = "<filter>";
 /// Where a run's folder sits, as git places it; the caller asks git, this crate never does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyPlace {
@@ -159,9 +154,9 @@ pub struct KeyInputs<'a> {
 /// A command's words with what varies between runs of one command taken out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalizedCommand {
-    /// The command with its filter values kept.
+    /// The command with its filter values, path words and script arguments kept.
     pub exact: String,
-    /// The command with each filter value replaced by `<filter>`.
+    /// The command with its filters, path words and script arguments folded into placeholders.
     pub family: String,
 }
 
@@ -172,7 +167,7 @@ pub struct NormalizedCommand {
 pub struct DurationKey {
     /// The key with the command's filter values kept.
     pub exact: String,
-    /// The key with the command's filter values replaced; the same as `exact` for a command without filters.
+    /// The key with the command's family form; the same as `exact` for a command with nothing to fold.
     pub family: String,
     exact_shard: Shard,
     family_shard: Shard,
@@ -240,9 +235,21 @@ fn capped(key: String) -> String {
 ///    this rule applied to what follows its first `=`;
 /// 3. a word starting `.tmp/` or `.tmp\`, or naming `temp_root` or a path under it, becomes `…`;
 /// 4. a word of 7 to 40 hex digits holding a digit and a letter becomes `<sha>`;
-/// 5. the words after `--include` or `--files`, up to the next word starting with `-`, become one `<files>`;
-/// 6. the family form replaces the word after `-Filter` (any case), `-E`, a `--filter*` flag, or `-t` when the program
-///    is not `dotnet`, with `<filter>`, unless that word starts with `-`; and the value of `--filter*=value` likewise.
+/// 5. the words after `--include` or `--files`, up to the next word starting with `-`, `<filter>` or `<args>`, become one
+///    `<files>`;
+/// 6. the family form is made from the words of the rules above by three passes, in this order:
+///    - filters: `-Filter` (any case), a `--filter*` flag, `-E` after `nextest`, `-k` after `pytest` or `unittest`, or
+///      `-t` after `vitest` (an earlier word, the program's counted, any ASCII case), and the words after it up to the next
+///      one starting with `-`, `<filter>` or `<args>`, become one `<filter>`, as does `--filter*=value` by itself; a flag
+///      without a value stays, and a `<filter>` never follows another;
+///    - files: after the first of the first 8 words that is `csharpier`, `biome`, `vitest`, `prettier`, `eslint`, `oxlint`,
+///      `oxfmt`, `ruff` or `pytest` (any ASCII case), the path words become one `<files>` where the first stood, a path
+///      after `--config`, `-c`, `-p` or `--rootdir` kept; a path word is no flag or placeholder, and holds `/` or `\`, is
+///      `…`, or ends in a source or settings file's extension;
+///    - arguments: after the script that `pwsh`, `powershell`, `python`, `uv`, `node`, `bash` or `pnpm node` runs, or
+///      after the first `--` of `dotnet run`, `cargo run`, `blender` or `godot*`, only `<filter>`, the flags (without
+///      their `=value`) and a first word that is a subcommand or a script stay, each once, and `<args>` stands for what
+///      was left out.
 ///
 /// Roots match without regard to ASCII case or to `/` against `\`, and only at a folder boundary.
 #[must_use]
@@ -368,13 +375,14 @@ fn is_sha(word: &str) -> bool {
         && bytes.iter().any(u8::is_ascii_alphabetic)
 }
 
-/// Rule 5: each run of words after a files flag, up to the next word starting with `-`, as one `<files>`.
+/// Rule 5: each run of words after a files flag, up to the next word starting with `-` or the next filter or arguments
+/// placeholder, as one `<files>`.
 fn collapse_files(words: Vec<String>) -> Vec<String> {
     let mut kept = Vec::with_capacity(words.len());
     let mut in_files = false;
     let mut wrote = false;
     for word in words {
-        if in_files && !word.starts_with('-') {
+        if in_files && !word.starts_with('-') && word != FILTER && word != ARGS {
             if !wrote {
                 kept.push(FILES.to_owned());
                 wrote = true;
@@ -386,34 +394,6 @@ fn collapse_files(words: Vec<String>) -> Vec<String> {
         kept.push(word);
     }
     kept
-}
-
-/// Rule 6: the words with each filter value replaced by `<filter>`.
-fn family_words(words: &[String]) -> Vec<String> {
-    let dotnet = words.first().is_some_and(|program| program.eq_ignore_ascii_case("dotnet"));
-    let mut family = Vec::with_capacity(words.len());
-    let mut index = 0;
-    while index < words.len() {
-        let word = &words[index];
-        index += 1;
-        if let Some((name, _)) = word.split_once('=')
-            && name.starts_with("--filter")
-        {
-            family.push(format!("{name}={FILTER}"));
-            continue;
-        }
-        family.push(word.clone());
-        if is_filter_flag(word, dotnet) && words.get(index).is_some_and(|value| !value.starts_with('-')) {
-            family.push(FILTER.to_owned());
-            index += 1;
-        }
-    }
-    family
-}
-
-/// Whether `word` is a flag whose next word is a filter value; `-t` is `--list-tests` under `dotnet`.
-fn is_filter_flag(word: &str, dotnet: bool) -> bool {
-    (word == "-t" && !dotnet) || FILTER_FLAGS.contains(&word) || word.eq_ignore_ascii_case("-Filter") || word.starts_with("--filter")
 }
 
 /// One passing run as the store keeps it.
@@ -479,7 +459,7 @@ fn trim_runs(runs: &mut Vec<Sample>, start: Timestamp, cap: usize) {
 /// How long runs of a key take, from its passing runs in the window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Estimate {
-    /// The median wall seconds of the 5 newest runs.
+    /// The median wall seconds of the newest runs, 5 at most.
     pub p50: f64,
     /// The 90th percentile of the wall seconds by nearest rank, raised to `p50` when below it.
     pub p90: f64,
@@ -646,7 +626,23 @@ impl DurationStore {
     /// key, else none. The window is the passing runs within 14 days before `now`, the newest 30 at most.
     #[must_use]
     pub fn estimate(&self, key: &DurationKey, now: Timestamp) -> Option<Estimate> {
-        let of = |name: &String, family: bool| self.history(name).and_then(|history| estimate_of(history, now, name, family));
+        self.estimate_from(key, now, MIN_RUNS)
+    }
+
+    /// The figures a builder's score for `key` is made from at `now`: as [`DurationStore::estimate`], but from 3 passing
+    /// runs of the exact key, else of the family key. The adjusted figures still need 5.
+    #[must_use]
+    pub fn score_estimate(&self, key: &DurationKey, now: Timestamp) -> Option<Estimate> {
+        self.estimate_from(key, now, MIN_SCORE_RUNS)
+    }
+
+    /// The estimate from the exact key of `key` when its window holds `min_runs` passing runs, else from the family key.
+    fn estimate_from(&self, key: &DurationKey, now: Timestamp, min_runs: usize) -> Option<Estimate> {
+        let of = |name: &String, family: bool| {
+            self.history(name)
+                .and_then(|history| estimate_of(history, now, name, family))
+                .filter(|estimate| estimate.runs >= min_runs)
+        };
         of(&key.exact, false).or_else(|| if key.family == key.exact { None } else { of(&key.family, true) })
     }
 
@@ -684,11 +680,9 @@ fn recent_median(window: &[&Sample]) -> Option<f64> {
     nearest_rank(&sorted(recent.iter().map(|sample| sample.wall).collect()), 50)
 }
 
+/// The figures of the runs `history` has in the window ending at `now`; `None` when it has none.
 fn estimate_of(history: &KeyHistory, now: Timestamp, key: &str, family: bool) -> Option<Estimate> {
     let window = window_of(history, now);
-    if window.len() < MIN_RUNS {
-        return None;
-    }
     let p50 = recent_median(&window)?;
     let walls = sorted(window.iter().map(|sample| sample.wall).collect());
     let adjusted = sorted(window.iter().filter_map(|sample| sample.adjusted).collect());

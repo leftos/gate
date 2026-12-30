@@ -65,7 +65,7 @@ fn two_commands_can_have_different_shards() {
 fn a_shard_shows_as_the_first_two_hex_digits_of_the_hash_of_the_key_without_its_place() {
     let key = key_on(Some(HOST), "cargo nextest run -E mine");
     assert_eq!(key.exact_shard().to_string(), root_hash(":repo | cargo nextest run -E mine")[..2]);
-    assert_eq!(key.family_shard().to_string(), root_hash(":repo | cargo nextest run -E <filter>")[..2]);
+    assert_eq!(key.family_shard().to_string(), root_hash(":repo | cargo nextest run <filter>")[..2]);
 
     let low = (0..10_000)
         .map(|number| format!("echo {number}"))
@@ -396,7 +396,7 @@ fn a_whole_rebuild_goes_in_with_the_runs_released_since_and_leaves_no_stage() {
     let journal = root.join("events.jsonl");
     write_lines(&journal, &[local_release("2026-10-03T01:00:00Z", ROOT, &command, passed(1.0)).line()]);
     // A stage an earlier gate of the same pid left, with a shard of its own.
-    let stage = root.join(format!("durations-2.{}.tmp", ME.pid));
+    let stage = root.join(format!("durations-3.{}.tmp", ME.pid));
     fs::create_dir_all(&stage).expect("an old stage can be made");
     fs::write(stage.join("stray.json"), "stray").expect("an old stage can hold a file");
     let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
@@ -408,7 +408,7 @@ fn a_whole_rebuild_goes_in_with_the_runs_released_since_and_leaves_no_stage() {
     assert_eq!(swap.outcome, Swapped::Replaced);
     assert_eq!(walls(&root, &key), [[1.0, 2.0], [1.0, 2.0]]);
     assert_eq!(files(&root).len(), 2, "the old stage's file is not in the store");
-    assert_eq!(entries(&root), ["durations-2", "events.jsonl"]);
+    assert_eq!(entries(&root), ["durations-3", "events.jsonl"]);
 }
 
 #[test]
@@ -435,7 +435,7 @@ fn a_store_that_came_during_a_whole_rebuild_is_kept_even_with_a_torn_shard() {
     let swap = swap_rebuilt(&root, &LockAfter(came), &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Kept, "a folder that is there is never swapped");
-    assert_eq!(entries(&root), ["durations-2"]);
+    assert_eq!(entries(&root), ["durations-3"]);
     let files = files(&root);
     assert_eq!(files.len(), 2);
     assert_eq!(
@@ -449,7 +449,7 @@ fn a_store_that_came_during_a_whole_rebuild_is_kept_even_with_a_torn_shard() {
 fn this_build_s_store_is_used_beside_a_newer_one() {
     let root = fresh_dir("duration_shards_beside_newer");
     let key = filtered_key(false).1;
-    fs::create_dir_all(root.join("durations-3")).expect("a newer build's folder can be made");
+    fs::create_dir_all(root.join("durations-4")).expect("a newer build's folder can be made");
     assert_eq!(read_store(&root, &key), StoreRead::Newer);
     assert_eq!(read_all_shards(&root), StoreRead::Newer);
 

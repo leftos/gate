@@ -495,13 +495,20 @@ fn a_torn_family_shard_is_said_once_and_repaired_alone() {
     let quick = keys(&case).remove(0);
     let shard_of = |command: &str| shard_path(&case, &quick.replace(QUICK_KEY, &format!(" | fake-tool out {command}")));
     let untouched = shard_path(&case, &quick);
-    // A flag whose two keys and the other command's are in three shards, as one pair in 256 shares one.
-    let (filter, any_filter) = (0..10_000)
-        .map(|number| (format!("--filter{number}=mine"), format!("--filter{number}=<filter>")))
-        .find(|(exact, family)| BTreeSet::from([shard_of(exact), shard_of(family), untouched.clone()]).len() == 3)
-        .expect("most flags have shards of their own");
+    // The word the first `out` writes varies, which both keys keep, until the two keys and the other command's are in
+    // three shards, as one pair in 256 shares one.
+    let (word, filter, any_filter) = (0..10_000)
+        .map(|number| {
+            (
+                format!("x{number}"),
+                format!("x{number} out --filter=mine"),
+                format!("x{number} out <filter>"),
+            )
+        })
+        .find(|(_, exact, family)| BTreeSet::from([shard_of(exact), shard_of(family), untouched.clone()]).len() == 3)
+        .expect("most words have shards of their own");
     let family = shard_of(&any_filter);
-    let run = || passing(case.gate(&run_words("out.log", &[], &[FAKE_TOOL, "out", &filter])));
+    let run = || passing(case.gate(&run_words("out.log", &[], &[FAKE_TOOL, "out", &word, "out", "--filter=mine"])));
     assert_eq!(run().stderr, "", "the first run finds a current store");
     let before = fs::read(&untouched).expect("the other command's shard reads");
     tear(&family);

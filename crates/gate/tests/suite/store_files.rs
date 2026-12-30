@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::support::Case;
 
 /// The store's folder under a state root.
-pub(crate) const STORE_FOLDER: &str = "durations-2";
+pub(crate) const STORE_FOLDER: &str = "durations-3";
 /// The folder of a newer build's store.
 const NEWER_FOLDER: &str = "durations-999";
 /// The folder of an older build's store.
@@ -109,7 +109,7 @@ pub(crate) fn edit_store<T>(case: &Case, edit: impl FnOnce(&mut Map<String, Valu
         if keys.is_empty() {
             fs::remove_file(path).expect("a shard can be removed");
         } else {
-            let file = json!({ "v": 1, "keyVersion": 2, "keys": keys });
+            let file = json!({ "v": 1, "keyVersion": 3, "keys": keys });
             fs::write(path, file.to_string()).expect("a shard can be written");
         }
     }
@@ -152,7 +152,7 @@ pub(crate) fn ruin_store(case: &Case) {
 
 /// Leaves the shard file at `path` torn.
 pub(crate) fn tear(path: &Path) {
-    fs::write(path, r#"{"v":1,"keyVersion":2,"keys":{"#).expect("a shard can be written");
+    fs::write(path, r#"{"v":1,"keyVersion":3,"keys":{"#).expect("a shard can be written");
 }
 
 /// Leaves `case` an empty store of a newer build's key version alone.

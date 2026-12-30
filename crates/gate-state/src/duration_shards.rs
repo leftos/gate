@@ -83,7 +83,7 @@ pub(crate) fn stage_folder(root: &Path, pid: u32) -> PathBuf {
     root.join(format!("{FOLDER_PREFIX}{KEY_VERSION}.{pid}.tmp"))
 }
 
-/// A shard file as written: `{"v": 1, "keyVersion": 2, "keys": {key: {"last", "failed", "samples", "cold"}}}`, a key without
+/// A shard file as written: `{"v": 1, "keyVersion": 3, "keys": {key: {"last", "failed", "samples", "cold"}}}`, a key without
 /// cold runs left out of `cold`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

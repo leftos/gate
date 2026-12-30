@@ -86,12 +86,20 @@ fn whose(family: bool) -> &'static str {
 /// How many times its p99 an auto ceiling allows a command, and how many times its p90 a run goes before its hang hint.
 const USUAL_TIMES: f64 = 3.0;
 
-/// How many times its p50 a family key's p90 may be before its estimate is too wide to raise an auto ceiling.
+/// How many times its p50 a family key's p90 may be before its estimate is too wide to raise an auto ceiling, and how many
+/// times its adjusted p90 its adjusted p99 may be before that p99 raises none.
 const FAMILY_SPREAD: f64 = 2.0;
 
+/// The adjusted p99 an auto ceiling is made from: `estimate`'s, but none of a family key's that is above 2x its adjusted
+/// p90, as one long run among similar commands says nothing about this one.
+fn ceiling_p99(estimate: &Estimate) -> Option<f64> {
+    let outlier = |p99: f64| estimate.family && estimate.adjusted_p90.is_some_and(|p90| p99 > FAMILY_SPREAD * p90);
+    estimate.adjusted_p99.filter(|&p99| !outlier(p99))
+}
+
 /// `ceiling` resolved from a take's `estimate`: a given ceiling as given; an auto ceiling at
-/// `max(n, ceil(3 x adjusted p99))`, capped at [`MAX_WHOLE_NUMBER`], and at its floor `n` without an adjusted p99 or
-/// when the estimate is a family key's whose p90 is above 2x its p50.
+/// `max(n, ceil(3 x adjusted p99))`, capped at [`MAX_WHOLE_NUMBER`], and at its floor `n` without an adjusted p99, or
+/// when the estimate is a family key's whose p90 is above 2x its p50 or whose adjusted p99 is above 2x its adjusted p90.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -103,7 +111,7 @@ pub(crate) fn resolve_ceiling(ceiling: Ceiling, estimate: Option<&Estimate>) -> 
         Ceiling::Given(seconds) => return Resolved { seconds, raised: None },
         Ceiling::Auto(floor) => floor,
     };
-    let p99 = estimate.filter(|estimate| !too_wide(estimate)).and_then(|estimate| estimate.adjusted_p99);
+    let p99 = estimate.filter(|estimate| !too_wide(estimate)).and_then(ceiling_p99);
     match p99 {
         Some(p99) => {
             let learned = (USUAL_TIMES * p99).ceil().min(MAX_WHOLE_NUMBER as f64);
@@ -343,11 +351,11 @@ pub(crate) fn command_store(root: &Path, place: &Place, command: &str, critical:
 }
 
 /// The learned seconds of the command `command`, a critical run's when `critical`, of the folder the routing decision
-/// placed at `place`, on each builder of `aliases`, in order: the figure the expected-time line says as `about` (the
-/// estimate's mean) with the estimate's cold gap, under the key place `remote:<alias>`, read as
-/// [`RunDurations::estimate`] reads it, the exact key else the family key. The figures come from `store`, the
-/// decision's one read of the store for the command; `None` (a store that is missing, not current or cannot be read)
-/// gives neither figure for any builder, and a key without an estimate neither for its builder.
+/// placed at `place`, on each builder of `aliases`, in order: the mean and cold gap of the figures
+/// [`DurationStore::score_estimate`] gives under the key place `remote:<alias>`, from 3 passing runs of the exact key,
+/// else of the family key. The figures come from `store`, the decision's one read of the store for the command; `None`
+/// (a store that is missing, not current or cannot be read) gives neither figure for any builder, and a key with fewer
+/// runs neither for its builder.
 pub(crate) fn builder_durations(store: Option<&DurationStore>, place: &Place, command: &str, critical: bool, aliases: &[&str]) -> Vec<Learned> {
     let Some(store) = store else {
         return vec![Learned::default(); aliases.len()];
@@ -365,19 +373,22 @@ pub(crate) fn builder_durations(store: Option<&DurationStore>, place: &Place, co
                 temp_root: temp_root.as_deref(),
                 command,
             });
-            store.estimate(&key, now).map_or_else(Learned::default, |estimate| Learned {
+            store.score_estimate(&key, now).map_or_else(Learned::default, |estimate| Learned {
                 duration: Some(estimate.mean),
+                exact: !estimate.family,
                 cold_gap: estimate.cold_gap,
             })
         })
         .collect()
 }
 
-/// What [`builder_durations`] learned of one builder, each in seconds.
+/// What [`builder_durations`] learned of one builder, its times in seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Learned {
-    /// The estimate's mean; `None` for a key without an estimate.
+    /// The mean of the key's passing runs; `None` for a key with too few for a score.
     pub(crate) duration: Option<f64>,
+    /// Whether `duration` is that of this very command's exact key, not of similar commands; false without one.
+    pub(crate) exact: bool,
     /// The seconds a cold run takes over `duration`, from the same key's cold runs ([`Estimate::cold_gap`]); `None`
     /// without one.
     pub(crate) cold_gap: Option<f64>,
@@ -1413,11 +1424,111 @@ mod tests {
             [
                 Learned {
                     duration: Some(10.0),
+                    exact: true,
                     cold_gap: Some(30.0),
                 },
                 Learned::default(),
             ],
             "the warm mean with the cold runs' 30 s over it; a builder without history has neither"
+        );
+    }
+
+    #[test]
+    fn builder_durations_learns_a_builder_from_three_runs() {
+        let place = routed_place();
+        let mut store = DurationStore::new();
+        let now = Timestamp::now();
+        for (alias, runs) in [("win-1", 3), ("win-2", 2)] {
+            let key = duration_key(&KeyInputs {
+                folder: &from_route(&place),
+                remote_host: Some(alias),
+                critical: false,
+                temp_root: temp_root().as_deref(),
+                command: "cargo build",
+            });
+            let facts = RunFacts {
+                wall_seconds: 10.0,
+                adjusted_seconds: None,
+                avg_cores: None,
+                peak_cores: None,
+                free_cores: None,
+                verdict: Verdict::Passed,
+            };
+            for _ in 0..runs {
+                store.record(&key, now, &facts, false);
+            }
+        }
+
+        assert_eq!(
+            builder_durations(Some(&store), &place, "cargo build", false, &["win-1", "win-2"]),
+            [
+                Learned {
+                    duration: Some(10.0),
+                    exact: true,
+                    cold_gap: None,
+                },
+                Learned::default(),
+            ],
+            "three runs give a builder a figure, two give none"
+        );
+    }
+
+    #[test]
+    fn builder_durations_says_whether_the_figure_is_the_command_s_own() {
+        let place = routed_place();
+        let mut store = DurationStore::new();
+        let now = Timestamp::now();
+        for (alias, filter) in [("win-1", "a"), ("win-2", "b")] {
+            let key = duration_key(&KeyInputs {
+                folder: &from_route(&place),
+                remote_host: Some(alias),
+                critical: false,
+                temp_root: temp_root().as_deref(),
+                command: &format!("cargo nextest run -E test({filter})"),
+            });
+            let facts = RunFacts {
+                wall_seconds: 10.0,
+                adjusted_seconds: None,
+                avg_cores: None,
+                peak_cores: None,
+                free_cores: None,
+                verdict: Verdict::Passed,
+            };
+            for _ in 0..3 {
+                store.record(&key, now, &facts, false);
+            }
+        }
+
+        let learned = builder_durations(Some(&store), &place, "cargo nextest run -E test(a)", false, &["win-1", "win-2"]);
+
+        assert_eq!(
+            learned.iter().map(|learned| (learned.duration, learned.exact)).collect::<Vec<_>>(),
+            [(Some(10.0), true), (Some(10.0), false)],
+            "win-1 ran this very command, win-2 another filter of it"
+        );
+    }
+
+    #[test]
+    fn one_long_run_of_similar_commands_raises_no_auto_ceiling() {
+        let timed = |wall: f64, p90: f64, p99: f64, family: bool| Estimate {
+            adjusted_p90: Some(p90),
+            adjusted_p99: Some(p99),
+            ..estimate(wall, wall, wall, 8, family)
+        };
+        assert_eq!(
+            resolve_ceiling(Ceiling::Auto(900), Some(&timed(5.0, 5.0, 3600.0, true))),
+            Resolved { seconds: 900, raised: None },
+            "a family p99 far above its p90"
+        );
+        assert_eq!(
+            resolve_ceiling(Ceiling::Auto(900), Some(&timed(5.0, 5.0, 3600.0, false))).seconds,
+            10800,
+            "the same figures of an exact key raise it"
+        );
+        assert_eq!(
+            resolve_ceiling(Ceiling::Auto(900), Some(&timed(500.0, 500.0, 1000.0, true))).seconds,
+            3000,
+            "a family p99 of exactly 2x its p90 raises it"
         );
     }
 }

@@ -1730,6 +1730,7 @@ impl<'a> FigureReader<'a> {
                 free_slots: pool.free,
                 queue_wait: wait::queue_wait(&pool, learned.duration),
                 duration: learned.duration,
+                exact: learned.exact,
                 holds_folder: holding.contains(&builder.alias),
                 cold_gap: learned.cold_gap,
             })
@@ -5534,10 +5535,12 @@ mod tests {
             vec![
                 durations::Learned {
                     duration: Some(10.0),
+                    exact: true,
                     cold_gap: None,
                 },
                 durations::Learned {
                     duration: Some(20.0),
+                    exact: true,
                     cold_gap: None,
                 },
             ],
@@ -5552,6 +5555,7 @@ mod tests {
             learned(&reader, &["win-1"]),
             vec![durations::Learned {
                 duration: Some(10.0),
+                exact: true,
                 cold_gap: None,
             }],
             "the learned figure of the first read"

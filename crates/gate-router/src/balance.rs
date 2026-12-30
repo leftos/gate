@@ -4,7 +4,8 @@
 //! ([`ranked_with_first`]), and a top builder down to its last [`SPARE_SLOTS`] free slots giving way to one with more
 //! room whose expected finish is at most [`SPARE_SHARE`] times its own, so they stay for runs with no other builder;
 //! and the compare that keeps a light run here when its learned local p50 is under
-//! [`FASTER_HERE_SHARE`] of the expected finish of the builder it would go to ([`faster_here`]).
+//! [`FASTER_HERE_SHARE`] of the expected finish of the builder it would go to, made from figures of this very command
+//! ([`faster_here`]).
 
 /// What the PC knows of one builder for one command, each time in seconds.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -15,6 +16,8 @@ pub struct BuilderFigures {
     pub queue_wait: f64,
     /// The learned duration, in seconds, of this command on the builder; `None` when it has none.
     pub duration: Option<f64>,
+    /// Whether `duration` is that of this very command's exact key, not of similar commands; false without one.
+    pub exact: bool,
     /// Whether the builder is known to hold a work folder for the worktree.
     pub holds_folder: bool,
     /// The learned seconds, non-negative and finite, a cold run of this command on the builder takes over `duration`;
@@ -28,6 +31,7 @@ pub const ALIKE: BuilderFigures = BuilderFigures {
     free_slots: 1,
     queue_wait: 0.0,
     duration: None,
+    exact: false,
     holds_folder: true,
     cold_gap: None,
 };
@@ -51,6 +55,10 @@ pub struct Rank {
     /// cold gap, else the duration once more; the queue wait alone when no builder has a duration
     /// ([`Ranking::has_duration`]).
     pub seconds: f64,
+    /// Whether the builder's own duration is exact ([`BuilderFigures::exact`]); for a builder without one, whose score
+    /// uses the median of the others', whether every builder with a duration has an exact one, and false when none has a
+    /// duration.
+    pub exact: bool,
     /// Whether the run passed this builder over to spare its last free slots ([`SPARE_SLOTS`]) for runs with no other
     /// builder.
     pub spared: bool,
@@ -107,11 +115,17 @@ pub fn ranked_with_first(figures: &[BuilderFigures], first: &[bool]) -> Ranking 
         first_ahead.then(scores[left].total_cmp(&scores[right])).then(warm_first)
     });
     let spared = spare_last_slots(&mut indexes, figures, &scores, free_first);
+    let all_exact = fill.is_some() && figures.iter().all(|builder| builder.duration.is_none() || builder.exact);
+    let exact = |index: usize| match figures[index].duration {
+        Some(_) => figures[index].exact,
+        None => all_exact,
+    };
     let ranks = indexes
         .into_iter()
         .map(|index| Rank {
             index,
             seconds: scores[index],
+            exact: exact(index),
             spared: spared == Some(index),
         })
         .collect();
@@ -201,15 +215,16 @@ pub const FASTER_HERE_SHARE: f64 = 0.8;
 /// The rank in `ranking` of the builder at index `chosen` among its figures, the one the run would go to, when a light
 /// run whose learned local p50 is `local_p50` seconds is proven faster here: its p50 strictly under
 /// [`FASTER_HERE_SHARE`] of that builder's expected finish. `None`, so the run routes, at or above that share, when no
-/// builder has a duration ([`Ranking::has_duration`]), as a queue wait alone is nothing to compare a run time with, and
-/// when `chosen` is no index of the ranking.
+/// builder has a duration ([`Ranking::has_duration`]), as a queue wait alone is nothing to compare a run time with, when
+/// that builder's rank is not [`Rank::exact`], as figures of similar commands are no proof about this one, and when
+/// `chosen` is no index of the ranking.
 #[must_use]
 pub fn faster_here(local_p50: f64, ranking: &Ranking, chosen: usize) -> Option<Rank> {
     if !ranking.has_duration {
         return None;
     }
     let rank = ranking.ranks.iter().find(|rank| rank.index == chosen)?;
-    (local_p50 < FASTER_HERE_SHARE * rank.seconds).then_some(*rank)
+    (rank.exact && local_p50 < FASTER_HERE_SHARE * rank.seconds).then_some(*rank)
 }
 
 /// The figure, in seconds once rounded to the whole second, from which a span is said in minutes.
@@ -276,6 +291,7 @@ mod tests {
             free_slots: u32::from(queue_wait <= 0.0),
             queue_wait,
             duration,
+            exact: duration.is_some(),
             holds_folder,
             cold_gap: None,
         }
@@ -293,6 +309,7 @@ mod tests {
             Rank {
                 index: 1,
                 seconds: 120.0,
+                exact: true,
                 spared: false
             },
             "the cold 100 s builder pays its 20 s gap, not 100 s more, and beats the warm 150 s one"
@@ -310,6 +327,7 @@ mod tests {
             [Rank {
                 index: 0,
                 seconds: 105.0,
+                exact: true,
                 spared: false
             }],
             "the wait and the duration alone"
@@ -411,6 +429,7 @@ mod tests {
             Rank {
                 index: 1,
                 seconds: 600.0,
+                exact: true,
                 spared: false
             },
             "it keeps its own score"
@@ -462,6 +481,7 @@ mod tests {
             Some(Rank {
                 index: 1,
                 seconds: 10.0,
+                exact: true,
                 spared: false
             })
         );
@@ -470,10 +490,31 @@ mod tests {
             Some(Rank {
                 index: 0,
                 seconds: 20.0,
+                exact: true,
                 spared: false
             }),
             "compared with the chosen builder, not the best"
         );
+    }
+
+    #[test]
+    fn only_exact_figures_prove_a_run_faster_here() {
+        let exact = figures(0.0, Some(10.0), true);
+        let family = BuilderFigures { exact: false, ..exact };
+        let none = figures(0.0, None, true);
+        let cases: [(&str, &[BuilderFigures], bool); 8] = [
+            ("10 s exact, alone", &[exact], true),
+            ("10 s family, alone", &[family], false),
+            ("10 s family beside 10 s exact", &[family, exact], false),
+            ("10 s exact beside 10 s family", &[exact, family], true),
+            ("no duration beside 10 s exact", &[none, exact], true),
+            ("no duration beside 10 s family", &[none, family], false),
+            ("no duration beside one exact and one family", &[none, exact, family], false),
+            ("no duration anywhere", &[none, none], false),
+        ];
+        for (name, given, proven) in cases {
+            assert_eq!(faster_here(1.0, &ranked(given), 0).is_some(), proven, "{name}");
+        }
     }
 
     #[test]
@@ -500,6 +541,7 @@ mod tests {
             Some(Rank {
                 index: 0,
                 seconds: 12.0,
+                exact: true,
                 spared: false
             }),
             "the cold 6 s builder finishes at 12 s"
@@ -511,6 +553,7 @@ mod tests {
             Some(Rank {
                 index: 0,
                 seconds: 15.0,
+                exact: true,
                 spared: false
             }),
             "the queue wait counts"
@@ -523,6 +566,7 @@ mod tests {
             free_slots,
             queue_wait: 0.0,
             duration: Some(duration),
+            exact: true,
             holds_folder,
             cold_gap: None,
         }
@@ -544,11 +588,13 @@ mod tests {
                 Rank {
                     index: 1,
                     seconds: 751.0,
+                    exact: true,
                     spared: false
                 },
                 Rank {
                     index: 0,
                     seconds: 587.0,
+                    exact: true,
                     spared: true
                 }
             ],

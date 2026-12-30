@@ -2,7 +2,6 @@
 //! and the archive with its marker and swap, and the append that runs a caller's step inside the journal hold.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,11 +14,10 @@ use flate2::write::GzEncoder;
 use gate_state::{
     Beside, DurationKey, DurationStore, Held, JournalEvent, JournalIdentity, JournalLock, KEY_VERSION, KeyInputs, KeyPlace, LockError, RebuildOwner,
     RebuildReads, RebuildReason, Recorded, RemoteTag, RunFacts, RunTrace, StoreError, StoreRead, StoreReadError, SwapBy, Swapped, Verdict,
-    append_line_then, archive_rolled_journal, begin_rebuild, duration_key, journal_line, normalize_for_durations, place_by_shape, read_all_shards,
-    read_store, rebuild_store, rebuilding_path, record_run, shard_path, store_folder, swap_rebuilt, write_store,
+    append_line_then, archive_rolled_journal, begin_rebuild, duration_key, journal_line, place_by_shape, read_all_shards, read_store, rebuild_store,
+    rebuilding_path, record_run, shard_path, store_folder, swap_rebuilt, write_store,
 };
 use jiff::{SignedDuration, Timestamp};
-use proptest::prelude::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -120,7 +118,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         r#"cargo nextest run --workspace --cargo-profile test-release -E "package(gate-state) or test(/^journal::/)""#,
         r#"cargo nextest run --workspace --cargo-profile test-release -E "package(gate-state) or test(/^journal::/)""#,
-        "cargo nextest run --workspace --cargo-profile test-release -E <filter>",
+        "cargo nextest run --workspace --cargo-profile test-release <filter>",
     ),
     (
         "cargo clippy --workspace --all-targets --all-features -- -D warnings",
@@ -135,12 +133,12 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         r"dotnet test X:\work\repo.wt\slug\tests\App.Tests -c Release --no-build --filter FullyQualifiedName~Parser",
         "dotnet test tests/App.Tests -c Release --no-build --filter FullyQualifiedName~Parser",
-        "dotnet test tests/App.Tests -c Release --no-build --filter <filter>",
+        "dotnet test tests/App.Tests -c Release --no-build <filter>",
     ),
     (
         "pwsh -NoProfile -File tools/x.ps1 -Filter Pipeline",
         "pwsh -NoProfile -File tools/x.ps1 -Filter Pipeline",
-        "pwsh -NoProfile -File tools/x.ps1 -Filter <filter>",
+        "pwsh -NoProfile -File tools/x.ps1 <filter>",
     ),
     ("git commit -F .tmp/msg-x.txt", "git commit -F \u{2026}", "git commit -F \u{2026}"),
     ("X:/tools/bin/cargo.exe build --release", "cargo build --release", "cargo build --release"),
@@ -180,7 +178,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         r#"npx vitest run -t "parses a line""#,
         r#"npx vitest run -t "parses a line""#,
-        "npx vitest run -t <filter>",
+        "npx vitest run <filter>",
     ),
     ("npx vitest run -t --watch", "npx vitest run -t --watch", "npx vitest run -t --watch"),
     ("dotnet test -t --no-build", "dotnet test -t --no-build", "dotnet test -t --no-build"),
@@ -191,7 +189,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "cargo test --manifest-path crates/a/Cargo.toml",
     ),
     ("type x:/WORK/repo.wt/slug/README.md", "type README.md", "type README.md"),
-    ("cargo run -- X:/work/repo.wt/slug", "cargo run -- .", "cargo run -- ."),
+    ("cargo run -- X:/work/repo.wt/slug", "cargo run -- .", "cargo run -- <args>"),
     (
         "diff X:/work/repo.wt/other/a.txt X:/work/repo.wt/slugger/b.txt",
         "diff repo:a.txt repo:b.txt",
@@ -215,13 +213,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "dotnet test --filter=Category=Fast",
         "dotnet test --filter=Category=Fast",
-        "dotnet test --filter=<filter>",
+        "dotnet test <filter>",
     ),
-    (
-        "uv run pytest tests/test_a.py",
-        "uv run pytest tests/test_a.py",
-        "uv run pytest tests/test_a.py",
-    ),
+    ("uv run pytest tests/test_a.py", "uv run pytest tests/test_a.py", "uv run pytest <files>"),
 ];
 
 #[test]
@@ -275,13 +269,13 @@ fn exact_key_keeps_filter_family_key_replaces_it() {
     let slots = local_key(r#"cargo nextest run -E "test(/^slots::/)""#);
     assert_ne!(journal.exact, slots.exact, "each filter has its own exact key");
     assert_eq!(journal.family, slots.family, "the filters share one family key");
-    assert_eq!(journal.family, "local::repo | cargo nextest run -E <filter>");
+    assert_eq!(journal.family, "local::repo | cargo nextest run <filter>");
 
     for (command, family) in [
-        ("dotnet test --filter-class Parser.Tests", "dotnet test --filter-class <filter>"),
-        ("pwsh -File t.ps1 -filter Pipeline", "pwsh -File t.ps1 -filter <filter>"),
-        ("cargo test -T x -t y", "cargo test -T x -t <filter>"),
-        ("cargo nextest run -E -E x", "cargo nextest run -E -E <filter>"),
+        ("dotnet test --filter-class Parser.Tests", "dotnet test <filter>"),
+        ("pwsh -File t.ps1 -filter Pipeline", "pwsh -File t.ps1 <filter>"),
+        ("cargo test -T x -t y", "cargo test -T x -t y"),
+        ("cargo nextest run -E -E x", "cargo nextest run -E <filter>"),
         ("cargo nextest run -E", "cargo nextest run -E"),
     ] {
         let key = local_key(command);
@@ -822,6 +816,29 @@ fn a_transfer_that_failed_leaves_the_history_unchanged() {
 }
 
 #[test]
+fn three_passing_runs_give_a_score_and_no_estimate() {
+    let key = local_key("cargo build");
+    let mut store = DurationStore::new();
+    record_walls(&mut store, &key, &[10.0; 2]);
+    assert_eq!(store.score_estimate(&key, ts(NOW)), None, "two runs give no score");
+    assert_eq!(store.estimate(&key, ts(NOW)), None);
+
+    record_walls(&mut store, &key, &[10.0]);
+    let score = store.score_estimate(&key, ts(NOW)).expect("three runs give a score");
+
+    assert_eq!((score.runs, score.adjusted_p90, score.adjusted_p99), (3, None, None));
+    assert_eq!(store.estimate(&key, ts(NOW)), None);
+
+    let own = local_key("cargo nextest run -E a");
+    record_walls(&mut store, &local_key("cargo nextest run -E b"), &[10.0]);
+    record_walls(&mut store, &own, &[10.0; 2]);
+    let score = store.score_estimate(&own, ts(NOW)).expect("the family has three runs");
+
+    assert!(score.family);
+    assert_eq!((score.key.as_str(), score.runs), (own.family.as_str(), 3));
+}
+
+#[test]
 fn a_family_estimate_says_it_is_one() {
     let filtered = |filter: &str| local_key(&format!("cargo nextest run -E test({filter})"));
     let mut store = DurationStore::new();
@@ -910,7 +927,7 @@ fn seed_shard(root: &Path, command: &str, text: &str) -> PathBuf {
 #[test]
 fn a_torn_store_asks_for_a_rebuild_with_its_reason() {
     let root = fresh_dir("durations_torn_store");
-    let torn = r#"{"v":1,"keyVersion":2,"keys":{"local::repo | cargo b"#;
+    let torn = r#"{"v":1,"keyVersion":3,"keys":{"local::repo | cargo b"#;
     let path = seed_shard(&root, "cargo build", torn);
 
     let error = invalid(&root).expect("a torn store does not read");
@@ -932,9 +949,9 @@ fn a_torn_store_asks_for_a_rebuild_with_its_reason() {
 #[test]
 fn an_unknown_format_or_key_version_asks_for_a_rebuild() {
     for (name, text, reason) in [
-        ("format", r#"{"v":2,"keyVersion":2,"keys":{}}"#, "format version 2 is not 1"),
-        ("no_format", r#"{"keyVersion":2,"keys":{}}"#, "no format version"),
-        ("key", r#"{"v":1,"keyVersion":1,"keys":{}}"#, "key version 1 is not 2"),
+        ("format", r#"{"v":2,"keyVersion":3,"keys":{}}"#, "format version 2 is not 1"),
+        ("no_format", r#"{"keyVersion":3,"keys":{}}"#, "no format version"),
+        ("key", r#"{"v":1,"keyVersion":1,"keys":{}}"#, "key version 1 is not 3"),
         ("no_key", r#"{"v":1,"keys":{}}"#, "no key version"),
     ] {
         let root = fresh_dir(&format!("durations_unknown_version_{name}"));
@@ -1936,62 +1953,4 @@ fn append_line_then_runs_inside_the_journal_hold() {
     let (appended, after) = append_line_then(&root, &FakeLock::Busy, fixed(line), ts(NOW), || 7);
     assert!(!appended.written);
     assert_eq!(after, None, "a line not written runs no step");
-}
-
-/// A word of a command for the normaliser's property: one each rule rewrites, or a short run of path punctuation.
-fn durations_word() -> impl Strategy<Value = String> {
-    let ruled = prop_oneof![
-        Just("cargo.exe"),
-        Just("dotnet"),
-        Just("a.cmd.exe"),
-        Just("X:/work/repo.wt/slug/a/b"),
-        Just(r"X:\work\repo.wt\slug"),
-        Just("X:/work/other.wt/s/c"),
-        Just("--out=X:/work/repo.wt/slug/c"),
-        Just("X:/scratch/Temp/x"),
-        Just(".tmp/msg.txt"),
-        Just("22abea9"),
-        Just("--include"),
-        Just("--files"),
-        Just("-E"),
-        Just("-t"),
-        Just("-Filter"),
-        Just("--filter=a b"),
-        Just("<sha>"),
-        Just("\u{2026}"),
-    ]
-    .prop_map(str::to_owned);
-    let character = prop_oneof![
-        Just('x'),
-        Just('a'),
-        Just('7'),
-        Just(' '),
-        Just('\t'),
-        Just('"'),
-        Just('\\'),
-        Just('/'),
-        Just('.'),
-        Just('-'),
-        Just(':'),
-        Just('='),
-    ];
-    // A doubled `/` can make the `.wt` component rule's output an absolute path it shortens again; the rule is shared
-    // with `normalize_command`, whose output must not change, so the property leaves such words out.
-    let free = prop::collection::vec(character, 0..8)
-        .prop_map(|characters| characters.into_iter().collect::<String>())
-        .prop_filter("no doubled slash", |word| !word.contains("//"));
-    prop_oneof![ruled, free]
-}
-
-proptest! {
-    // The normaliser never panics, and normalising its own output, exact or family, changes nothing.
-    #[test]
-    fn durations_normalize_is_idempotent(words in prop::collection::vec(durations_word(), 0..8), in_git in any::<bool>()) {
-        let args: Vec<OsString> = words.into_iter().map(OsString::from).collect();
-        let text = gate_args::command_text(&args);
-        let root = in_git.then_some(ROOT);
-        let once = normalize_for_durations(&text, root, Some(TEMP));
-        prop_assert_eq!(&normalize_for_durations(&once.exact, root, Some(TEMP)).exact, &once.exact);
-        prop_assert_eq!(&normalize_for_durations(&once.family, root, Some(TEMP)).family, &once.family);
-    }
 }

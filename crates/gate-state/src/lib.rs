@@ -12,6 +12,7 @@ mod claims;
 mod counts;
 mod cutover;
 mod drain;
+mod duration_family;
 mod duration_rebuild;
 mod duration_shards;
 mod durations;

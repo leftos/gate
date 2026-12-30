@@ -1460,15 +1460,17 @@ fn roll_replaces_an_existing_events_1() {
 
 /// Makes the entries of `root` that older and newer builds' durations stores and stages leave there, each a file or a folder
 /// holding one; the names of those a sweep removes, then of those it never does.
-fn seed_other_stores(root: &Path) -> ([&'static str; 5], [&'static str; 4]) {
+fn seed_other_stores(root: &Path) -> ([&'static str; 7], [&'static str; 4]) {
     let old = [
         "durations.json",
         "durations.json.12.0.tmp",
         "durations-1",
         "durations-1.12.tmp",
+        "durations-2",
         "durations-2.12.tmp",
+        "durations-3.12.tmp",
     ];
-    let kept = ["durations-3", "durations-3.12.tmp", "durations-old", "durations.rebuilding"];
+    let kept = ["durations-4", "durations-4.12.tmp", "durations-old", "durations.rebuilding"];
     for name in old.iter().chain(&kept) {
         let path = root.join(name);
         if name.starts_with("durations.") {
@@ -1514,7 +1516,7 @@ fn a_rollover_removes_the_old_durations_stores_left_alone_for_a_day() {
     let left: Vec<String> = fs::read_dir(&root)
         .expect("the root can be listed")
         .map(|entry| entry.expect("an entry can be read").file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("durations-1") || name.starts_with("durations-2."))
+        .filter(|name| name.starts_with("durations-1") || name.starts_with("durations-2") || name.starts_with("durations-3."))
         .collect();
     assert_eq!(left, Vec::<String>::new(), "no folder is left half removed");
 }
