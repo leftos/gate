@@ -115,7 +115,7 @@ The machine-alone cases also include `remote_inputs::a_put_whose_box_works_silen
 
 `boxside::msys::tests::a_start_up_killed_beside_the_keeper_leaves_the_next_sh_working` is machine-alone on a builder: run it over plain ssh on an idle builder, never routed and never on this PC, whose long-lived MSYS processes hide the fault it proves.
 
-`boxside::box_run_lets_an_elevated_session_s_inner_gate_judge_the_box_job` needs an elevated session on a builder: run it by hand over plain ssh with `--run-ignored only`, after a push of the build that carries it.
+`boxside::launch_stop::box_run_lets_an_elevated_session_s_inner_gate_judge_the_box_job` needs an elevated session on a builder: run it by hand over plain ssh with `--run-ignored only`, after a push of the build that carries it.
 
 `boxside::desktop::a_gate_started_inside_a_desktop_run_takes_no_slot` skips in session 0, so every routed run skips it: when a diff touches the desktop hand-off or nesting, run it here with `-Local -Reason "the desktop inner-gate case needs an interactive session"`.
 
