@@ -13500,6 +13500,34 @@ fn an_installed_test_host_manifest_names_the_worktree_from_a_junction() {
     assert_eq!(worktree_text(&case, r"bin\MvcTestingAppManifest.json"), expected, "{outcome:?}");
 }
 
+/// A web project's runtime assets file names the folders it was built from: the install rewrites the builder's work
+/// folder to the worktree and the builder's `NuGet` folder to the one this PC's caller names.
+#[test]
+fn an_installed_runtime_assets_file_names_the_worktree_and_this_pc_s_nuget_folder() {
+    let case = outputs_case("client-outputs-install-runtime-assets", &BIN);
+    first_run(&case);
+    let builder = std::path::absolute(case.folder().join("builder")).expect("the builder root has a full path");
+    let work = format!(r"{}\work\{}", builder.display(), key_of(&events(&case)));
+    let assets =
+        |root: &str, nuget: &str| json!({ "ContentRoots": [format!(r"{root}\wwwroot\"), format!(r"{nuget}\x\1.0\staticwebassets\")] }).to_string();
+    install_from_the_box(
+        &case,
+        "bin/App.staticwebassets.runtime.json",
+        &assets(&work, r"C:\Users\b\.nuget\packages"),
+    );
+    let second = ssh_steps(&case, "second", &["ok", "ok", "ok"]);
+    let packages = case.folder().join("pc-packages");
+    let mut gate = client_gate(&case, "second.log", &second, &[r".\tool.exe", "out", "ran there"]);
+    gate.env("NUGET_PACKAGES", &packages);
+
+    let outcome = finish(gate);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let root = std::path::absolute(git_out(&case, &[], &["rev-parse", "--show-toplevel"])).expect("git names the worktree by a full path");
+    let expected = assets(&root.display().to_string(), &packages.display().to_string());
+    assert_eq!(worktree_text(&case, r"bin\App.staticwebassets.runtime.json"), expected, "{outcome:?}");
+}
+
 /// The coverage collector writes its mapping in UTF-16, unlike the test host's manifest: the install reads it in that
 /// encoding, rewrites the builder's work folder to the worktree, and writes it back as UTF-16 with its byte order mark.
 #[test]

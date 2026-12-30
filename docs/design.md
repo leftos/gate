@@ -3191,7 +3191,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   When the last build ran here and the send cannot be made (words or build files the send cannot take, a solution, or no Windows builder left after the steer-off), the run stays here keeping its word, saying `gate: not routed: the last build of <project> ran here; --no-build kept`, `<project>` the project's key or the solution as named.
 
-  The Rust client sends the build after the inputs and the LFS content: the files under `<project>/bin/<configuration>/` and the project's two restore files, `<project>/obj/*.nuget.g.props` and `*.nuget.g.targets`, through the `inputs` verb's diff and put with `SentBin` ([The box side](#the-box-side)).
+  The Rust client sends the build after the inputs and the LFS content: the files under `<project>/bin/<configuration>/` and the project's two restore files, `<project>/obj/*.nuget.g.props` and `*.nuget.g.targets`, through the `inputs` verb's diff and put with `SentBin` ([The box side](#the-box-side)). A build that holds a `*.staticwebassets.runtime.json`, in any letter case, is not sent: it names this PC's folders, and without it the builder would delete its own copy. The run then drops `--no-build` and builds there, the log giving `{path} names folders of this PC` as the reason.
 
   It has its own nonce, its own `.tmp` files (`<key>-<nonce>.sent-build-diff` and `<key>-<nonce>.sent-build.tar.zst`), its own PC hash cache `remote\<key>.sent-build-hashes`, and its own part of the passed line's split, `sent build <n> s`.
 
@@ -4641,7 +4641,9 @@ A command that names none of those, whose first positional word is a folder that
 
     A PC file whose stamp (size and last write) differs from the manifest's, or that the manifest lacked, is hashed: when its size and SHA-256 equal the member's, the member is already in place and is not a change. It is not moved, not counted in the success line, said by no line, and leaves the result and the marker as a complete install does. A file with other bytes is a change.
 
-    A member the install rewrites after unpacking (`MvcTestingAppManifest.json`, the coverage roots files) is in place whenever its PC file changed during the run or was made during it, by whichever writer (a local build, an IDE, a second gate): these files hold only the roots of the tree that built them, so such a file already records the PC's roots, which is what the rewrite aims at. It is kept as written and treated like any in-place file, at the last check just before the move too.
+    A member the install rewrites after unpacking (`MvcTestingAppManifest.json`, the coverage roots files, a web project's `*.staticwebassets.runtime.json`) is in place whenever its PC file changed during the run or was made during it, by whichever writer (a local build, an IDE, a second gate): these files hold only folders of the machine and tree that built them, so such a file already records the PC's roots, which is what the rewrite aims at.
+
+    It is kept as written and treated like any in-place file, at the last check just before the move too.
 
     Such a file is also in place, whatever the times say, when the PC's file already holds the bytes the rewrite would make of the member: it is not moved, counted or said as kept, and the install stays complete.
 
@@ -4651,9 +4653,15 @@ A command that names none of those, whose first positional word is a folder that
 
     A PC file of that kind deleted during the run (a Clean or a Rebuild) counts as unchanged: the rewritten member is moved into its place. One the PC did not touch is rewritten and moved, unless it already holds the rewritten bytes.
 
-    `MvcTestingAppManifest.json` and `.msCoverageSourceRootsMapping_*` are rewritten from the box's path of each tree of the run to that tree's root on the PC (a run of one repo: the work folder to the worktree; a pair: `{Work}\{leaf}` to the worktree and `{Work}\{name}` to that sibling's worktree), the JSON-escaped form first, then the raw one, case-insensitive, the longest path first.
+    `MvcTestingAppManifest.json`, `.msCoverageSourceRootsMapping_*` and `*.staticwebassets.runtime.json` (the runtime assets file, named in any letter case) are rewritten from the box's path of each tree of the run to that tree's root on the PC (a run of one repo: the work folder to the worktree; a pair: `{Work}\{leaf}` to the worktree and `{Work}\{name}` to that sibling's worktree), the JSON-escaped form first, then the raw one, case-insensitive, the longest path first.
 
-    A tree from a Unix box (its work folder starts with `/`) is rewritten by its own rule: a file whose name ends `.json` gets the JSON-escaped PC root and any other (`.msCoverageSourceRootsMapping_*`) the plain one, only the prefix replaced and the `/`-separated rest kept, so a coverage mapping reads `C:\src\app/tests/...`. A tree from a Windows box is rewritten as above. A `.trx` is not a records-a-root file and is never rewritten.
+    A tree from a Unix box (its work folder starts with `/`) is rewritten by its own rule: a JSON file among them (`MvcTestingAppManifest.json`, a runtime assets file) gets the JSON-escaped PC root and `.msCoverageSourceRootsMapping_*` the plain one, only the prefix replaced and the `/`-separated rest kept, so a coverage mapping reads `C:\src\app/tests/...`. A tree from a Windows box is rewritten as above.
+
+    In a JSON file a box folder that holds no backslash is matched once, in its escaped form, so it is never matched again inside the PC folder written there. `*.staticwebassets.endpoints.json` holds no roots and is not rewritten. A `.trx` is not a records-a-root file and is never rewritten.
+
+    In a runtime assets file alone the builder's NuGet folder also becomes this PC's: `NUGET_PACKAGES`, else `%USERPROFILE%\.nuget\packages` (a repo's `globalPackagesFolder` is not read). The builder's is read from the file's `ContentRoots`, each root up to its `.nuget/packages` folder; one inside a box tree follows the tree instead.
+
+    The rewrite does not make such a site start by itself. `ContentRoots` also names `obj` folders (`compressed`, `scopedcss`, `hotreload`), which come back only when the repo's `outputs` list them, and packages this PC must have restored. ASP.NET refuses to start in Development on a content root that is missing.
 
     A coverage roots file holds lines `{csproj}|{originals;…}={mapped}`, written by Microsoft.CodeCoverage's `MsCoverageReferencedPathMaps` target, one per SourceRoot of a referenced project; the collector reads it at the test session's start, matches each PDB document path against the mapped side and swaps that prefix for the original side when the result exists.
 

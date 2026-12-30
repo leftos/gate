@@ -56,6 +56,7 @@ use crate::outputs::walk::{Stamp, in_context, stamp_of};
 use crate::route::is_run_log;
 
 mod ahead;
+pub(super) mod rewrite;
 
 /// The name of the ASP.NET test host's file of content roots, which records the box's work folder.
 const TEST_HOST_MANIFEST: &str = "MvcTestingAppManifest.json";
@@ -1080,20 +1081,23 @@ fn rewritten(stage: &Path, entries: &[impl Member], trees: &[(String, String)]) 
 }
 
 /// Whether the file at the `/`-separated `path` records the folder it was built in: its name, in any case, is the test
-/// host's [`TEST_HOST_MANIFEST`] or starts with the coverage collector's [`COVERAGE_ROOTS`].
+/// host's [`TEST_HOST_MANIFEST`], starts with the coverage collector's [`COVERAGE_ROOTS`], or is that of a web project's
+/// runtime assets file ([`rewrite::is_runtime_assets`]).
 fn records_a_root(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.eq_ignore_ascii_case(TEST_HOST_MANIFEST)
         || name
             .get(..COVERAGE_ROOTS.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(COVERAGE_ROOTS))
+        || rewrite::is_runtime_assets(name)
 }
 
 /// Rewrites each box tree of `trees` to the PC root paired with it in the text file at `path`, shown as `shown`, as
 /// [`replaced`] matches them: their JSON-escaped forms (each `\` doubled) first, then their raw forms, each without
 /// regard to case as .NET's `OrdinalIgnoreCase` compares. A tree holding no `\`, a Unix box's, reads the same in both
-/// forms, so the file's kind decides: the test host's [`TEST_HOST_MANIFEST`], JSON, gets the JSON-escaped PC root, any
-/// other the raw one. The file is read in the encoding its byte order mark names
+/// forms, so the file's kind decides ([`rewrite::both_passes`]): the test host's [`TEST_HOST_MANIFEST`] and a runtime
+/// assets file, both JSON, get the JSON-escaped PC root alone, any other the raw one. In a runtime assets file the builder's `NuGet` folder
+/// becomes this PC's as a tree does ([`rewrite::nuget_pairs`]). The file is read in the encoding its byte order mark names
 /// ([`Encoding`]): UTF-8, or UTF-16 in the byte order its mark gives, read as 16-bit units. A file whose text changes
 /// is written back in the same encoding, with the same byte order mark, and its last write kept. Else the skip
 /// ([`CannotRewrite::Skipped`]): a file over [`REWRITE_LIMIT`] bytes, refused before it is read, or one whose body is
@@ -1140,15 +1144,15 @@ fn rewriting(path: &Path, shown: &str, trees: &[(String, String)]) -> Result<Rew
     // Which byte is not text in the encoding the mark names is no use to the reader; that the file is not is the one
     // reason said.
     let (encoding, text) = decoded(&bytes).ok_or(CannotRewrite::Skipped(Unrewritable::NotText))?;
-    let json = shown.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(TEST_HOST_MANIFEST));
-    // A tree with no `\` (a Unix box's) reads the same escaped or not, so the file's kind says which root it gets.
-    let escaped_trees: Vec<(String, String)> = trees
-        .iter()
-        .filter(|(tree, _)| json || tree.contains('\\'))
-        .map(|(tree, pc_root)| (tree.replace('\\', r"\\"), pc_root.replace('\\', r"\\")))
-        .collect();
-    let escaped = replaced(&text, &escaped_trees);
-    let new = replaced(&escaped, trees);
+    let name = shown.rsplit('/').next().unwrap_or(shown);
+    let runtime = rewrite::is_runtime_assets(name);
+    let json = runtime || name.eq_ignore_ascii_case(TEST_HOST_MANIFEST);
+    let mut trees = trees.to_vec();
+    if runtime && let Some(folder) = rewrite::pc_nuget_folder() {
+        let nuget = rewrite::nuget_pairs(&text, &trees, &folder);
+        trees.extend(nuget);
+    }
+    let new = rewrite::both_passes(&text, &trees, json);
     let changed = new != text;
     Ok(Rewriting {
         bytes: if changed { encoded(&new, encoding) } else { bytes },

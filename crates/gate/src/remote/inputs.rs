@@ -30,6 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE
 use super::channel;
 use super::client::{Attempt, Called, End, RawSink, Sent, Watch};
 use super::git::{Call, Git, GitBounds, GitError, OUTPUT_CAP, git_failure};
+use super::install::rewrite::is_runtime_assets;
 use super::outputs::{Archive, DELETE, GENERIC_WRITE, Unbuilt, sha256_for};
 use super::payload::{self, InputsStep, Location};
 use super::watchdog::{self, Cut};
@@ -1442,8 +1443,8 @@ const RESTORE_ENDS: [&str; 2] = [".nuget.g.props", ".nuget.g.targets"];
 /// its own. The digest of the manifest line once it landed, the run call's `SentDigest`.
 ///
 /// `None` for a send that did not land, its reason in the log ([`build_not_sent`]): a restore file missing on the PC, no
-/// file under the bin folder, a manifest past a cap, a refusal, a failure or a lost connection; the run then takes the
-/// drop. Never the route's `inputs` refusal: a Ctrl+C ends the run, the box's `install` refusal falls back as an
+/// file under the bin folder, a runtime assets file under it, a manifest past a cap, a refusal, a failure or a lost
+/// connection; the run then takes the drop. Never the route's `inputs` refusal: a Ctrl+C ends the run, the box's `install` refusal falls back as an
 /// inputs call's does, and the builder's drain refusal ends the attempt [`End::Draining`], as an inputs call's does.
 ///
 /// `locks` is the worktree's lock, let go once the PC's files are hashed, so the builder's diff never runs under it; the
@@ -1496,8 +1497,9 @@ fn obj_of(bin: &str) -> String {
 
 /// The manifest of the PC's build of the project of `bin`: every file under `bin` and each file of the project's `obj`
 /// folder whose name ends as a restore file does ([`RESTORE_ENDS`]), ignored by git or not, with the inputs' exclusions,
-/// each hashed as an input is, taking its hash from the sent-build hash cache. A build with no file under `bin`, or
-/// with either restore file missing, is not sent, nor is one past the inputs' caps.
+/// each hashed as an input is, taking its hash from the sent-build hash cache. A build with no file under `bin`, or with
+/// either restore file missing, is not sent, nor is one past the inputs' caps. Nor is one holding a runtime assets file
+/// ([`is_runtime_assets`]): it names folders of this PC, and the builder deletes its own copy of a file a send leaves out.
 fn build_built(attempt: &mut Attempt<'_, '_>, bin: &str) -> Result<Built, Unbuilt> {
     let call = attempt.call;
     let root = Path::new(call.root);
@@ -1512,6 +1514,12 @@ fn build_built(attempt: &mut Attempt<'_, '_>, bin: &str) -> Result<Built, Unbuil
         } else {
             format!("the PC holds no restore file {}", globs[index])
         }));
+    }
+    if let Some(file) = found
+        .iter()
+        .find(|file| is_runtime_assets(file.path.rsplit('/').next().unwrap_or(&file.path)))
+    {
+        return Err(Unbuilt::Failed(format!("{} names folders of this PC", file.path)));
     }
     if found.len() > MEMBERS {
         return Err(Unbuilt::Failed(format!(
@@ -2055,6 +2063,123 @@ mod tests {
     use crate::remote::outputs::Unbuilt;
 
     const KEY: &str = "app-1a2b3c4d";
+
+    /// The tests of the send of the PC's build: it reads the client's own attempt, which only the `test-seams` feature
+    /// builds (`Attempt::for_tests` and the local transport).
+    #[cfg(feature = "test-seams")]
+    mod seams {
+        use std::path::Path;
+        use std::sync::LazyLock;
+
+        use gate_state::StateRoot;
+
+        use super::super::build_built;
+        use super::{KEY, failure, paths, put, worktree};
+        use crate::remote::client::Attempt;
+        use crate::remote::transport::Local;
+        use crate::remote::{RemoteCall, Warmth};
+
+        /// A state root no run here reads: the call below names its own state folder for what it touches.
+        static STATE: LazyLock<StateRoot> = LazyLock::new(|| StateRoot::new(r"C:\gate-inputs-tests", None));
+
+        /// A call running in `root`, its state under `state` and its lines written to `log`.
+        fn call_in<'a>(root: &'a str, state: &'a Path, log: &'a Path) -> RemoteCall<'a> {
+            RemoteCall {
+                commit_stage: false,
+                critical: false,
+                builder: &crate::test_support::HOST,
+                key: KEY,
+                lane: None,
+                session: "0123456789abcdef0123456789abcdef",
+                root,
+                root_id: crate::route::root_id(root).expect("the worktree's id is read"),
+                leaf: "app",
+                siblings: Vec::new(),
+                repo: "app",
+                subfolder: "",
+                words: &[],
+                outputs: &[],
+                outputs_withheld: false,
+                bins_withheld: false,
+                declared_no_outputs: false,
+                pre_restore: None,
+                failure_outputs: &[],
+                dropped_no_build: false,
+                send: None,
+                cross_build: None,
+                desktop: None,
+                inputs: &[],
+                user_tools: &[],
+                log,
+                timeout: 60,
+                usual: None,
+                stall: 60,
+                tail: 0,
+                no_markers: false,
+                bring_tracked: &[],
+                lock: None,
+                godot: None,
+                env: &[],
+                interrupt: None,
+                state: &STATE,
+                state_dir: state,
+                spare_folders: &[],
+                warmth: Warmth::Unasked,
+            }
+        }
+
+        /// What [`build_built`] makes of a worktree `name` whose project's bin folder holds `bin` and whose `obj` folder holds
+        /// both restore files: the paths the manifest names, else why the build is not sent.
+        fn sent_paths(name: &str, bin: &[&str]) -> Result<Vec<String>, String> {
+            let root = worktree(name, "bin/\nobj/\n");
+            let restore = ["app/obj/App.csproj.nuget.g.props", "app/obj/App.csproj.nuget.g.targets"];
+            for file in bin.iter().chain(&restore) {
+                put(&root, file, file);
+            }
+            let (root_text, state, log) = (root.to_string_lossy().into_owned(), root.join("state"), root.join("run.log"));
+            let call = call_in(&root_text, &state, &log);
+            let transport = Local::new(r"local:C:\builder", None).expect("a local transport");
+            let mut attempt = Attempt::for_tests(&call, &transport);
+
+            match build_built(&mut attempt, "app/bin/Debug") {
+                Ok(built) => Ok(paths(&built).into_iter().map(str::to_owned).collect()),
+                Err(unbuilt) => Err(failure(Err(unbuilt))),
+            }
+        }
+
+        #[test]
+        fn a_build_holding_a_runtime_assets_file_is_not_sent() {
+            let bin = [
+                "app/bin/Debug/App.StaticWebAssets.Runtime.json",
+                "app/bin/Debug/App.staticwebassets.endpoints.json",
+                "app/bin/Debug/App.dll",
+            ];
+
+            let why = sent_paths("send-runtime-assets", &bin);
+
+            assert_eq!(
+                why,
+                Err("app/bin/Debug/App.StaticWebAssets.Runtime.json names folders of this PC".to_owned())
+            );
+        }
+
+        #[test]
+        fn a_build_of_an_endpoints_file_and_a_dll_is_sent() {
+            let bin = ["app/bin/Debug/App.staticwebassets.endpoints.json", "app/bin/Debug/App.dll"];
+
+            let sent = sent_paths("send-endpoints", &bin).expect("the build is read");
+
+            assert_eq!(
+                sent,
+                [
+                    "app/bin/Debug/App.dll",
+                    "app/bin/Debug/App.staticwebassets.endpoints.json",
+                    "app/obj/App.csproj.nuget.g.props",
+                    "app/obj/App.csproj.nuget.g.targets",
+                ]
+            );
+        }
+    }
 
     /// A test's scratch folder, removed when the test ends.
     struct Scratch(PathBuf);
