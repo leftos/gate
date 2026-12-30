@@ -330,8 +330,8 @@
 - [ ] GATE-1240 Check the drain barrier before each removal of the box age prune's passes
 - [ ] GATE-1242 Place a merged cargo build key after a multi-line value, and handle CRLF configs on macOS
 - [ ] GATE-1257 Make gate-args' large_enum_variant expectation hold on the Mac builder's clippy
-- [/] GATE-1262 Give lanes to routed runs that bring outputs back
-  - [/] GATE-1389 Make outputs-from name its folder and open it before an install moves a file
+- [ ] GATE-1262 Give lanes to routed runs that bring outputs back
+  - [ ] GATE-1389 Make outputs-from name its folder and open it before an install moves a file
     - [ ] GATE-1439 End a local build without waiting for a routed run's work folder key
   - [ ] GATE-1390 Merge two runs' outputs by snapshot time
   - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes
