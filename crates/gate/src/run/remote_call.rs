@@ -11,7 +11,7 @@ use gate_wire::build_version;
 use gate_args::{Ceiling, RunRequest, Slot};
 use gate_router::warm::{RecordRead, RecordState};
 use gate_router::{LaterCandidate, RemoteRun};
-use gate_state::{Estimate, FallbackReason, JournalEvent, RemoteTag, v1};
+use gate_state::{Estimate, FallbackReason, FellBackMissing, JournalEvent, RemoteTag, v1};
 use gate_win32::Interrupt;
 
 use crate::console::Console;
@@ -865,8 +865,8 @@ impl<'r> Run<'r> {
     /// its first attempt, are not said again.
     fn try_again(&mut self, refusal: Refusal, current: &RemoteRun, hold: &mut Hold, console: &mut Console) {
         let Refusal { reason, outcome, held } = refusal;
-        self.routing.fell_back.push(reason);
-        self.journal.write(&JournalEvent::Fallback { reason }, self.tag.as_ref(), console);
+        let tag = self.tag.clone();
+        self.journal_fallback(reason, &outcome, tag.as_ref(), console);
         if let Some(taken) = &held {
             let take = take_event(vec![taken.held.name().to_owned()], 0.0, Vec::new(), self.routing.parent_pid);
             self.journal.write(&take, self.tag.as_ref(), console);
@@ -1490,9 +1490,8 @@ impl<'r> Run<'r> {
         if self.staging.is_some() {
             return self.stage_given_up(held, console);
         }
-        self.routing.fell_back.push(reason);
         let tag = self.tag.take();
-        self.journal.write(&JournalEvent::Fallback { reason }, tag.as_ref(), console);
+        self.journal_fallback(reason, outcome, tag.as_ref(), console);
         if let Some(taken) = held {
             slots::delete_claim(&taken.held, console);
             drop(taken);
@@ -1500,6 +1499,20 @@ impl<'r> Run<'r> {
         }
         self.note_attempt(outcome, console);
         tag.map_or_else(String::new, |tag| tag.host)
+    }
+
+    /// Adds an attempt given up for `reason` to the run's routing facts, with what its `outcome` found the builder to lack
+    /// when it knows, and journals its fallback, naming the same, with the remote tag `tag`.
+    fn journal_fallback(&mut self, reason: FallbackReason, outcome: &RemoteOutcome, tag: Option<&RemoteTag>, console: &mut Console) {
+        let missing = outcome.missing.clone();
+        if !missing.is_empty() {
+            self.routing.fell_back_missing.push(FellBackMissing {
+                attempt: self.routing.fell_back.len(),
+                missing: missing.clone(),
+            });
+        }
+        self.routing.fell_back.push(reason);
+        self.journal.write(&JournalEvent::Fallback { reason, missing }, tag, console);
     }
 
     /// Removes the log of an attempt given up, so the client's own bytes do not stand beside the notes that say them,

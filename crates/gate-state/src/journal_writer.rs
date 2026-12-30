@@ -149,6 +149,9 @@ pub enum JournalEvent {
     Fallback {
         /// Why.
         reason: FallbackReason,
+        /// What the builder was found to lack, written as `missing` after `reason`, one `{"need", "has", "repo"}` object
+        /// each ([`MissingNeed`]); an empty list writes no field.
+        missing: Vec<MissingNeed>,
     },
     /// The gate runs under the slot of a parent gate that covers it, taking no slot of its own.
     Covered {
@@ -193,9 +196,12 @@ pub struct RoutingFacts {
     /// Why the run gave up each remote attempt, in the order it did, as its `fallback` lines say them: written as
     /// `fellBack`, one reason per attempt, after `reason`, and left out when empty.
     pub fell_back: Vec<FallbackReason>,
+    /// What each attempt of `fell_back` found its builder to lack, for the attempts that know it: written as
+    /// `fellBackMissing`, after `fellBack`, one `{"attempt", "missing"}` object each, and left out when empty.
+    pub fell_back_missing: Vec<FellBackMissing>,
     /// Every builder the run's routing decision scored when it scored two or more from the figures this PC read, the
     /// pick first, then every other in score order, as its `balanced to` line says them: written as `balanced`, after
-    /// `fellBack`, one `{"builder", "expectedSeconds", "free", "cold"}` object each, `expectedSeconds` the score to one
+    /// `fellBackMissing`, one `{"builder", "expectedSeconds", "free", "cold"}` object each, `expectedSeconds` the score to one
     /// decimal or `null` when the scores include no duration, and left out when `None`.
     pub balanced: Option<Balanced>,
     /// The pid of the parent gate whose slot did not cover the run, as its `take` line says it: written as
@@ -211,6 +217,27 @@ pub struct RoutingFacts {
     /// what it did about its age prune: written as `lowDisk`, after `stage`, `{"builder", "freeGiB", "prune"}`, and
     /// left out when `None`, as for every run no builder said so to.
     pub low_disk: Option<LowDiskFacts>,
+}
+
+/// One thing a refused attempt's builder lacked, as a journal line's `missing` entry writes it: `{"need", "has",
+/// "repo"}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingNeed {
+    /// What the run needs, in words.
+    pub need: String,
+    /// What the builder has of it, in words.
+    pub has: String,
+    /// The repository that needs it, for a pair's sibling; `None`, as for the main repository, writes no field.
+    pub repo: Option<String>,
+}
+
+/// What one attempt of `fellBack` found missing, as a release line's `fellBackMissing` entry writes it: `{"attempt",
+/// "missing"}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FellBackMissing {
+    /// The attempt's index in `fellBack`.
+    pub attempt: usize,
+    pub missing: Vec<MissingNeed>,
 }
 
 /// A builder low on disk, as a release line's `lowDisk` object has it: `{"builder", "freeGiB", "prune"}`, the builder's
@@ -234,12 +261,13 @@ pub enum LowDiskPrune {
 }
 
 impl RoutingFacts {
-    /// Whether the run carries none of the eight facts, so its release line gains no key of theirs.
+    /// Whether the run carries none of the nine facts, so its release line gains no key of theirs.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.not_routed.is_none()
             && self.reason.is_none()
             && self.fell_back.is_empty()
+            && self.fell_back_missing.is_empty()
             && self.balanced.is_none()
             && self.parent_pid.is_none()
             && self.sent_words.is_none()
@@ -573,9 +601,9 @@ impl fmt::Display for JournalNote {
 /// decimals. A `release` without facts writes null times and the verdict
 /// `unknown`.
 ///
-/// A `release` also carries the run's routing facts, `notRouted`, `reason`, `fellBack`, `balanced`, `parentPid`,
-/// `sentWords`, `stage` and `lowDisk`, as the run's `queue`, `fallback` and `take` lines said them (`stage` and `lowDisk`
-/// as its builder calls found them) and, for `balanced`, as its routing decision scored its builders, so that the
+/// A `release` also carries the run's routing facts, `notRouted`, `reason`, `fellBack`, `fellBackMissing`, `balanced`,
+/// `parentPid`, `sentWords`, `stage` and `lowDisk`, as the run's `queue`, `fallback` and `take` lines said them (`stage`
+/// and `lowDisk` as its builder calls found them) and, for `balanced`, as its routing decision scored its builders, so that the
 /// archive keeps them once the journal rolls: each field is left out when the run has none of it.
 ///
 /// `remote` is the tag of a routed run up to its fallback: when it is `Some`, the event's own fields are followed by
@@ -710,9 +738,7 @@ fn insert_own_fields(line: &mut Map<String, Value>, event: &JournalEvent) {
         JournalEvent::Abandon { waited_seconds } => {
             line.insert("waitedSeconds".to_owned(), seconds(*waited_seconds));
         }
-        JournalEvent::Fallback { reason } => {
-            line.insert("reason".to_owned(), Value::from(reason.as_str()));
-        }
+        JournalEvent::Fallback { reason, missing } => insert_fallback(line, *reason, missing),
         JournalEvent::Covered { parent_pid, routable } => {
             line.insert("parentPid".to_owned(), Value::from(*parent_pid));
             insert_text(line, "routable", routable.as_deref());
@@ -821,15 +847,17 @@ fn tenths(value: f64) -> Value {
 }
 
 /// Inserts a release line's `routing` facts ([`RoutingFacts`]), each only when the run has it: `notRouted`, `reason`,
-/// `fellBack`, `balanced`, `parentPid`, `sentWords`, `stage`, then `lowDisk`.
+/// `fellBack`, `fellBackMissing`, `balanced`, `parentPid`, `sentWords`, `stage`, then `lowDisk`.
 fn insert_routing(line: &mut Map<String, Value>, routing: &RoutingFacts) {
     let text = |value: &Option<String>| value.as_deref().map(Value::from);
     let fell_back =
         (!routing.fell_back.is_empty()).then(|| Value::Array(routing.fell_back.iter().map(|reason| Value::from(reason.as_str())).collect()));
+    let fell_back_missing = (!routing.fell_back_missing.is_empty()).then(|| fell_back_missing_value(&routing.fell_back_missing));
     let facts = [
         ("notRouted", text(&routing.not_routed)),
         ("reason", text(&routing.reason)),
         ("fellBack", fell_back),
+        ("fellBackMissing", fell_back_missing),
         ("balanced", routing.balanced.as_ref().map(balanced_value)),
         ("parentPid", routing.parent_pid.map(Value::from)),
         ("sentWords", text(&routing.sent_words)),
@@ -841,6 +869,38 @@ fn insert_routing(line: &mut Map<String, Value>, routing: &RoutingFacts) {
             line.insert(key.to_owned(), value);
         }
     }
+}
+
+/// Inserts a fallback line's `reason`, then what the builder lacked as `missing`, left out when empty.
+fn insert_fallback(line: &mut Map<String, Value>, reason: FallbackReason, missing: &[MissingNeed]) {
+    line.insert("reason".to_owned(), Value::from(reason.as_str()));
+    if !missing.is_empty() {
+        line.insert("missing".to_owned(), missing_value(missing));
+    }
+}
+
+/// What a refused attempt's builder lacked as a `missing` field writes it, each entry's keys in the order `need`, `has`,
+/// `repo` ([`MissingNeed`]).
+fn missing_value(missing: &[MissingNeed]) -> Value {
+    let entry = |lacked: &MissingNeed| {
+        let mut object = Map::new();
+        object.insert("need".to_owned(), Value::from(lacked.need.as_str()));
+        object.insert("has".to_owned(), Value::from(lacked.has.as_str()));
+        insert_text(&mut object, "repo", lacked.repo.as_deref());
+        Value::Object(object)
+    };
+    Value::Array(missing.iter().map(entry).collect())
+}
+
+/// What the attempts given up found missing as a release line's `fellBackMissing` field writes it ([`FellBackMissing`]).
+fn fell_back_missing_value(attempts: &[FellBackMissing]) -> Value {
+    let entry = |found: &FellBackMissing| {
+        let mut object = Map::new();
+        object.insert("attempt".to_owned(), Value::from(found.attempt));
+        object.insert("missing".to_owned(), missing_value(&found.missing));
+        Value::Object(object)
+    };
+    Value::Array(attempts.iter().map(entry).collect())
 }
 
 /// A routing decision's scored builders as a release line's `balanced` field writes them ([`balanced_entry`]).

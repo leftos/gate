@@ -411,6 +411,10 @@ pub(crate) struct RemoteOutcome {
     /// The builder low on disk whose preflight, the last of the attempt to say one, said what it did about its age
     /// prune, for the release's `lowDisk` fact; `None` when no preflight of the attempt said a prune line.
     pub low_disk: Option<gate_state::LowDiskFacts>,
+    /// What the builder was found to lack when the attempt was refused `parity` by this PC's toolchain check, without the
+    /// builder's name, for the `fallback` line's `missing` and the release's `fellBackMissing` fact; empty for any other
+    /// end.
+    pub missing: Vec<gate_state::MissingNeed>,
     /// What the builder's `drain` refusal said, a status 75 with no reason that is no fallback: the run waits behind
     /// the drain. `None` for any other end.
     pub draining: Option<drain::Drain>,

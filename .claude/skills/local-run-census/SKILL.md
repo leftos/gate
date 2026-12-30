@@ -56,10 +56,13 @@ What the script counts:
 
   The `--json` output's `commitSplit` key gives, per repo, the heavy commit runs read (`commits`), how many had a nested gate, their uncovered seconds, how many were not split for a covered hook gate, and how many gates each link method found; the footer gives both link counts and the unsplit count for the whole window.
 - **The `--local` runs** of every kind, by repo, family and `reason`, a gate nested in a commit included.
+- **Parity fallbacks: what was missing**: over runs of every kind, how often each repo's need was missing and what the builder had (`Repo`, `Needs`, `Has`, `Count`; a pair's sibling's need counts under the sibling), from `missing` on `fallback` lines and `fellBackMissing` on releases.
+
+  The table follows the `--local` table and is left out when empty; the `--json` output's key is `missing`.
 
 The report names repos and families only: it never prints a `cwd`, `log`, `host` or `key`, free-text reasons have absolute paths replaced by `<path>`, and replaces every builder name `remote.json` lists with `{builder}`. The repo is public, so keep it that way in the note.
 
-**The archive keeps only `release` lines, and a release carries the run's routing facts**: `notRouted` and `reason` as its `queue` says them, `fellBack` with one reason per fallback attempt, `balanced` (the builders a routed run's decision scored, unread by the census), `parentPid` as its `take` says it, and `sentWords` (the text the repo's patterns were asked about, which the census does not read; the `route-local-runs` watcher does), `notRouted` being `no pattern` for a command none matched.
+**The archive keeps only `release` lines, and a release carries the run's routing facts**: `notRouted` and `reason` as its `queue` says them, `fellBack` with one reason per fallback attempt, `fellBackMissing` with what a parity refusal among them found missing, `balanced` (the builders a routed run's decision scored, unread by the census), `parentPid` as its `take` says it, and `sentWords` (the text the repo's patterns were asked about, which the census does not read; the `route-local-runs` watcher does), `notRouted` being `no pattern` for a command none matched.
 
 So the `notRouted` cells, the fallback reasons and the `--local` table cover every run journalled since, archived or not. A run released before the gate wrote them onto its release keeps none: judge its family from its commands, not from an empty `notRouted` cell.
 
@@ -88,7 +91,7 @@ A reason work can remove never makes a family truly local: it is a blocker to bo
 `docs/research/YYYY-MM-DD-local-run-census.md`, holding:
 
 1. The window and what the journal held for it (the report's closing lines).
-2. The heavy-family table and the `--local` table, as the script printed them.
+2. The heavy-family table, the `--local` table and, when printed, the parity fallbacks table, as the script printed them.
 3. `## Sort`: every heavy family with local runs, its state and its evidence in one line. Families that share one state and one reason may share a row that names each of them.
 4. `## Bookings`: each booking made (issue, config change or `local.toml` line), filled by whoever books.
 

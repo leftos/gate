@@ -54,9 +54,9 @@ pub use durations::{
 };
 pub use journal::{CommandSummary, History, HistoryRun, JournalCache, ReadWindow, RemoteTake, RunState, normalize_command, split_words};
 pub use journal_writer::{
-    Appended, FallbackReason, HeavyLight, Held, JOURNAL_CAP_BYTES, JOURNAL_FILE, JOURNAL_WAIT, JournalEvent, JournalIdentity, JournalLock,
-    JournalNote, LockError, LowDiskFacts, LowDiskPrune, MachineSnapshot, OtherClaim, ROLLED_JOURNAL_FILE, RemoteTag, RoutingFacts, RunFacts,
-    RunTrace, StageFacts, StageOutcome, TracedChild, append_line, append_line_then, journal_line,
+    Appended, FallbackReason, FellBackMissing, HeavyLight, Held, JOURNAL_CAP_BYTES, JOURNAL_FILE, JOURNAL_WAIT, JournalEvent, JournalIdentity,
+    JournalLock, JournalNote, LockError, LowDiskFacts, LowDiskPrune, MachineSnapshot, MissingNeed, OtherClaim, ROLLED_JOURNAL_FILE, RemoteTag,
+    RoutingFacts, RunFacts, RunTrace, StageFacts, StageOutcome, TracedChild, append_line, append_line_then, journal_line,
 };
 pub use model::{
     BuilderPool, CRITICAL_BESIDE_LIGHT, CoveredRun, CriticalState, CwdReader, DashboardState, Generation, MutexProbe, ParseError, PoolState,

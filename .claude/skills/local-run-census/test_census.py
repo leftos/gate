@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import ClassVar
 
 import census
 
@@ -1745,6 +1746,134 @@ class BuilderNameTests(unittest.TestCase):
             str(raised.exception).startswith("census: cannot read"),
             str(raised.exception),
         )
+
+
+class ParityMissingTests(unittest.TestCase):
+    """The table of what the builders of parity fallbacks lacked."""
+
+    TITLE = "## Parity fallbacks: what was missing"
+    SDK: ClassVar = {"need": ".NET SDK 999.0.0", "has": "10.0.405"}
+    NODE: ClassVar = {"need": "node", "has": "none"}
+
+    @staticmethod
+    def census_of(
+        *events: dict[str, object], builders: list[str] | None = None
+    ) -> dict[str, object]:
+        return census.census_data(
+            journal_of(*events),
+            START,
+            END,
+            census.RepoNamer({}),
+            builders=builders or [],
+        )
+
+    @staticmethod
+    def refused(pid: int, *missing: object, **fields: object) -> dict[str, object]:
+        """An archived release of a run whose one attempt was refused for ``missing``."""
+        return line(
+            "release",
+            pid,
+            START + timedelta(hours=2),
+            fellBack=["parity"],
+            fellBackMissing=[{"attempt": 0, "missing": list(missing)}],
+            wallSeconds=10.0,
+            verdict="passed",
+            **fields,
+        )
+
+    def test_each_need_has_a_row_with_its_count_most_first(self) -> None:
+        data = self.census_of(
+            self.refused(150, self.NODE),
+            self.refused(151, self.SDK, self.NODE),
+        )
+        self.assertEqual(
+            data["missing"],
+            [
+                {"repo": "demo", "need": "node", "has": "none", "count": 2},
+                {
+                    "repo": "demo",
+                    "need": ".NET SDK 999.0.0",
+                    "has": "10.0.405",
+                    "count": 1,
+                },
+            ],
+        )
+        report = census.render(data)
+        self.assertIn(self.TITLE, report)
+        self.assertIn("| demo | node | none | 2 |", report)
+        self.assertEqual(data["heavy"][0]["fallbacks"], {"parity": 2})
+
+    def test_a_main_repo_and_its_sibling_lacking_the_same_have_a_row_each(self) -> None:
+        data = self.census_of(
+            self.refused(157, self.SDK, {**self.SDK, "repo": "lib"}),
+        )
+        self.assertEqual(
+            data["missing"],
+            [
+                {"repo": "demo", **self.SDK, "count": 1},
+                {"repo": "lib", **self.SDK, "count": 1},
+            ],
+        )
+
+    def test_a_malformed_repo_counts_under_the_run_s_own(self) -> None:
+        for repo in ("", None, 7, ["lib"]):
+            with self.subTest(repo=repo):
+                data = self.census_of(self.refused(158, {**self.SDK, "repo": repo}))
+                self.assertEqual(
+                    data["missing"], [{"repo": "demo", **self.SDK, "count": 1}]
+                )
+
+    def test_a_builder_s_name_and_a_path_in_an_entry_s_repo_are_hidden(self) -> None:
+        for repo, shown in (
+            ("mac-two-lib", "{builder}-lib"),
+            (r"C:\Users\x", "<path>"),
+        ):
+            with self.subTest(repo=repo):
+                data = self.census_of(
+                    self.refused(159, {**self.SDK, "repo": repo}),
+                    builders=["mac-two"],
+                )
+                self.assertEqual(data["missing"][0]["repo"], shown)
+
+    def test_a_run_s_fallback_line_and_release_count_once(self) -> None:
+        at = START + timedelta(hours=1)
+        data = self.census_of(
+            line("queue", 152, at),
+            line("fallback", 152, at, reason="parity", missing=[self.SDK]),
+            self.refused(152, self.SDK),
+        )
+        self.assertEqual([row["count"] for row in data["missing"]], [1])
+
+    def test_an_unreleased_run_counts_its_fallback_line(self) -> None:
+        at = START + timedelta(hours=1)
+        data = self.census_of(
+            line("queue", 153, at),
+            line("fallback", 153, at, reason="parity", missing=[self.SDK]),
+        )
+        self.assertEqual([row["count"] for row in data["missing"]], [1])
+
+    def test_a_builder_s_name_and_a_path_in_a_text_are_hidden(self) -> None:
+        data = self.census_of(
+            self.refused(
+                154,
+                {"need": "a tool of mac-two", "has": r"mac-two at C:\Users\First\x"},
+            ),
+            builders=["mac-two"],
+        )
+        row = data["missing"][0]
+        self.assertEqual(row["need"], "a tool of {builder}")
+        self.assertEqual(row["has"], "{builder} at <path>")
+
+    def test_malformed_entries_are_left_out(self) -> None:
+        data = self.census_of(self.refused(155, "text", {"need": "node"}, {"has": 1}))
+        self.assertEqual(data["missing"], [])
+        self.assertEqual(data["heavy"][0]["fallbacks"], {"parity": 1})
+
+    def test_no_table_when_nothing_was_missing(self) -> None:
+        at = START + timedelta(hours=2)
+        data = self.census_of(line("release", 156, at, fellBack=["parity"]))
+        self.assertEqual(data["missing"], [])
+        self.assertNotIn(self.TITLE, census.render(data))
 
 
 class NoMachinePathTests(unittest.TestCase):

@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -498,6 +498,14 @@ def read_journal(folder: Path) -> Journal:
 # ---------------------------------------------------------------- runs
 
 
+class MissingNeed(NamedTuple):
+    """One thing a refused attempt's builder lacked; ``repo`` is the pair's sibling that needs it, None for the main repo."""
+
+    need: str
+    has: str
+    repo: str | None
+
+
 @dataclass
 class Run:
     """One gate run's lines, keyed by ``(pid, processStart)``."""
@@ -505,6 +513,7 @@ class Run:
     queue: dict[str, Any] | None = None
     release: dict[str, Any] | None = None
     fallbacks: list[str] = field(default_factory=list)
+    missing: list[MissingNeed] = field(default_factory=list)
     lent: bool = False
     last: datetime | None = None
     first: dict[str, Any] | None = None
@@ -557,6 +566,36 @@ def _keep_last(run: Run, event: dict[str, Any]) -> None:
         run.last = moment
 
 
+def missing_needs(missing: object) -> list[MissingNeed]:
+    """The well-formed entries of a journal line's ``missing`` list; a ``repo`` that is no name reads as absent."""
+    if not isinstance(missing, list):
+        return []
+    return [
+        MissingNeed(entry["need"], entry["has"], _name(entry.get("repo")))
+        for entry in missing
+        if isinstance(entry, dict)
+        and isinstance(entry.get("need"), str)
+        and isinstance(entry.get("has"), str)
+    ]
+
+
+def _name(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _released_missing(release: dict[str, Any]) -> list[MissingNeed]:
+    """What every attempt a release's ``fellBackMissing`` names found missing, in order."""
+    attempts = release.get("fellBackMissing")
+    if not isinstance(attempts, list):
+        return []
+    return [
+        need
+        for found in attempts
+        if isinstance(found, dict)
+        for need in missing_needs(found.get("missing"))
+    ]
+
+
 def _release_facts(run: Run) -> None:
     """Keeps the routing facts off a run's ``release`` line once the other lines of the run may be gone.
 
@@ -564,7 +603,8 @@ def _release_facts(run: Run) -> None:
     each remote attempt on ``fellBack``, and its ``take`` line's ``parentPid`` onto its release, the
     one line the archive keeps. ``fellBack`` is the run's whole list of fallbacks, so it is read
     whatever lines survive: a run whose ``queue`` and ``fallback`` lines rolled away while its
-    ``take`` and release stayed keeps its fallback reasons. ``notRouted``, ``reason`` and
+    ``take`` and release stayed keeps its fallback reasons, and ``fellBackMissing``, what those attempts
+    found missing, is read with it. ``notRouted``, ``reason`` and
     ``parentPid`` are read from the release only when no ``queue``, ``fallback``, ``take`` or lent
     line of the run is left, so a live day's figures are unchanged.
     """
@@ -575,6 +615,7 @@ def _release_facts(run: Run) -> None:
     fell_back = release.get("fellBack")
     if isinstance(fell_back, list):
         run.fallbacks = [str(reason) for reason in fell_back]
+        run.missing = _released_missing(release)
     if had_lines:
         return
     if run.parent_pid is None and isinstance(release.get("parentPid"), int):
@@ -594,6 +635,7 @@ def _add_line(run: Run, event: dict[str, Any]) -> None:
         run.commit = run.commit or event.get("commit") is True
     elif kind == "fallback":
         run.fallbacks.append(str(event.get("reason")))
+        run.missing += missing_needs(event.get("missing"))
     elif kind in {"covered", "parent"}:
         run.lent = True
     _mark_nesting(run, kind, event)
@@ -958,6 +1000,7 @@ class Census:
     local_runs: Counter[tuple[str, str, str]]
     lent: int
     split: CommitSplit = field(default_factory=CommitSplit)
+    missing: Counter[tuple[str, str, str]] = field(default_factory=Counter)
 
 
 def _wall_seconds(line: dict[str, Any] | None) -> float | None:
@@ -1050,6 +1093,20 @@ def _split_commit(
     _add_share(run, nested_seconds, repo, families, split)
 
 
+def _missing_counts(
+    runs: list[Run], name_repo: RepoNamer
+) -> Counter[tuple[str, str, str]]:
+    """How often fallbacks found each repo's need missing, with what the builder had, over runs of every kind.
+
+    A need a pair's sibling has counts under the sibling, any other under the run's own repo.
+    """
+    return Counter(
+        (repo or name_repo(str(run.head.get("cwd", ""))), need, has)
+        for run in runs
+        for need, has, repo in run.missing
+    )
+
+
 def take_census(runs: Iterable[Run], name_repo: RepoNamer) -> Census:
     """Sums the heavy runs per (repo, family) and the ``--local`` runs of every kind.
 
@@ -1086,7 +1143,9 @@ def take_census(runs: Iterable[Run], name_repo: RepoNamer) -> Census:
             split.commits[key[0]] += 1
             split.add_stage(key[0], run.release)
         families[key].add(run, covered=False)
-    return Census(dict(families), local_runs, lent, split)
+    return Census(
+        dict(families), local_runs, lent, split, _missing_counts(runs, name_repo)
+    )
 
 
 # ---------------------------------------------------------------- output
@@ -1146,6 +1205,21 @@ def local_rows(census: Census, builders: list[str]) -> list[dict[str, Any]]:
     return rows
 
 
+def missing_rows(census: Census, builders: list[str]) -> list[dict[str, Any]]:
+    """What the fallbacks found missing per repo, need and what the builder had, most first."""
+    rows = [
+        {
+            "repo": hide_builders(scrub(repo), builders),
+            "need": hide_builders(scrub(need), builders),
+            "has": hide_builders(scrub(has), builders),
+            "count": count,
+        }
+        for (repo, need, has), count in census.missing.items()
+    ]
+    rows.sort(key=lambda row: (-row["count"], row["repo"], row["need"], row["has"]))
+    return rows
+
+
 def _heavy_table(rows: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## Heavy families",
@@ -1193,6 +1267,22 @@ def _local_table(rows: list[dict[str, Any]]) -> list[str]:
         cells = [row["repo"], f"`{row['family']}`", row["reason"] or "-", row["runs"]]
         lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
     return lines
+
+
+def _missing_table(rows: list[dict[str, Any]]) -> list[str]:
+    """The table of what parity fallbacks found missing and the blank line after it; nothing when there is no row."""
+    if not rows:
+        return []
+    lines = [
+        "## Parity fallbacks: what was missing",
+        "",
+        "| Repo | Needs | Has | Count |",
+        "|---|---|---|---|",
+    ]
+    for row in rows:
+        cells = [row["repo"], row["need"], row["has"], row["count"]]
+        lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
+    return [*lines, ""]
 
 
 def _footer(data: dict[str, Any]) -> list[str]:
@@ -1245,6 +1335,7 @@ def render(data: dict[str, Any]) -> str:
         "",
         *_local_table(data["local"]),
         "",
+        *_missing_table(data["missing"]),
         *_footer(data),
     ]
     return "\n".join(lines) + "\n"
@@ -1359,6 +1450,7 @@ def census_data(
         "commitSplit": census.split.as_data(),
         "heavy": heavy_rows(census, builders),
         "local": local_rows(census, builders),
+        "missing": missing_rows(census, builders),
     }
 
 

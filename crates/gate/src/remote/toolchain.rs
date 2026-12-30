@@ -17,10 +17,11 @@ use toml::{Table, Value};
 
 use gate_args::MOST_ENV_NAMES;
 use gate_router::{escaped, parse_failure, spelled};
+use gate_state::MissingNeed;
 use gate_wire::{EngineKind, Probed, engine_env_name_refused};
 
 use crate::remote::git::{FAILURE_BYTES, first_bytes};
-use crate::remote::parity::{Need, NeedKind, number};
+use crate::remote::parity::{NOT_PROBED, Need, NeedKind, number};
 
 /// The tool names the manifest knows, as its `[tools]` keys spell them.
 pub(crate) const KNOWN_TOOLS: [&str; 12] = [
@@ -563,6 +564,50 @@ pub(crate) fn unreadable_godot_pins_line() -> String {
     "gate: the repo's Godot pins could not be read; a routed run needs one".to_owned()
 }
 
+/// Why a Godot console run stays here, refused `parity`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GodotRefusal {
+    /// The line the run says.
+    pub line: String,
+    /// The same without the builder's name, as the journal records it.
+    pub lacked: MissingNeed,
+}
+
+impl GodotRefusal {
+    /// The refusal that says `line`, of a builder that has `has` of the `need`.
+    fn new(line: String, need: &str, has: &str) -> GodotRefusal {
+        let lacked = MissingNeed {
+            need: need.to_owned(),
+            has: has.to_owned(),
+            repo: None,
+        };
+        GodotRefusal { line, lacked }
+    }
+
+    /// The repo pins the several versions `list` ([`several_godot_line`]).
+    pub(crate) fn several(list: &str) -> GodotRefusal {
+        GodotRefusal::new(several_godot_line(list), "one Godot version", &format!("the repo pins several ({list})"))
+    }
+
+    /// The builder `host` lists no install ([`no_godot_install_line`]).
+    fn no_install(host: &str) -> GodotRefusal {
+        GodotRefusal::new(no_godot_install_line(host), GODOT_INSTALL, "none")
+    }
+
+    /// The preflight did not list the installs of the builder `host` ([`godot_not_listed_line`]).
+    fn not_listed(host: &str) -> GodotRefusal {
+        GodotRefusal::new(godot_not_listed_line(host), GODOT_INSTALL, NOT_PROBED)
+    }
+
+    /// The repo's pins could not be read ([`unreadable_godot_pins_line`]).
+    fn unreadable_pins() -> GodotRefusal {
+        GodotRefusal::new(unreadable_godot_pins_line(), GODOT_INSTALL, "the repo's Godot pins could not be read")
+    }
+}
+
+/// What the journal says a Godot console run needs when its builder gives it no install to run on.
+const GODOT_INSTALL: &str = "a Godot install";
+
 /// The warning a routed run of a repo pinning no Godot version says when it uses the newest install `version` the
 /// builder `host` listed.
 pub(crate) fn no_pin_godot_warning(version: &str, host: &str) -> String {
@@ -653,15 +698,15 @@ pub(crate) enum NoChosenGodot {
     None,
     /// The newest install the builder listed, `major.minor.patch`, and the warning to say before the run, if any.
     Newest { version: String, warning: Option<String> },
-    /// The run stays here, refused `parity`, saying this line.
-    Refuse(String),
+    /// The run stays here, refused `parity`, for this reason.
+    Refuse(GodotRefusal),
 }
 
 /// What a routed run of a repo choosing no Godot version does, given the versions `required` the repo requires
 /// ([`godot_required`]; `None` when it requires nothing), whether its Godot pins were `pins_read`
 /// ([`godot_pins_read`]), whether the call runs a Godot console (`godot_command`), what the preflight
 /// `reported` of the builder's installs, and the builder `host`: nothing for any other command, the newest install with a
-/// warning when the repo pins none and without one when it takes any, and a refusal line when no version is known. An
+/// warning when the repo pins none and without one when it takes any, and a refusal when no version is known. An
 /// unmet pin is the parity mismatch's own refusal, with no line here. So is a `godot = ""` repo whose builder reports
 /// godot missing, its judge's mismatch line carrying that refusal. A report that lists no version at all — a skipped
 /// probe, no answer, a `present` godot or a version list with nothing in it — is not a missing install, and is refused
@@ -679,7 +724,7 @@ pub(crate) fn no_chosen_godot(
     let answer = reported.iter().find_map(|(name, answer)| (name == GODOT).then_some(answer));
     match required {
         Some(pins) if !pins.is_empty() => NoChosenGodot::None,
-        None if !pins_read => NoChosenGodot::Refuse(unreadable_godot_pins_line()),
+        None if !pins_read => NoChosenGodot::Refuse(GodotRefusal::unreadable_pins()),
         required => {
             if let Some(version) = newest_godot(reported) {
                 return NoChosenGodot::Newest {
@@ -689,8 +734,8 @@ pub(crate) fn no_chosen_godot(
             }
             match answer {
                 Some(Reported::Missing) if required.is_some() => NoChosenGodot::None,
-                Some(Reported::Missing) => NoChosenGodot::Refuse(no_godot_install_line(host)),
-                _ => NoChosenGodot::Refuse(godot_not_listed_line(host)),
+                Some(Reported::Missing) => NoChosenGodot::Refuse(GodotRefusal::no_install(host)),
+                _ => NoChosenGodot::Refuse(GodotRefusal::not_listed(host)),
             }
         }
     }
@@ -1274,14 +1319,16 @@ fn attributes(text: &str) -> Vec<(&str, &str)> {
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a fixture that does not read must fail loudly")]
 mod tests {
+    use gate_state::MissingNeed;
     use gate_wire::EngineKind;
 
     use super::{
-        Exact, GodotChoice, Judged, MANIFEST_SAID, Manifest, NoChosenGodot, Pin, Pinned, Reported, Standing, ToolNeed, Version, add_git_lfs,
-        blender_choice, blender_required, dotnet_tools, engine_env, godot_choice, godot_not_listed_line, godot_pins_read, godot_required,
-        godot_sdk_pins, is_sent, judge, judge_with_git_lfs, meets, named_godot_line, named_or_required, needs_of, newest_godot, no_chosen_godot,
-        no_godot_install_line, no_pin_godot_warning, pinned, read, read_bytes, reported, reported_as, routed_needs, rust_channel, several_godot_line,
-        skip_line, standing, unreadable_godot_pins_line, unreadable_line, unreal_choice, wants_rust_pin, with_git_lfs, with_rust_pin,
+        Exact, GodotChoice, GodotRefusal, Judged, MANIFEST_SAID, Manifest, NoChosenGodot, Pin, Pinned, Reported, Standing, ToolNeed, Version,
+        add_git_lfs, blender_choice, blender_required, dotnet_tools, engine_env, godot_choice, godot_not_listed_line, godot_pins_read,
+        godot_required, godot_sdk_pins, is_sent, judge, judge_with_git_lfs, meets, named_godot_line, named_or_required, needs_of, newest_godot,
+        no_chosen_godot, no_godot_install_line, no_pin_godot_warning, pinned, read, read_bytes, reported, reported_as, routed_needs, rust_channel,
+        several_godot_line, skip_line, standing, unreadable_godot_pins_line, unreadable_line, unreal_choice, wants_rust_pin, with_git_lfs,
+        with_rust_pin,
     };
     use crate::remote::git::FAILURE_BYTES;
     use crate::remote::parity::{Need, NeedKind};
@@ -1355,6 +1402,24 @@ mod tests {
             several_godot_line("4.7.2, 4.3"),
             "gate: the repo pins several Godot versions (4.7.2, 4.3); a routed run needs one"
         );
+        assert_eq!(
+            GodotRefusal::several("4.7.2, 4.3"),
+            refusal(
+                several_godot_line("4.7.2, 4.3"),
+                "one Godot version",
+                "the repo pins several (4.7.2, 4.3)"
+            )
+        );
+    }
+
+    /// The refusal that says `line`, recorded as a builder that has `has` of the `need`.
+    fn refusal(line: String, need: &str, has: &str) -> GodotRefusal {
+        let lacked = MissingNeed {
+            need: need.to_owned(),
+            has: has.to_owned(),
+            repo: None,
+        };
+        GodotRefusal { line, lacked }
     }
 
     #[test]
@@ -1403,12 +1468,12 @@ mod tests {
         );
         assert_eq!(
             no_chosen_godot(None, true, true, &godot_listed(""), "builder"),
-            NoChosenGodot::Refuse(godot_not_listed_line("builder")),
+            NoChosenGodot::Refuse(refusal(godot_not_listed_line("builder"), "a Godot install", "not probed")),
             "a version list with no version in it"
         );
         assert_eq!(
             no_chosen_godot(Some(&[]), true, true, &[], "builder"),
-            NoChosenGodot::Refuse(godot_not_listed_line("builder")),
+            NoChosenGodot::Refuse(refusal(godot_not_listed_line("builder"), "a Godot install", "not probed")),
             "no godot answer at all"
         );
         let missing = [("godot".to_owned(), Reported::Missing)];
@@ -1420,17 +1485,17 @@ mod tests {
         );
         assert_eq!(
             no_chosen_godot(Some(&[]), true, true, &skipped, "builder"),
-            NoChosenGodot::Refuse(godot_not_listed_line("builder")),
+            NoChosenGodot::Refuse(refusal(godot_not_listed_line("builder"), "a Godot install", "not probed")),
             "any version and a skipped probe"
         );
         assert_eq!(
             no_chosen_godot(None, true, true, &missing, "builder"),
-            NoChosenGodot::Refuse(no_godot_install_line("builder")),
+            NoChosenGodot::Refuse(refusal(no_godot_install_line("builder"), "a Godot install", "none")),
             "no pin and a missing godot"
         );
         assert_eq!(
             no_chosen_godot(None, true, true, &skipped, "builder"),
-            NoChosenGodot::Refuse(godot_not_listed_line("builder")),
+            NoChosenGodot::Refuse(refusal(godot_not_listed_line("builder"), "a Godot install", "not probed")),
             "no pin and a skipped probe"
         );
         assert_eq!(
@@ -1443,7 +1508,11 @@ mod tests {
         );
         assert_eq!(
             no_chosen_godot(None, false, true, &installs, "builder"),
-            NoChosenGodot::Refuse(unreadable_godot_pins_line()),
+            NoChosenGodot::Refuse(refusal(
+                unreadable_godot_pins_line(),
+                "a Godot install",
+                "the repo's Godot pins could not be read"
+            )),
             "the pins could not be read, so a version may be there"
         );
         let unreadable: Result<Manifest, String> = Err("line 1, column 7: unclosed table".to_owned());

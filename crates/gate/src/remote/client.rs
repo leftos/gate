@@ -38,7 +38,7 @@ use gate_args::TestSeams;
 use gate_args::is_godot_console;
 use gate_inputs::lfs::{Blob, Listed, Small, is_attributes, is_small_blob};
 use gate_state::v1::{self, WarmFailure};
-use gate_state::{FallbackReason, KernelObject, LowDiskFacts, LowDiskPrune, StateRoot, key_hash};
+use gate_state::{FallbackReason, KernelObject, LowDiskFacts, LowDiskPrune, MissingNeed, StateRoot, key_hash};
 use gate_win32::{AcquireError, Interrupt, Job, NamedMutex, OwnedMutexGuard, PipedConsole, Running, Share};
 use gate_wire::floor::{PruneStart, free_of_line};
 use gate_wire::slots::{BOX_SLOTS_LINE, BoxSlots};
@@ -69,7 +69,7 @@ use super::snapshot::{self, Bounded, Place, Snapshot};
 use super::syncback;
 #[cfg(feature = "test-seams")]
 use super::tamper;
-use super::toolchain::{self, GodotChoice, Manifest, NoChosenGodot, Pin, Reported, Version};
+use super::toolchain::{self, GodotChoice, GodotRefusal, Manifest, NoChosenGodot, Pin, Reported, Version};
 #[cfg(feature = "test-seams")]
 use super::transport::Local;
 use super::transport::ssh::Ssh;
@@ -575,6 +575,7 @@ impl RustClient {
             brought_back: None,
             dropped_no_build: call.dropped_no_build,
             low_disk: None,
+            missing: Vec::new(),
             split: Split::default(),
             lines: Vec::new(),
             problem: None,
@@ -607,10 +608,7 @@ impl RustClient {
             backstop_seam: self.backstop_ms.map(Duration::from_millis),
             cut_wait: self.cut_wait,
             cut_from_line: self.cut_from_line.as_deref(),
-            carried: match phases {
-                Phases::All => std::mem::take(&mut self.carried).taken_for(call.host()),
-                Phases::DrainPoll => Carried::default(),
-            },
+            carried: carried_for(&mut self.carried, phases, call.host()),
             polled: polled_for(&mut self.polled, phases),
         };
         if phases == Phases::DrainPoll {
@@ -633,6 +631,15 @@ impl RustClient {
             self.carried = std::mem::take(&mut attempt.carried);
         }
         attempt.outcome(end)
+    }
+}
+
+/// What an attempt making `phases` on the builder `host` takes over of `carried`: a whole attempt, all of it that is for
+/// that builder ([`Carried::taken_for`]), leaving none; a drain poll, nothing.
+fn carried_for(carried: &mut Carried, phases: Phases, host: &str) -> Carried {
+    match phases {
+        Phases::All => std::mem::take(carried).taken_for(host),
+        Phases::DrainPoll => Carried::default(),
     }
 }
 
@@ -1690,6 +1697,8 @@ pub(super) struct Attempt<'c, 'a> {
     /// The builder low on disk the last preflight of the attempt that said a prune line found
     /// ([`RemoteOutcome::low_disk`]).
     low_disk: Option<LowDiskFacts>,
+    /// What the toolchain check found the builder to lack ([`RemoteOutcome::missing`]).
+    missing: Vec<MissingNeed>,
     /// How long the run call and each transfer took, as far as the attempt got: `phases` holds every part the run
     /// reached; the passed line leaves out the short ones.
     pub(super) split: Split,
@@ -3215,17 +3224,18 @@ impl Attempt<'_, '_> {
         let manifest = main.and_then(|tree| tree.manifest.as_ref());
         let pins = main.map_or(&[][..], |tree| tree.godot_pins.as_slice());
         let required = toolchain::named_or_required(self.named_godot(), manifest, pins);
-        let mut refused = self.any_lacking(repos, snapshots, trees, prepared, (required.as_deref(), lfs))?;
+        let mut missing = self.any_lacking(repos, snapshots, trees, prepared, (required.as_deref(), lfs))?;
         let pins_read = main.is_some_and(Tree::godot_pins_read);
         let (godot, said) = match self.godot_used(required.as_deref(), pins_read, prepared) {
             Ok(used) => used,
-            Err(line) => {
-                self.say(line);
-                refused = true;
+            Err(refusal) => {
+                self.say(refusal.line);
+                parity::record(&mut missing, refusal.lacked);
                 (None, None)
             }
         };
-        if refused {
+        if !missing.is_empty() {
+            self.missing = missing;
             return Err(End::Refused(FallbackReason::Parity));
         }
         // Said here, on the run's `Ok` path alone, so a refused run is not told which version it would have used; still
@@ -3243,8 +3253,9 @@ impl Attempt<'_, '_> {
         })
     }
 
-    /// Whether the builder lacks anything a repository of `repos` needs, each checked in order against its snapshot and
-    /// tree, one mismatch line said per need: its SDK ([`Attempt::repo_needs`]) and, for the main one, the tools and the
+    /// What the builder lacks of what the repositories of `repos` need, empty when it lacks nothing, as the journal records
+    /// it ([`parity::record_needs`]), a sibling's entries naming it: each repository is checked in order against its snapshot
+    /// and tree, one mismatch line said per need: its SDK ([`Attempt::repo_needs`]) and, for the main one, the tools and the
     /// `godot` versions the run requires, with git-lfs when `lfs` ([`Attempt::tool_needs`]).
     fn any_lacking(
         &mut self,
@@ -3253,8 +3264,8 @@ impl Attempt<'_, '_> {
         trees: &[Option<Tree>],
         prepared: &Prepared,
         (godot, lfs): (Option<&[Pin]>, bool),
-    ) -> Result<bool, End> {
-        let mut refused = false;
+    ) -> Result<Vec<MissingNeed>, End> {
+        let mut missing = Vec::new();
         for (at, ((repo, snapshot), tree)) in repos.iter().zip(snapshots).zip(trees).enumerate() {
             let mut needs = match tree {
                 Some(tree) => self.repo_needs(at, repo, snapshot, tree, prepared)?,
@@ -3270,16 +3281,15 @@ impl Attempt<'_, '_> {
             for line in parity::lines(&repo.on_builder, &needs, self.call.host(), sdks) {
                 self.say(line);
             }
-            refused = true;
+            parity::record_needs(&mut missing, (at > 0).then_some(repo.on_builder.as_str()), &needs, sdks);
         }
-        Ok(refused)
+        Ok(missing)
     }
 
     /// The builder's Godot install the run uses, `None` when none is chosen, and the line to say of it, if any, given
     /// the versions `required` ([`toolchain::named_or_required`]), whether the repo's pins were `pins_read` and what the
-    /// `prepared` preflight listed; `Err` with the line of a Godot console run no version can be chosen for, which is
-    /// refused.
-    fn godot_used(&self, required: Option<&[Pin]>, pins_read: bool, prepared: &Prepared) -> Result<(Option<String>, Option<String>), String> {
+    /// `prepared` preflight listed; `Err` with why a Godot console run no version can be chosen for is refused.
+    fn godot_used(&self, required: Option<&[Pin]>, pins_read: bool, prepared: &Prepared) -> Result<(Option<String>, Option<String>), GodotRefusal> {
         let host = self.call.host();
         let godot_command = self.godot_command();
         match toolchain::godot_choice(required, &prepared.tools) {
@@ -3287,12 +3297,12 @@ impl Attempt<'_, '_> {
                 let said = self.call.godot.map(|_| toolchain::named_godot_line(&version, host));
                 Ok((Some(version), said))
             }
-            GodotChoice::Several(list) if godot_command => Err(toolchain::several_godot_line(&list)),
+            GodotChoice::Several(list) if godot_command => Err(GodotRefusal::several(&list)),
             GodotChoice::Several(_) => Ok((None, None)),
             GodotChoice::None => match toolchain::no_chosen_godot(required, pins_read, godot_command, &prepared.tools, host) {
                 NoChosenGodot::None => Ok((None, None)),
                 NoChosenGodot::Newest { version, warning } => Ok((Some(version), warning)),
-                NoChosenGodot::Refuse(line) => Err(line),
+                NoChosenGodot::Refuse(refusal) => Err(refusal),
             },
         }
     }
@@ -4694,6 +4704,11 @@ impl Attempt<'_, '_> {
             _ => (status, reason, killed, self.transfer_failed),
         };
         let status = warm_status(status, warm.as_ref());
+        let missing = if reason == Some(FallbackReason::Parity) {
+            self.missing
+        } else {
+            Vec::new()
+        };
         RemoteOutcome {
             status,
             reason,
@@ -4703,6 +4718,7 @@ impl Attempt<'_, '_> {
             brought_back: self.brought_back,
             dropped_no_build: self.dropped_no_build,
             low_disk: self.low_disk,
+            missing,
             split: self.split,
             adjusted: self.adjusted,
             peak_commit: self.peak_commit,
@@ -4765,6 +4781,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             brought_back: None,
             dropped_no_build: call.dropped_no_build,
             low_disk: None,
+            missing: Vec::new(),
             split: Split::default(),
             lines: Vec::new(),
             problem: None,
@@ -7531,6 +7548,7 @@ mod tests {
             brought_back: None,
             dropped_no_build: call.dropped_no_build,
             low_disk: None,
+            missing: Vec::new(),
             split: Split::default(),
             lines: Vec::new(),
             problem: None,

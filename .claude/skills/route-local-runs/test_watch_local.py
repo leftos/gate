@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 import watch_local
@@ -572,6 +573,89 @@ class ReportTests(Case):
         self.assertEqual(status, 0)
         self.assertIn("runs=2 seconds=200", text)
         self.assertEqual(text.count("  shape: "), 1)
+
+    def fell_back_of(self, **fields: object) -> str:
+        """The ``fellBack=`` fact of the one shape a release with ``fields`` is reported as."""
+        self.write_events(release(1, START, **fields))
+        status, text = self.scan()
+        self.assertEqual(status, 0)
+        blocks = [line for line in text.splitlines() if " fellBack=" in line]
+        self.assertEqual(len(blocks), 1, text)
+        return blocks[0].split(" fellBack=", 1)[1]
+
+    SDK_MISSING: ClassVar = {"need": ".NET SDK 999.0.0", "has": "10.0.405"}
+
+    def test_a_parity_fallback_says_what_was_missing(self) -> None:
+        said = self.fell_back_of(
+            fellBack=["parity"],
+            fellBackMissing=[
+                {
+                    "attempt": 0,
+                    "missing": [
+                        self.SDK_MISSING,
+                        {"need": "node", "has": "none", "repo": "lib"},
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            said,
+            "parity (needs .NET SDK 999.0.0; has 10.0.405, needs node in lib; has none)",
+        )
+
+    def test_a_missing_need_names_only_a_well_formed_repo(self) -> None:
+        for repo, need in (
+            ("lib", ".NET SDK 999.0.0 in lib"),
+            ("", ".NET SDK 999.0.0"),
+            (None, ".NET SDK 999.0.0"),
+            (7, ".NET SDK 999.0.0"),
+            (["lib"], ".NET SDK 999.0.0"),
+        ):
+            with self.subTest(repo=repo):
+                entry = {**self.SDK_MISSING, "repo": repo}
+                said = watch_local.fell_back(
+                    {
+                        "fellBack": ["parity"],
+                        "fellBackMissing": [{"attempt": 0, "missing": [entry]}],
+                    }
+                )
+                self.assertEqual(said, f"parity (needs {need}; has 10.0.405)")
+
+    def test_only_the_attempt_with_an_entry_says_what_was_missing(self) -> None:
+        said = self.fell_back_of(
+            fellBack=["parity", "parity"],
+            fellBackMissing=[{"attempt": 1, "missing": [self.SDK_MISSING]}],
+        )
+        self.assertEqual(said, "parity; parity (needs .NET SDK 999.0.0; has 10.0.405)")
+
+    def test_a_malformed_missing_field_leaves_the_word_alone(self) -> None:
+        entry = [self.SDK_MISSING]
+        for malformed in (
+            "text",
+            {"attempt": 0, "missing": entry},
+            ["text"],
+            [{"missing": entry}],
+            [{"attempt": "0", "missing": entry}],
+            [{"attempt": False, "missing": entry}],
+            [{"attempt": 7, "missing": entry}],
+            [{"attempt": 0, "missing": "text"}],
+            [{"attempt": 0, "missing": []}],
+            [
+                {
+                    "attempt": 0,
+                    "missing": ["text", {"need": "node"}, {"need": 1, "has": 2}],
+                }
+            ],
+        ):
+            with self.subTest(malformed=malformed):
+                said = watch_local.fell_back(
+                    {"fellBack": ["parity"], "fellBackMissing": malformed}
+                )
+                self.assertEqual(said, "parity")
+
+    def test_a_line_without_the_missing_field_says_its_reasons_alone(self) -> None:
+        said = self.fell_back_of(fellBack=["full", "parity"])
+        self.assertEqual(said, "full; parity")
 
     def test_a_declared_sibling_s_run_is_reported_under_the_sibling(self) -> None:
         self.write_remote_data({"siblings": {"yaat": ["yaat-server"]}})

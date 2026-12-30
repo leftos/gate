@@ -898,12 +898,37 @@ def routable_inside(event: dict[str, Any], routable: Routable) -> list[str]:
     return patterns
 
 
+def missing_by_attempt(attempts: object) -> dict[int, str]:
+    """What the builder of each attempt lacked, by the attempt's index in ``fellBack``.
+
+    ``attempts`` is a release's ``fellBackMissing``; whatever of it is malformed is left out.
+    """
+    said: dict[int, str] = {}
+    for found in attempts if isinstance(attempts, list) else []:
+        if not isinstance(found, dict) or type(found.get("attempt")) is not int:
+            continue
+        needs = census.missing_needs(found.get("missing"))
+        if needs:
+            said[found["attempt"]] = ", ".join(
+                f"needs {need} in {repo}; has {has}"
+                if repo
+                else f"needs {need}; has {has}"
+                for need, has, repo in needs
+            )
+    return said
+
+
 def fell_back(event: dict[str, Any]) -> str:
-    """A run's fallback reasons joined by ``; ``; empty when it has none."""
+    """A run's fallback reasons joined by ``; ``, each with what its builder lacked when known; empty when it has none."""
     reasons = event.get("fellBack")
     if not isinstance(reasons, list):
         return ""
-    return "; ".join(reason for reason in reasons if isinstance(reason, str))
+    missing = missing_by_attempt(event.get("fellBackMissing"))
+    return "; ".join(
+        f"{reason} ({missing[at]})" if at in missing else reason
+        for at, reason in enumerate(reasons)
+        if isinstance(reason, str)
+    )
 
 
 def routed_counter(

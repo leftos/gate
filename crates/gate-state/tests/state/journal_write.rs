@@ -11,9 +11,9 @@ use std::time::Duration;
 use flate2::read::GzDecoder;
 use gate_router::balance::{Balanced, BalancedEntry};
 use gate_state::{
-    DurationStore, FallbackReason, HeavyLight, Held, JOURNAL_CAP_BYTES, JournalEvent, JournalIdentity, JournalLock, JournalNote, LockError,
-    MachineSnapshot, OtherClaim, RemoteTag, RoutingFacts, RunFacts, RunTrace, StageFacts, StageOutcome, TracedChild, Verdict, append_line,
-    journal_line, store_folder, write_store,
+    DurationStore, FallbackReason, FellBackMissing, HeavyLight, Held, JOURNAL_CAP_BYTES, JournalEvent, JournalIdentity, JournalLock, JournalNote,
+    LockError, MachineSnapshot, MissingNeed, OtherClaim, RemoteTag, RoutingFacts, RunFacts, RunTrace, StageFacts, StageOutcome, TracedChild, Verdict,
+    append_line, journal_line, store_folder, write_store,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
@@ -348,6 +348,7 @@ fn a_rerouted_light_run_s_remote_fields_name_the_critical_request() {
 
     let fallback = JournalEvent::Fallback {
         reason: FallbackReason::Full,
+        missing: Vec::new(),
     };
     let fallback_line = journal_line(&identity(), ts(NOW), &fallback, Some(&rerouted_tag()), None);
     assert_eq!(own_keys(&fallback_line), ["reason", "remote", "host", "key", "routedFor", "criticalPid"]);
@@ -539,14 +540,56 @@ fn a_routed_abandon_line_puts_the_remote_fields_after_waited_seconds() {
 fn a_fallback_line_is_the_one_the_fixture_holds() {
     let fallback = JournalEvent::Fallback {
         reason: FallbackReason::Full,
+        missing: Vec::new(),
     };
     let line = journal_line(&identity(), ts(NOW), &fallback, Some(&tag()), None);
 
     assert_eq!(parsed(&line)["event"], "fallback");
-    assert_eq!(own_keys(&line), ["reason", "remote", "host", "key"]);
+    assert_eq!(
+        own_keys(&line),
+        ["reason", "remote", "host", "key"],
+        "an empty missing list writes no key"
+    );
     assert_eq!(own_fields(&line), own_fields(remote_fixture(4)));
     let under_abandoned_lock = journal_line(&identity(), ts(NOW), &fallback, Some(&tag()), Some(LOCK_NAME));
     assert_eq!(own_keys(&under_abandoned_lock), ["reason", "remote", "host", "key", "abandoned"]);
+}
+
+/// The `missing` entries of a pair's refusal: the main repository's tool, then the sibling's SDK.
+fn two_missing() -> Vec<MissingNeed> {
+    vec![
+        MissingNeed {
+            need: "node 22.0.0 or later".to_owned(),
+            has: "none".to_owned(),
+            repo: None,
+        },
+        MissingNeed {
+            need: ".NET SDK 999.0.0 (rollForward patch)".to_owned(),
+            has: "8.0.404, 10.0.405".to_owned(),
+            repo: Some("lib".to_owned()),
+        },
+    ]
+}
+
+/// The text [`two_missing`] is written as.
+const TWO_MISSING: &str = concat!(
+    r#"[{"need":"node 22.0.0 or later","has":"none"},"#,
+    r#"{"need":".NET SDK 999.0.0 (rollForward patch)","has":"8.0.404, 10.0.405","repo":"lib"}]"#
+);
+
+#[test]
+fn a_fallback_line_names_what_the_builder_lacked() {
+    let fallback = JournalEvent::Fallback {
+        reason: FallbackReason::Parity,
+        missing: two_missing(),
+    };
+    let line = journal_line(&identity(), ts(NOW), &fallback, Some(&tag()), None);
+
+    let (_, after) = line.split_once(r#""reason":"parity","#).expect("the line has its reason");
+    assert_eq!(
+        after,
+        format!(r#""missing":{TWO_MISSING},"remote":true,"host":"{REMOTE_HOST}","key":"{REMOTE_KEY}"}}"#)
+    );
 }
 
 #[test]
@@ -576,7 +619,13 @@ fn a_fallback_line_names_each_reason_by_its_word() {
         (FallbackReason::Wedged, "wedged"),
     ];
     for (reason, word) in reasons {
-        let line = journal_line(&identity(), ts(NOW), &JournalEvent::Fallback { reason }, Some(&tag()), None);
+        let line = journal_line(
+            &identity(),
+            ts(NOW),
+            &JournalEvent::Fallback { reason, missing: Vec::new() },
+            Some(&tag()),
+            None,
+        );
         assert_eq!(parsed(&line)["reason"], word, "{line}");
     }
 }
@@ -686,6 +735,7 @@ fn a_line_without_a_remote_tag_has_no_remote_field() {
         JournalEvent::Abandon { waited_seconds: 1.7 },
         JournalEvent::Fallback {
             reason: FallbackReason::Busy,
+            missing: Vec::new(),
         },
     ];
     for event in &events {
@@ -883,6 +933,7 @@ fn a_release_line_carries_not_routed_reason_fell_back_balanced_and_parent_pid_wh
         not_routed: Some("--local".to_owned()),
         reason: Some("built here".to_owned()),
         fell_back: vec![FallbackReason::Full, FallbackReason::Busy],
+        fell_back_missing: Vec::new(),
         balanced: Some(two_balanced(true)),
         parent_pid: Some(40267),
         sent_words: None,
@@ -917,6 +968,28 @@ fn a_release_line_carries_not_routed_reason_fell_back_balanced_and_parent_pid_wh
     );
 }
 
+/// A release line names what each attempt found missing right after `fellBack`, each by the attempt's index there.
+#[test]
+fn a_release_line_names_what_each_attempt_found_missing() {
+    let event = release_routed(RoutingFacts {
+        fell_back: vec![FallbackReason::Full, FallbackReason::Parity],
+        fell_back_missing: vec![FellBackMissing {
+            attempt: 1,
+            missing: two_missing(),
+        }],
+        parent_pid: Some(40267),
+        ..RoutingFacts::default()
+    });
+    let line = journal_line(&identity(), ts(NOW), &event, None, None);
+
+    assert!(
+        line.ends_with(&format!(
+            r#""fellBack":["full","parity"],"fellBackMissing":[{{"attempt":1,"missing":{TWO_MISSING}}}],"parentPid":40267}}"#
+        )),
+        "{line}"
+    );
+}
+
 /// A release line's `balanced` entry writes `"spared": true` for a spared builder and no `spared` key for any other.
 #[test]
 fn a_release_line_writes_spared_only_for_a_spared_builder() {
@@ -926,6 +999,7 @@ fn a_release_line_writes_spared_only_for_a_spared_builder() {
         not_routed: None,
         reason: None,
         fell_back: Vec::new(),
+        fell_back_missing: Vec::new(),
         balanced: Some(balanced),
         parent_pid: None,
         sent_words: None,

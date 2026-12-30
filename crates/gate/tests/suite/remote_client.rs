@@ -594,6 +594,26 @@ pub(super) fn fallbacks(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+/// Asserts the run whose lines are `events` journaled one fallback, whose `missing` is exactly `entry`, that its release
+/// line's `fellBackMissing` gives the same for the first attempt, and that no text of the entry names the builder.
+fn assert_missing(events: &[Value], entry: &Value) {
+    let lines = |name: &str| events.iter().filter(|event| event["event"] == name).collect::<Vec<_>>();
+    let (fallback, released) = (lines("fallback"), lines("release"));
+    assert_eq!((fallback.len(), released.len()), (1, 1), "one fallback and one release: {events:?}");
+    let missing = json!([entry]);
+    assert_eq!(fallback[0]["missing"], missing, "{:?}", fallback[0]);
+    assert_eq!(
+        released[0]["fellBackMissing"],
+        json!([{ "attempt": 0, "missing": missing }]),
+        "{:?}",
+        released[0]
+    );
+    let texts = fallback[0]["missing"][0].as_object().expect("the entry is an object").values();
+    for text in texts.map(|text| text.as_str().expect("every value of the entry is a text")) {
+        assert!(!text.contains(HOST), "the entry names the builder: {text}");
+    }
+}
+
 /// The work-folder key the run's queue line names.
 pub(super) fn key_of(events: &[Value]) -> String {
     events[0]["key"].as_str().expect("the queue line has a key").to_owned()
@@ -5212,8 +5232,8 @@ fn the_snapshot_seam_snapshots_every_repo_of_a_pair() {
     assert_eq!(in_sibling.as_deref(), Some("commit"), "the sibling's second, in its own repository");
 }
 
-/// A pair whose sibling alone pins an SDK the builder lacks is refused `parity` before any push, the mismatch line
-/// naming the sibling's repository: each repository's own `global.json` is checked.
+/// A pair whose sibling alone pins an SDK the builder lacks is refused `parity` before any push, the mismatch line and the
+/// journal's missing entry naming the sibling's repository: each repository's own `global.json` is checked.
 #[test]
 fn a_pair_whose_sibling_pins_an_sdk_the_builder_lacks_is_refused_parity() {
     let (case, _, name, sibling) = pair_case("client-pair-parity", &[], |case, sibling| {
@@ -5228,9 +5248,12 @@ fn a_pair_whose_sibling_pins_an_sdk_the_builder_lacks_is_refused_parity() {
     fs::remove_dir_all(&sibling).expect("the sibling can be removed");
 
     assert_eq!(outcome.code, Some(0), "the run here passed: {outcome:?}");
-    assert_eq!(fallbacks(&own(&case, pid)), ["parity"], "{outcome:?}");
+    let events_of_run = own(&case, pid);
+    assert_eq!(fallbacks(&events_of_run), ["parity"], "{outcome:?}");
+    let need = ".NET SDK 999.0.0 (rollForward patch)";
+    assert_missing(&events_of_run, &json!({ "need": need, "has": BUILDER_SDK, "repo": repo_name(&name) }));
     let mismatch = format!(
-        "gate: remote toolchain mismatch: {} needs .NET SDK 999.0.0 (rollForward patch); builder has {BUILDER_SDK}",
+        "gate: remote toolchain mismatch: {} needs {need}; builder has {BUILDER_SDK}",
         repo_name(&name)
     );
     assert!(outcome.stderr.lines().any(|said| said == mismatch), "{mismatch}: {outcome:?}");
@@ -5634,6 +5657,19 @@ fn a_pin_no_builder_sdk_serves_falls_back_parity_before_the_push() {
     let line = format!("gate: remote toolchain mismatch: {repo} needs .NET SDK 999.0.0 (rollForward patch); builder has 8.0.404");
     assert!(outcome.stderr.lines().any(|said| said == line), "{line}: {outcome:?}");
     assert!(!outcome.stderr.contains("gate: global.json has no readable sdk pin"), "{outcome:?}");
+}
+
+/// The journal says what the builder lacked for a repo of its own: the SDK its pin needs and the SDKs the builder has, with
+/// no repository named.
+#[test]
+fn a_parity_fallback_journals_the_sdk_the_builder_lacks() {
+    let case = client_case("client-parity-journaled");
+    write(&case, "global.json", r#"{"sdk": {"version": "999.0.0"}}"#);
+
+    a_parity_refusal(&case, &[], ".NET SDK 999.0.0 (rollForward patch)", None);
+
+    let entry = json!({ "need": ".NET SDK 999.0.0 (rollForward patch)", "has": BUILDER_SDK });
+    assert_missing(&events(&case), &entry);
 }
 
 /// The builder serves the pin the worktree names: its own stub `dotnet` lists it, so the parity check passes and the
@@ -13763,6 +13799,25 @@ fn a_godot_run_of_an_unpinned_repo_falls_back_when_the_builder_lists_no_godot() 
         &local.join("4.7.2"),
         "gate: the repo pins no Godot version and builder lists no Godot install; a routed run needs one",
     );
+}
+
+/// The journal says that the builder lacked a Godot install when a Godot command stays here because it lists none.
+#[test]
+fn a_godot_run_refused_for_no_install_journals_what_was_missing() {
+    let case = client_case("client-godot-no-install-journaled");
+    write(&case, "src/App/Game.csproj", "<Project />\n");
+    let local = godot_root(&case, &[("4.7.2", "4.7.2.stable.mono.official.x\n")]);
+    let root = case.folder().join("ssh").join("godot-empty");
+    fs::create_dir_all(&root).expect("the builder's empty Godot root can be made");
+
+    a_godot_run_refused_saying_why(
+        &case,
+        &root,
+        &local.join("4.7.2"),
+        "gate: the repo pins no Godot version and builder lists no Godot install; a routed run needs one",
+    );
+
+    assert_missing(&events(&case), &json!({ "need": "a Godot install", "has": "none" }));
 }
 
 /// A Godot command of a repo whose pin no listed install meets stays here, refused `parity` as the mismatch it is, with

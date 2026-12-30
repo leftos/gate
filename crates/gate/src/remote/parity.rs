@@ -9,12 +9,24 @@
 
 use std::cmp::Ordering;
 
+use gate_router::escaped;
+use gate_state::MissingNeed;
 use serde_json::Value;
+
+use crate::remote::git::first_bytes;
 
 /// The line said when the snapshot's `global.json` holds no SDK pin that can be read.
 pub(crate) const NO_READABLE_PIN: &str = "gate: global.json has no readable sdk pin; checking the SDK major only";
 /// The policy a pin that names none rolls forward by, the SDK's default.
 const DEFAULT_ROLL: &str = "patch";
+/// The most missing entries one refused attempt records.
+const MOST_MISSING: usize = 16;
+/// The most bytes of a recorded entry's need.
+const NEED_BYTES: usize = 512;
+/// The most bytes of what a recorded entry's builder has.
+const HAS_BYTES: usize = 1024;
+/// What a recorded entry's builder has of a tool its probe skipped, whose reason may quote a path of the builder's user.
+pub(crate) const NOT_PROBED: &str = "not probed";
 
 /// An SDK version `x.y.znn` as its parts: `z`, the feature band, and `nn`, the patch, are the hundreds and the rest of
 /// the third number (10.0.401: band 4, patch 1); `pre` is the prerelease label after `-`, empty for a release.
@@ -494,6 +506,37 @@ pub(crate) fn lines(repo: &str, needs: &[Need], host: &str, available: &[String]
         .collect()
 }
 
+/// Adds to `missing` one entry per need of `needs`, in their order, that a builder whose SDKs are `available` lacks, each
+/// for `repo`, a pair's sibling, or `None` for the main repository: what [`lines`] says without the builder's name, the
+/// reason of a tool not probed left out, within the bounds [`record`] keeps.
+pub(crate) fn record_needs(missing: &mut Vec<MissingNeed>, repo: Option<&str>, needs: &[Need], available: &[String]) {
+    for need in needs {
+        let has = match &need.kind {
+            NeedKind::Sdk => escaped(&have(&need.kind, available)),
+            NeedKind::Tool { found } if found.starts_with("not probed (") => NOT_PROBED.to_owned(),
+            NeedKind::Tool { found } => found.clone(),
+        };
+        let lacked = MissingNeed {
+            need: need.text.clone(),
+            has,
+            repo: repo.map(str::to_owned),
+        };
+        record(missing, lacked);
+    }
+}
+
+/// Adds `lacked` to `missing`, its need cut to [`NEED_BYTES`] and what the builder has to [`HAS_BYTES`], each on a
+/// character boundary; nothing once `missing` holds [`MOST_MISSING`] entries.
+pub(crate) fn record(missing: &mut Vec<MissingNeed>, lacked: MissingNeed) {
+    if missing.len() < MOST_MISSING {
+        missing.push(MissingNeed {
+            need: first_bytes(&lacked.need, NEED_BYTES).to_owned(),
+            has: first_bytes(&lacked.has, HAS_BYTES).to_owned(),
+            repo: lacked.repo,
+        });
+    }
+}
+
 /// What a builder whose SDKs are `available` has of `kind`, as a mismatch line ends in it: for an SDK, its SDKs
 /// comma-separated, `none` when it listed none; for a tool, what its probe found.
 fn have(kind: &NeedKind, available: &[String]) -> String {
@@ -516,7 +559,12 @@ mod tests {
     use std::cell::Cell;
     use std::cmp::Ordering;
 
-    use super::{Need, NeedKind, Pin, SdkVersion, compare, have, is_dotnet_tree, lines, listed, mismatch_line, need, newest_major, pin_of, resolve};
+    use gate_state::MissingNeed;
+
+    use super::{
+        Need, NeedKind, Pin, SdkVersion, compare, have, is_dotnet_tree, lines, listed, mismatch_line, need, newest_major, pin_of, record_needs,
+        resolve,
+    };
 
     fn owned(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|text| (*text).to_owned()).collect()
@@ -895,6 +943,57 @@ mod tests {
             ["gate: remote toolchain mismatch: app needs pwsh 7.5.0 or later; builder has 7.4.1"],
             "a tool need does not read the SDK list"
         );
+    }
+
+    /// The entries [`record_needs`] adds to none for `needs` of the main repository.
+    fn recorded(needs: &[Need], available: &[&str]) -> Vec<MissingNeed> {
+        let mut missing = Vec::new();
+        record_needs(&mut missing, None, needs, &owned(available));
+        missing
+    }
+
+    #[test]
+    fn a_recorded_need_says_what_the_builder_has_and_the_sibling_it_is_for() {
+        let mut missing = recorded(&[tool("node", "none")], &[]);
+        record_needs(&mut missing, Some("lib"), &[sdk("a .NET 10 SDK")], &owned(&["8.0.425", "9.0\u{1b}"]));
+        let entry = |need: &str, has: &str, repo: Option<&str>| MissingNeed {
+            need: need.to_owned(),
+            has: has.to_owned(),
+            repo: repo.map(str::to_owned),
+        };
+        assert_eq!(
+            missing,
+            [entry("node", "none", None), entry("a .NET 10 SDK", r"8.0.425, 9.0\u{1b}", Some("lib"))],
+            "an SDK list is escaped"
+        );
+    }
+
+    #[test]
+    fn a_tool_not_probed_is_recorded_without_its_reason() {
+        let missing = recorded(&[tool("unreal 5.7 exactly", r"not probed (D:\Users\someone\ue is no folder)")], &[]);
+        assert_eq!(missing[0].has, "not probed");
+    }
+
+    #[test]
+    fn at_most_16_entries_are_recorded_over_every_repository() {
+        let needs: Vec<Need> = (0..10).map(|at| tool(&format!("tool-{at}"), "none")).collect();
+        let mut missing = recorded(&needs, &[]);
+        record_needs(&mut missing, Some("lib"), &needs, &[]);
+        assert_eq!(missing.len(), 16);
+        assert_eq!(missing[15].need, "tool-5", "the first ones stay");
+    }
+
+    #[test]
+    fn a_recorded_text_is_cut_before_the_character_that_passes_its_bound() {
+        let need = format!("{}\u{e9}", "n".repeat(511));
+        let has = format!("{}\u{e9}", "h".repeat(1023));
+        let missing = recorded(&[tool(&need, &has), sdk(&need)], &[&has]);
+        for lacked in &missing {
+            assert_eq!(lacked.need, "n".repeat(511));
+            assert_eq!(lacked.has, "h".repeat(1023));
+        }
+        let fits = recorded(&[tool(&"n".repeat(512), &"h".repeat(1024))], &[]);
+        assert_eq!((fits[0].need.len(), fits[0].has.len()), (512, 1024), "a text at its bound is whole");
     }
 
     #[test]
