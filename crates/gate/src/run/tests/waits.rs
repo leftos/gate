@@ -1139,7 +1139,8 @@ impl RemoteClient for OffTheMarker {
     }
 }
 
-/// How many hold-wait markers stand for `host` under `state`, asserting no drain marker does.
+/// How many hold-wait markers stand for `host` under `state`, asserting no drain marker does. A hold-wait marker shows
+/// that a run is waiting, not that it has looked yet.
 fn waiters(state: &Path) -> usize {
     let drains = drain::marker_stands(state, None, &mut |_, _| ()).expect("the markers can be listed");
     assert!(!drains, "a wait behind a hold holds no drain marker");
@@ -1399,7 +1400,7 @@ fn a_critical_run_behind_anothers_marker_waits_with_none_of_its_own_then_holds_i
 }
 
 /// A client whose first run call meets a second critical run of this PC, which took the builder as the first one's marker
-/// went, and whose next one runs; it is never polled.
+/// went, and whose next one runs.
 struct TakenOver<'t> {
     state: PathBuf,
     second: &'t Mutex<Option<drain::Marker>>,
@@ -1419,7 +1420,9 @@ impl RemoteClient for TakenOver<'_> {
     }
 
     fn poll_drain(&mut self, _call: &RemoteCall<'_>) -> RemoteOutcome {
-        unreachable!("a run behind a marker of this PC asks the builder nothing")
+        let standing = drain::measuring(&self.state, None, &mut |_, _| ()).expect("the markers can be listed");
+        assert_eq!(standing, None, "no poll while a marker of this PC stands");
+        RemoteOutcome::default()
     }
 }
 
@@ -1484,6 +1487,57 @@ fn a_run_behind_a_critical_run_waits_for_the_one_that_takes_over_in_the_same_sum
     );
     assert!(behind > LONG / 2, "both waits add to what the run waited before");
     assert_eq!(waited, Duration::ZERO);
+}
+
+/// The box refuses the run while the second critical run measures, and that run ends before the refusal is back.
+struct GoneByTheRefusal<'t>(TakenOver<'t>);
+
+impl RemoteClient for GoneByTheRefusal<'_> {
+    fn run(&mut self, call: &RemoteCall<'_>) -> RemoteOutcome {
+        let outcome = self.0.run(call);
+        if let Some(marker) = self.0.second.lock().expect("no test thread panicked").take() {
+            marker.end().expect("the marker is let go");
+        }
+        outcome
+    }
+
+    fn poll_drain(&mut self, call: &RemoteCall<'_>) -> RemoteOutcome {
+        self.0.poll_drain(call)
+    }
+}
+
+#[test]
+fn a_run_whose_critical_refusal_outlives_the_run_that_caused_it_asks_the_builder_then_runs() {
+    let scratch = Scratch::new("hold-gone-by-refusal");
+    let log = scratch.path().join("out.log");
+    let interrupt = Interrupt::install().expect("the console handler is installed");
+    let request = request(Slot::Heavy);
+    let call = waiting_call(&scratch, &log, interrupt);
+    let second = Mutex::new(None);
+    let mut client = GoneByTheRefusal(TakenOver {
+        state: scratch.path().to_owned(),
+        second: &second,
+        calls: 0,
+    });
+    let (mut waited, mut behind, mut run_called) = (Duration::ZERO, Duration::ZERO, false);
+    let mut console = Console::new();
+    let mut holds = unheld(&call, &mut behind);
+    let refused = holds.begin(&mut client, &call, None, &mut console);
+    let wait = SlotWait {
+        request: &request,
+        left: LONG,
+        waited: &mut waited,
+        stage: None,
+        run_called: &mut run_called,
+        kept: None,
+        pending: None,
+        emptying: None,
+        holds,
+    };
+    let ended = after_waits(&mut client, &call, refused, wait, &mut console);
+    assert_eq!(ended.expect("no Ctrl+C").outcome.fallback(), None);
+    assert_eq!(client.0.calls, 2);
+    assert_eq!(said(&console.take_notes(), &hold_line("second")), 1);
 }
 
 /// A client that notes the `name` of each run that calls the builder, which runs at once.
