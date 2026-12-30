@@ -15,7 +15,6 @@
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
 - [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
-- [ ] GATE-1361 Keep the runs on the Windows builder from using all its memory — High · Remote
 - [/] GATE-1363 Offer the Mac mini every test, format and check it can run — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
@@ -47,7 +46,6 @@
 - [ ] GATE-1102 Bound an archive's list at the writer and by its item count
 - [ ] GATE-27 Remote: remember a builder's failures per host (short backoff, loss counter)
 - [ ] GATE-1107 Cover a partial clone's sparse or ssh-promisor and alternate-store cases in the snapshot push
-- [!] GATE-21 Remote: a critical pool on the builder for timing-sensitive gates (decide after measuring)
 - [ ] GATE-18 Remote preflight: refuse with `parity` when the builder lacks a .NET workload the repo needs
 - [ ] GATE-159 Box: choose the dotnet tool restore cap from its logged times
 - [ ] GATE-195 Check git and gate push's ssh against the worktree, as the remote client checks ssh and dotnet
@@ -229,7 +227,6 @@
 - [ ] GATE-796 Check for a gone client while the Windows box preflight waits for a bare lock
 - [ ] GATE-797 Drop the installing manager's own record line before a Windows box package install
 - [ ] GATE-808 Skip the gitignored-input check-ignore call for tracked candidates
-- [ ] GATE-809 Release the worktree lock across a sync-back's transfer retry pauses
 - [ ] GATE-810 Keep a builder's outputs archive until the PC has it, so a dropped pull can be retried
 - [ ] GATE-811 Close the gitignored-input rule's edge cases: nested repos, unreadable metadata, spelled case, one check-ignore helper
 - [ ] GATE-816 Check the drain folder's protection before the prune trusts a barrier
@@ -279,7 +276,6 @@
 - [ ] GATE-934 Share the layout record's reader and one escaping rule for refused payload names
 - [ ] GATE-935 Journal which gitignored-input rule kept a run local, and the input that tripped it
 - [ ] GATE-936 Route godot-mcp's delve import run from the project folder
-- [/] GATE-937 Let one worktree's routed runs on two different builders not wait on each other's work folder
 - [ ] GATE-949 Tidy the several-pool wait's edges: a retried run's room check, early not-trying notes, one drain-marker note per builder, a non-list alsoPools
 - [ ] GATE-950 Bound git_ran's post-exit reader and feed joins on the Windows box with the forwarders' drain, saying GIT_LEFTOVER
 - [ ] GATE-951 Say the tailscale-path-not-read line only when the read is truly late, not after every routed run
@@ -337,9 +333,10 @@
 - [ ] GATE-1259 Apply carried-file marks to a routed run's PreRestore words
 - [ ] GATE-1260 Carry -s as --source in the pre-restore for verbs where it means the source
 - [/] GATE-1262 Give lanes to routed runs that bring outputs back
-  - [/] GATE-1387 Compare output files that record a root by their rewritten text
-  - [/] GATE-1388 Install outputs, and read a sent build, under the worktree lock
-  - [ ] GATE-1389 Make outputs-from name its folder and open it before an install moves a file
+  - [/] GATE-1389 Make outputs-from name its folder and open it before an install moves a file
+    - [ ] GATE-1437 Name the work folder in outputs-from and open it before an install moves a file
+    - [ ] GATE-1438 Build first when the last outputs install of the same build was cut short
+    - [ ] GATE-1439 End a local build without waiting for a routed run's work folder key
   - [ ] GATE-1390 Merge two runs' outputs by snapshot time
   - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes
   - [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back
@@ -348,10 +345,19 @@
 - [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
 - [!] GATE-1338 Route career-driver's Godot exports once its own export template is on the builder
-- [/] GATE-1340 Say in a run's log that it waits behind a builder's drain, instead of repeating the version line
 - [ ] GATE-1374 Let no write to a stalled client delay the Windows box's kill of a command past its ceiling
-- [/] GATE-1383 Settle how long a light run waits for a work folder whose holder is itself queued for a slot
 - [ ] GATE-1385 Keep a nothing-back record a routed run wrote while another build of the worktree ran
+- [ ] GATE-1402 Let a builder go at once when a critical run leaves it without running
+- [ ] GATE-1404 Keep a builder's load lines off the PC's console, in the log only
+- [ ] GATE-1406 Let a macOS builder run a command that draws in a window
+- [!] GATE-1424 Compare the Windows builder at 7 slots with 10 after a week's trial
+- [ ] GATE-1429 Choose a trial builder after the steer-offs when three or more builders can run a command
+- [ ] GATE-1431 Say in gate check that a queued warm-up waits its turn, not that it is warming
+- [ ] GATE-1433 Drop an emptied outputs list when gate remote remove empties it
+- [ ] GATE-1434 Rewrite the builder's paths in staticwebassets.runtime.json when outputs are installed
+- [!] GATE-1435 Give the Windows builder a fixed 64 GB page file at its next reboot
+- [ ] GATE-1440 Tie outputs-from's whole claim to the output globs it was made under
+- [ ] GATE-1442 Say in gate check when the last background prune sweep started
 
 ## Cutover sweep
 
@@ -415,7 +421,6 @@
 - [ ] GATE-382 Open the PC state root's folders without following links before reading, writing or deleting a file in them
 - [ ] GATE-388 Write a covered gate's marker before journaling its covered line
 - [ ] GATE-391 Remove the reserved-name files the walk tests make, so worktrees can be deleted
-- [ ] GATE-291 Keep a routed run's changes when its sync-back cannot take the worktree lock
 - [ ] GATE-393 Refuse an MSYS keeper or a box git.exe from an install the restricted token can write
 - [ ] GATE-1176 Say in route-local-runs that an engine run makes ignored state the next local run reads
 - [ ] GATE-394 Keep the suite's box cases independent of whether this PC's Git is an admin install
@@ -515,6 +520,9 @@
 - [ ] GATE-1314 Start gate.exe without loading user32 through ole32
 - [ ] GATE-1316 Keep a stop marker that another job's stop would overwrite on the Unix box
 - [ ] GATE-1372 Fall back here when a partial clone cannot give git write-tree an object
+- [ ] GATE-1395 Split or map the oversized remote, router and suite files agents re-read
+- [ ] GATE-1425 Count the queue and an unreadable claim in an unknown builder's wait
+- [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
 
 ## Design files
 
