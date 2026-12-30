@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use gate_state::{KernelObject, StateRoot};
 use gate_win32::NamedMutex;
+use jiff::Timestamp;
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::routing::{heavy_words_with_limit, routed_case};
 use crate::store_files::{
@@ -434,6 +435,33 @@ fn a_cwd_outside_git_keys_on_its_full_path() {
 
     let path = shown(&outside.0).replace('\\', "/").to_ascii_lowercase();
     assert_eq!(keys(&case), [format!("local::{path}{QUICK_KEY}")]);
+}
+
+#[test]
+fn a_rebuild_files_a_deleted_pair_s_runs_under_their_own_repo() {
+    let case = Case::new("durations-rebuild-pair");
+    // Outside every worktrees folder, so the pair's is the one that places the path.
+    let dev = Outside(std::env::temp_dir().join(format!("gate-durations-pair-{}", std::process::id())));
+    drop(fs::remove_dir_all(&dev.0));
+    fs::create_dir_all(dev.0.join("sibling").join(".git")).expect("a main checkout can be made");
+    let gone = shown(&dev.0.join("main.wt").join("slug").join("sibling"));
+    let released = json!({
+        "v": 1,
+        "time": Timestamp::now().to_string(),
+        "event": "release",
+        "pid": 4242,
+        "kind": "light",
+        "cwd": gone,
+        "command": "cargo build",
+        "verdict": "passed",
+        "wallSeconds": 10.0,
+    });
+    fs::write(case.root().join("events.jsonl"), format!("{released}\n")).expect("the journal can be seeded");
+
+    passing(case.gate(&run_words("out.log", &[], &QUICK)));
+
+    let filed = keys(&case);
+    assert!(filed.contains(&"local::sibling | cargo build".to_owned()), "{filed:?}");
 }
 
 #[test]

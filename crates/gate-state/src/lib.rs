@@ -40,14 +40,15 @@ pub use drain::{PowerShellGate, PowerShellGates, PowerShellHold, PowerShellSlot,
 #[doc(hidden)]
 pub use duration_rebuild::write_store;
 pub use duration_rebuild::{
-    REBUILDING_FILE, RebuildOwner, RebuildReads, Rebuilt, Swap, Swapped, abandon_rebuild, begin_rebuild, rebuild_store, rebuilding_path, swap_rebuilt,
+    REBUILDING_FILE, RebuildOwner, RebuildReads, Rebuilt, Swap, SwapBy, Swapped, abandon_rebuild, begin_rebuild, rebuild_store, rebuilding_path,
+    swap_rebuilt,
 };
 pub use duration_shards::{
     RebuildReason, Recorded, Shard, StoreError, StoreRead, StoreReadError, StoreWriteError, read_all_shards, read_store, record_run, shard_path,
     store_folder,
 };
 pub use durations::{
-    DurationKey, DurationStore, Estimate, KEY_VERSION, KeyHistory, KeyInputs, KeyPlace, NormalizedCommand, Sample, duration_key,
+    Beside, DurationKey, DurationStore, Estimate, KEY_VERSION, KeyHistory, KeyInputs, KeyPlace, NormalizedCommand, Sample, duration_key,
     normalize_for_durations, place_by_shape,
 };
 pub use journal::{CommandSummary, History, HistoryRun, JournalCache, ReadWindow, RemoteTake, RunState, normalize_command, split_words};

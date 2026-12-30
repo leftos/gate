@@ -80,7 +80,7 @@ impl KeyPlace {
         }
     }
 
-    fn worktree_root(&self) -> Option<&str> {
+    pub(crate) fn worktree_root(&self) -> Option<&str> {
         match self {
             KeyPlace::InGit { worktree_root, .. } => Some(worktree_root),
             KeyPlace::OutsideGit { .. } => None,
@@ -88,21 +88,54 @@ impl KeyPlace {
     }
 }
 
+/// A component after a slug folder that may be a paired repository's worktree, as [`place_by_shape`] asks about it. Every
+/// path has `/` between its components.
+#[derive(Clone, Copy, Debug)]
+pub struct Beside<'a> {
+    /// The folder that holds the worktrees folder.
+    pub parent: &'a str,
+    /// The repository the worktrees folder is named for.
+    pub repo: &'a str,
+    /// The slug folder's full path.
+    pub slug_folder: &'a str,
+    /// The component after the slug.
+    pub component: &'a str,
+}
+
 /// Where a folder git cannot place sits, by its path's shape: a path with a component `{repo}.wt` (the extension in
-/// any case) followed by a slug is in repo `{repo}`, at the components after the slug, under the worktree root that
-/// ends at the slug; any other path is outside git.
+/// any case) followed by a slug is in a worktree, and any other path is outside git.
+///
+/// The slug folder of paired worktrees holds one worktree per repository, so when `is_paired` says the component after the
+/// slug is such a worktree ([`Beside`]), the path is in the component's repository, under the worktree root that ends at
+/// the component. Else it is in repo `{repo}`, under the worktree root
+/// that ends at the slug. The key's sub-folder is what follows the worktree root.
 #[must_use]
-pub fn place_by_shape(cwd: &str) -> KeyPlace {
+pub fn place_by_shape(cwd: &str, is_paired: impl Fn(&Beside<'_>) -> bool) -> KeyPlace {
     let components: Vec<&str> = cwd.split(['/', '\\']).collect();
     let worktrees = components.iter().position(|component| is_worktrees_folder(component));
     if let Some(at) = worktrees
         && components.get(at + 1).is_some_and(|slug| !slug.is_empty())
     {
         let folder = components[at];
+        let named = &folder[..folder.len() - ".wt".len()];
+        let (parent, slug_folder) = (components[..at].join("/"), components[..=at + 1].join("/"));
+        let paired = components.get(at + 2).filter(|component| {
+            let beside = Beside {
+                parent: &parent,
+                repo: named,
+                slug_folder: &slug_folder,
+                component,
+            };
+            !component.is_empty() && is_paired(&beside)
+        });
+        let (repo, root_end) = match paired {
+            Some(name) => (*name, at + 2),
+            None => (named, at + 1),
+        };
         return KeyPlace::InGit {
-            repo: folder[..folder.len() - ".wt".len()].to_owned(),
-            sub: components[at + 2..].join("/"),
-            worktree_root: components[..=at + 1].join("/"),
+            repo: repo.to_owned(),
+            sub: components[root_end + 1..].join("/"),
+            worktree_root: components[..=root_end].join("/"),
         };
     }
     KeyPlace::OutsideGit { cwd: cwd.to_owned() }

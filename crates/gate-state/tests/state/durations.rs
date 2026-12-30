@@ -13,10 +13,10 @@ use std::time::Duration;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use gate_state::{
-    DurationKey, DurationStore, Held, JournalEvent, JournalIdentity, JournalLock, KEY_VERSION, KeyInputs, KeyPlace, LockError, RebuildOwner,
-    RebuildReads, RebuildReason, Recorded, RemoteTag, RunFacts, RunTrace, StoreError, StoreRead, StoreReadError, Swapped, Verdict, append_line_then,
-    archive_rolled_journal, begin_rebuild, duration_key, journal_line, normalize_for_durations, place_by_shape, read_all_shards, read_store,
-    rebuild_store, rebuilding_path, record_run, shard_path, store_folder, swap_rebuilt, write_store,
+    Beside, DurationKey, DurationStore, Held, JournalEvent, JournalIdentity, JournalLock, KEY_VERSION, KeyInputs, KeyPlace, LockError, RebuildOwner,
+    RebuildReads, RebuildReason, Recorded, RemoteTag, RunFacts, RunTrace, StoreError, StoreRead, StoreReadError, SwapBy, Swapped, Verdict,
+    append_line_then, archive_rolled_journal, begin_rebuild, duration_key, journal_line, normalize_for_durations, place_by_shape, read_all_shards,
+    read_store, rebuild_store, rebuilding_path, record_run, shard_path, store_folder, swap_rebuilt, write_store,
 };
 use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
@@ -879,7 +879,7 @@ fn odd_release_values_are_not_samples() {
         &[line("bogus", "1.0"), line("passed", "null"), line("unknown", "1.0")],
     );
 
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
     assert_eq!(
         rebuilt.store.keys().count(),
@@ -943,8 +943,8 @@ fn an_unknown_format_or_key_version_asks_for_a_rebuild() {
         let error = invalid(&root).expect("a shard of another version does not read");
 
         assert_eq!(error.reason, reason);
-        let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
-        let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+        let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
+        let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
         assert_eq!(swap.outcome, Swapped::Replaced);
         assert_eq!(current(&root), Some(DurationStore::new()), "the rebuild replaces it");
     }
@@ -990,8 +990,8 @@ fn a_newer_key_version_is_left_alone() {
     assert_eq!(read_store(&root, &key), StoreRead::Newer, "no history, no rebuild and nothing to say");
     assert_eq!(record_run(&root, &key, ts(NOW), &passed(1.0), false), Ok(Recorded::Newer));
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
+    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!(
         swap.outcome,
@@ -1132,6 +1132,11 @@ fn write_archive(root: &Path, name: &str, lines: &[String]) {
     encoder.finish().expect("the archive can be finished");
 }
 
+/// The main-checkout check of a rebuild test whose folders have no repository beside their worktrees.
+pub fn no_pair(_: &Beside<'_>) -> bool {
+    false
+}
+
 /// The git lookup of the rebuild tests: the worktree root and one folder under it are in the repo; git places nothing
 /// else, as for a folder that no longer exists.
 pub fn lookup(cwd: &Path) -> Option<KeyPlace> {
@@ -1182,7 +1187,7 @@ fn rebuild_reads_the_live_journal_and_the_archive() {
         ],
     );
 
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
     let build = rebuilt.store.history("local::repo | cargo build").expect("the local build has a history");
     assert_eq!(
@@ -1221,7 +1226,7 @@ fn a_rebuild_files_a_cold_release_line_apart() {
     };
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0), cold.line()]);
 
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
     let routed = rebuilt
         .store
@@ -1289,7 +1294,7 @@ fn a_release_s_trace_fields_neither_fail_its_parse_nor_change_what_is_filed() {
     assert!(line.contains(r#""children":"#), "the line carries the trace: {line}");
     write_lines(&root.join("events.jsonl"), &[line, build_at("2026-10-03T02:00:00Z", 12.0)]);
 
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
     assert_eq!(rebuilt.notes, Vec::<String>::new(), "every release line parses");
     let build = rebuilt.store.history("local::repo | cargo build").expect("the local build has a history");
@@ -1318,7 +1323,7 @@ fn rebuild_keys_a_removed_worktree_by_its_path_shape() {
         ],
     );
 
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
     assert_eq!(
         rebuilt.store.keys().collect::<Vec<_>>(),
@@ -1326,7 +1331,7 @@ fn rebuild_keys_a_removed_worktree_by_its_path_shape() {
     );
     assert!(rebuilt.notes.is_empty(), "{:?}", rebuilt.notes);
     assert_eq!(
-        place_by_shape("X:/work/gone.wt/old-slug"),
+        place_by_shape("X:/work/gone.wt/old-slug", no_pair),
         KeyPlace::InGit {
             repo: "gone".to_owned(),
             sub: String::new(),
@@ -1334,12 +1339,44 @@ fn rebuild_keys_a_removed_worktree_by_its_path_shape() {
         }
     );
     assert_eq!(
-        place_by_shape("X:/work/gone.wt"),
+        place_by_shape("X:/work/gone.wt", no_pair),
         KeyPlace::OutsideGit {
             cwd: "X:/work/gone.wt".to_owned()
         },
         "a worktrees folder with no slug after it is not a worktree"
     );
+}
+
+#[test]
+fn a_path_is_placed_by_the_repository_beside_its_worktrees_folder() {
+    let is_paired = |beside: &Beside<'_>| beside.parent == "X:/dev" && matches!(beside.component, "yaat" | "yaat-server");
+    let in_git = |repo: &str, sub: &str, worktree_root: &str| KeyPlace::InGit {
+        repo: repo.to_owned(),
+        sub: sub.to_owned(),
+        worktree_root: worktree_root.to_owned(),
+    };
+    let cases = [
+        ("X:/dev/yaat.wt/a/yaat", in_git("yaat", "", "X:/dev/yaat.wt/a/yaat")),
+        ("X:/dev/yaat.wt/a/yaat/src", in_git("yaat", "src", "X:/dev/yaat.wt/a/yaat")),
+        ("X:/dev/yaat.wt/a/yaat-server", in_git("yaat-server", "", "X:/dev/yaat.wt/a/yaat-server")),
+        ("X:/dev/yaat.wt/a/src", in_git("yaat", "src", "X:/dev/yaat.wt/a")),
+        ("X:/dev/yaat.wt/a/", in_git("yaat", "", "X:/dev/yaat.wt/a")),
+        (
+            r"X:\dev\yaat.wt\a\yaat-server\crates\b",
+            in_git("yaat-server", "crates/b", "X:/dev/yaat.wt/a/yaat-server"),
+        ),
+        ("X:/dev/yaat.WT/a/yaat/src", in_git("yaat", "src", "X:/dev/yaat.WT/a/yaat")),
+        (
+            "X:/dev/other/a/yaat",
+            KeyPlace::OutsideGit {
+                cwd: "X:/dev/other/a/yaat".to_owned(),
+            },
+        ),
+    ];
+
+    for (cwd, expected) in cases {
+        assert_eq!(place_by_shape(cwd, is_paired), expected, "{cwd}");
+    }
 }
 
 #[test]
@@ -1354,7 +1391,7 @@ fn rebuild_skips_archives_older_than_the_window() {
         &[local_release("2026-09-18T00:00:00Z", ROOT, "cargo stale-key", passed(3.0)).line()],
     );
 
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
     assert_eq!(
         rebuilt.store.keys().collect::<Vec<_>>(),
@@ -1379,14 +1416,14 @@ fn rebuild_survives_a_roll_between_its_reads() {
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-02T04:00:00Z", 14.0)]);
     reads.rolled();
     reads.archives(ts(NOW));
-    let rebuilt = reads.finish(Some(TEMP), ts(NOW), lookup);
+    let rebuilt = reads.finish(Some(TEMP), ts(NOW), lookup, no_pair);
 
     assert_eq!(
         walls_of(&rebuilt.store, "local::repo | cargo build"),
         [5.0, 10.0, 12.0],
         "every line read before the roll, each once"
     );
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
     assert_eq!(swap.outcome, Swapped::Replaced);
     let swapped = current(&root).expect("the swapped store is current");
     assert_eq!(
@@ -1400,19 +1437,19 @@ fn rebuild_survives_a_roll_between_its_reads() {
 fn rebuild_swap_is_skipped_when_the_store_was_written_meanwhile() {
     let root = fresh_dir("durations_rebuild_swap");
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     let mut meanwhile = DurationStore::new();
     meanwhile.record(&local_key("cargo test"), ts(NOW), &passed(3.0), false);
     write_store(&root, &meanwhile).expect("another gate's store can be written");
 
-    let kept = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let kept = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!((kept.outcome, kept.notes.len()), (Swapped::Kept, 0));
     assert_eq!(current(&root), Some(meanwhile), "the store written meanwhile is kept");
 
     fs::remove_dir_all(store_folder(&root)).expect("the store can be removed");
     append_journal(&root, &build_at("2026-10-03T02:00:00Z", 11.0));
-    let replaced = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let replaced = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
     assert_eq!(replaced.outcome, Swapped::Replaced);
     let swapped = current(&root).expect("the rebuilt store is current");
     assert_eq!(
@@ -1421,7 +1458,7 @@ fn rebuild_swap_is_skipped_when_the_store_was_written_meanwhile() {
         "a missing store is made of the rebuilt one with the runs released since"
     );
 
-    let busy = swap_rebuilt(&root, &FakeLock::Busy, &rebuilt, ts(NOW), ME);
+    let busy = swap_rebuilt(&root, &FakeLock::Busy, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair);
     assert!(matches!(busy, Err(StoreError::Lock(_))), "a lock not taken swaps nothing: {busy:?}");
     assert_eq!(current(&root), Some(swapped), "the store is left as it was");
 }
@@ -1437,14 +1474,24 @@ fn roll(root: &Path, at: Timestamp) {
 fn two_rolls_between_the_rebuild_and_its_swap_lose_nothing() {
     let root = fresh_dir("durations_two_rolls_before_the_swap");
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     append_journal(&root, &build_at("2026-10-03T02:00:00Z", 11.0));
     roll(&root, ts(NOW) + SignedDuration::from_mins(1));
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T03:00:00Z", 12.0)]);
     roll(&root, ts(NOW) + SignedDuration::from_mins(2));
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T04:00:00Z", 13.0)]);
 
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW) + SignedDuration::from_mins(3), ME).expect("the swap runs");
+    let swap = swap_rebuilt(
+        &root,
+        &FakeLock::Free,
+        &rebuilt,
+        SwapBy {
+            now: ts(NOW) + SignedDuration::from_mins(3),
+            owner: ME,
+        },
+        &no_pair,
+    )
+    .expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Replaced);
     let swapped = current(&root).expect("the swapped store is current");
@@ -1459,12 +1506,12 @@ fn two_rolls_between_the_rebuild_and_its_swap_lose_nothing() {
 fn a_roll_whose_new_journal_outgrows_the_old_offset_is_seen() {
     let root = fresh_dir("durations_roll_outgrows_offset");
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     roll(&root, ts(NOW) + SignedDuration::from_mins(1));
     let padding = format!(r#"{{"v":1,"event":"queue","pad":"{}"}}"#, "x".repeat(4000));
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T02:00:00Z", 12.0), padding]);
 
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Replaced);
     let swapped = current(&root).expect("the swapped store is current");
@@ -1484,7 +1531,7 @@ fn rebuild_store_reads_newest_first() {
     write_lines(&root.join("events.1.jsonl"), std::slice::from_ref(&torn));
     write_lines(&root.join("events.jsonl"), std::slice::from_ref(&torn));
 
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
     let archive = root.join("archive");
     let files = [
@@ -1507,10 +1554,20 @@ fn rebuild_store_reads_newest_first() {
 fn a_swap_prunes_keys_outside_the_window() {
     let root = fresh_dir("durations_swap_prunes");
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     assert_eq!(rebuilt.store.keys().count(), 1);
 
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, days_before_now(-15), ME).expect("the swap runs");
+    let swap = swap_rebuilt(
+        &root,
+        &FakeLock::Free,
+        &rebuilt,
+        SwapBy {
+            now: days_before_now(-15),
+            owner: ME,
+        },
+        &no_pair,
+    )
+    .expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Replaced);
     assert_eq!(
@@ -1540,7 +1597,7 @@ fn a_run_released_during_a_rebuild_from_a_main_checkout_subfolder_keys_by_its_re
             local_release("2026-10-03T01:30:00Z", "X:/work/repo/vendor/lib", "cargo build", passed(20.0)).line(),
         ],
     );
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), main_checkout);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), main_checkout, no_pair);
     append_journal(
         &root,
         &local_release("2026-10-03T02:00:00Z", r"x:\Work\Repo\crates\new", "cargo build", passed(11.0)).line(),
@@ -1554,7 +1611,7 @@ fn a_run_released_during_a_rebuild_from_a_main_checkout_subfolder_keys_by_its_re
         &local_release("2026-10-03T04:00:00Z", "X:/work/repository", "cargo build", passed(31.0)).line(),
     );
 
-    swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     let swapped = current(&root).expect("the swapped store is current");
     assert_eq!(walls_of(&swapped, "local::repo/crates/new | cargo build"), [11.0]);
@@ -1597,13 +1654,13 @@ fn a_store_that_cannot_be_opened_is_no_history_without_a_rebuild() {
 fn a_release_written_during_a_rebuild_is_in_the_swapped_store() {
     let root = fresh_dir("durations_release_during_rebuild");
     write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     append_journal(
         &root,
         &local_release("2026-10-03T02:00:00Z", "X:/work/repo.wt/slug/crates/new", "cargo build", passed(11.0)).line(),
     );
 
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Replaced);
     let swapped = current(&root).expect("the swapped store is current");
@@ -1613,6 +1670,23 @@ fn a_release_written_during_a_rebuild_is_in_the_swapped_store() {
         [11.0],
         "a folder the rebuild did not place is placed by its path's shape"
     );
+}
+
+#[test]
+fn a_run_released_in_a_paired_worktree_is_not_filed_under_its_slug_s_root() {
+    let root = fresh_dir("durations_pair_under_a_slug_root");
+    write_lines(&root.join("events.jsonl"), &[build_at("2026-10-03T01:00:00Z", 10.0)]);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
+    append_journal(
+        &root,
+        &local_release("2026-10-03T02:00:00Z", "X:/work/repo.wt/slug/other/src", "cargo build", passed(11.0)).line(),
+    );
+    let other = |beside: &Beside<'_>| beside.component == "other";
+
+    swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &other).expect("the swap runs");
+
+    let swapped = current(&root).expect("the swapped store is current");
+    assert_eq!(walls_of(&swapped, "local::other/src | cargo build"), [11.0]);
 }
 
 fn marker(root: &Path) -> Value {
@@ -1642,8 +1716,8 @@ fn a_second_rebuild_waits_on_a_live_marker() {
     assert!(!second, "a live marker means another gate rebuilds");
     assert_eq!(asked, Some((100, 1_000)));
     assert_eq!(marker(&root), json!({"pid": 100, "start": 1000}));
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
-    swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), first).expect("the swap runs");
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
+    swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: first }, &no_pair).expect("the swap runs");
     assert!(!rebuilding_path(&root).exists(), "the swap removes its own marker");
     assert!(begin_rebuild(&root, &FakeLock::Free, gate(200, 2_000), |_, _| true).expect("a rebuild may begin again"));
 }
@@ -1780,9 +1854,9 @@ fn a_marker_is_never_read_empty_by_a_second_gate() {
 fn a_swap_that_cannot_take_the_lock_removes_its_marker() {
     let root = fresh_dir("durations_swap_busy_removes_marker");
     assert!(begin_rebuild(&root, &FakeLock::Free, ME, |_, _| true).expect("the marker can be made"));
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
-    let swap = swap_rebuilt(&root, &FakeLock::Busy, &rebuilt, ts(NOW), ME);
+    let swap = swap_rebuilt(&root, &FakeLock::Busy, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair);
 
     assert!(matches!(swap, Err(StoreError::Lock(_))), "{swap:?}");
     assert!(!rebuilding_path(&root).exists(), "the gate lets the rebuild go to another");
@@ -1791,10 +1865,10 @@ fn a_swap_that_cannot_take_the_lock_removes_its_marker() {
 #[test]
 fn a_swap_leaves_a_marker_another_gate_took_over() {
     let root = fresh_dir("durations_swap_leaves_other_marker");
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     assert!(begin_rebuild(&root, &FakeLock::Free, gate(2, 20), |_, _| false).expect("another gate marks the rebuild"));
 
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Replaced);
     assert_eq!(marker(&root), json!({"pid": 2, "start": 20}), "another gate's marker is left");

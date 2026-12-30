@@ -7,12 +7,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use gate_state::{
-    DurationKey, DurationStore, Held, JournalLock, KeyInputs, KeyPlace, LockError, RebuildReason, Recorded, RunFacts, StoreError, StoreRead, Swapped,
-    Verdict, read_all_shards, read_store, rebuild_store, record_run, root_hash, shard_path, store_folder, swap_rebuilt, write_store,
+    DurationKey, DurationStore, Held, JournalLock, KeyInputs, KeyPlace, LockError, RebuildReason, Recorded, RunFacts, StoreError, StoreRead, SwapBy,
+    Swapped, Verdict, read_all_shards, read_store, rebuild_store, record_run, root_hash, shard_path, store_folder, swap_rebuilt, write_store,
 };
 use serde_json::Value;
 
-use crate::durations::{ME, NOW, ROOT, TEMP, append_journal, failed, local_release, lookup, passed, write_lines};
+use crate::durations::{ME, NOW, ROOT, TEMP, append_journal, failed, local_release, lookup, no_pair, passed, write_lines};
 use crate::journal_write::{FakeLock, LOCK_NAME, fresh_dir};
 use crate::support::ts;
 
@@ -290,7 +290,7 @@ fn a_rebuild_files_failed_runs_as_live_filing_does() {
     }
     write_lines(&rebuilt_root.join("events.jsonl"), &lines);
 
-    let rebuilt = rebuild_store(&rebuilt_root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&rebuilt_root, Some(TEMP), ts(NOW), lookup, no_pair);
 
     let two = key_on(None, "cargo nextest run -E two");
     assert_eq!(
@@ -399,11 +399,11 @@ fn a_whole_rebuild_goes_in_with_the_runs_released_since_and_leaves_no_stage() {
     let stage = root.join(format!("durations-2.{}.tmp", ME.pid));
     fs::create_dir_all(&stage).expect("an old stage can be made");
     fs::write(stage.join("stray.json"), "stray").expect("an old stage can hold a file");
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     append_journal(&root, &local_release("2026-10-03T02:00:00Z", ROOT, &command, passed(2.0)).line());
     let during = || assert!(!store_folder(&root).exists(), "the store is not there before it is whole");
 
-    let swap = swap_rebuilt(&root, &LockAfter(during), &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let swap = swap_rebuilt(&root, &LockAfter(during), &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Replaced);
     assert_eq!(walls(&root, &key), [[1.0, 2.0], [1.0, 2.0]]);
@@ -414,9 +414,9 @@ fn a_whole_rebuild_goes_in_with_the_runs_released_since_and_leaves_no_stage() {
 #[test]
 fn a_busy_lock_leaves_no_stage_folder() {
     let root = fresh_dir("duration_shards_busy_lock");
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
 
-    let swap = swap_rebuilt(&root, &FakeLock::Busy, &rebuilt, ts(NOW), ME);
+    let swap = swap_rebuilt(&root, &FakeLock::Busy, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair);
 
     assert!(matches!(swap, Err(StoreError::Lock(_))), "{swap:?}");
     assert_eq!(entries(&root), Vec::<String>::new());
@@ -426,13 +426,13 @@ fn a_busy_lock_leaves_no_stage_folder() {
 fn a_store_that_came_during_a_whole_rebuild_is_kept_even_with_a_torn_shard() {
     let root = fresh_dir("duration_shards_came_meanwhile");
     let key = filtered_key(false).1;
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     let came = || {
         write_runs(&root, &[&key]);
         fs::write(shard_path(&root, key.family_shard()), "torn").expect("a shard can be torn");
     };
 
-    let swap = swap_rebuilt(&root, &LockAfter(came), &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let swap = swap_rebuilt(&root, &LockAfter(came), &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Kept, "a folder that is there is never swapped");
     assert_eq!(entries(&root), ["durations-2"]);
@@ -492,10 +492,10 @@ fn a_corrupt_family_shard_is_repaired_alone_with_each_run_counted_once() {
         "another command's shards still serve"
     );
 
-    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup);
+    let rebuilt = rebuild_store(&root, Some(TEMP), ts(NOW), lookup, no_pair);
     assert!(matches!(release("2026-10-03T03:00:00Z", 3.0), Ok(Recorded::NeedsRebuild(_))));
     let mut before = files(&root);
-    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, ts(NOW), ME).expect("the swap runs");
+    let swap = swap_rebuilt(&root, &FakeLock::Free, &rebuilt, SwapBy { now: ts(NOW), owner: ME }, &no_pair).expect("the swap runs");
 
     assert_eq!(swap.outcome, Swapped::Replaced);
     assert_eq!(walls(&root, &key), [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]], "each run once in each key");

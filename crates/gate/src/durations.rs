@@ -2,6 +2,10 @@
 //! takes a slot, its release filed in the durations store in the hold of its `release` line, and what of the store
 //! its reads found missing or corrupt rebuilt from the journal once the run has released.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,9 +15,9 @@ use gate_router::Place;
 pub(crate) use gate_router::balance::span_text;
 use gate_router::balance::{in_minutes, span_in};
 use gate_state::{
-    DurationKey, DurationStore, Estimate, JournalLock, KeyInputs, KeyPlace, RebuildOwner, RebuildReason, Rebuilt, Recorded, RunFacts, StoreError,
-    StoreRead, StoreReadError, abandon_rebuild, begin_rebuild, duration_key, place_by_shape, read_all_shards, read_store, rebuild_store, record_run,
-    store_folder, swap_rebuilt,
+    Beside, DurationKey, DurationStore, Estimate, JournalLock, KeyInputs, KeyPlace, RebuildOwner, RebuildReason, Rebuilt, Recorded, RunFacts,
+    StoreError, StoreRead, StoreReadError, SwapBy, abandon_rebuild, begin_rebuild, duration_key, place_by_shape, read_all_shards, read_store,
+    rebuild_store, record_run, store_folder, swap_rebuilt,
 };
 use gate_win32::Interrupt;
 use jiff::Timestamp;
@@ -211,7 +215,7 @@ impl GitLimits {
     fn place_or_shape(self, cwd: &str) -> KeyPlace {
         let folder = Path::new(cwd);
         let placed = Git::find(folder).ok().and_then(|git| self.place(&git, folder, None));
-        placed.unwrap_or_else(|| place_by_shape(cwd))
+        placed.unwrap_or_else(|| place_by_shape(cwd, is_paired_on_disk))
     }
 
     /// Where git places `folder`, asked as the routing decision asks it ([`route::read_place`]), the call ended when
@@ -232,6 +236,86 @@ impl GitLimits {
 /// the git limit of `seams`, or by its path's shape when git does not place it.
 pub(crate) fn folder_place(cwd: &str, seams: &TestSeams) -> KeyPlace {
     GitLimits::of(seams).place_or_shape(cwd)
+}
+
+/// What a path holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    Nothing,
+    Folder,
+    /// Anything else, a path that cannot be read included.
+    Other,
+}
+
+/// What the disk holds at `path`.
+fn found(path: &str) -> Found {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Found::Folder,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Found::Nothing,
+        Ok(_) | Err(_) => Found::Other,
+    }
+}
+
+/// The paths that say whether `beside` is paired: the slug folder's `.git`, the neighbour's `.git`, and the repository's
+/// own folder of the component's name.
+fn pair_paths(beside: &Beside<'_>) -> [String; 3] {
+    let Beside {
+        parent,
+        repo,
+        slug_folder,
+        component,
+    } = beside;
+    [
+        format!("{slug_folder}/.git"),
+        format!("{parent}/{component}/.git"),
+        format!("{parent}/{repo}/{component}"),
+    ]
+}
+
+/// Whether `beside` is a paired repository's worktree, by what `look` says its paths hold: its component names a main
+/// checkout beside the worktrees folder, the folder's own repository has nothing of that name, and the slug folder is
+/// no worktree itself.
+fn is_paired(beside: &Beside<'_>, look: impl Fn(&str) -> Found) -> bool {
+    let [slug_git, neighbour_git, own] = pair_paths(beside);
+    look(&slug_git) == Found::Nothing && look(&neighbour_git) == Found::Folder && look(&own) == Found::Nothing
+}
+
+/// [`is_paired`] by what the disk holds.
+fn is_paired_on_disk(beside: &Beside<'_>) -> bool {
+    is_paired(beside, found)
+}
+
+/// The pairing questions of one rebuild: each path is looked at once.
+struct Pairings<L> {
+    look: L,
+    looked: RefCell<HashMap<String, Found>>,
+}
+
+impl<L: Fn(&str) -> Found> Pairings<L> {
+    fn new(look: L) -> Pairings<L> {
+        Pairings {
+            look,
+            looked: RefCell::default(),
+        }
+    }
+
+    /// [`is_paired`], looking at what was not looked at before.
+    fn asked(&self, beside: &Beside<'_>) -> bool {
+        is_paired(beside, |path| {
+            *self.looked.borrow_mut().entry(path.to_owned()).or_insert_with(|| (self.look)(path))
+        })
+    }
+
+    /// [`is_paired`] by what was looked at before, with no look at the disk, for the swap under the journal lock: no for
+    /// a neighbour or a folder of the repository not looked at. A slug folder not looked at holds no `.git`, so one
+    /// slug's answer serves the others.
+    fn known(&self, beside: &Beside<'_>) -> bool {
+        let looked = self.looked.borrow();
+        let [slug_git, neighbour_git, own] = pair_paths(beside);
+        looked.get(&slug_git).is_none_or(|found| *found == Found::Nothing)
+            && looked.get(&neighbour_git) == Some(&Found::Folder)
+            && looked.get(&own) == Some(&Found::Nothing)
+    }
 }
 
 /// The system temp root, whose paths a command word loses in a key; `None` when it is empty.
@@ -406,7 +490,7 @@ impl RunDurations {
         let limits = GitLimits::of(seams);
         let folder = match placed {
             Placed::Asked(Some(place)) => from_route(place),
-            Placed::Asked(None) => place_by_shape(run.cwd),
+            Placed::Asked(None) => place_by_shape(run.cwd, is_paired_on_disk),
             Placed::NotAsked => limits.place_or_shape(run.cwd),
         };
         RunDurations {
@@ -513,14 +597,16 @@ impl RunDurations {
             return;
         }
         let key_place = |folder: &Path| (!stopped() && folder.is_dir()).then(|| place(folder)).flatten();
-        let rebuilt = rebuild_store(&self.root, self.temp_root.as_deref(), Timestamp::now(), key_place);
+        let pairs = Pairings::new(found);
+        let asked = |beside: &Beside<'_>| pairs.asked(beside);
+        let rebuilt = rebuild_store(&self.root, self.temp_root.as_deref(), Timestamp::now(), key_place, asked);
         if stopped() {
             if let Some(note) = abandon_rebuild(&self.root, self.owner) {
                 console.err(&format!("gate: {note}"));
             }
             return;
         }
-        self.swap_in(lock, &rebuilt, console);
+        self.swap_in(lock, &rebuilt, &|beside| pairs.known(beside), console);
     }
 
     /// Whether this run rebuilds the store: a read of it asked for a rebuild and none was claimed yet, the store is
@@ -546,11 +632,15 @@ impl RunDurations {
 
     /// Says what the rebuild's reads had to say, then swaps `rebuilt` in under `lock`, saying what the swap had to say
     /// and a store it could not write; a swap that cannot take `lock` leaves the rebuild to a later run.
-    fn swap_in(&mut self, lock: &impl JournalLock, rebuilt: &Rebuilt, console: &mut Console) {
+    fn swap_in(&mut self, lock: &impl JournalLock, rebuilt: &Rebuilt, is_paired: &dyn Fn(&Beside<'_>) -> bool, console: &mut Console) {
         for note in &rebuilt.notes {
             console.err(&format!("gate: {note}"));
         }
-        match swap_rebuilt(&self.root, lock, rebuilt, Timestamp::now(), self.owner) {
+        let by = SwapBy {
+            now: Timestamp::now(),
+            owner: self.owner,
+        };
+        match swap_rebuilt(&self.root, lock, rebuilt, by, is_paired) {
             Ok(swap) => {
                 for note in &swap.notes {
                     console.err(&format!("gate: {note}"));
@@ -605,15 +695,15 @@ impl Filing {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use gate_router::Place;
     use gate_state::{
-        DurationKey, DurationStore, Estimate, Held, JournalLock, KeyInputs, KeyPlace, LockError, RebuildOwner, RunFacts, Verdict, duration_key,
-        place_by_shape, rebuilding_path, store_folder, write_store,
+        Beside, DurationKey, DurationStore, Estimate, Held, JournalLock, KeyInputs, KeyPlace, LockError, RebuildOwner, RunFacts, Verdict,
+        duration_key, place_by_shape, rebuilding_path, store_folder, write_store,
     };
     use jiff::{SignedDuration, Timestamp};
     use serde_json::json;
@@ -621,8 +711,9 @@ mod tests {
     use gate_args::Ceiling;
 
     use super::{
-        GitLimits, Learned, LocalUsual, Resolved, RunDurations, Said, StoreSeen, Usual, builder_durations, ceiling_hint, expected_line, from_route,
-        hang_hint, local_p50, local_usual, raised_ceiling_line, resolve_ceiling, routed_usual, span_in, span_text, temp_root,
+        Found, GitLimits, Learned, LocalUsual, Pairings, Resolved, RunDurations, Said, StoreSeen, Usual, builder_durations, ceiling_hint,
+        expected_line, from_route, hang_hint, is_paired, local_p50, local_usual, raised_ceiling_line, resolve_ceiling, routed_usual, span_in,
+        span_text, temp_root,
     };
     use crate::console::Console;
 
@@ -668,6 +759,68 @@ mod tests {
             Duration::from_secs(30),
             "a drain above the limit still wins"
         );
+    }
+
+    /// What a disk holds: the main checkouts of `gate`, `foo`, `yaat` and `yaat-server` in `X:/dev`, a folder `gate` of
+    /// `game-dev-tools` and one `foo` of `foo`, and the `.git` file of the single worktree `yaat.wt/single`.
+    fn seeded_disk(path: &str) -> Found {
+        match path {
+            "X:/dev/gate/.git"
+            | "X:/dev/foo/.git"
+            | "X:/dev/yaat/.git"
+            | "X:/dev/yaat-server/.git"
+            | "X:/dev/game-dev-tools/gate"
+            | "X:/dev/foo/foo" => Found::Folder,
+            "X:/dev/yaat.wt/single/.git" => Found::Other,
+            _ => Found::Nothing,
+        }
+    }
+
+    #[test]
+    fn a_component_is_paired_only_beside_a_main_checkout_its_repository_has_no_folder_of() {
+        let cases = [
+            ("X:/dev/game-dev-tools.wt/s/gate", "game-dev-tools", "gate", "X:/dev/game-dev-tools.wt/s"),
+            ("X:/dev/foo.wt/s/foo", "foo", "foo", "X:/dev/foo.wt/s"),
+            ("X:/dev/yaat.wt/single/yaat-server", "yaat", "yaat-server", "X:/dev/yaat.wt/single"),
+            ("X:/dev/yaat.wt/a/yaat", "yaat", "", "X:/dev/yaat.wt/a/yaat"),
+            ("X:/dev/yaat.wt/a/yaat-server/src", "yaat-server", "src", "X:/dev/yaat.wt/a/yaat-server"),
+        ];
+
+        for (cwd, repo, sub, worktree_root) in cases {
+            let expected = KeyPlace::InGit {
+                repo: repo.to_owned(),
+                sub: sub.to_owned(),
+                worktree_root: worktree_root.to_owned(),
+            };
+            assert_eq!(place_by_shape(cwd, |beside| is_paired(beside, seeded_disk)), expected, "{cwd}");
+        }
+    }
+
+    #[test]
+    fn the_swap_s_pairing_answers_only_from_what_the_rebuild_looked_at() {
+        let looks = RefCell::new(Vec::new());
+        let pairs = Pairings::new(|path: &str| {
+            looks.borrow_mut().push(path.to_owned());
+            seeded_disk(path)
+        });
+        let beside = |slug_folder: &'static str, component: &'static str| Beside {
+            parent: "X:/dev",
+            repo: "yaat",
+            slug_folder,
+            component,
+        };
+        assert!(pairs.asked(&beside("X:/dev/yaat.wt/a", "yaat-server")), "the rebuild asks the disk");
+        assert!(!pairs.asked(&beside("X:/dev/yaat.wt/single", "yaat-server")));
+        let looked = looks.borrow().len();
+
+        assert!(pairs.known(&beside("X:/dev/yaat.wt/a", "yaat-server")));
+        assert!(
+            pairs.known(&beside("X:/dev/yaat.wt/b", "yaat-server")),
+            "one slug's answer serves another"
+        );
+        assert!(!pairs.known(&beside("X:/dev/yaat.wt/single", "yaat-server")), "a slug with a `.git`");
+        assert!(!pairs.known(&beside("X:/dev/yaat.wt/a", "gate")), "a question the rebuild did not ask");
+        assert_eq!(looks.borrow().len(), looked, "no look under the journal lock: {:?}", looks.borrow());
     }
 
     #[test]
@@ -1069,7 +1222,7 @@ mod tests {
     fn rebuilding(root: &Path) -> RunDurations {
         RunDurations {
             root: root.to_path_buf(),
-            folder: place_by_shape("C:/work"),
+            folder: place_by_shape("C:/work", |_| false),
             command: "cargo build".to_owned(),
             temp_root: None,
             critical: false,

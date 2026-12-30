@@ -25,7 +25,7 @@ Each part is a sub-issue of CC-178. Part 1 comes first, part 2 next, and parts 3
 - **Key.** `<place>:<class>:<repo>[/<sub>] | <normalised command>`. `place` is `local` or `remote:<alias>`; `class` is `crit` for a critical gate, else empty. Repo and subfolder are derived from git, so no machine path is configured or hard-coded:
   - The repo is the main checkout's folder name, taken from `git rev-parse --git-common-dir`, so every worktree of a repo shares one key.
   - The subfolder is the `cwd` relative to the worktree root.
-  - A folder git cannot place falls back to its path's shape (a `{repo}.wt/{slug}/…` path is repo `{repo}` at the folders after the slug); any other folder is keyed as outside git, on its full path in lower case with `/` separators.
+  - A folder git cannot place falls back to its path's shape (a `{repo}.wt/{slug}/…` path is repo `{repo}` at the folders after the slug, but a folder right after the slug that names a main checkout beside the `.wt` folder is that repo's own worktree, as in a pair of siblings, unless `{repo}`'s main checkout has a folder of that name or the slug folder has a `.git` of its own); any other folder is keyed as outside git, on its full path in lower case with `/` separators.
 - **Normalised command**, rules applied in order:
   1. The first word becomes its basename without `.exe`, `.cmd` or `.bat`.
   2. A word under the run's own worktree root loses it, with `/` separators. The `.wt` component rule of the history key applies to the paths of other worktrees and to the value of a `--flag=value` word.

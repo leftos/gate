@@ -21,7 +21,9 @@ use crate::duration_shards::{
     Shard, StoreError, StoreFolder, StoreWriteError, corrupt_shards, is_corrupt, look_for_store, replace_shard, shard_file, shard_text, stage_folder,
     store_folder,
 };
-use crate::durations::{DurationStore, KeyInputs, KeyPlace, Outcome, duration_key, iso_time, place_by_shape, sample, under_root, window_start};
+use crate::durations::{
+    Beside, DurationStore, KeyInputs, KeyPlace, Outcome, duration_key, iso_time, place_by_shape, sample, under_root, window_start,
+};
 use crate::journal::{FileIdentity, file_identity};
 use crate::journal_writer::{JOURNAL_FILE, JOURNAL_WAIT, JournalLock, ROLLED_JOURNAL_FILE};
 use crate::state::CRITICAL;
@@ -202,8 +204,9 @@ pub struct Rebuilt {
 impl Rebuilt {
     /// The rebuilt store with every release line written after its reads filed and the keys with no release in the 14 days
     /// before `now` dropped, and what reading those lines had to say. A folder the rebuild did not place is placed under the
-    /// longest worktree root it did place that holds it, else by its path's shape, so no git runs under the lock.
-    fn with_later_runs(&self, root: &Path, now: Timestamp) -> (DurationStore, Vec<String>) {
+    /// longest worktree root it did place that holds it, else by its path's shape, so no git runs under the lock. `is_paired`
+    /// runs under the lock too, so it must not touch the disk.
+    fn with_later_runs(&self, root: &Path, now: Timestamp, is_paired: &dyn Fn(&Beside<'_>) -> bool) -> (DurationStore, Vec<String>) {
         let mut releases = Releases {
             seen: self.seen.clone(),
             ..Releases::default()
@@ -214,8 +217,8 @@ impl Rebuilt {
             self.places
                 .get(cwd)
                 .cloned()
-                .or_else(|| place_under_known_root(&self.places, cwd))
-                .unwrap_or_else(|| place_by_shape(cwd))
+                .or_else(|| place_under_known_root(&self.places, cwd, is_paired))
+                .unwrap_or_else(|| place_by_shape(cwd, is_paired))
         });
         store.prune(now);
         (store, releases.notes)
@@ -389,15 +392,21 @@ impl RebuildReads {
 
     /// The store of the runs read, filed oldest first by their `wallSeconds`, then the keys with no release in the 14
     /// days before `now` dropped. `key_place` places each folder, asked once per folder; a folder it cannot place is
-    /// placed by its path's shape ([`place_by_shape`]).
+    /// placed by its path's shape ([`place_by_shape`], which asks `is_paired`).
     #[must_use]
-    pub fn finish(mut self, temp_root: Option<&str>, now: Timestamp, key_place: impl Fn(&Path) -> Option<KeyPlace>) -> Rebuilt {
+    pub fn finish(
+        mut self,
+        temp_root: Option<&str>,
+        now: Timestamp,
+        key_place: impl Fn(&Path) -> Option<KeyPlace>,
+        is_paired: impl Fn(&Beside<'_>) -> bool,
+    ) -> Rebuilt {
         let mut store = DurationStore::new();
         let mut places: HashMap<String, KeyPlace> = HashMap::new();
         self.releases.file_into(&mut store, temp_root, |cwd| {
             places
                 .entry(cwd.to_owned())
-                .or_insert_with(|| key_place(Path::new(cwd)).unwrap_or_else(|| place_by_shape(cwd)))
+                .or_insert_with(|| key_place(Path::new(cwd)).unwrap_or_else(|| place_by_shape(cwd, &is_paired)))
                 .clone()
         });
         store.prune(now);
@@ -416,11 +425,17 @@ impl RebuildReads {
 /// the 14 days before `now`, newest first, taking no lock ([`RebuildReads`]): a line found twice counts once, by its
 /// `time` and `pid`. A file that is missing reads as empty.
 #[must_use]
-pub fn rebuild_store(root: &Path, temp_root: Option<&str>, now: Timestamp, key_place: impl Fn(&Path) -> Option<KeyPlace>) -> Rebuilt {
+pub fn rebuild_store(
+    root: &Path,
+    temp_root: Option<&str>,
+    now: Timestamp,
+    key_place: impl Fn(&Path) -> Option<KeyPlace>,
+    is_paired: impl Fn(&Beside<'_>) -> bool,
+) -> Rebuilt {
     let mut reads = RebuildReads::journal(root, now);
     reads.rolled();
     reads.archives(now);
-    reads.finish(temp_root, now, key_place)
+    reads.finish(temp_root, now, key_place, is_paired)
 }
 
 /// The rolled journal's identity, or `None` (noted) when it cannot be told.
@@ -455,6 +470,15 @@ fn read_gzip(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Who swaps a rebuilt store in, and when.
+#[derive(Clone, Copy, Debug)]
+pub struct SwapBy {
+    /// The time of the swap, which the 14-day window ends at.
+    pub now: Timestamp,
+    /// The gate whose marker the swap removes.
+    pub owner: RebuildOwner,
+}
+
 /// What [`swap_rebuilt`] did to the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Swapped {
@@ -485,41 +509,55 @@ impl Swap {
 }
 
 /// Puts a rebuilt store in place under the journal lock, waiting [`JOURNAL_WAIT`] for it, then removes the rebuild
-/// marker when it is still `owner`'s, on every path: when the lock is not taken and when the write fails too.
+/// marker when it is still `by.owner`'s, on every path: when the lock is not taken and when the write fails too.
 ///
-/// A missing store is written whole before the lock, to a stage folder of `owner`'s beside it, and renamed into place; one
+/// A missing store is written whole before the lock, to a stage folder of `by.owner`'s beside it, and renamed into place; one
 /// that came meanwhile is kept, as is a newer build's ([`StoreRead::Newer`](crate::StoreRead::Newer)). Of a store that is
 /// there only the shards that cannot be used, before the lock and still under it, are replaced, each in place. Either way
 /// what goes in holds every release line written after the rebuild's reads: the rest of the journal it read, or after a
 /// roll the whole rolled journal, the whole journal and the archives stamped from an hour before its read on, each line
-/// counted once. The keys with no release in the 14 days before `now` are dropped.
+/// counted once. A folder of those runs asks `is_paired` ([`place_by_shape`]) under the lock, so
+/// `is_paired` must not touch the disk: it answers from what was looked at before. The keys with no
+/// release in the 14 days before `by.now` are dropped.
 ///
 /// # Errors
 ///
 /// The lock was not taken, or the store could not be written; a stage folder is then removed.
-pub fn swap_rebuilt<L: JournalLock>(root: &Path, lock: &L, rebuilt: &Rebuilt, now: Timestamp, owner: RebuildOwner) -> Result<Swap, StoreError> {
+pub fn swap_rebuilt<L: JournalLock>(
+    root: &Path,
+    lock: &L,
+    rebuilt: &Rebuilt,
+    by: SwapBy,
+    is_paired: &dyn Fn(&Beside<'_>) -> bool,
+) -> Result<Swap, StoreError> {
     let swapped = match look_for_store(root) {
-        StoreFolder::Here => repair(root, lock, rebuilt, now),
-        StoreFolder::Missing => swap_whole(root, lock, rebuilt, now, owner),
+        StoreFolder::Here => repair(root, lock, rebuilt, by.now, is_paired),
+        StoreFolder::Missing => swap_whole(root, lock, rebuilt, by, is_paired),
         StoreFolder::Newer => Ok(Swap::kept()),
         StoreFolder::Unavailable(error) => Err(StoreWriteError::from(error).into()),
     };
-    let unremoved = remove_own_marker(root, owner);
+    let unremoved = remove_own_marker(root, by.owner);
     let mut swap = swapped?;
     swap.notes.extend(unremoved);
     Ok(swap)
 }
 
 /// [`swap_rebuilt`] where there was no store.
-fn swap_whole<L: JournalLock>(root: &Path, lock: &L, rebuilt: &Rebuilt, now: Timestamp, owner: RebuildOwner) -> Result<Swap, StoreError> {
-    let stage = Stage::write(root, owner.pid, &rebuilt.store)?;
+fn swap_whole<L: JournalLock>(
+    root: &Path,
+    lock: &L,
+    rebuilt: &Rebuilt,
+    by: SwapBy,
+    is_paired: &dyn Fn(&Beside<'_>) -> bool,
+) -> Result<Swap, StoreError> {
+    let stage = Stage::write(root, by.owner.pid, &rebuilt.store)?;
     let _held = lock.acquire(JOURNAL_WAIT)?;
     match look_for_store(root) {
         StoreFolder::Missing => {}
         StoreFolder::Here | StoreFolder::Newer => return Ok(Swap::kept()),
         StoreFolder::Unavailable(error) => return Err(StoreWriteError::from(error).into()),
     }
-    let (store, notes) = rebuilt.with_later_runs(root, now);
+    let (store, notes) = rebuilt.with_later_runs(root, by.now, is_paired);
     stage.rewrite(&rebuilt.store, &store)?;
     stage.put_in_place()?;
     Ok(Swap {
@@ -530,14 +568,20 @@ fn swap_whole<L: JournalLock>(root: &Path, lock: &L, rebuilt: &Rebuilt, now: Tim
 
 /// [`swap_rebuilt`] where the store is there: the shards that cannot be used are found before the lock, and only they are
 /// read again under it.
-fn repair<L: JournalLock>(root: &Path, lock: &L, rebuilt: &Rebuilt, now: Timestamp) -> Result<Swap, StoreError> {
+fn repair<L: JournalLock>(
+    root: &Path,
+    lock: &L,
+    rebuilt: &Rebuilt,
+    now: Timestamp,
+    is_paired: &dyn Fn(&Beside<'_>) -> bool,
+) -> Result<Swap, StoreError> {
     let found = corrupt_shards(root).map_err(StoreWriteError::from)?;
     let _held = lock.acquire(JOURNAL_WAIT)?;
     let corrupt: Vec<Shard> = found.into_iter().filter(|shard| is_corrupt(root, *shard)).collect();
     if corrupt.is_empty() {
         return Ok(Swap::kept());
     }
-    let (store, notes) = rebuilt.with_later_runs(root, now);
+    let (store, notes) = rebuilt.with_later_runs(root, now, is_paired);
     for shard in corrupt {
         replace_shard(root, shard, store.shards().get(&shard))?;
     }
@@ -632,14 +676,18 @@ pub fn write_store(root: &Path, store: &DurationStore) -> Result<(), StoreWriteE
 }
 
 /// `cwd` placed under the longest worktree root among `places` that holds it at a folder boundary (ASCII case and `/`
-/// against `\` ignored), or `None` when none does.
-fn place_under_known_root(places: &HashMap<String, KeyPlace>, cwd: &str) -> Option<KeyPlace> {
+/// against `\` ignored), or `None` when none does. For a `cwd` in a paired repository's worktree by `is_paired`, a root
+/// that holds its slug folder, the slug folder itself included, does not count: the path's shape places it.
+fn place_under_known_root(places: &HashMap<String, KeyPlace>, cwd: &str, is_paired: &dyn Fn(&Beside<'_>) -> bool) -> Option<KeyPlace> {
+    let slug = place_by_shape(cwd, |_| false);
+    let paired_in = slug.worktree_root().filter(|_| place_by_shape(cwd, is_paired) != slug);
     places
         .values()
         .filter_map(|place| match place {
             KeyPlace::InGit { repo, worktree_root, .. } => under_root(cwd, worktree_root).map(|rest| (repo, worktree_root, rest)),
             KeyPlace::OutsideGit { .. } => None,
         })
+        .filter(|(_, worktree_root, _)| paired_in.is_none_or(|slug| under_root(slug, worktree_root).is_none()))
         .max_by_key(|(_, worktree_root, _)| worktree_root.len())
         .map(|(repo, worktree_root, rest)| KeyPlace::InGit {
             repo: repo.clone(),
