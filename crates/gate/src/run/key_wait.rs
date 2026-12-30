@@ -22,7 +22,7 @@ use crate::worktree_record;
 use super::commit_stage::StageClock;
 use super::key_holder::{Holder, WarmSaid, holder_now, key_waiting, on_holder, past_bound_line, warm_up_holds};
 use super::remote_call::{CallParts, Remotely, call_of, routed_env, waits_its_ceiling, warmth_of};
-use super::{BRIEF_KEY_WAIT, HOLDER_GRACE, KEY_WAIT, KeyTake, Run, Untaken};
+use super::{BRIEF_KEY_WAIT, HOLDER_GRACE, KEY_WAIT, KeyTake, Run, Untaken, unicode_words};
 
 /// The figures a run runs under, which its claims, its watch, its remote call and its passed line read: its ceiling in
 /// whole seconds, and the usual p90 of the slot it took, which the hang hint reads, the local watch's or the remote
@@ -354,8 +354,10 @@ impl Run<'_> {
         // The key lock reads neither figure of the call; no take has resolved them yet. A sibling that fails its check
         // again sends nothing: the run falls back here before it takes the lock or a slot.
         let env = routed_env(&self.request.env, remote.source_revision.as_deref());
+        let given = unicode_words(&self.request.command).unwrap_or_default();
         let parts = CallParts {
             request: self.request,
+            given: &given,
             figures: Figures::floor(self.request.timeout),
             log: &self.log,
             host: &self.host,

@@ -1,13 +1,20 @@
-//! Installs of one worktree's outputs: two that would overlap, and one killed during its moves.
+//! Installs of one worktree's outputs: two that would overlap, one killed before or during its moves and what the runs
+//! after it do, and one whose outputs another run changes meanwhile.
 
 use std::fs;
+use std::time::Duration;
 
-use serde_json::Value;
+use gate_state::v1::{OutputsFrom, outputs_from_path, write_outputs_from};
+use gate_state::{KernelObject, StateRoot, key_hash};
+use gate_win32::{AcquireError, NamedMutex, OwnedMutexGuard};
+use serde_json::{Value, json};
 
 use crate::remote_client::{
-    NO_BUILD_RELEASE_TEST, PATIENT, Tuned, base_key, client_gate_tuned, data_glob_case, park_reached, worktree_waiting, wrapped_dotnet,
+    BIN, DROPPED_NO_BUILD_LINE, HOST, NO_BUILD_RELEASE_TEST, PATIENT, PC_SDKS_ANSWERING, Tuned, base_key, client_gate_tuned, data_glob_case,
+    dotnet_here, held_run, last_request, outputs_case, outputs_from, park_reached, pending_marker, plant_outputs_from, sent_build_case,
+    two_projects_case, worktree_text, worktree_waiting, wrapped_dotnet, write, write_remote_json,
 };
-use crate::support::{Go, assert_in_order, calls, finish, shown, ssh_steps, start};
+use crate::support::{Case, Go, assert_in_order, calls, finish, shown, ssh_steps, start};
 
 /// Two runs whose `--no-build` was dropped, in two work folders of one worktree, each bring two data files back. Both are
 /// past their snapshots before either installs, so the one line of a wait for the worktree is the second's install's.
@@ -92,4 +99,282 @@ fn a_killed_install_s_moved_files_are_named_in_the_installed_record() {
     let value = read();
     assert_eq!(keys(&value["files"]), both, "{value}\n{second:?}");
     assert!(value.get("moving").is_none(), "{value}");
+}
+
+/// How long the test waits for the worktree's records lock, which a run holds for one read and write: a hang guard.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The records lock of the case's worktree, which a run or a build here holds for its records.
+fn records_lock(case: &Case) -> NamedMutex {
+    let hash = key_hash(&base_key(case));
+    let name = StateRoot::new(&shown(&case.root()), None).object_name(KernelObject::Records { hash });
+    NamedMutex::open(&name).expect("the records lock opens")
+}
+
+/// The records lock of the case's worktree, held as a run or a build here holds it.
+fn hold_records(case: &Case) -> OwnedMutexGuard {
+    records_lock(case).acquire_owned(HANG_GUARD).expect("the records lock is free")
+}
+
+/// Another run or a build here changes the worktree's outputs while a run is in its call, which the record's new id says:
+/// the run, whose box packs nothing, claims no whole set over that record and leaves its marker for the next run.
+#[test]
+fn a_run_that_packs_nothing_claims_nothing_once_the_record_moved_during_its_call() {
+    let case = outputs_case("client-claim-moved", &BIN);
+    let go = Go(case.folder().join("ssh").join("go"));
+    let (run, _) = held_run(&case, "first", &go);
+    let moved = OutputsFrom {
+        id: "1".repeat(32),
+        whole: None,
+        mixed: Vec::new(),
+    };
+    let records = hold_records(&case);
+    write_outputs_from(&outputs_from_path(&case.root(), &base_key(&case)), &moved).expect("the record can be written");
+    drop(records);
+    fs::write(go.path(), "").expect("the go file can be made");
+
+    let outcome = run.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(outcome.stderr.contains("gate-remote-outputs: 0"), "{outcome:?}");
+    assert_eq!(outputs_from(&case), Some(moved), "the other's record stands: {outcome:?}");
+    assert!(pending_marker(&case).exists(), "the next run asks for every output: {outcome:?}");
+}
+
+/// The routed run of `command` in `case`, logging to `{name}.log`, killed once its install is opened, before its first
+/// file moves.
+fn killed_once_opened(case: &Case, name: &str, command: &[&str]) {
+    let park = Go(case.folder().join("ssh").join(format!("park-{name}")));
+    let parked = format!("install-opened:{}", shown(park.path()));
+    let steps = ssh_steps(case, name, &["ok"; 4]);
+    let tuned = Tuned {
+        extra: &[&PATIENT[..], &PC_SDKS_ANSWERING, &["--test-remote-park", &parked]].concat(),
+        ..Tuned::default()
+    };
+    let run = start(client_gate_tuned(case, &format!("{name}.log"), &steps, &tuned, command));
+    run.wait_until("the opened install", || park_reached(&park).exists());
+    run.kill();
+}
+
+/// Whether the passing routed run of `command` in `case`, logging to `{name}.log`, asked for every output that differs
+/// from the PC's.
+fn sends_full(case: &Case, name: &str, command: &[&str]) -> bool {
+    // The run call keeps its request: it waits on the case folder, which is there already.
+    let fed = format!("fed-hold {}", shown(&case.folder()));
+    let steps = ssh_steps(case, name, &["ok", &fed, "ok", "ok"]);
+    let tuned = Tuned {
+        extra: &[&PATIENT[..], &PC_SDKS_ANSWERING].concat(),
+        ..Tuned::default()
+    };
+    let outcome = finish(client_gate_tuned(case, &format!("{name}.log"), &steps, &tuned, command));
+    assert_eq!(outcome.code, Some(0), "{name}: {outcome:?}");
+    let request = last_request(&steps);
+    request["OutputsFull"].as_bool().expect("the request says whether it is full")
+}
+
+/// The work folder of the whole set the case's record names, and what each unfinished install of it built.
+fn recorded(case: &Case) -> (Option<String>, Vec<String>) {
+    let record = outputs_from(case).expect("the runs left a record");
+    let built = record.mixed.into_iter().map(|entry| entry.build).collect();
+    (record.whole.map(|whole| whole.folder), built)
+}
+
+/// A gate killed as its install is about to move its first file leaves a record that names no whole set and the install as
+/// unfinished, with every file still the old one: no file moves while the record vouches for the bins.
+#[test]
+fn an_install_is_opened_in_the_record_before_its_first_move() {
+    let case = outputs_case("client-install-opened", &BIN);
+    write(&case, r"bin\a.txt", "old");
+    plant_outputs_from(&case, HOST);
+    let command = [r".\tool.exe", "write", r"bin\a.txt", "new", "write", r"bin\b.txt", "new"];
+
+    killed_once_opened(&case, "first", &command);
+
+    let record = outputs_from(&case).expect("the run left a record");
+    assert_eq!(record.whole, None, "{record:?}");
+    let entries: Vec<(&str, &str)> = record.mixed.iter().map(|entry| (entry.host.as_str(), entry.id.as_str())).collect();
+    assert_eq!(entries, [(HOST, record.id.as_str())], "{record:?}");
+    assert_eq!(worktree_text(&case, r"bin\a.txt"), "old", "no file moved yet");
+    assert!(!case.folder().join(r"bin\b.txt").exists(), "no file moved yet");
+    assert!(pending_marker(&case).exists(), "the next run asks for every output");
+}
+
+/// The same build again makes a killed install good: it asks for every output and claims the whole set, the install's entry
+/// and the marker gone, and the run after it asks for what changed alone.
+#[test]
+fn the_same_build_again_heals_a_killed_install() {
+    let case = outputs_case("client-install-healed", &BIN);
+    let command = [r".\tool.exe", "write", r"bin\new.txt", "built"];
+    killed_once_opened(&case, "first", &command);
+    let (whole, unfinished) = recorded(&case);
+    assert_eq!((whole, unfinished.len()), (None, 1), "the killed install is named");
+
+    assert!(sends_full(&case, "second", &command), "the build after the kill asks for every output");
+
+    assert_eq!(recorded(&case), (Some(base_key(&case)), Vec::new()));
+    assert_eq!(worktree_text(&case, r"bin\new.txt"), "built");
+    assert!(!pending_marker(&case).exists(), "the claim clears the marker");
+    assert!(!sends_full(&case, "third", &command), "nothing is left to ask for");
+}
+
+/// A whole pull of another project claims the worktree's outputs and clears the marker, yet the killed install's entry
+/// stands, so the next build of its own project still asks for every output.
+#[test]
+fn a_build_of_another_project_leaves_a_killed_install_unfinished() {
+    let case = two_projects_case("client-install-other-project");
+    let build = |project: &'static str| [r".\dotnet.cmd", "build", project, "-c", "Release"];
+    let (a, b) = (build(r"A\A.csproj"), build(r"B\B.csproj"));
+    killed_once_opened(&case, "killed", &a);
+    assert_eq!(recorded(&case), (None, vec!["project a".to_owned()]));
+
+    sends_full(&case, "other", &b);
+
+    assert_eq!(recorded(&case), (Some(base_key(&case)), vec!["project a".to_owned()]));
+    assert!(!pending_marker(&case).exists(), "the pull of B is whole");
+    assert!(
+        sends_full(&case, "again", &a),
+        "the entry alone makes the build of A ask for every output"
+    );
+    assert_eq!(recorded(&case), (Some(base_key(&case)), Vec::new()));
+}
+
+/// A run in a later work folder installs data while the worktree's own run is in its call: that run's install, complete as
+/// it is, claims no whole set over outputs it did not read, and leaves its marker.
+#[test]
+fn an_install_claims_nothing_once_another_installed_during_its_call() {
+    let case = data_glob_case("client-install-claim-raced");
+    let go = Go(case.folder().join("ssh").join("go"));
+    let base_steps = ssh_steps(&case, "base", &["ok", &format!("hold {}", shown(go.path())), "ok"]);
+    let tuned = Tuned {
+        extra: &PATIENT,
+        ..Tuned::default()
+    };
+    let builds = [r".\tool.exe", "write", r"bin\new.txt", "built"];
+    let base = start(client_gate_tuned(&case, "base.log", &base_steps, &tuned, &builds));
+    base.wait_until("the base run's run call", || calls(&base_steps).len() == 2);
+    let data = wrapped_dotnet(&["write", r".tmp\b1.jsonl", "b1"], &NO_BUILD_RELEASE_TEST);
+    let later_steps = ssh_steps(&case, "later", &["ok"; 4]);
+
+    let later = finish(client_gate_tuned(&case, "later.log", &later_steps, &tuned, &data));
+    fs::write(go.path(), "").expect("the go file can be made");
+    let base = base.finish();
+
+    assert_eq!((base.code, later.code), (Some(0), Some(0)), "{base:?}\n{later:?}");
+    assert_eq!(worktree_text(&case, r".tmp\b1.jsonl"), "b1", "{later:?}");
+    assert_eq!(worktree_text(&case, r"bin\new.txt"), "built", "{base:?}");
+    assert_eq!(recorded(&case), (None, Vec::new()), "{base:?}\n{later:?}");
+    assert!(pending_marker(&case).exists(), "the next run asks for every output: {base:?}");
+}
+
+/// Another's record, written just before the install takes the records lock to settle its own, stands: the install claims
+/// nothing over it.
+#[test]
+fn an_install_s_claim_never_overwrites_a_record_written_just_before_it() {
+    let case = outputs_case("client-install-claim-hold", &BIN);
+    let park = Go(case.folder().join("ssh").join("park"));
+    let parked = format!("install-claiming:{}", shown(park.path()));
+    let steps = ssh_steps(&case, "ssh", &["ok"; 4]);
+    let tuned = Tuned {
+        extra: &[&PATIENT[..], &["--test-remote-park", &parked]].concat(),
+        ..Tuned::default()
+    };
+    let moved = OutputsFrom {
+        id: "1".repeat(32),
+        whole: None,
+        mixed: Vec::new(),
+    };
+
+    let command = [r".\tool.exe", "write", r"bin\new.txt", "built"];
+    let run = start(client_gate_tuned(&case, "out.log", &steps, &tuned, &command));
+    run.wait_until("the install about to claim", || park_reached(&park).exists());
+    let records = hold_records(&case);
+    fs::write(park.path(), "").expect("the go file can be made");
+    write_outputs_from(&outputs_from_path(&case.root(), &base_key(&case)), &moved).expect("the record can be written");
+    drop(records);
+    let outcome = run.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outputs_from(&case), Some(moved), "the other's record stands: {outcome:?}");
+    assert!(pending_marker(&case).exists(), "the next run asks for every output: {outcome:?}");
+}
+
+/// The install reads the record and writes its claim in one hold of the records lock: once it has read the record, nobody
+/// else can take the lock until the claim is written.
+#[test]
+fn an_install_holds_the_records_lock_from_its_read_of_the_record_to_its_claim() {
+    let case = outputs_case("client-install-claim-read", &BIN);
+    let park = Go(case.folder().join("ssh").join("park"));
+    let parked = format!("install-claim-read:{}", shown(park.path()));
+    let steps = ssh_steps(&case, "ssh", &["ok"; 4]);
+    let tuned = Tuned {
+        extra: &[&PATIENT[..], &["--test-remote-park", &parked]].concat(),
+        ..Tuned::default()
+    };
+
+    let command = [r".\tool.exe", "write", r"bin\new.txt", "built"];
+    let run = start(client_gate_tuned(&case, "out.log", &steps, &tuned, &command));
+    run.wait_until("the install that read the record", || park_reached(&park).exists());
+    let taken = records_lock(&case).acquire_owned(Duration::ZERO).map(drop);
+    fs::write(park.path(), "").expect("the go file can be made");
+    let outcome = run.finish();
+
+    assert!(
+        matches!(taken, Err(AcquireError::Timeout)),
+        "the install holds the records lock: {taken:?}"
+    );
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(recorded(&case), (Some(base_key(&case)), Vec::new()), "{outcome:?}");
+}
+
+/// A run whose send of the PC's build landed brings its data back and leaves the whole set as it was, so the next build
+/// asks for what changed alone.
+#[test]
+fn a_landed_send_s_install_leaves_the_next_build_not_full() {
+    let case = sent_build_case("client-install-landed-send", None);
+    let repo = gate_router::repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let routing = json!({
+        "host": HOST,
+        "slots": 2,
+        "repos": { &repo: ["*tool*", "*dotnet*"] },
+        "outputs": { &repo: ["**/bin/**", ".tmp/*.jsonl"] },
+        "sendBuild": [&repo],
+    });
+    write_remote_json(&case, &routing.to_string());
+    plant_outputs_from(&case, HOST);
+    let steps = ssh_steps(&case, "sent", &["ok"; 6]);
+    let tuned = Tuned {
+        extra: &[&PATIENT[..], &PC_SDKS_ANSWERING].concat(),
+        ..Tuned::default()
+    };
+    let mut test = vec![r".\dotnet.exe", "test", "write", r".tmp\x.jsonl", "data"];
+    test.extend(["argv", "App.csproj", "-c", "Release", "--no-build"]);
+
+    let sent = finish(client_gate_tuned(&case, "sent.log", &steps, &tuned, &test));
+
+    assert_eq!(sent.code, Some(0), "{sent:?}");
+    assert!(!sent.stderr.contains(DROPPED_NO_BUILD_LINE), "the send landed: {sent:?}");
+    assert_eq!(worktree_text(&case, r".tmp\x.jsonl"), "data", "{sent:?}");
+    assert_eq!(recorded(&case), (Some(base_key(&case)), Vec::new()), "{sent:?}");
+    assert!(!sends_full(&case, "next", &[r".\tool.exe", "out", "ran there"]));
+}
+
+/// Test reports under a `bin` folder are no build, so an install of them killed before its first move names nothing as
+/// unfinished, though its opening dropped the whole set that stood before it.
+#[test]
+fn a_killed_install_of_test_reports_names_no_unfinished_build() {
+    let case = outputs_case("client-install-reports", &["**/bin/**", "**/TestResults/**"]);
+    plant_outputs_from(&case, HOST);
+
+    killed_once_opened(&case, "first", &[r".\tool.exe", "write", r"bin\Release\TestResults\a.trx", "report"]);
+
+    assert_eq!(recorded(&case), (None, Vec::new()));
+}
+
+#[test]
+fn a_build_here_makes_no_record_of_the_outputs() {
+    let case = two_projects_case("client-build-here-no-record");
+
+    dotnet_here(&case, "local", &["build", r"A\A.csproj", "-c", "Release"]);
+
+    assert!(!outputs_from_path(&case.root(), &base_key(&case)).exists());
 }

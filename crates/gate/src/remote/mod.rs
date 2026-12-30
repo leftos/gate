@@ -240,6 +240,9 @@ pub(crate) struct RemoteCall<'a> {
     pub subfolder: &'a str,
     /// The words the builder runs.
     pub words: &'a [String],
+    /// The command's words as given, which the record of the worktree's outputs names the build by: the builder's may
+    /// carry rewritten paths. None for a warm-up.
+    pub given: &'a [String],
     /// The output globs the run brings back.
     pub outputs: &'a [String],
     /// Whether the route withheld the run's bins, its command a dotnet `--no-build` one whose word the builder dropped:
@@ -699,6 +702,7 @@ mod snapshot_only {
                 outputs: &[],
                 outputs_withheld: false,
                 bins_withheld: false,
+                given: &[],
                 declared_no_outputs: false,
                 pre_restore: None,
                 failure_outputs: &[],
@@ -1516,6 +1520,7 @@ mod scripted {
                 outputs: &[],
                 outputs_withheld: false,
                 bins_withheld: false,
+                given: &[],
                 declared_no_outputs: false,
                 pre_restore: None,
                 failure_outputs: &[],

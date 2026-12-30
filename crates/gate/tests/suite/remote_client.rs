@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use gate_router::{DECLARED_NO_OUTPUTS_LINE, DROPPED_NO_BUILD_LINE, DROPPED_UNSENT_LINE, repo_name, work_folder_key};
+use gate_state::v1::{OutputsFrom, OutputsFromRead, Whole, outputs_from_path, outputs_from_read, write_outputs_from};
 use gate_state::{KernelObject, StateRoot, normalize_root, root_hash};
 use gate_win32::{NamedEvent, NamedMutex, OwnedMutexGuard};
 use gate_wire::stamp::{Tag, is_process_line, unstamped};
@@ -401,12 +402,28 @@ fn pending_marker(case: &Case) -> PathBuf {
     case.root().join("remote").join(format!("{}.outputs-pending", key_of(&events(case))))
 }
 
-/// Plants the case's record of the work-folder key's last complete outputs pull, naming `builder`: a run of the worktree
-/// on that builder then sends only what changed, while a worktree with no record sends every output that differs.
+/// Plants the record of the case worktree's outputs, brought back whole from `builder` in the worktree's own work folder:
+/// a run there on that builder then sends only what changed, while a worktree with no record sends every output that
+/// differs.
 fn plant_outputs_from(case: &Case, builder: &str) {
-    let record = case.root().join("remote").join(format!("{}.outputs-from", key_of(&events(case))));
-    fs::create_dir_all(record.parent().expect("the record has a folder")).expect("the remote folder can be made");
-    fs::write(&record, builder).expect("the record can be written");
+    let key = base_key(case);
+    let record = OutputsFrom {
+        id: "0".repeat(32),
+        whole: Some(Whole {
+            builder: builder.to_owned(),
+            folder: key.clone(),
+        }),
+        mixed: Vec::new(),
+    };
+    write_outputs_from(&outputs_from_path(&case.root(), &key), &record).expect("the record can be written");
+}
+
+/// The record of the case worktree's outputs, `None` when there is none of the format.
+fn outputs_from(case: &Case) -> Option<OutputsFrom> {
+    match outputs_from_read(&outputs_from_path(&case.root(), &base_key(case))) {
+        OutputsFromRead::Record(record) => Some(record),
+        _ => None,
+    }
 }
 
 /// The hash cache of the case's work-folder key, which its first run's queue line names, in its state root.
@@ -4186,7 +4203,7 @@ fn routed_project(case: &Case, name: &str, tuned: &Tuned<'_>, project: &str, set
 }
 
 /// Asserts the run `outcome` on `builder` kept the PC's newer B and did not count the install whole: the line naming it
-/// once and no other line about it, the pending marker standing, and no outputs-from record naming `builder`.
+/// once and no other line about it, the pending marker standing, and an outputs-from record naming no whole set of `builder`.
 fn assert_kept_b(case: &Case, outcome: &Outcome, builder: &str) {
     let line = "gate: outputs: kept B/bin/Release/B.dll, newer here than the builder's copy";
     assert_eq!(outcome.stderr.matches(line).count(), 1, "{outcome:?}");
@@ -4195,8 +4212,8 @@ fn assert_kept_b(case: &Case, outcome: &Outcome, builder: &str) {
         "the line is the only one: {outcome:?}"
     );
     assert!(pending_marker(case).exists(), "keeping the file leaves the install short: {outcome:?}");
-    let record = case.root().join("remote").join(format!("{}.outputs-from", key_of(&events(case))));
-    let named = fs::read_to_string(record).ok();
+    let record = outputs_from(case).expect("the run left a record");
+    let named = record.whole.map(|whole| whole.builder);
     assert_ne!(named.as_deref(), Some(builder), "the run records no complete pull: {outcome:?}");
 }
 
@@ -11979,10 +11996,11 @@ fn crafted_link_archive(path: &str) -> Vec<u8> {
 
 /// A hostile builder's archive carries a root `.lfsconfig`, which a sync-back never writes: the install refuses it, so
 /// nothing of it reaches the worktree, the run becomes 1, and the refusal, decided by the archive's own members, clears
-/// the pending marker.
+/// the pending marker, as the worktree's outputs came back whole from the run's builder before.
 #[test]
 fn an_archive_member_that_is_an_lfsconfig_is_refused_by_the_install() {
     let case = outputs_case("client-outputs-lfsconfig", &["**"]);
+    plant_outputs_from(&case, HOST);
     let go = Go(case.folder().join("ssh").join("go"));
     let steps = ssh_steps(&case, "ssh", &["ok", "ok", &format!("hold {}", shown(go.path()))]);
     let run = start(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "write", r"bin\a.txt", "built"]));
@@ -12004,13 +12022,15 @@ fn an_archive_member_that_is_an_lfsconfig_is_refused_by_the_install() {
     );
 }
 
-/// A refusal the archive's own members decide still ends the run 1, but leaves the pending marker cleared, so the next
-/// routed run of the worktree sends its normal manifest: a file the builder's work folder holds from an earlier run that
-/// this run leaves alone comes back only under `OutputsFull`, and so it stays where it is.
+/// A refusal the archive's own members decide still ends the run 1, but leaves the pending marker cleared where the
+/// worktree's outputs came back whole from the run's builder before, so the next routed run of the worktree sends its
+/// normal manifest: a file the builder's work folder holds from an earlier run that this run leaves alone comes back
+/// only under `OutputsFull`, and so it stays where it is.
 #[test]
 fn a_refused_install_of_a_member_outside_the_globs_clears_the_pending_marker() {
     let case = outputs_case("client-outputs-refusal-marker", &BIN);
     write(&case, r"bin\left.txt", "pc");
+    plant_outputs_from(&case, HOST);
     let go = Go(case.folder().join("ssh").join("go"));
     let steps = ssh_steps(&case, "ssh", &["ok", "ok", &format!("hold {}", shown(go.path()))]);
     let run = start(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "write", r"bin\a.txt", "built"]));
@@ -12030,9 +12050,6 @@ fn a_refused_install_of_a_member_outside_the_globs_clears_the_pending_marker() {
     // The run refused its archive whole, so the PC keeps no `bin/a.txt`; the builder's work folder, which holds it, gains
     // a file an earlier run built and this run leaves alone.
     let key = key_of(&events(&case));
-    // The record names the builder the next run goes to, so the run is held to the marker alone: a worktree with no
-    // record sends full on its first run.
-    plant_outputs_from(&case, HOST);
     write(&case, &format!(r"builder\work\{key}\bin\left.txt"), "box");
     let second = ssh_steps(&case, "second", &["ok", "ok", "ok"]);
 
@@ -12051,10 +12068,12 @@ fn a_refused_install_of_a_member_outside_the_globs_clears_the_pending_marker() {
 }
 
 /// A builder's archive carries a member that is not a file: the install's reader refuses it for what it is, so the run
-/// becomes 1, nothing of it is installed, and the refusal clears the pending marker.
+/// becomes 1, nothing of it is installed, and the refusal clears the pending marker, as the worktree's outputs came back
+/// whole from the run's builder before.
 #[test]
 fn an_archive_with_a_link_member_is_refused_and_the_pending_marker_cleared() {
     let case = outputs_case("client-outputs-link", &BIN);
+    plant_outputs_from(&case, HOST);
     let go = Go(case.folder().join("ssh").join("go"));
     let steps = ssh_steps(&case, "ssh", &["ok", "ok", &format!("hold {}", shown(go.path()))]);
     let run = start(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "write", r"bin\a.txt", "built"]));
@@ -12218,10 +12237,12 @@ fn a_routed_run_brings_back_a_tmp_file_a_glob_names() {
 }
 
 /// A hostile builder's archive carries a member at one of the gate's own `.tmp` names: the install refuses it whatever
-/// the glob, nothing of it reaches the worktree, and the refusal, decided by the archive's own members, clears the marker.
+/// the glob, nothing of it reaches the worktree, and the refusal, decided by the archive's own members, clears the marker,
+/// as the worktree's outputs came back whole from the run's builder before.
 #[test]
 fn a_routed_run_never_installs_over_the_gate_s_own_tmp_files() {
     let case = outputs_case("client-outputs-gate-tmp", &[".tmp/**", "**/bin/**"]);
+    plant_outputs_from(&case, HOST);
     let member = ".tmp/client-1a2b3c4d-0123456789abcdef0123456789abcdef.tar.zst";
 
     let outcome = swapped_archive_run(&case, &[], member);
@@ -13085,8 +13106,8 @@ fn a_routed_no_build_run_brings_its_data_glob_back_and_keeps_the_withheld_marker
     );
     assert!(pending_marker(&case).exists(), "the next run asks for every output: {outcome:?}");
     assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{outcome:?}");
-    let from = case.root().join("remote").join(format!("{}.outputs-from", key_of(&events(&case))));
-    assert!(!from.exists(), "a withheld run records no complete outputs pull: {outcome:?}");
+    let record = outputs_from(&case).expect("the run left a record");
+    assert_eq!(record.whole, None, "a withheld run records no complete outputs pull: {outcome:?}");
 }
 
 /// An [`outputs_case`] with the output globs `**/bin/**` and `.tmp/*.jsonl`, holding fake-tool as `pwsh.exe` too, and

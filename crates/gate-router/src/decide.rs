@@ -5221,8 +5221,10 @@ fn one_project_blocked(
 }
 
 /// Whether the output glob names a bin folder: one of its segments, split at `/` or `\`, is `bin` and none is
-/// `TestResults`, each in any letter case, so the test reports a run writes under its bins still come back.
-fn names_bin_folder(glob: &str) -> bool {
+/// `TestResults`, each in any letter case, so the test reports a run writes under its bins still come back. A path of a
+/// file is judged the same way.
+#[must_use]
+pub fn names_bin_folder(glob: &str) -> bool {
     let has = |name: &str| glob.split(['/', '\\']).any(|segment| segment.eq_ignore_ascii_case(name));
     has("bin") && !has("TestResults")
 }

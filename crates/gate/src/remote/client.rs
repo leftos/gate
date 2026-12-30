@@ -61,7 +61,7 @@ use super::held::{Held, sibling_who};
 use super::inputs;
 use super::launch::{DRAIN, KILL_WAIT, KILLED, call_job, launched, piped_launch};
 use super::lfs;
-use super::outputs::{self, Unbuilt};
+use super::outputs::{self, Unbuilt, from};
 use super::parity;
 use super::payload::{self, Location, RunCall, WarmCall};
 use super::retry::{self, Ended, GIT_SSH_FAILED, SSH_FAILED};
@@ -426,7 +426,7 @@ const PARK_HANG_GUARD: Duration = Duration::from_secs(600);
 const RECORDS_WAIT: Duration = Duration::from_secs(10);
 
 /// The records lock of the worktree whose own work-folder key is `base`, under the state root `state`: the mutex every
-/// read and rewrite of its built-here and nothing-back records holds ([`KernelObject::Records`]), waited for up to
+/// read and rewrite of its built-here, nothing-back and outputs-from records holds ([`KernelObject::Records`]), waited for up to
 /// [`RECORDS_WAIT`], a Ctrl+C never ending the wait, so a record is never left half rewritten. Nothing else is taken
 /// while it is held.
 ///
@@ -582,6 +582,7 @@ impl RustClient {
             hang_said: false,
             command_started: None,
             snapshot_taken: None,
+            outputs_read: None,
             snapshot_age: self.snapshot_age,
             outputs_progress: self.outputs_progress,
             pulling: None,
@@ -1715,6 +1716,9 @@ pub(super) struct Attempt<'c, 'a> {
     /// `--test-remote-snapshot-age-ms` age when a test gives one: the last write each file its outputs install moves into
     /// place takes; `None` until it began.
     pub(super) snapshot_taken: Option<std::time::SystemTime>,
+    /// What the run read of the record of the worktree's outputs before its manifest ([`from::at_manifest`]); `None`
+    /// when it read none, and it then claims nothing.
+    pub(super) outputs_read: Option<from::Read>,
     /// How far before the moment the snapshot begins its time is put: none but under `--test-remote-snapshot-age-ms`.
     snapshot_age: Duration,
     /// How often an outputs pull says its progress while it runs.
@@ -2174,10 +2178,11 @@ impl Attempt<'_, '_> {
     }
 
     /// Leaves the worktree's nothing-back record as the run's end will ([`no_build::nothing_back_step`]), for an install
-    /// that holds the worktree's lock and knows whether its run `brought_back` everything, and says what could not be
-    /// done: a send that takes the lock next then finds the record. A run whose send of the PC's build landed is judged
-    /// by the words the builder ran, which keep `--no-build` ([`run_words`]). A record to clear is left to the run's end.
-    pub(super) fn leave_nothing_back(&mut self, brought_back: bool) {
+    /// that holds the worktree's lock and its records lock and knows whether its run `brought_back` everything: a send that
+    /// takes the worktree's lock next then finds the record. A run whose send of the PC's build landed is judged by the
+    /// words the builder ran, which keep `--no-build` ([`run_words`]). A record to clear is left to the run's end. Whether
+    /// a record then stands for the run, and the lines saying what could not be done.
+    pub(super) fn leave_nothing_back_held(&self, brought_back: bool) -> (bool, Vec<String>) {
         let call = self.call;
         let words = run_words(call, !self.dropped_no_build);
         let command = no_build::RoutedCommand {
@@ -2187,9 +2192,12 @@ impl Attempt<'_, '_> {
             host: &call.builder.alias,
             words,
         };
-        for line in command.leave_nothing_back(no_build::nothing_back_step(self.dropped_no_build, brought_back, words)) {
-            self.say(line);
-        }
+        command.leave_nothing_back_held(no_build::nothing_back_step(self.dropped_no_build, brought_back, words))
+    }
+
+    /// Whether the run's send of the PC's build landed, so the builder ran words that keep `--no-build` and built nothing.
+    pub(super) fn send_landed(&self) -> bool {
+        self.call.send.is_some() && !self.dropped_no_build
     }
 
     /// The lock of the run's main worktree, waited for up to `limit` while another run holds it, which is said once
@@ -4805,6 +4813,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             hang_said: false,
             command_started: None,
             snapshot_taken: None,
+            outputs_read: None,
             snapshot_age: Duration::ZERO,
             outputs_progress: OUTPUTS_PROGRESS,
             pulling: None,
@@ -7540,6 +7549,7 @@ mod tests {
             outputs: &[],
             outputs_withheld: false,
             bins_withheld: false,
+            given: &[],
             declared_no_outputs: false,
             pre_restore: None,
             failure_outputs: &[],
@@ -7603,6 +7613,7 @@ mod tests {
             hang_said: false,
             command_started: None,
             snapshot_taken: None,
+            outputs_read: None,
             snapshot_age: Duration::ZERO,
             outputs_progress: super::OUTPUTS_PROGRESS,
             pulling: None,
@@ -7769,11 +7780,22 @@ mod tests {
             ..call(&log)
         };
         let transport = nowhere();
-        // The record of the worktree's last complete outputs pull names the builder each run goes to, so the test's
+        // The record of the worktree's outputs names the builder each run goes to, so the test's
         // subject stays the marker: a worktree with no record, or one of another builder, sends full on its own.
         let record = gate_state::v1::outputs_from_path(&state, "app-1a2b3c4d");
         fs::create_dir_all(record.parent().expect("the record has a folder")).expect("the state's remote folder can be made");
-        fs::write(&record, "mac-1").expect("the record can be written");
+        let whole_of = |builder: &str| {
+            let whole = v1::OutputsFrom {
+                id: "0".repeat(32),
+                whole: Some(v1::Whole {
+                    builder: builder.to_owned(),
+                    folder: "app-1a2b3c4d".to_owned(),
+                }),
+                mixed: Vec::new(),
+            };
+            v1::write_outputs_from(&record, &whole).expect("the record can be written");
+        };
+        whole_of("mac-1");
 
         let left = outputs::sent(&mut attempt(&on_mac, &transport)).expect("the mac run's manifest is built");
         outputs::marked(&left).expect("the mac run's marker can be written");
@@ -7784,7 +7806,7 @@ mod tests {
             ..on_mac
         };
         // The host is the builder this run goes to, so no switch makes it full: the marker alone does.
-        fs::write(&record, &crate::test_support::HOST.alias).expect("the record can be rewritten");
+        whole_of(&crate::test_support::HOST.alias);
         let next = outputs::sent(&mut attempt(&on_host, &transport)).expect("the host run's manifest is built");
 
         assert!(!left.full, "the mac run found no marker");
@@ -11680,6 +11702,7 @@ mod tests {
             outputs: &[],
             outputs_withheld: false,
             bins_withheld: false,
+            given: &[],
             declared_no_outputs: false,
             pre_restore: None,
             failure_outputs: &[],

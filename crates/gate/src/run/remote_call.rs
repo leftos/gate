@@ -77,6 +77,8 @@ impl Figures {
 #[derive(Clone, Copy)]
 pub(super) struct CallParts<'r> {
     pub(super) request: &'r RunRequest,
+    /// The command's words as given ([`RemoteCall::given`]).
+    pub(super) given: &'r [String],
     /// The figures of the run's take.
     pub(super) figures: Figures,
     pub(super) log: &'r Log,
@@ -141,6 +143,7 @@ pub(super) fn call_of<'r>(parts: CallParts<'r>, remote: &'r RemoteRun) -> Result
     let siblings = remote::carried(&remote.root, &remote.siblings)?;
     let CallParts {
         request,
+        given,
         figures: Figures { ceiling, usual },
         log,
         host,
@@ -166,6 +169,7 @@ pub(super) fn call_of<'r>(parts: CallParts<'r>, remote: &'r RemoteRun) -> Result
         repo: &remote.repo,
         subfolder: &remote.subfolder,
         words: &remote.words,
+        given,
         outputs: &remote.outputs,
         outputs_withheld: remote.outputs_withheld,
         bins_withheld: remote.bins_withheld,
@@ -1233,8 +1237,10 @@ impl<'r> Run<'r> {
         } = calling;
         let mut started = Instant::now();
         let env = routed_env(&self.request.env, remote.source_revision.as_deref());
+        let given = unicode_words(&self.request.command).unwrap_or_default();
         let parts = CallParts {
             request: self.request,
+            given: &given,
             figures,
             log: &self.log,
             host: &self.host,

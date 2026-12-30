@@ -36,16 +36,17 @@ use std::time::{Duration, Instant, SystemTime};
 use gate_inputs::archive::{Item, Limits};
 use gate_router::{escaped, is_layout_char};
 use gate_state::v1;
+use gate_win32::Interrupt;
 use gate_wire::ordinal_upper;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 use self::ahead::{Ahead, Stamped, remembered, save_ahead, stamp_ahead};
+use self::settle::{Opened, Outcome, open, settle};
 use super::RemoteCall;
 use super::client::{Attempt, End};
 use super::git::{Git, GitError};
 use super::outputs::{self, Archive, Bringing, Cause, Narrowed, Polled};
-use super::worktree_lock::Locked;
 use crate::outputs::archive::{Entry, PcFiles, UnpackError, below, check_folder, unpack};
 use crate::outputs::cache::{HashCache, file_time_now};
 use crate::outputs::glob::Globs;
@@ -57,6 +58,7 @@ use crate::route::is_run_log;
 
 mod ahead;
 pub(super) mod rewrite;
+mod settle;
 
 /// The name of the ASP.NET test host's file of content roots, which records the box's work folder.
 const TEST_HOST_MANIFEST: &str = "MvcTestingAppManifest.json";
@@ -119,7 +121,8 @@ pub(super) struct Fetched<'f> {
     pub(super) pulled: Duration,
     /// For a failed or killed run, its narrowed set, the output globs that name a `TestResults` folder joined with its
     /// failure output globs, what the set holds and how the run ended: the install is held to them in place of
-    /// `globs`, never clears the pending marker, and its lines name what the set holds and the run's end.
+    /// `globs`, clears the pending marker only for a run with failure output globs alone ([`settle`]), and its lines name
+    /// what the set holds and the run's end.
     pub(super) reports: Option<(&'f Globs, Narrowed, Cause)>,
     /// Whether the box said it skipped outputs for names this PC cannot take.
     pub(super) names_skipped: bool,
@@ -228,7 +231,8 @@ enum Unmet {
     Interrupted { done: usize, total: usize },
     /// Why the outputs were not brought back.
     Refused(Refused),
-    /// Why the worktree's lock could not be had, before anything of the PC's was read.
+    /// Why the worktree's lock could not be had, before anything of the PC's was read, or why the install could not be
+    /// opened in the record of the worktree's outputs ([`open`]), before any file was moved.
     Unlocked(String),
 }
 
@@ -241,7 +245,8 @@ struct Refused {
 }
 
 /// Whether a refusal would happen again for the same archive. The archive's own members and the run's globs decide the
-/// first kind, which leaves the pending marker cleared: a later run of the worktree would refetch everything only to
+/// first kind, which leaves the pending marker cleared where the worktree's whole set is the run's own and the route
+/// withheld neither its outputs nor its bins ([`settle`]): a later run of the worktree would refetch everything only to
 /// refuse again, so it is left to send its normal manifest. Any other refusal keeps the marker, since the next fetch may
 /// succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,27 +326,30 @@ pub(super) fn pc_spelling(root: &str) -> io::Result<PathBuf> {
 }
 
 /// The end of a passing run whose outputs archive `fetched` holds was fetched whole: installed, it says the success
-/// line and ends 0, clearing the pending marker unless it skipped a file that keeps it ([`Skip::keeps_marker`]): one git
-/// tracks, one in use or read-only, or one the PC holds newer, which it says ([`said`]).
+/// line and ends 0, clearing the pending marker ([`settle`]) unless it skipped a file that keeps it
+/// ([`Skip::keeps_marker`]): one git tracks, one in use or read-only, or one the PC holds newer, which it says ([`said`]).
 /// A refusal says why the outputs were not brought back and ends the run 1, clearing the marker when a refetch of the
-/// same archive would be refused the same way ([`Kind`]), but one refused only because the PC changed its own copies
-/// leaves a passing run's outputs install 0, keeping those copies ([`Kind::PcChanged`]); a Ctrl+C ends it as an
-/// interrupt, saying how many files were installed when any were ([`ending`]). Every end removes the archive and the
-/// stage folder this run made, never one that was there before, saying a removal that fails; the files it was to move
-/// are dropped from the hash cache before the first move ([`forgotten`]), whatever its end, and only a success that
-/// skipped nothing keeps the hashes of the files it put in place ([`cached`]), which no other end does.
+/// same archive would be refused the same way ([`Kind`]), the worktree's whole set is the run's own and the route
+/// withheld neither its outputs nor its bins, but one refused only because the PC changed its own copies leaves a passing
+/// run's outputs install 0, keeping those copies ([`Kind::PcChanged`]); a Ctrl+C ends it as an interrupt, saying how
+/// many files were installed when any were ([`ending`]). Every end removes the archive and the stage folder this run
+/// made, never one that was there before, saying a removal that fails; the files it was to move are dropped from the hash cache before the first move
+/// ([`forgotten`]), whatever its end, and only a success that skipped nothing keeps the hashes of the files it put in
+/// place ([`cached`]), which no other end does.
 /// With the end, whether the install was complete ([`Installed::complete`]): a success whose skips are all ones a
-/// refetch of the same outputs would clear, and so the one whose files the hash cache may keep, and which records this
-/// run's builder as the work folder's last complete outputs pull ([`outputs::recorded`]) before clearing the marker.
+/// refetch of the same outputs would clear, and so the one whose files the hash cache may keep, and which claims
+/// that the run brought the worktree's outputs back whole ([`settle`]) before clearing the marker.
 ///
-/// A failed run's test reports ([`Bringing::Reports`]) are installed the same way, each line naming them, but no end
-/// clears the pending marker. Its time is the run's install phase, however it ends.
+/// A failed run's test reports ([`Bringing::Reports`]) are installed the same way, each line naming them, but only the
+/// complete install of a run with failure output globs alone clears the pending marker ([`settle`]). Its time is the run's
+/// install phase, however it ends.
 ///
 /// The install holds the worktree's lock ([`Attempt::main_held`]) from before its first check of a PC file until its
 /// records are written, the nothing-back record of a run that failed or did not bring everything back among them
-/// ([`let_go`]), so no other run's install, snapshot, send or sync-back of the worktree runs beside it; the unpack into
+/// ([`settle`]), so no other run's install, snapshot, send or sync-back of the worktree runs beside it; the unpack into
 /// the stage folder comes before. An install that cannot have the lock, as when another run held it for
-/// [`INSTALL_LOCK_WAIT`], brings nothing back, says why, and leaves the command's status and the pending marker.
+/// [`INSTALL_LOCK_WAIT`], brings nothing back, says why, and leaves the command's status and the pending marker, and so
+/// does one that cannot be opened in the record of the worktree's outputs before its first move ([`open`]).
 pub(super) fn installed(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>) -> (End, bool) {
     let started = Instant::now();
     let ended = installing(attempt, fetched, INSTALL_LOCK_WAIT);
@@ -359,24 +367,24 @@ fn installing(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>, limit: Durat
         None => uncounted_start_line(bringing),
     });
     let mut locks = Vec::new();
+    let mut opened = None;
     let ended = staged_items(attempt, fetched, &staged).and_then(|unpacked| {
         locks = attempt.main_held(limit).map_err(unlocked)?;
-        install(attempt, fetched, unpacked)
+        install(attempt, fetched, unpacked, &mut opened)
     });
-    let (end, lines, complete, clear) = match ended {
+    let (end, lines, outcome) = match ended {
         Ok((done, started)) => {
             cached(&hashes_path(attempt), &done, started);
             let lines = said(bringing, &done, fetched.started.elapsed().as_secs_f64(), fetched.pulled.as_secs_f64());
-            let complete = done.complete();
-            (End::Status(0), lines, complete, complete)
+            (End::Status(0), lines, Outcome::of(&done))
         }
         Err(unmet) => {
-            let clear = matches!(&unmet, Unmet::Refused(refused) if refused.kind == Kind::Deterministic);
+            let outcome = Outcome::unmet(&unmet);
             let (end, lines) = ending(bringing, unmet);
-            (end, lines, false, clear)
+            (end, lines, outcome)
         }
     };
-    let clear = clear && bringing == Bringing::Outputs;
+    settle(attempt, fetched, &outcome, opened.as_ref(), locks);
     for line in lines {
         attempt.say(line);
     }
@@ -387,40 +395,7 @@ fn installing(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>, limit: Durat
         attempt.say(format!("gate: cannot remove the outputs stage {}: {error}", fetched.stage.display()));
     }
     outputs::removed(attempt, fetched.archive, outputs::FETCHED);
-    // A complete install brought the worktree's outputs back whole: it records the builder before it clears the marker,
-    // as `step_end` records it for a passing run whose box packed nothing. A record it cannot write is said, and the
-    // marker is left, so the next run is full. A failed run's reports never record one, nor a refusal that leaves the
-    // install short, nor a dropped `--no-build` run whose outputs the route withheld: its other globs came back, but the
-    // PC's bins are stale.
-    let recorded = !(complete && bringing == Bringing::Outputs)
-        || attempt.call.outputs_withheld
-        || match outputs::recorded(attempt) {
-            Ok(()) => true,
-            Err(why) => {
-                attempt.say(format!("gate: {why}"));
-                false
-            }
-        };
-    if clear
-        && recorded
-        && let Some(marker) = fetched.marker
-        && let Err(why) = outputs::clear_pending(marker)
-    {
-        attempt.say(format!("gate: {why}"));
-    }
-    let_go(attempt, locks, fetched.brought_back(attempt.call, complete));
-    (end, complete)
-}
-
-/// Lets the worktree's `locks` go at the end of an install whose run `brought_back` everything or not. An install that
-/// held them, a passing run's or a failed one's, first leaves the worktree's nothing-back record as the run's end will
-/// ([`Attempt::leave_nothing_back`]), so a send of this PC's build that waited for the lock never reads files the install
-/// left mixed. One that never had the lock moved nothing and writes nothing here: the run's end writes its record.
-fn let_go(attempt: &mut Attempt<'_, '_>, locks: Vec<Locked>, brought_back: bool) {
-    if !locks.is_empty() {
-        attempt.leave_nothing_back(brought_back);
-    }
-    drop(locks);
+    (end, outcome.complete)
 }
 
 /// The end of an install whose take of the worktree's lock ended as `end`: the interrupt, before any move, or why it could
@@ -498,11 +473,12 @@ fn staged_items(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<
 /// Installs the `unpacked` archive `fetched` holds into the attempt's worktree, whose lock the caller holds, as
 /// [`installed`] says; it drops from the hash cache the entry of every file it
 /// is about to move ([`forgotten`]), sets each staged file's final last write ([`stamp_ahead`]) and saves them as moving
-/// in the worktree's installed record ([`save_ahead`]), then moves them, and writes each it moved, whether or not the
+/// in the worktree's installed record ([`save_ahead`]), between the two leaving in `opened` what it wrote to the record of
+/// the worktree's outputs ([`open`]), whatever its own end, then moves them, and writes each it moved, whether or not the
 /// moves ended whole, to that record ([`remembered`]), which it read before, its moving files taken
 /// ([`InstalledRecord::resolve`]), to tell which PC files are newer ([`newer_here`]); and it returns what it installed
 /// and the file time its moves began, which the hash cache keeps their hashes against ([`cached`]).
-fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged) -> Result<(Installed, u64), Unmet> {
+fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged, opened: &mut Option<Opened>) -> Result<(Installed, u64), Unmet> {
     let Staged { items, compressed, root } = unpacked;
     let all;
     let globs = if let Some((reports, _, _)) = fetched.reports {
@@ -538,31 +514,13 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged) -
     let raise = attempt.call.interrupt.filter(|_| attempt.raises_at(INSTALL));
     let total = items.len();
     let stamped = stamp_ahead(&fetched.stage, &items, fetched.snapshot);
+    open(attempt, &items, opened)?;
     let record = save_ahead(&record_path, record, &stamped, MANIFEST_LIMIT);
     // The file time the moves begin at, from which the racy rule keeps the hash of a file written long enough before.
     let started = file_time_now();
-    let (moves, ended) = moved((&fetched.stage, &root), stamped, fetched.manifest, |done| {
-        // A park that hung stops the moves as an interrupt does, so its case fails.
-        #[cfg(feature = "test-seams")]
-        let parked = done != 1 || attempt.park_at("install-moved").is_ok();
-        #[cfg(not(feature = "test-seams"))]
-        let parked = true;
-        if done == 1
-            && let Some(interrupt) = raise
-        {
-            interrupt.raise();
-        }
-        parked && attempt.go_on().is_ok()
-    });
+    let (moves, ended) = moved((&fetched.stage, &root), stamped, fetched.manifest, |done| goes_on(attempt, done, raise));
     remembered(&record_path, &root, record, &moves.moved);
-    ended.map_err(|unmoved| match unmoved {
-        Unmoved::Interrupted { done } => Unmet::Interrupted { done, total },
-        Unmoved::Failed(reason) => transient(reason),
-        Unmoved::PcChanged(reason) => Unmet::Refused(Refused {
-            reasons: vec![reason],
-            kind: Kind::PcChanged,
-        }),
-    })?;
+    ended.map_err(|unmoved| stopped(unmoved, total))?;
     skipped.extend(moves.in_use.into_iter().map(|path| (path, Skip::InUse)));
     let moved = moves.moved;
     Ok((
@@ -575,6 +533,47 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged) -
         },
         started,
     ))
+}
+
+/// Whether the moves of `attempt`'s install go on once `done` files were handled, as [`moved`] asks before each: not after
+/// an interrupt, the one `raise` gives raised before the second file's move. The seam's parks are here, `install-opened`
+/// before the first move and `install-moved` before the second; one that hung stops the moves as an interrupt does, so
+/// its case fails.
+fn goes_on(attempt: &Attempt<'_, '_>, done: usize, raise: Option<Interrupt>) -> bool {
+    #[cfg(feature = "test-seams")]
+    if !parked(attempt, done) {
+        return false;
+    }
+    if done == 1
+        && let Some(interrupt) = raise
+    {
+        interrupt.raise();
+    }
+    attempt.go_on().is_ok()
+}
+
+/// Parks the install of `attempt` where a case asks before the move after `done` files ([`goes_on`]); `false` when the
+/// park hung.
+#[cfg(feature = "test-seams")]
+fn parked(attempt: &Attempt<'_, '_>, done: usize) -> bool {
+    let point = match done {
+        0 => "install-opened",
+        1 => "install-moved",
+        _ => return true,
+    };
+    attempt.park_at(point).is_ok()
+}
+
+/// The end of an install of `total` files whose moves stopped as `unmoved` says.
+fn stopped(unmoved: Unmoved, total: usize) -> Unmet {
+    match unmoved {
+        Unmoved::Interrupted { done } => Unmet::Interrupted { done, total },
+        Unmoved::Failed(reason) => transient(reason),
+        Unmoved::PcChanged(reason) => Unmet::Refused(Refused {
+            reasons: vec![reason],
+            kind: Kind::PcChanged,
+        }),
+    }
 }
 
 /// Each of the run's trees on the box with the PC root it stands for, the main's worktree at `root` first; else why a
@@ -1620,7 +1619,7 @@ mod tests {
     use crate::remote::git::GitError;
     use crate::remote::inputs::Kind;
 
-    const BOX_WORK: &str = r"D:\gate-remote\work\app-1a2b3c4d";
+    pub(super) const BOX_WORK: &str = r"D:\gate-remote\work\app-1a2b3c4d";
     const PC_ROOT: &str = r"C:\src\app";
     /// The line ending a passing run's outputs install that was refused only because the PC changed its own copies.
     const KEPT_AS_THE_PC_HAS_THEM: &str =
@@ -2479,7 +2478,7 @@ mod tests {
     }
 
     /// The paths of the files below `root`, `/`-separated and sorted.
-    fn files_below(root: &Path) -> Vec<String> {
+    pub(super) fn files_below(root: &Path) -> Vec<String> {
         let found = walk(root, &Globs::new(&["**".to_owned()]).expect("a glob")).expect("the folder can be walked");
         found.into_iter().map(|file| file.path).collect()
     }
@@ -2774,24 +2773,23 @@ mod tests {
         folder.join("app-1a2b3c4d.outputs-hashes")
     }
 
-    /// The test of the record of the work folder's last complete outputs pull: it drives the client's own attempt,
+    /// The test of the record of the worktree's outputs: it drives the client's own attempt,
     /// which only the `test-seams` feature builds (`Attempt::for_tests` and the local transport).
     #[cfg(feature = "test-seams")]
-    mod seams {
+    pub(in crate::remote::install) mod seams {
         use std::fs::{self, File};
         use std::path::{Path, PathBuf};
         use std::process::Command;
-        use std::sync::{LazyLock, mpsc};
-        use std::thread;
+        use std::sync::LazyLock;
         use std::time::{Duration, Instant, SystemTime};
 
         use gate_router::SendPlan;
         use gate_state::StateRoot;
-        use gate_state::v1::NothingBackRecord;
+        use gate_state::v1::{NothingBackRecord, OutputsFrom, OutputsFromRead, Whole, outputs_from_read, write_outputs_from};
 
-        use gate_win32::{Interrupt, NamedMutex};
+        use gate_win32::Interrupt;
 
-        use super::super::{Fetched, INSTALL, installed, installing, let_go};
+        use super::super::{Fetched, INSTALL, installed, installing};
         use super::{
             BOX_WORK, BOX_WRITTEN, HashCache, InstalledRecord, Packer, UNIX_EPOCH, WINDOW_LOG_MAX, an_hour_ago, file_time_now, files_below,
             manifest_hashed, put, scratch, set_written, sha256_of, stamp,
@@ -2801,17 +2799,16 @@ mod tests {
         use crate::outputs::manifest::{Chosen, Held, HeldBy, Manifest, Wrote};
         use crate::outputs::walk::walk;
         use crate::remote::client::{Attempt, End};
-        use crate::remote::git::TEST_HANG_GUARD;
-        use crate::remote::outputs::{Archive, Cause, Narrowed};
+        use crate::remote::outputs::{Archive, Cause, Narrowed, from};
         use crate::remote::transport::Local;
         use crate::remote::worktree_lock::tests::{held_elsewhere, lock_name};
-        use crate::remote::{RemoteCall, Warmth, hold_records};
+        use crate::remote::{RemoteCall, Warmth};
 
         /// A state root no run here reads: the call below names its own state folder for what it touches.
-        static STATE: LazyLock<StateRoot> = LazyLock::new(|| StateRoot::new(r"C:\gate-install-tests", None));
+        pub(in crate::remote::install) static STATE: LazyLock<StateRoot> = LazyLock::new(|| StateRoot::new(r"C:\gate-install-tests", None));
 
         /// A call running in `root`, its state under `state` and its lines written to `log`.
-        fn call_in<'a>(root: &'a str, state: &'a Path, log: &'a Path) -> RemoteCall<'a> {
+        pub(in crate::remote::install) fn call_in<'a>(root: &'a str, state: &'a Path, log: &'a Path) -> RemoteCall<'a> {
             RemoteCall {
                 commit_stage: false,
                 critical: false,
@@ -2829,6 +2826,7 @@ mod tests {
                 outputs: &[],
                 outputs_withheld: false,
                 bins_withheld: false,
+                given: &[],
                 declared_no_outputs: false,
                 pre_restore: None,
                 failure_outputs: &[],
@@ -2856,13 +2854,34 @@ mod tests {
             }
         }
 
+        /// Plants at `path` the record of a worktree whose outputs came back whole from `builder` in the work folder `folder`.
+        fn plant_whole(path: &Path, builder: &str, folder: &str) {
+            let record = OutputsFrom {
+                id: "0".repeat(32),
+                whole: Some(Whole {
+                    builder: builder.to_owned(),
+                    folder: folder.to_owned(),
+                }),
+                mixed: Vec::new(),
+            };
+            write_outputs_from(path, &record).expect("the record can be written");
+        }
+
+        /// The builder and work folder whose whole set the record at `path` names, `None` when it names none.
+        fn whole_of(path: &Path) -> Option<(String, String)> {
+            match outputs_from_read(path) {
+                OutputsFromRead::Record(record) => record.whole.map(|whole| (whole.builder, whole.folder)),
+                _ => None,
+            }
+        }
+
         /// The transport no install here reaches: a local one at a folder that does not exist.
-        fn nowhere() -> Local {
+        pub(in crate::remote::install) fn nowhere() -> Local {
             Local::new(r"local:C:\builder", None).expect("a local transport")
         }
 
-        /// A complete install brought the worktree's outputs back whole, so it records the run's builder as the work
-        /// folder's last complete outputs pull: a later run on another builder then asks for every output that differs
+        /// A complete install brought the worktree's outputs back whole, so it records the run's builder and
+        /// work folder: a later run on another builder then asks for every output that differs
         /// from the PC's.
         #[test]
         fn a_complete_install_records_its_builder() {
@@ -2903,15 +2922,17 @@ mod tests {
                 names_skipped: false,
             };
 
+            from::at_manifest(&mut attempt);
+
             let (end, complete) = installed(&mut attempt, &fetched);
 
             assert!(matches!(end, End::Status(0)), "{end:?}");
             assert!(complete, "an install that skipped nothing completed");
             assert!(!marker.exists(), "a complete install clears the marker");
             assert_eq!(
-                fs::read_to_string(gate_state::v1::outputs_from_path(Path::new(&state), key)).expect("the record is there"),
-                "builder",
-                "the run's builder is recorded"
+                whole_of(&gate_state::v1::outputs_from_path(&state, key)),
+                Some(("builder".to_owned(), key.to_owned())),
+                "the run's builder and work folder are recorded"
             );
         }
 
@@ -3125,7 +3146,7 @@ mod tests {
         }
 
         /// The plan of a send of the PC's Release build, whose words keep `--no-build`.
-        fn landed_send() -> SendPlan {
+        pub(in crate::remote::install) fn landed_send() -> SendPlan {
             SendPlan {
                 words: ["dotnet", "test", "-c", "Release", "--no-build"].map(str::to_owned).to_vec(),
                 bin: "bin/Release".to_owned(),
@@ -3238,52 +3259,6 @@ mod tests {
             assert_eq!(landed.left("record-failed-landed"), (true, None), "the builder kept --no-build");
         }
 
-        /// The worktree is let go only after the record's write was made or given up. The other run holds the records lock
-        /// from before the install's end until it has the worktree, so no record can be written meanwhile: it gets the
-        /// worktree only once the install has given up its wait for the records lock and said so, where an install that let
-        /// the worktree go first would have said nothing yet. The wait given up is the records lock's own.
-        #[test]
-        fn an_install_lets_the_worktree_go_only_after_its_nothing_back_record() {
-            let folder = scratch("record-before-release");
-            let root = folder.join("root");
-            fs::create_dir_all(&root).expect("the worktree can be made");
-            let state_dir = folder.join("state");
-            fs::create_dir_all(state_dir.join("remote")).expect("the remote folder can be made");
-            // A state root of the case's own, as its records lock is held for seconds that other cases must not wait out.
-            let state = StateRoot::new(&state_dir.to_string_lossy(), None);
-            let root_text = root.to_string_lossy().into_owned();
-            let log = folder.join("out.log");
-            let words = RELEASE_BUILD.map(str::to_owned);
-            let mut call = call_in(&root_text, &state_dir, &log);
-            call.state = &state;
-            call.words = &words;
-            let transport = nowhere();
-            let mut attempt = Attempt::for_tests(&call, &transport);
-            let locks = attempt.main_held(Duration::ZERO).expect("the worktree is free");
-            let worktree = lock_name(&state, &root_text);
-            let (ready, is_ready) = mpsc::channel();
-
-            let said = thread::scope(|scope| {
-                let other = scope.spawn(|| {
-                    let records = hold_records(&state, "app-1a2b3c4d").expect("the records lock is free");
-                    ready.send(()).expect("the install waits for the hold");
-                    let mutex = NamedMutex::open(&worktree).expect("the worktree's lock can be opened");
-                    let had = mutex.acquire_owned(TEST_HANG_GUARD).expect("the install lets the worktree go");
-                    let said = fs::read_to_string(&log).unwrap_or_default();
-                    drop((had, records));
-                    said
-                });
-                is_ready.recv().expect("the other run holds the records lock");
-                let_go(&mut attempt, locks, false);
-                other.join().expect("the other run ends")
-            });
-
-            assert!(
-                said.contains("another run held the worktree's records lock"),
-                "the worktree was let go before the record was tried: {said:?}"
-            );
-        }
-
         /// The file of content roots the root-recording cases install.
         const ROOTS: &str = "bin/MvcTestingAppManifest.json";
 
@@ -3351,6 +3326,7 @@ mod tests {
                 names_skipped: false,
             };
 
+            from::at_manifest(&mut attempt);
             let (end, complete) = installed(&mut attempt, &fetched);
 
             RootsInstalled {
@@ -3421,7 +3397,7 @@ mod tests {
             let marker = gate_state::v1::outputs_pending_path(&state, key);
             fs::write(&marker, "").expect("the marker can be written");
             let record = gate_state::v1::outputs_from_path(&state, key);
-            fs::write(&record, "mac-1").expect("the record can be written");
+            plant_whole(&record, "mac-1", key);
             let globs = ["**/bin/**".to_owned()];
             let root = root.to_string_lossy().into_owned();
             let log = folder.join("out.log");
@@ -3446,13 +3422,14 @@ mod tests {
                 names_skipped: false,
             };
 
+            from::at_manifest(&mut attempt);
             let (end, complete) = installed(&mut attempt, &fetched);
 
             assert!(matches!(end, End::Status(0)), "{end:?}");
             assert!(!complete, "a file git tracks skipped leaves the install incomplete");
             assert_eq!(
-                fs::read_to_string(&record).expect("the record is there"),
-                "mac-1",
+                whole_of(&record),
+                Some(("mac-1".to_owned(), key.to_owned())),
                 "an incomplete install records no builder"
             );
             assert!(marker.is_file(), "the marker stays, so the next run is full");
@@ -3483,10 +3460,10 @@ mod tests {
         }
 
         /// An archive at `folder/save_as` of every file below `source`, each a member the run wrote.
-        fn packed_archive(folder: &Path, source: &Path, save_as: &str) -> PathBuf {
+        pub(in crate::remote::install) fn packed_archive(folder: &Path, source: &Path, save_as: &str) -> PathBuf {
             let archive = folder.join(save_as);
             let file = File::create(&archive).expect("the archive can be made");
-            let found = walk(source, &Globs::new(&["**".to_owned()]).expect("a glob")).expect("the source is walked");
+            let found = walk(source, &Globs::new(&["**".to_owned(), "**/TestResults/**".to_owned()]).expect("globs")).expect("the source is walked");
             let chosen: Vec<Chosen<'_>> = found.iter().map(|file| Chosen::new(file, Wrote::ThisRun)).collect();
             pack(file, source, &chosen, &HeldBy::new()).expect("the archive is packed");
             archive
@@ -3633,7 +3610,7 @@ mod tests {
             let marker = gate_state::v1::outputs_pending_path(&state, key);
             fs::write(&marker, "").expect("the marker can be written");
             let record = gate_state::v1::outputs_from_path(&state, key);
-            fs::write(&record, "mac-1").expect("the record can be written");
+            plant_whole(&record, "mac-1", key);
             let globs = ["**/bin/**".to_owned()];
             let narrowed = Globs::new(&globs).expect("the globs are well formed");
             let root = root.to_string_lossy().into_owned();
@@ -3659,13 +3636,14 @@ mod tests {
                 names_skipped: false,
             };
 
+            from::at_manifest(&mut attempt);
             let (end, complete) = installed(&mut attempt, &fetched);
 
             assert!(matches!(end, End::Status(0)), "{end:?}");
             assert!(complete, "a reports install of no members skipped nothing");
             assert_eq!(
-                fs::read_to_string(&record).expect("the record is there"),
-                "mac-1",
+                whole_of(&record),
+                Some(("mac-1".to_owned(), key.to_owned())),
                 "a failed run's reports record no builder"
             );
             assert!(marker.is_file(), "the marker stays, as a failed run's reports never clear it");
@@ -3715,6 +3693,7 @@ mod tests {
                 names_skipped: false,
             };
 
+            from::at_manifest(&mut attempt);
             let (end, complete) = installed(&mut attempt, &fetched);
 
             assert!(matches!(end, End::Status(0)), "{end:?}");
@@ -4974,7 +4953,7 @@ mod tests {
     }
 
     /// A manifest holding each of `paths` below `root` with its stamp and its SHA-256 now.
-    fn manifest_hashed(root: &Path, paths: &[&str]) -> Manifest {
+    pub(super) fn manifest_hashed(root: &Path, paths: &[&str]) -> Manifest {
         let mut manifest = Manifest::default();
         for path in paths {
             let full = super::below(root, path);

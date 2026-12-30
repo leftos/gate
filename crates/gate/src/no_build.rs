@@ -357,17 +357,25 @@ fn empty_built(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Removes the built-here record at `path`; one that is not there is left so.
+/// Removes the built-here record at `path` for a build on the builder ([`remove_built_here`]).
 ///
 /// # Errors
 ///
 /// The line saying the routed build is not sent as the record cannot be removed, and why: its entries would outlast a
 /// build on the builder.
 fn clear_built_here(path: &Path) -> Result<(), String> {
+    remove_built_here(path).map_err(|error| format!("gate: remote build not sent: cannot remove the built-here record: {error}"))
+}
+
+/// Removes the built-here record at `path`, whose caller holds the worktree's records lock; one that is not there is left
+/// so.
+///
+/// # Errors
+///
+/// A record that cannot be removed.
+pub(crate) fn remove_built_here(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            Err(format!("gate: remote build not sent: cannot remove the built-here record: {error}"))
-        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }
@@ -411,26 +419,47 @@ pub(crate) struct RoutedCommand<'r> {
 }
 
 impl RoutedCommand<'_> {
-    /// Writes the worktree's nothing-back record when `step` says so, read and written under its records lock
-    /// ([`hold_records`]): over any record for [`NothingBackStep::Write`], and only when none stands for
-    /// [`NothingBackStep::WriteUnlessStanding`]; the other steps write nothing. Written twice for one command, the record
-    /// is as it was written once. The lines to say: a lock that cannot be taken, and a record that cannot be read or
-    /// written.
+    /// Writes the worktree's nothing-back record as `step` says ([`RoutedCommand::leave_nothing_back_held`]) under its
+    /// records lock ([`hold_records`]), taken only for a step that writes. The lines to say: a lock that cannot be taken,
+    /// and a record that cannot be read or written.
     pub(crate) fn leave_nothing_back(&self, step: NothingBackStep) -> Vec<String> {
         if matches!(step, NothingBackStep::Leave | NothingBackStep::Clear) {
             return Vec::new();
         }
-        let _records = match hold_records(self.state, self.base) {
-            Ok(held) => held,
-            Err(line) => return vec![line],
-        };
-        let path = v1::nothing_back_path(self.state_dir, self.base);
-        let mut said = Vec::new();
-        if step == NothingBackStep::Write || !record_stands(&path, &mut said) {
-            write_nothing_back(&path, self.host, self.words, &mut said);
+        match hold_records(self.state, self.base) {
+            Ok(_records) => self.leave_nothing_back_held(step).1,
+            Err(line) => vec![line],
         }
-        said
     }
+
+    /// Writes the worktree's nothing-back record when `step` says so, for a caller that holds its records lock: over any
+    /// record for [`NothingBackStep::Write`], and only when none stands for [`NothingBackStep::WriteUnlessStanding`]; the
+    /// other steps write nothing. Written twice for one command, the record is as it was written once. Whether a record
+    /// then stands for the command, one written or one kept that speaks for it ([`speaks_for`]), and the lines to say: a
+    /// record that cannot be read or written.
+    pub(crate) fn leave_nothing_back_held(&self, step: NothingBackStep) -> (bool, Vec<String>) {
+        let mut said = Vec::new();
+        if matches!(step, NothingBackStep::Leave | NothingBackStep::Clear) {
+            return (false, said);
+        }
+        let path = v1::nothing_back_path(self.state_dir, self.base);
+        let kept = step == NothingBackStep::WriteUnlessStanding && record_stands(&path, &mut said);
+        let stands = if kept {
+            speaks_for(&path, self.words)
+        } else {
+            write_nothing_back(&path, self.host, self.words, &mut said)
+        };
+        (stands, said)
+    }
+}
+
+/// Whether the nothing-back record that stands at `path` speaks for a build of the command `words` too: it names no
+/// configuration, cannot be read, or names the build's own, whatever the letter case. A later `--no-build` run of the
+/// build's configuration sets a record of another one aside.
+fn speaks_for(path: &Path, words: &[String]) -> bool {
+    let standing = read_record(path).ok().flatten().and_then(|record| record.settings.configuration);
+    let own = build_settings(words).configuration;
+    standing.is_none_or(|standing| own.is_some_and(|own| own.to_lowercase() == standing.to_lowercase()))
 }
 
 /// Whether the nothing-back record at `path` stands, a presence that cannot be read added to `said` and counted as
@@ -447,8 +476,8 @@ fn record_stands(path: &Path, said: &mut Vec<String>) -> bool {
 
 /// Writes the nothing-back record at `path` of a routed run on the builder `host` whose dotnet command's `words` built
 /// there and brought nothing back, naming the configuration only when the record it replaces names the same one
-/// ([`kept_configuration`]). A record that cannot be read or written is added to `said`.
-fn write_nothing_back(path: &Path, host: &str, words: &[String], said: &mut Vec<String>) {
+/// ([`kept_configuration`]). Whether it was written; a record that cannot be read or written is added to `said`.
+fn write_nothing_back(path: &Path, host: &str, words: &[String], said: &mut Vec<String>) -> bool {
     let settings = build_settings(words);
     let standing = match read_record(path) {
         Ok(standing) => standing,
@@ -464,9 +493,11 @@ fn write_nothing_back(path: &Path, host: &str, words: &[String], said: &mut Vec<
         runtime: settings.runtime,
         built: Vec::new(),
     };
-    if let Err(error) = v1::write_nothing_back(path, &record) {
+    let written = v1::write_nothing_back(path, &record);
+    if let Err(error) = &written {
         said.push(format!("gate: cannot write {}: {error}", path.display()));
     }
+    written.is_ok()
 }
 
 /// The configuration a nothing-back record of a build under `settings` names over `standing`, the record it replaces:
@@ -1039,6 +1070,56 @@ mod tests {
             assert_eq!(v1::nothing_back_record(&once).expect("the record reads"), expected, "{over}");
             assert_eq!(twice, once, "{over}");
         }
+        fs::remove_dir_all(&folder).expect("the folder can be removed");
+    }
+
+    /// A record that stands is kept as it is by a run whose `--no-build` was dropped, and speaks for that run only where it
+    /// names no configuration or the run's own, whatever the letter case; with none standing, the run's own is written.
+    #[test]
+    fn a_standing_record_speaks_for_a_dropped_run_only_in_its_own_configuration() {
+        let folder = scratch("standing-speaks");
+        let state = StateRoot::new(&folder.to_string_lossy(), None);
+        let path = v1::nothing_back_path(&folder, "app");
+        fs::create_dir_all(path.parent().expect("the record has a folder")).expect("the record's folder can be made");
+        let (release, unset) = (vec!["dotnet", "test", "-c", "Release"], vec!["dotnet", "test"]);
+        let naming = |configuration: Option<&str>| v1::NothingBackRecord {
+            configuration: configuration.map(str::to_owned),
+            ..release_record("mac-1")
+        };
+        let mut wrong = Vec::new();
+        for (name, words, standing, speaks) in [
+            ("none stands", &release, None, true),
+            ("the same configuration", &release, Some(naming(Some("Release"))), true),
+            ("another letter case", &release, Some(naming(Some("RELEASE"))), true),
+            ("none named", &release, Some(naming(None)), true),
+            ("another configuration", &release, Some(naming(Some("Debug"))), false),
+            ("none set over one named", &unset, Some(naming(Some("Release"))), false),
+        ] {
+            if path.exists() {
+                fs::remove_file(&path).expect("the last row's record can be removed");
+            }
+            if let Some(standing) = &standing {
+                v1::write_nothing_back(&path, standing).expect("the standing record can be written");
+            }
+            let words: Vec<String> = words.iter().map(|&word| word.to_owned()).collect();
+            let command = RoutedCommand {
+                state: &state,
+                state_dir: &folder,
+                base: "app",
+                host: "builder",
+                words: &words,
+            };
+
+            let (answer, said) = command.leave_nothing_back_held(NothingBackStep::WriteUnlessStanding);
+
+            assert_eq!(said, Vec::<String>::new(), "{name}");
+            let left = v1::nothing_back_record(&fs::read(&path).expect("a record stands")).expect("the record reads");
+            assert_eq!(left, standing.unwrap_or_else(|| release_record("builder")), "{name}");
+            if answer != speaks {
+                wrong.push(name);
+            }
+        }
+        assert_eq!(wrong, Vec::<&str>::new(), "the records whose answer is not as said");
         fs::remove_dir_all(&folder).expect("the folder can be removed");
     }
 

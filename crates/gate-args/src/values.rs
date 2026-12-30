@@ -113,7 +113,16 @@ pub(crate) const TAMPERS: &[&str] = &[
 ];
 /// The points `--test-remote-park` may name.
 #[cfg(feature = "test-seams")]
-const PARK_POINTS: &[&str] = &["send-packing", "install-moved", "inputs-packing", "inputs-again", "inputs-repacking"];
+const PARK_POINTS: &[&str] = &[
+    "send-packing",
+    "install-opened",
+    "install-moved",
+    "install-claiming",
+    "install-claim-read",
+    "inputs-packing",
+    "inputs-again",
+    "inputs-repacking",
+];
 /// The faults `--test-remote-channel-fault` may name.
 #[cfg(feature = "test-seams")]
 pub(crate) const CHANNEL_FAULTS: &[&str] = &["box-proof", "truncate", "alter", "no-ack"];
@@ -172,7 +181,8 @@ pub(crate) fn park(option: &str, value: &str) -> Result<(String, std::path::Path
         _ => Err(Problem::BadSeamValue {
             option: option.to_owned(),
             value: value.to_owned(),
-            wanted: "send-packing:<file>, install-moved:<file>, inputs-packing:<file>, inputs-again:<file> or inputs-repacking:<file>",
+            wanted: "send-packing:<file>, install-opened:<file>, install-moved:<file>, install-claiming:<file>, \
+                     install-claim-read:<file>, inputs-packing:<file>, inputs-again:<file> or inputs-repacking:<file>",
         }),
     }
 }

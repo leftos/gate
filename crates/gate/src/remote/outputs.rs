@@ -43,6 +43,8 @@ use crate::outputs::hash::sha256_of;
 use crate::outputs::manifest::{MANIFEST_LIMIT, Manifest, build_manifest_with};
 use crate::outputs::walk::{Found, Stamp, in_context, stamp_of, walk};
 
+pub(super) mod from;
+
 /// Why a manifest line longer than [`MANIFEST_LIMIT`] is not sent.
 const PAST_THE_CAP: &str = "it is larger than the box takes (64 MiB)";
 /// The start of the box's line saying what it packed: `gate-remote-outputs: 0`, or `gate-remote-outputs: <n> <archive>`.
@@ -68,9 +70,6 @@ pub(super) const GENERIC_WRITE: u32 = 0x4000_0000;
 pub(super) const DELETE: u32 = 0x0001_0000;
 /// The most of an outputs cap record that is read: its one count fits many times over.
 const CAP_RECORD_BYTES: u64 = 4096;
-/// The most of the record of the work folder's last complete outputs pull that is read: a builder's alias fits many
-/// times over, so a longer file is not one.
-const OUTPUTS_FROM_LIMIT: usize = 512;
 /// What an archive fetched whole and handed to the install is called when it cannot be removed.
 pub(super) const FETCHED: &str = "fetched";
 
@@ -241,7 +240,8 @@ pub(super) struct Sent<'a> {
     /// or they were dropped because the manifest over both lists could not be built ([`manifest_over`]).
     pub(super) failure_globs: &'a [String],
     /// Whether the run asks for every output that differs from the PC's: the pending marker was there, or the record of
-    /// the work folder's last complete outputs pull ([`v1::outputs_from_path`]) names another builder than this run's.
+    /// the worktree's outputs names no whole set of this run's builder and work folder, or an install that did not finish
+    /// ([`from::at_manifest`]).
     pub(super) full: bool,
     /// The manifest line, fed on the run call's standard input.
     pub(super) manifest: Option<Arc<str>>,
@@ -301,9 +301,8 @@ impl Sent<'_> {
 /// the builder while the PC keeps the old ones. The marker stands for that folder alone, so in a later one it records
 /// none: the one run that brings outputs back from such a folder is one whose `--no-build` was dropped, for its globs
 /// that name no bin folder. A run with no output globs and no failure output globs carries none, and reads neither the
-/// pending marker nor the record of the work folder's last complete outputs pull. One with either reads both, asking for
-/// every output that differs from the PC's ([`Sent::full`]) when the marker is there or that record
-/// ([`v1::outputs_from_path`]) names another builder, builds the manifest over both lists ([`manifest_over`]), polling
+/// pending marker nor the record of the worktree's outputs. One with either reads both, asking for every output that
+/// differs from the PC's ([`Sent::full`]) as they say ([`asks_for_all`]), builds the manifest over both lists ([`manifest_over`]), polling
 /// the console interrupt as it hashes and taking each hash the worktree's hash cache holds at the file's stamp, saves
 /// the cache that build leaves, whatever the run's end, unless it equals the one it read or
 /// the route withheld the run's outputs or its bins ([`RemoteCall::bins_withheld`]),
@@ -330,11 +329,7 @@ pub(super) fn sent<'a>(attempt: &mut Attempt<'_, 'a>) -> Result<Sent<'a>, End> {
         return Ok(sent);
     }
     let marker = v1::outputs_pending_path(call.state_dir, call.base_key());
-    let marker_full = pending(&marker);
-    let from = v1::outputs_from_path(call.state_dir, call.base_key());
-    // Only a run with output globs records its builder, so only one is held to the switch: a failure-only run brings
-    // nothing back and would otherwise send full for good.
-    let full = marker_full || (!call.outputs.is_empty() && !pulled_by(&from, &call.builder.alias));
+    let full = asks_for_all(attempt, &marker);
     let hashes = v1::outputs_hashes_path(call.state_dir, call.builder.id.as_deref(), call.key);
     // The cache holds under the marker too: an install drops the entries of the files it is about to move, and any other
     // write gives a file another stamp.
@@ -372,7 +367,7 @@ pub(super) fn sent<'a>(attempt: &mut Attempt<'_, 'a>) -> Result<Sent<'a>, End> {
 }
 
 /// Writes the pending marker `sent` records, once the snapshot is pushed and before the run call, so a run the client
-/// sends after the push leaves it on every end but a passing run whose box packed nothing, and a run refused before
+/// sends after the push leaves it on every end but those that remove it ([`ended`]), and a run refused before
 /// the push, at the preflight or by the parity check, leaves none. A run with no output globs and no failure output
 /// globs records none, nor does one with only failure output globs whose manifest could not be built, unless the route
 /// withheld its outputs, whose marker no end clears and which a landed send of the PC's build takes out, or the routing
@@ -391,14 +386,16 @@ pub(super) fn marked(sent: &Sent<'_>) -> Result<(), End> {
 /// has none. A run whose passing status the sync-back turned to 1 says its outputs were not brought back, for the
 /// sync-back's reason ([`turned_reason`]). A passing run whose manifest was not built, or whose box said no outputs
 /// line the client accepts, says why and ends 1. A passing run whose box packed an archive fetches it, as [`fetched`]
-/// says. A passing run whose box packed nothing first records its builder as the work folder's last complete outputs
-/// pull ([`recorded`]), then removes the pending marker and the outputs cap record ([`uncapped`]), unless the route
-/// withheld its outputs, when it touches neither; a record it cannot write is said and leaves the marker, so the next
-/// run is full, while one that cannot be removed is said and the run's status stands. A withheld run whose send of the
+/// says. A passing run whose box packed nothing claims that it brought the worktree's outputs back whole, which
+/// removes the pending marker, unless the route withheld its bins or it has failure output globs alone
+/// ([`nothing_packed`]), and removes the outputs cap record ([`uncapped`]), unless the route
+/// withheld its outputs, when it touches neither; a claim it cannot make leaves the marker, so the next run is full, and
+/// the run's status stands. A withheld run whose send of the
 /// PC's build landed has no marker, but still its outputs step. The other ends that do not reach [`fetched`] leave
 /// both. A run whose command failed brings back its test reports and the files under its failure output globs when its
 /// box packed them, as [`reports_end`] says, keeping its status, and otherwise says nothing and leaves both. A run with
-/// only failure output globs takes the same steps: its passing command's box packs nothing.
+/// only failure output globs takes the same steps, its passing command's box packing nothing, but removes the marker it
+/// wrote itself where its box packed nothing for a passing or a failed command.
 ///
 /// The attempt's outputs are marked brought back only when a passing run's install ends complete, as
 /// [`install::installed`] says, or when its box packed nothing for a manifest that held files under its output globs
@@ -413,10 +410,10 @@ pub(super) fn ended(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, ran: &Ran<'_
 }
 
 /// Whether `call`'s passing run brought every output back, its install or its box's answer `complete`: not when the box
-/// skipped outputs for names this PC cannot take (`names_skipped`), nor when the route withheld the run's bin globs. Its
+/// skipped outputs for names this PC cannot take (`names_skipped`), nor when the route withheld any of them. Its
 /// install judges by it before it lets the worktree go, and its outputs step as it ends ([`ended`]).
 pub(super) fn brought_everything(call: &RemoteCall<'_>, complete: bool, names_skipped: bool) -> bool {
-    complete && !names_skipped && !(call.bins_withheld || call.outputs_withheld)
+    complete && !names_skipped && from::may_claim(call)
 }
 
 /// Why the outputs of a run whose command ended `status` were not brought back once its sync-back ended as `synced`:
@@ -429,12 +426,27 @@ fn turned_reason(status: i64, synced: &Synced) -> Option<&'static str> {
 /// Why a single repository's passing run that its sync-back turned to 1 brings no outputs back.
 const REMOTE_CHANGES_NOT_APPLIED: &str = "the remote changes were not applied";
 
+/// What a passing run that carried `sent` and whose box packed nothing leaves of the worktree's records, unless the route
+/// withheld its outputs, when it touches none. A run with output globs claims the whole set and its marker is removed
+/// ([`from::claim`]), unless the route withheld its bins ([`from::may_claim`]); a failure-only run claims none, and only
+/// the marker it wrote itself goes ([`from::unmark`]). The outputs step ran whatever became of the claim, so the
+/// fetch cap's count in a row ends with it ([`uncapped`]).
+fn nothing_packed(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>) {
+    if attempt.call.outputs_withheld {
+        return;
+    }
+    let marker = sent.marker.as_deref();
+    if sent.globs.is_empty() {
+        from::unmark(attempt, marker);
+    } else if from::may_claim(attempt.call) {
+        from::claim(attempt, marker);
+    }
+    uncapped(attempt);
+}
+
 /// The end of the outputs step [`ended`] says, and whether it left the PC every output the box packed or found the PC
-/// holding them all, the box's names skip aside: never for a failed run, whose end [`reports_end`] gives. A passing run
-/// whose box packed nothing and whose outputs the route did not withhold also records its builder as the work folder's
-/// last complete outputs pull ([`recorded`]) before it clears the marker, for a run with output globs: a failure-only
-/// run brings nothing back ([`holds_outputs`]). A record that cannot be written is said, and the marker is left, so the
-/// next run asks for every output that differs rather than send a stale builder's changed set.
+/// holding them all, the box's names skip aside: never for a failed run, whose end and whose marker [`reports_end`] gives.
+/// A passing run whose box packed nothing leaves its records as [`nothing_packed`] says.
 fn step_end(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, ran: &Ran<'_>, synced: Synced, brought: Option<&Brought>) -> (End, bool) {
     let reason = turned_reason(ran.status, &synced);
     let synced = synced.end;
@@ -444,7 +456,7 @@ fn step_end(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, ran: &Ran<'_>, synce
     if !sent.stepped() {
         return (synced, false);
     }
-    // The marker is only ever cleared here, and a withheld run's never is: `sent.withheld` stays out of it.
+    // The marker is cleared here or as the install settles, and a withheld run's never is: `sent.withheld` stays out of it.
     let marker = sent.marker.as_deref();
     if let Some(reason) = reason {
         attempt.say(not_brought_back(Bringing::Outputs, reason));
@@ -469,28 +481,7 @@ fn step_end(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, ran: &Ran<'_>, synce
             return fetched(attempt, &kept, ran, synced);
         }
         (Ok(files), Some(Brought::Nothing)) => {
-            if !attempt.call.outputs_withheld {
-                // The record goes before the marker's clear: a gate killed between the two, or a record it cannot
-                // write, leaves the marker, so the next run is full rather than the old builder's changed set.
-                // A failure-only run has no output globs, so it completed no outputs pull and records no builder.
-                let written = sent.globs.is_empty()
-                    || match recorded(attempt) {
-                        Ok(()) => true,
-                        Err(why) => {
-                            attempt.say(format!("gate: {why}"));
-                            false
-                        }
-                    };
-                if written
-                    && let Some(marker) = marker
-                    && let Err(why) = clear_pending(marker)
-                {
-                    attempt.say(format!("gate: {why}"));
-                }
-                // The run's outputs step ran whatever its record's write did, so the fetch cap's count in a row ends
-                // with it: only the marker stays, to make the next run full.
-                uncapped(attempt);
-            }
+            nothing_packed(attempt, sent);
             return (synced, holds_outputs(files, sent.globs));
         }
     };
@@ -509,9 +500,10 @@ fn holds_outputs(files: &Manifest, globs: &[String]) -> bool {
 /// run's output globs names a `TestResults` folder or the run has failure output globs, the failed run's narrowed set
 /// ([`failure::failed_run_set`]) is fetched and installed as [`fetched`] says for [`Bringing::Reports`], its lines
 /// naming the failed run's outputs when the set holds a failure output glob. Every end of that but a Ctrl+C or the
-/// watchdog's stop keeps `now`: a failure of the pull or the install is said and never takes the command's status. Any other failed run says nothing
-/// and touches neither the pending marker nor the outputs cap record. A failed run's outputs are never marked brought
-/// back.
+/// watchdog's stop keeps `now`: a failure of the pull or the install is said and never takes the command's status. Any
+/// other failed run says nothing and leaves the pending marker, but for one with failure output globs alone whose box
+/// packed nothing ([`from::failed_with_nothing`]), which removes the marker it wrote itself ([`from::unmark`]). No failed
+/// run touches the outputs cap record, and its outputs are never marked brought back.
 fn reports_end(
     attempt: &mut Attempt<'_, '_>,
     sent: &Sent<'_>,
@@ -519,6 +511,9 @@ fn reports_end(
     (marker, now): (Option<&Path>, i64),
     brought: Option<&Brought>,
 ) -> (End, bool) {
+    if from::failed_with_nothing(sent, ran, brought) {
+        from::unmark(attempt, marker);
+    }
     let end = match narrowed_fetched(attempt, (sent, ran), (marker, now, Cause::Failed), archive_of(brought)) {
         None | Some(End::Status(_) | End::Failed(_)) => End::Status(now),
         Some(end) => end,
@@ -668,8 +663,9 @@ pub(super) enum Bringing {
     Outputs,
     /// A failed, killed or disconnected run's narrowed set: its outputs under the globs that name a `TestResults` folder
     /// ([`Globs::test_results_only`]) and under its failure output globs, which the lines name as [`Narrowed`] and
-    /// [`Cause`] say. Their pull and install keep the run's end, leave the outputs cap record and never clear the
-    /// pending marker.
+    /// [`Cause`] say. Their pull and install keep the run's end, leave the outputs cap record and leave the pending
+    /// marker, but for a failed command of a run with failure output globs alone, whose complete install removes the
+    /// marker the run wrote itself ([`from::may_unmark`]).
     Reports(Narrowed, Cause),
 }
 
@@ -1428,38 +1424,12 @@ fn pending(marker: &Path) -> bool {
     marker.try_exists().unwrap_or(true)
 }
 
-/// The builder alias the record at `path` ([`v1::outputs_from_path`]) names, read as the outputs cap record beside it
-/// is: a link or junction at its name is read as itself, and at most [`OUTPUTS_FROM_LIMIT`] bytes. `None` when the
-/// record is missing, cannot be opened or read, is not UTF-8, or is over [`OUTPUTS_FROM_LIMIT`] bytes, which the reader
-/// tells by taking one byte past that; `Some` of nothing when it holds no alias.
-fn pulled_from(path: &Path) -> Option<String> {
-    let file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
-    let limit = u64::try_from(OUTPUTS_FROM_LIMIT).ok()?;
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > OUTPUTS_FROM_LIMIT {
-        return None;
-    }
-    let alias = String::from_utf8(bytes).ok()?;
-    let alias = alias.trim();
-    (!alias.is_empty()).then(|| alias.to_owned())
-}
-
-/// Whether the record at `path` ([`v1::outputs_from_path`]) says the work folder's last complete outputs pull was made
-/// on the builder whose alias is `alias`, compared without regard to ASCII case. A record that is not there, cannot be
-/// read, is empty or is over [`OUTPUTS_FROM_LIMIT`] bytes says another builder's, so the run asks for every output that
-/// differs from the PC's: a full send is never wrong, only slower.
-fn pulled_by(path: &Path, alias: &str) -> bool {
-    pulled_from(path).is_some_and(|last| last.eq_ignore_ascii_case(alias.trim()))
-}
-
-/// Writes the alias of `attempt`'s builder to the record of the work folder's last complete outputs pull
-/// ([`v1::outputs_from_path`]) whole or not at all, over whatever it held: this run brought the worktree's outputs back
-/// whole, so a later run on another builder asks for every output that differs from the PC's ([`Sent::full`]). Else
-/// why it could not be written, which the run says and leaves its marker for: the next run is then full.
-pub(super) fn recorded(attempt: &mut Attempt<'_, '_>) -> Result<(), String> {
-    let path = v1::outputs_from_path(attempt.call.state_dir, attempt.call.base_key());
-    v1::write_outputs_from(&path, &attempt.call.builder.alias).map_err(|error| format!("cannot write {}: {error}", path.display()))
+/// Whether `attempt`'s run asks for every output that differs from the PC's: the pending marker at `marker` is there, or
+/// the record of the worktree's outputs has it do so ([`from::at_manifest`]). Only a run with output globs claims a whole
+/// set, so only one is held to the record: a failure-only run brings nothing back.
+fn asks_for_all(attempt: &mut Attempt<'_, '_>, marker: &Path) -> bool {
+    let by_record = from::at_manifest(attempt);
+    pending(marker) || (by_record && !attempt.call.outputs.is_empty())
 }
 
 /// Writes the pending marker at `marker`, its folder made when missing; else why it could not be written.
@@ -1472,7 +1442,7 @@ fn mark_pending(marker: &Path) -> Result<(), String> {
 }
 
 /// Removes the pending marker at `marker`; one already gone counts as removed. Else why it could not be removed.
-pub(super) fn clear_pending(marker: &Path) -> Result<(), String> {
+fn clear_pending(marker: &Path) -> Result<(), String> {
     match fs::remove_file(marker) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(format!("cannot remove the outputs pending marker {}: {error}", marker.display()))
@@ -2719,7 +2689,7 @@ mod tests {
         );
     }
 
-    /// The tests of the record of the work folder's last complete outputs pull: they drive the client's own attempt,
+    /// The tests of the record of the worktree's outputs: they drive the client's own attempt,
     /// which only the `test-seams` feature builds (`Attempt::for_tests` and the local transport).
     #[cfg(feature = "test-seams")]
     mod seams {
@@ -2731,7 +2701,7 @@ mod tests {
         use gate_router::{Builder, BuilderOs};
         use gate_state::{StateRoot, v1};
 
-        use super::super::{Brought, OUTPUTS_FROM_LIMIT, Ran, ended, marked, sent, step_end};
+        use super::super::{Brought, Ran, ended, from, killed_end, marked, sent, step_end};
         use super::{HOUR, KEY, NONCE, cached_worktree, scratch, sentinel, written_at};
         use crate::remote::client::{Attempt, End};
         use crate::remote::payload::Location;
@@ -2771,6 +2741,7 @@ mod tests {
                 outputs: &[],
                 outputs_withheld: false,
                 bins_withheld: false,
+                given: &[],
                 declared_no_outputs: false,
                 pre_restore: None,
                 failure_outputs: &[],
@@ -2850,11 +2821,50 @@ mod tests {
             }
         }
 
-        /// The record of the work folder [`KEY`]'s last complete outputs pull in `state`, holding `mac-1`'s alias.
+        /// The id of every record planted here.
+        const ID: &str = "00000000000000000000000000000000";
+
+        /// Plants the record of the worktree [`KEY`]'s outputs in `state`: a whole set of `builder` in the work folder
+        /// `folder`, with the installs `mixed` unfinished. Its path.
+        fn planted(state: &Path, builder: &str, folder: &str, mixed: Vec<v1::Unfinished>) -> PathBuf {
+            let path = v1::outputs_from_path(state, KEY);
+            let record = v1::OutputsFrom {
+                id: ID.to_owned(),
+                whole: Some(v1::Whole {
+                    builder: builder.to_owned(),
+                    folder: folder.to_owned(),
+                }),
+                mixed,
+            };
+            v1::write_outputs_from(&path, &record).expect("the record can be written");
+            path
+        }
+
+        /// The record of the work folder [`KEY`]'s outputs in `state`, brought back whole from `mac-1`.
         fn record_of_another_builder(state: &Path) -> PathBuf {
-            let record = v1::outputs_from_path(state, KEY);
-            fs::write(&record, "mac-1").expect("the record can be written");
-            record
+            planted(state, "mac-1", KEY, Vec::new())
+        }
+
+        /// The builder and work folder whose whole set the record at `path` names, `None` when it names none.
+        fn whole_of(path: &Path) -> Option<(String, String)> {
+            match v1::outputs_from_read(path) {
+                v1::OutputsFromRead::Record(record) => record.whole.map(|whole| (whole.builder, whole.folder)),
+                _ => None,
+            }
+        }
+
+        /// The whole set of `builder` in the work folder [`KEY`], as [`whole_of`] names it.
+        fn whole_from(builder: &str) -> (String, String) {
+            (builder.to_owned(), KEY.to_owned())
+        }
+
+        /// The end of `attempt`'s passing run that carried `sent` and whose box packed nothing.
+        fn packed_nothing(attempt: &mut Attempt<'_, '_>, sent: &super::super::Sent<'_>) -> End {
+            let synced = Synced {
+                end: End::Status(0),
+                reason: None,
+            };
+            step_end(attempt, sent, &passed(&location()), synced, Some(&Brought::Nothing)).0
         }
 
         /// The record says the PC's outputs came from another builder, so the run asks for every output that differs from
@@ -2945,7 +2955,7 @@ mod tests {
         fn a_run_on_the_last_pull_s_builder_in_another_letter_case_sends_changed_only() {
             let (root, state, log) = worktree("switch-case");
             let globs = ["**/bin/**".to_owned()];
-            fs::write(v1::outputs_from_path(&state, KEY), "Mac-1").expect("the record can be written");
+            planted(&state, "Mac-1", KEY, Vec::new());
             let root = root.to_string_lossy().into_owned();
             let call = on(&MAC, &root, &globs, &state, &log);
             let transport = nowhere();
@@ -2966,8 +2976,9 @@ mod tests {
             sent(&mut attempt_of(&call, &transport)).expect("the manifest is built").full
         }
 
-        /// A record that is not there, cannot be read, is empty or is absurdly long says another builder's, so the run asks
-        /// for every output that differs from the PC's: a full send is never wrong, only slower.
+        /// A record that is not there, cannot be read, is empty, is absurdly long, is of a later version or is a bare alias,
+        /// which names no work folder, says nothing of the run's own whole set, so the run asks for every output that differs
+        /// from the PC's: a full send is never wrong, only slower.
         #[test]
         fn a_missing_or_unreadable_outputs_from_record_sends_full() {
             let globs = ["**/bin/**".to_owned()];
@@ -2978,9 +2989,24 @@ mod tests {
                 "an empty record"
             );
             assert!(
-                sends_full("from-long", &globs, |record| fs::write(record, "a".repeat(OUTPUTS_FROM_LIMIT + 1))
-                    .expect("the record can be written")),
+                sends_full("from-long", &globs, |record| {
+                    let own = format!(r#"{{"v":1,"id":"{ID}","whole":{{"builder":"builder","folder":"{KEY}"}}}}"#);
+                    let limit = usize::try_from(v1::OUTPUTS_FROM_LIMIT).expect("the limit fits");
+                    fs::write(record, format!("{own}{}", " ".repeat(limit))).expect("the record can be written");
+                }),
                 "a record over the limit"
+            );
+            assert!(
+                sends_full("from-later", &globs, |record| {
+                    let later = format!(r#"{{"v":2,"id":"{ID}","whole":{{"builder":"builder","folder":"{KEY}"}}}}"#);
+                    fs::write(record, later).expect("the record can be written");
+                }),
+                "a record of a later version"
+            );
+            assert!(
+                sends_full("from-alias", &globs, |record| fs::write(record, "builder")
+                    .expect("the record can be written")),
+                "the run's own builder's bare alias"
             );
             assert!(
                 sends_full("from-folder", &globs, |record| fs::create_dir(record).expect("the folder can be made")),
@@ -2988,8 +3014,226 @@ mod tests {
             );
         }
 
+        /// An install that did not finish leaves half a build here, which the builder may count as up to date: the run asks
+        /// for every output that differs though the whole set was its own.
+        #[test]
+        fn a_record_with_an_unfinished_install_sends_full() {
+            let globs = ["**/bin/**".to_owned()];
+            let folder = |state: &Path| {
+                state
+                    .parent()
+                    .and_then(Path::parent)
+                    .expect("the record has a state folder")
+                    .to_path_buf()
+            };
+            let unfinished = v1::Unfinished {
+                id: ID.to_owned(),
+                host: "builder".to_owned(),
+                build: "tree".to_owned(),
+                configuration: None,
+                framework: None,
+                runtime: None,
+            };
+
+            let whole = sends_full("from-whole", &globs, |record| {
+                planted(&folder(record), "builder", KEY, Vec::new());
+            });
+            let mixed = sends_full("from-mixed", &globs, |record| {
+                planted(&folder(record), "builder", KEY, vec![unfinished.clone()]);
+            });
+
+            assert!(!whole, "its own whole set alone sends what changed");
+            assert!(mixed, "an unfinished install beside it");
+        }
+
+        /// The record's id moves when anything else changes the worktree's outputs, so a run that finds another id than the
+        /// one it read before its manifest claims nothing, and its marker makes the next run full.
+        #[test]
+        fn a_run_the_box_packed_nothing_for_claims_nothing_once_the_record_s_id_moved() {
+            let (root, state, log) = worktree("record-moved");
+            let globs = ["**/bin/**".to_owned()];
+            let record = planted(&state, "builder", KEY, Vec::new());
+            let root = root.to_string_lossy().into_owned();
+            let call = on(&crate::test_support::HOST, &root, &globs, &state, &log);
+            let transport = nowhere();
+            let mut attempt = attempt_of(&call, &transport);
+            let sent = sent(&mut attempt).expect("the manifest is built");
+            marked(&sent).expect("the marker can be written");
+            let moved = v1::OutputsFrom {
+                id: "1".repeat(32),
+                whole: None,
+                mixed: Vec::new(),
+            };
+            v1::write_outputs_from(&record, &moved).expect("the record can be written");
+
+            let end = packed_nothing(&mut attempt, &sent);
+
+            assert!(matches!(end, End::Status(0)), "{end:?}");
+            assert_eq!(
+                v1::outputs_from_read(&record),
+                v1::OutputsFromRead::Record(moved),
+                "the other's record stands"
+            );
+            assert!(v1::outputs_pending_path(&state, KEY).is_file(), "the marker stays");
+        }
+
+        /// A run with failure output globs alone claims no whole set, so its box packing nothing clears only the marker the run
+        /// itself wrote, whosever the whole set is, while nothing changed the outputs since and the route withheld none of
+        /// its bins: kept, that marker would have each later failed run send everything.
+        #[test]
+        fn a_failure_only_run_clears_only_the_marker_it_wrote() {
+            let later = format!("{KEY}-2");
+            let mut wrong = Vec::new();
+            for (name, folder, stood, moved, bins_withheld, stays) in [
+                ("own", KEY, false, false, false, false),
+                ("own-stood", KEY, true, false, false, true),
+                ("own-withheld", KEY, false, false, true, true),
+                ("another", later.as_str(), false, false, false, false),
+                ("another-stood", later.as_str(), true, false, false, true),
+                ("another-moved", later.as_str(), false, true, false, true),
+            ] {
+                let (root, state, log) = worktree(&format!("marker-of-{name}"));
+                let failure = ["**/TestResults/**".to_owned()];
+                let record = planted(&state, "builder", folder, Vec::new());
+                let marker = v1::outputs_pending_path(&state, KEY);
+                if stood {
+                    fs::write(&marker, "").expect("the marker can be written");
+                }
+                let root = root.to_string_lossy().into_owned();
+                let call = RemoteCall {
+                    failure_outputs: &failure,
+                    bins_withheld,
+                    ..call_in(&root, &state, &log)
+                };
+                let transport = nowhere();
+                let mut attempt = attempt_of(&call, &transport);
+                let sent = sent(&mut attempt).expect("the manifest is built");
+                marked(&sent).expect("the marker can be written");
+                if moved {
+                    let other = v1::OutputsFrom {
+                        id: "1".repeat(32),
+                        whole: None,
+                        mixed: Vec::new(),
+                    };
+                    v1::write_outputs_from(&record, &other).expect("the record can be written");
+                }
+
+                packed_nothing(&mut attempt, &sent);
+
+                if marker.exists() != stays {
+                    wrong.push(name);
+                }
+            }
+            assert_eq!(wrong, Vec::<&str>::new(), "the runs whose marker is not as said");
+        }
+
+        /// A failed run whose box packed nothing leaves the PC lacking none of its files, so one with failure output globs
+        /// alone clears the marker it wrote. One with output globs, a box that said no outputs line or left a name out, and a
+        /// killed command keep it, as does a marker that stood before. The status stays the command's, and no end here touches
+        /// the outputs cap record.
+        #[test]
+        fn a_failed_run_whose_box_packed_nothing_clears_only_the_marker_it_wrote() {
+            let (none, bins, failure) = (Vec::new(), vec!["**/bin/**".to_owned()], vec!["**/TestResults/**".to_owned()]);
+            let nothing = Some(Brought::Nothing);
+            let mut wrong = Vec::new();
+            for (name, globs, brought, names_skipped, stood, killed, stays) in [
+                ("nothing", &none, &nothing, false, false, false, false),
+                ("output-globs", &bins, &nothing, false, false, false, true),
+                ("no-line", &none, &None, false, false, false, true),
+                ("name-skipped", &none, &nothing, true, false, false, true),
+                ("stood", &none, &nothing, false, true, false, true),
+                ("killed", &none, &nothing, false, false, true, true),
+            ] {
+                let (root, state, log) = worktree(&format!("failed-{name}"));
+                planted(&state, "builder", KEY, Vec::new());
+                let root = root.to_string_lossy().into_owned();
+                let call = RemoteCall {
+                    failure_outputs: &failure,
+                    ..on(&crate::test_support::HOST, &root, globs, &state, &log)
+                };
+                let marker = v1::outputs_pending_path(&state, KEY);
+                let capped = v1::outputs_capped_path(&state, call.builder.id.as_deref(), KEY);
+                fs::write(&capped, "").expect("the cap record can be written");
+                if stood {
+                    fs::write(&marker, "").expect("the marker can be written");
+                }
+                let transport = nowhere();
+                let mut attempt = attempt_of(&call, &transport);
+                let sent = sent(&mut attempt).expect("the manifest is built");
+                marked(&sent).expect("the marker can be written");
+                let place = location();
+                let ran = Ran {
+                    status: 3,
+                    names_skipped,
+                    ..passed(&place)
+                };
+
+                let end = if killed {
+                    killed_end(&mut attempt, &sent, &ran, brought.as_ref())
+                } else {
+                    let synced = Synced {
+                        end: End::Status(3),
+                        reason: None,
+                    };
+                    step_end(&mut attempt, &sent, &ran, synced, brought.as_ref()).0
+                };
+
+                assert!(
+                    matches!(end, End::Killed) == killed && (killed || matches!(end, End::Status(3))),
+                    "{name}: {end:?}"
+                );
+                assert!(capped.exists(), "{name}: the outputs cap record stands");
+                if marker.exists() != stays {
+                    wrong.push(name);
+                }
+            }
+            assert_eq!(wrong, Vec::<&str>::new(), "the runs whose marker is not as said");
+        }
+
+        /// A passing run whose bins the route withheld built bins the PC lacks, so its box packing nothing under the other globs
+        /// claims nothing: the unfinished entry of the same command stands with the marker. Its outputs step ran, so the
+        /// outputs cap record goes.
+        #[test]
+        fn a_run_with_its_bins_withheld_whose_box_packed_nothing_claims_nothing() {
+            let (root, state, log) = worktree("bins-withheld-nothing");
+            let (globs, given) = (["out/**".to_owned()], ["tool.exe".to_owned(), "pack".to_owned()]);
+            let root = root.to_string_lossy().into_owned();
+            let call = RemoteCall {
+                given: &given,
+                bins_withheld: true,
+                ..on(&crate::test_support::HOST, &root, &globs, &state, &log)
+            };
+            let before = v1::OutputsFrom {
+                id: ID.to_owned(),
+                whole: None,
+                mixed: vec![v1::Unfinished {
+                    id: "2".repeat(32),
+                    host: "builder".to_owned(),
+                    build: from::build_of(&call),
+                    configuration: None,
+                    framework: None,
+                    runtime: None,
+                }],
+            };
+            let record = v1::outputs_from_path(&state, KEY);
+            v1::write_outputs_from(&record, &before).expect("the record can be written");
+            let capped = v1::outputs_capped_path(&state, call.builder.id.as_deref(), KEY);
+            fs::write(&capped, "").expect("the cap record can be written");
+            let transport = nowhere();
+            let mut attempt = attempt_of(&call, &transport);
+            let sent = sent(&mut attempt).expect("the manifest is built");
+            marked(&sent).expect("the marker can be written");
+
+            let end = packed_nothing(&mut attempt, &sent);
+
+            assert!(matches!(end, End::Status(0)), "{end:?}");
+            assert_eq!(v1::outputs_from_read(&record), v1::OutputsFromRead::Record(before), "the record stands");
+            assert!(v1::outputs_pending_path(&state, KEY).is_file(), "the marker stays");
+            assert!(!capped.exists(), "the outputs step ran");
+        }
+
         /// A passing run whose box packed nothing, its outputs not withheld, completed its outputs step: it records its
-        /// builder as the work folder's last complete outputs pull, even when its manifest held nothing under the globs.
+        /// builder and work folder, even when its manifest held nothing under the globs.
         #[test]
         fn a_passing_run_the_box_packed_nothing_for_records_its_builder() {
             let (root, state, log) = worktree("record-nothing");
@@ -3018,11 +3262,7 @@ mod tests {
                 !complete,
                 "a manifest holding nothing under the globs leaves no output to have brought back"
             );
-            assert_eq!(
-                fs::read_to_string(&record).expect("the record is there"),
-                "builder",
-                "the run's builder is recorded"
-            );
+            assert_eq!(whole_of(&record), Some(whole_from("builder")), "the run's builder is recorded");
         }
 
         /// A run whose outputs the route withheld, and a failed run's report pull, leave the record as it was: neither
@@ -3058,11 +3298,7 @@ mod tests {
             );
 
             assert!(matches!(end, End::Status(0)), "{end:?}");
-            assert_eq!(
-                fs::read_to_string(&record).expect("the record is there"),
-                "mac-1",
-                "a withheld run records no builder"
-            );
+            assert_eq!(whole_of(&record), Some(whole_from("mac-1")), "a withheld run records no builder");
             let failed = on(&crate::test_support::HOST, &root, &globs, &state, &log);
             let mut attempt = attempt_of(&failed, &transport);
             let failed_sent = sent(&mut attempt).expect("the failed run's manifest is built");
@@ -3087,11 +3323,7 @@ mod tests {
 
             assert!(matches!(end, End::Status(3)), "{end:?}");
             assert!(!complete, "a failed run brings no outputs back");
-            assert_eq!(
-                fs::read_to_string(&record).expect("the record is there"),
-                "mac-1",
-                "a failed run's report pull leaves it"
-            );
+            assert_eq!(whole_of(&record), Some(whole_from("mac-1")), "a failed run's report pull leaves it");
         }
 
         /// A run whose bins the route withheld still brings back its data glob's files, but its outputs step never
@@ -3130,11 +3362,7 @@ mod tests {
 
             assert!(matches!(end, End::Status(0)), "{end:?}");
             assert_eq!(attempt.brought_back, Some(false), "a withheld run's bins never came back");
-            assert_eq!(
-                fs::read_to_string(&record).expect("the record is there"),
-                "mac-1",
-                "a withheld run records no builder"
-            );
+            assert_eq!(whole_of(&record), Some(whole_from("mac-1")), "a withheld run records no builder");
         }
 
         /// A failure-only run has no output globs, so its box packing nothing for a passing command completes no outputs
@@ -3168,11 +3396,7 @@ mod tests {
             );
 
             assert!(matches!(end, End::Status(0)), "{end:?}");
-            assert_eq!(
-                fs::read_to_string(&record).expect("the record is there"),
-                "mac-1",
-                "a failure-only run brings nothing back"
-            );
+            assert_eq!(whole_of(&record), Some(whole_from("mac-1")), "a failure-only run brings nothing back");
         }
 
         /// The marker's full send takes the cache's hash at a matching stamp, as a send made full by another builder's pull does.
@@ -3183,7 +3407,7 @@ mod tests {
             let log = scratch("marker-cache-log").join("out.log");
             let globs = ["**/bin/**".to_owned()];
             cache.save(&v1::outputs_hashes_path(&state, None, KEY));
-            fs::write(v1::outputs_from_path(&state, KEY), "builder").expect("the record can be written");
+            planted(&state, "builder", KEY, Vec::new());
             fs::write(v1::outputs_pending_path(&state, KEY), "").expect("the marker can be written");
             let root = root.to_string_lossy().into_owned();
             let call = on(&crate::test_support::HOST, &root, &globs, &state, &log);

@@ -110,6 +110,7 @@ fn waiting_call<'a>(scratch: &'a Scratch, log: &'a Path, interrupt: Interrupt) -
         outputs: &[],
         outputs_withheld: false,
         bins_withheld: false,
+        given: &[],
         declared_no_outputs: false,
         pre_restore: None,
         failure_outputs: &[],

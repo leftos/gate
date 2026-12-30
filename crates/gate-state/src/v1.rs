@@ -22,6 +22,10 @@ use crate::counts::{PoolCount, WRITE_ATTEMPTS, ignored_line, remove_if_present, 
 use crate::model::{SlotCount, SlotCounts, SlotKind};
 use crate::root::{KernelObject, PoolId};
 
+mod outputs_from;
+
+pub use outputs_from::{OUTPUTS_FROM_LIMIT, OutputsFrom, OutputsFromRead, Unfinished, Whole, outputs_from_read, write_outputs_from};
+
 /// The only format version this module reads and the one it writes, as `v`.
 const FORMAT_VERSION: u64 = 1;
 
@@ -193,26 +197,13 @@ pub fn outputs_pending_path(root: &Path, key: &str) -> PathBuf {
     remote_dir(root).join(format!("{key}.outputs-pending"))
 }
 
-/// The record of the work folder `key`'s last complete outputs pull, `<root>\remote\<key>.outputs-from`, whichever
-/// builder that pull was made on: its whole content is the alias of the builder whose run last brought the worktree's
-/// outputs back whole, `host`'s or an entry's as the routing file names it, overwritten by each such
-/// run. A routed run on another builder asks for every output that differs from the PC's (`OutputsFull`), since that
-/// builder's work folder holds files its own run never wrote.
+/// The record of the outputs the PC holds of the worktree whose own work-folder key is `key`,
+/// `<root>\remote\<key>.outputs-from` ([`OutputsFrom`]), whichever builder they came from: a routed run on the builder and
+/// in the work folder of its whole set asks for what changed, any other for every output that differs from the PC's
+/// (`OutputsFull`), since that builder's work folder holds files its own run never wrote.
 #[must_use]
 pub fn outputs_from_path(root: &Path, key: &str) -> PathBuf {
     remote_dir(root).join(format!("{key}.outputs-from"))
-}
-
-/// Writes the record of the work folder's last complete outputs pull at `path` ([`outputs_from_path`]) whole or not at
-/// all, as [`write_nothing_back`] writes, but with one move over the record and no retry, since a routed run writes it
-/// on its way: the temp file beside it is made new, a link or junction standing at its name opened as itself rather
-/// than followed, then moved over any record there. `alias` is the builder's alias.
-///
-/// # Errors
-///
-/// A folder, temp file or move that fails.
-pub fn write_outputs_from(path: &Path, alias: &str) -> io::Result<()> {
-    write_replacing_once(path, alias)
 }
 
 /// The installed record of the work folder `key`, `<root>\remote\<key>.outputs-installed`, one for all the worktree's
