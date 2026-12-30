@@ -12,6 +12,7 @@ Terms the gate's docs use in a project sense, in alphabetical order.
 
   Given `--builder` or `--os`, it holds that builder instead, takes no slot of this PC's machine and logs that builder's load ([design.md](design.md#a-critical-runs-hold-of-a-builder)).
 - **Archive**: the gzipped `release` lines of a rolled journal, kept in `<state root>\archive\events-<stamp>.jsonl.gz` for 180 days; the gate whose append rolled the journal writes it before releasing the journal mutex.
+- **Area**: a part of the repo that most tasks stay inside, with its own doc `docs/architecture/<area>.md`, listed in the Areas table of [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Aside copy**: the old `gate.exe` an install moves to `gate.exe.<stamp>.<pid>.old` beside the new one; the install deletes older ones once the new gate.exe is verified (hashes right and answers `--version`) and no process holds them, and keeps its own as the last good gate.
 - **Auto ceiling**: a `--timeout auto:<n>` ceiling, which treats `n` as a floor and resolves at each take to `max(n, ceil(3 x the command's adjusted p99))`, capped at 2147483647; with no adjusted p99, or a family estimate whose p90 is above 2x its p50 or whose adjusted p99 is above 2x its adjusted p90, it is `n`.
 - **Back check**: the sync-back's `ls-remote` of a run's back ref, which asks the builder whether it holds a back commit; a single-repository run whose box said its command changed nothing makes none.

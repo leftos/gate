@@ -3,7 +3,11 @@
 - Getting started: [getting-started.md](getting-started.md), for people: the prerequisites, the install, the first gated command, wiring a repo, preparing and routing to builders, and the common refusal lines.
 - Calling gate from an agent: [agents.md](agents.md), for agents and scripts: the call, the slot, `--local` and `--reason`, worktrees, sequences, reading the verdict and the hints, and a block to paste into a repo's CLAUDE.md or AGENTS.md.
 - Design: [design.md](design.md), the source for the gate's CLI, output lines, formats, slots, crate layout and test harness, with the owner's rulings folded in.
-- Architecture: [ARCHITECTURE.md](ARCHITECTURE.md), the Task Index, layers, integration footguns and test locations.
+- Architecture: [ARCHITECTURE.md](ARCHITECTURE.md), the index: the areas, and the Task Index rows, integration footguns and test locations that cross them.
+
+  Each area has its own doc: [state](architecture/state.md), [slots](architecture/slots.md), [local-run](architecture/local-run.md), [processes](architecture/processes.md), [desktop](architecture/desktop.md), [windows-box](architecture/windows-box.md), [unix-box](architecture/unix-box.md), [wire](architecture/wire.md), [routing](architecture/routing.md).
+
+  And [remote-client](architecture/remote-client.md), [sync-back](architecture/sync-back.md), [inputs](architecture/inputs.md), [outputs](architecture/outputs.md), [no-build](architecture/no-build.md), [toolchain](architecture/toolchain.md), [builders](architecture/builders.md), [testing](architecture/testing.md).
 - Test map: [test-map.md](test-map.md), which tests each source area reaches, as cargo-nextest filtersets.
 - Glossary: [GLOSSARY.md](GLOSSARY.md), every term the docs use in a project sense.
 - Routing a repo: [routing-a-repo.md](routing-a-repo.md), how a caller repo's heavy gates come to route: builder setup, `remote.json`, the routing trial, and what stays local.

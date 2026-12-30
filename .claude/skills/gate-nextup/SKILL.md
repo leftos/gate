@@ -229,7 +229,7 @@ A commit goes through the gate: `-Slot light -TimeoutSeconds 300 -- git commit -
 | The diff touches | Owning doc |
 |---|---|
 | the CLI, an output line, a file or mutex other processes read | `docs/design.md` (and the public `README.md` when callers see it) |
-| a crate's layout or a task's file order | `docs/ARCHITECTURE.md` |
+| a crate's layout or a task's file order | the area's doc, `docs/architecture/<area>.md` (`docs/ARCHITECTURE.md` is the index: the areas, and what crosses them) |
 | a new term | `docs/GLOSSARY.md` |
 | a file format ops-tower reads | `docs/design.md` "Formats", the fixtures README under `crates/gate-state/tests/state/fixtures/`, and a repo inbox request to ops-tower |
 
