@@ -1588,7 +1588,7 @@ impl Attempt<'_, '_> {
     /// that holds the worktree's lock and its records lock and knows whether its run `brought_back` everything: a send that
     /// takes the worktree's lock next then finds the record. A run whose send of the PC's build landed is judged by the
     /// words the builder ran, which keep `--no-build` ([`run_words`]). A record to clear is left to the run's end. Whether
-    /// a record then stands for the run, and the lines saying what could not be done.
+    /// the record was written, and the lines saying what could not be done.
     pub(super) fn leave_nothing_back_held(&self, brought_back: bool) -> (bool, Vec<String>) {
         let call = self.call;
         let words = run_words(call, !self.dropped_no_build);
@@ -1641,7 +1641,7 @@ impl Attempt<'_, '_> {
     }
 
     /// Why `plan`'s send is not made, the PC's `bin` maybe old or half installed: an outputs install of the configuration did not finish, or the
-    /// nothing-back record ([`no_build::read_record`]) names no configuration or the run's own (the last folder of [`SendPlan::bin`], in any
+    /// nothing-back record ([`no_build::read_record`]) has a build of no configuration or the run's own (the last folder of [`SendPlan::bin`], in any
     /// letter case) or cannot be read. `None` with neither, and for a send planned as the run's last build ran here
     /// ([`SendPlan::built_here`]) whose entry still stands ([`Attempt::built_here_stands`]), as every routed build removes it first.
     fn outputs_not_back(&self, plan: &SendPlan) -> Option<String> {
@@ -1656,11 +1656,7 @@ impl Attempt<'_, '_> {
         let standing = || format!("the last build's outputs are not back: {} stands", path.display());
         match no_build::read_record(&path) {
             Ok(None) => None,
-            Ok(Some(record)) => record
-                .settings
-                .configuration
-                .is_none_or(|named| named.to_lowercase() == configuration)
-                .then(standing),
+            Ok(Some(record)) => record.stands_for(&configuration).then(standing),
             Err(error) => Some(format!("cannot read {}: {error}", path.display())),
         }
     }

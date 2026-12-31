@@ -28,6 +28,8 @@ use crate::support::{
     powershell_folder, record_path, release, run_words, shown, ssh_steps, start, wait_until, write_counts, write_remote_json,
 };
 
+mod nothing_back;
+
 pub(crate) const HOST: &str = "builder";
 pub(crate) const BUSY_LINE: &str = "gate: remote builder busy; running here";
 /// The line a routed run says as it falls back here from a full remote pool.
@@ -3497,8 +3499,8 @@ fn a_passing_fallback_that_keeps_no_build_leaves_the_record_alone() {
 const NOTHING_BACK_LINE: &str = "gate: dropped --no-build: the last build ran on builder and brought nothing back; building on a heavy slot";
 /// The line a run here says as it drops `--no-build` for a record that names no usable builder.
 const UNKNOWN_BUILDER_LINE: &str = "gate: dropped --no-build: the last build ran on the builder and brought nothing back; building on a heavy slot";
-/// The record a routed build on [`HOST`] that brought nothing back leaves.
-const NOTHING_BACK_RECORD: &str = r#"{"v":1,"host":"builder"}"#;
+/// The record a routed build on [`HOST`] that set no configuration and brought nothing back leaves.
+const NOTHING_BACK_RECORD: &str = r#"{"v":1,"host":"builder","configuration":"Debug"}"#;
 /// The start of every line a run here says as it drops `--no-build`.
 const DROPPED: &str = "gate: dropped --no-build";
 /// A dotnet test with `--no-build`, run by the stand-in dotnet ([`dotnet_cmd`]).
@@ -3621,12 +3623,12 @@ fn only_a_passing_build_of_the_whole_worktree_clears_the_record() {
     assert_eq!((one.code, project.code, whole.code, solution.code), (Some(0), Some(0), Some(0), Some(0)));
     assert_eq!(
         after_one.as_deref(),
-        Some(r#"{"v":1,"host":"builder","built":["."]}"#),
+        Some(r#"{"v":1,"host":"builder","configuration":"Debug","built":["."]}"#),
         "a build of one project leaves it, listing the project built: {one:?}"
     );
     assert_eq!(
         after_project.as_deref(),
-        Some(r#"{"v":1,"host":"builder","built":[".","one"]}"#),
+        Some(r#"{"v":1,"host":"builder","configuration":"Debug","built":[".","one"]}"#),
         "--project leaves it, listing the project built: {project:?}"
     );
     assert_eq!(after_whole, None, "a build naming no project clears it: {whole:?}");
@@ -3740,8 +3742,8 @@ fn a_no_build_run_under_other_settings_keeps_its_word_under_another_configuratio
         Some(r#"{"v":1,"host":"builder","configuration":"Release","built":["one"]}"#),
         "{build:?}"
     );
-    assert!(plain.stderr.contains(NOTHING_BACK_LINE), "no configuration: {plain:?}");
-    assert_eq!(command_lines(&plain.stdout), ["run --project One"], "{plain:?}");
+    assert!(!plain.stderr.contains(DROPPED), "no configuration is Debug: {plain:?}");
+    assert_eq!(command_lines(&plain.stdout), ["run --project One --no-build"], "{plain:?}");
     assert_eq!(debug.code, Some(0), "{debug:?}");
     assert!(!debug.stderr.contains(DROPPED), "a Release record says nothing of bin\\Debug: {debug:?}");
     assert_eq!(command_lines(&debug.stdout), ["run --project One -c Debug --no-build"], "{debug:?}");
@@ -3815,41 +3817,6 @@ fn a_record_of_another_letter_case_names_the_same_configuration() {
         "another letter case is the same configuration: {release:?}"
     );
     assert_eq!(command_lines(&release.stdout), ["test --project One -c Release"], "{release:?}");
-}
-
-#[test]
-fn a_routed_build_of_another_configuration_leaves_a_record_that_drops_every_run() {
-    let case = routed_case("routing-nothing-back-two-configurations");
-    copy_tool(&case, "dotnet.exe");
-    dotnet_cmd(&case);
-
-    let debug_steps = shown(&stub(&case, &["status 0"]));
-    let debug = finish(case.gate(&routed_words("debug.log", &debug_steps, &[], &[r".\dotnet.exe", "build", "-c", "Debug"])));
-    let first = nothing_back(&case);
-    let release_steps = shown(&stub(&case, &["status 0"]));
-    let release = finish(case.gate(&routed_words(
-        "release.log",
-        &release_steps,
-        &[],
-        &[r".\dotnet.exe", "build", "-c", "Release"],
-    )));
-    let second = nothing_back(&case);
-    let dropped = finish(case.gate(&run_words(
-        "dropped.log",
-        &KEPT_HERE,
-        &[r".\dotnet.cmd", "test", "-c", "Debug", "--no-build"],
-    )));
-
-    assert_eq!(debug.code, Some(0), "{debug:?}");
-    assert_eq!(first.as_deref(), Some(r#"{"v":1,"host":"builder","configuration":"Debug"}"#), "{debug:?}");
-    assert_eq!(release.code, Some(0), "{release:?}");
-    assert_eq!(
-        second.as_deref(),
-        Some(NOTHING_BACK_RECORD),
-        "another configuration names none: {release:?}"
-    );
-    assert!(dropped.stderr.contains(NOTHING_BACK_LINE), "{dropped:?}");
-    assert_eq!(command_lines(&dropped.stdout), ["test -c Debug"], "{dropped:?}");
 }
 
 #[test]
@@ -3939,8 +3906,9 @@ fn a_project_build_that_ends_while_a_routed_run_holds_the_key_adds_nothing_once_
 /// The words of a whole-solution Release build here of [`APP_SLN`].
 const SOLUTION_BUILD: [&str; 5] = [r".\dotnet.cmd", "build", "App.sln", "-c", "Release"];
 
-/// [`SOLUTION_BUILD`] with its outputs sent elsewhere, so the build has no built-here entry.
-const SOLUTION_BUILD_ELSEWHERE: [&str; 7] = [r".\dotnet.cmd", "build", "App.sln", "-c", "Release", "-o", "out"];
+/// [`SOLUTION_BUILD`] of a solution that is not on disk: a whole build in place whose projects cannot be read, so it has
+/// no built-here entry.
+const MISSING_SOLUTION_BUILD: [&str; 5] = [r".\dotnet.cmd", "build", "Missing.sln", "-c", "Release"];
 
 /// The words of a run here whose key wait is cut to 200 ms, with no later work folder.
 const SHORT_KEY_WAIT: [&str; 7] = [
@@ -4008,7 +3976,7 @@ fn a_solution_build_with_no_built_here_entry_keeps_the_record_while_the_key_is_h
     let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
     let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
 
-    let build = finish(case.gate(&run_words("build.log", &SHORT_KEY_WAIT, &SOLUTION_BUILD_ELSEWHERE)));
+    let build = finish(case.gate(&run_words("build.log", &SHORT_KEY_WAIT, &MISSING_SOLUTION_BUILD)));
 
     drop(held);
     assert_eq!(build.code, Some(0), "{build:?}");
@@ -4019,7 +3987,7 @@ fn a_solution_build_with_no_built_here_entry_keeps_the_record_while_the_key_is_h
 fn a_solution_build_with_no_built_here_entry_clears_the_record_when_no_routed_run_is_in_flight() {
     let case = solution_case("routing-nothing-back-solution-no-entry-free");
 
-    let build = finish(case.gate(&run_words("build.log", &SHORT_KEY_WAIT, &SOLUTION_BUILD_ELSEWHERE)));
+    let build = finish(case.gate(&run_words("build.log", &SHORT_KEY_WAIT, &MISSING_SOLUTION_BUILD)));
 
     assert_eq!(build.code, Some(0), "{build:?}");
     assert_eq!(nothing_back(&case), None, "{build:?}");
@@ -4090,7 +4058,11 @@ fn a_routed_build_that_leaves_nothing_back_starts_built_empty() {
     )));
 
     assert_eq!(build.code, Some(0), "{build:?}");
-    assert_eq!(after_build.as_deref(), Some(r#"{"v":1,"host":"builder","built":["one"]}"#), "{build:?}");
+    assert_eq!(
+        after_build.as_deref(),
+        Some(r#"{"v":1,"host":"builder","configuration":"Debug","built":["one"]}"#),
+        "{build:?}"
+    );
     assert!(
         dropped.stderr.contains(NOTHING_BACK_LINE),
         "the fresh record lists no project: {dropped:?}"
@@ -4727,20 +4699,20 @@ fn a_routed_no_build_run_after_a_local_build_plans_the_send_or_runs_here_when_it
 
     fs::remove_file(&call).expect("the recorded call can be removed");
     // The drop removed One's entry, as the builder built: a build here records it again.
-    let rebuilt = finish(case.gate(&run_words("rebuilt.log", &KEPT_HERE, &[r".\dotnet.cmd", "build", "One"])));
+    let rebuilt = finish(case.gate(&run_words("rebuilt.log", &KEPT_HERE, &[r".\dotnet.cmd", "build", "One", "-c", "Debug"])));
     assert_eq!(rebuilt.code, Some(0), "{rebuilt:?}");
     let kept = finish(case.gate(&routed_words(
         "kept.log",
         &steps,
         &[],
-        &[r".\dotnet.cmd", "run", "--project", "One", "--no-build", "-o", "out"],
+        &[r".\dotnet.cmd", "run", "--project", "One", "-c", "Debug", "--no-build", "-o", "out"],
     )));
 
     assert_eq!(kept.code, Some(0), "{kept:?}");
     assert!(kept.stderr.contains(BUILT_HERE_ONE_LINE), "{kept:?}");
     assert!(!kept.stderr.contains(DROPPED), "{kept:?}");
     assert!(!call.exists(), "the builder is never called: {kept:?}");
-    assert_eq!(command_lines(&kept.stdout), ["run --project One --no-build -o out"], "{kept:?}");
+    assert_eq!(command_lines(&kept.stdout), ["run --project One -c Debug --no-build -o out"], "{kept:?}");
 }
 
 #[test]
@@ -4805,14 +4777,14 @@ fn a_failed_or_killed_routed_build_leaves_a_record() {
     }
 }
 
-/// The builder builds for a routed `--no-build` command, but a record already stands, so it is left as it is.
+/// The builder builds for a routed `--no-build` command, so the record names its build, over the one that stood of another
+/// builder and no known configuration.
 #[test]
-fn a_routed_no_build_is_not_dropped_here_and_leaves_the_record_alone() {
+fn a_routed_no_build_is_not_dropped_here_and_leaves_the_record_of_its_own_build() {
     let case = routed_case("routing-nothing-back-routed-no-build");
     copy_tool(&case, "dotnet.exe");
     routed_build(&case, "routed.log");
-    let earlier = r#"{"v":1,"host":"earlier"}"#;
-    rewrite_record(&case, earlier);
+    rewrite_record(&case, r#"{"v":1,"host":"earlier"}"#);
     let steps = shown(&stub(&case, &["status 0"]));
 
     let outcome = finish(case.gate(&routed_words("no-build.log", &steps, &[], &[r".\dotnet.exe", "test", "--no-build"])));
@@ -4820,7 +4792,8 @@ fn a_routed_no_build_is_not_dropped_here_and_leaves_the_record_alone() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(outcome.stderr.contains(DROPPED_NO_BUILD_LINE), "{outcome:?}");
     assert!(!outcome.stderr.contains("the last build ran on"), "{outcome:?}");
-    assert_eq!(nothing_back(&case).as_deref(), Some(earlier), "{outcome:?}");
+    let both = r#"{"v":1,"host":"builder","configuration":"Debug","others":[{"host":"earlier"}]}"#;
+    assert_eq!(nothing_back(&case).as_deref(), Some(both), "{outcome:?}");
 }
 
 #[test]

@@ -49,7 +49,7 @@ The shared formats other processes read: the state root, the journal, the learne
 
   References `proc-table` and `gate-router` (`remote.rs` reads `remote.json` through `gate_router::Config`, and `state.rs` names pools by `gate_router::builder_id`, for the dashboard's `builders`), which brings `toml` into its build. Never depends on `gate-win32`, `gate-watchdog` or the binary, and its API exposes no `windows` or `windows-sys` types.
 
-  It reads two layouts, told apart by `Generation` (`model.rs`; `Generation::detect` looks for `%LOCALAPPDATA%\gate\cutover.flag`, and `StateInputs.generation` carries the answer). `v1.rs` is `gate.exe`'s, under the state root (`counts_path`, `read_counts`).
+  It reads two layouts, told apart by `Generation` (`model.rs`; `Generation::detect` looks for `%LOCALAPPDATA%\gate\cutover.flag`, and `StateInputs.generation` carries the answer). `v1.rs` is `gate.exe`'s, under the state root (`counts_path`, `read_counts`); `v1/nothing_back.rs` holds the nothing-back record's type, text, write and strict read.
 
   `counts.rs`, `claims.rs`, `remote.rs`, `state.rs` and `win32.rs` (`slot_count_path`, `live_inputs`, `dashboard_state`) are what ops-tower uses; the `gate` binary never does. They read the PowerShell gate's layout under `%LOCALAPPDATA%\gate\` until the flag exists and then `gate.exe`'s under `%LOCALAPPDATA%\gate\v1\` (a slot's row also reads the PowerShell root's claims while its mutex is open), with the waiters taken from its tickets.
 

@@ -13315,17 +13315,17 @@ fn a_failing_withheld_no_build_run_brings_its_failure_outputs_back() {
     assert!(pending_marker(&case).exists(), "the withheld run's marker stays: {outcome:?}");
 }
 
-/// A record already stands for a Debug build: the builder built a Release one for the withheld run, but the record is
-/// never rewritten.
+/// The builder built Release for the withheld run while a record stood for a Debug build: the record holds both.
 #[test]
-fn a_routed_no_build_test_leaves_a_record_that_stands_unchanged() {
+fn a_routed_no_build_test_keeps_the_record_s_build_of_another_configuration() {
     let debug = r#"{"v":1,"host":"builder","configuration":"Debug"}"#;
     let case = planted_case("client-record-withheld-stands", debug);
 
     let outcome = passing_build(&case, &["ok", "ok"], &wrapped_dotnet(&WRITE_NEW, &NO_BUILD_RELEASE_TEST));
 
     assert!(outcome.stderr.contains("gate: dropped --no-build"), "{outcome:?}");
-    assert_eq!(nothing_back(&case).as_deref(), Some(debug), "{outcome:?}");
+    let both = r#"{"v":1,"host":"builder","configuration":"Release","others":[{"host":"builder","configuration":"Debug"}]}"#;
+    assert_eq!(nothing_back(&case).as_deref(), Some(both), "{outcome:?}");
 }
 
 /// A repo with no output globs: the builder still builds once `--no-build` is dropped, so the record is written, but

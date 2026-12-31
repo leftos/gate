@@ -22,8 +22,10 @@ use crate::counts::{PoolCount, WRITE_ATTEMPTS, ignored_line, remove_if_present, 
 use crate::model::{SlotCount, SlotCounts, SlotKind};
 use crate::root::{KernelObject, PoolId};
 
+mod nothing_back;
 mod outputs_from;
 
+pub use nothing_back::{NothingBackBuild, NothingBackRecord, nothing_back_record, nothing_back_text, write_nothing_back};
 pub use outputs_from::{OUTPUTS_FROM_LIMIT, OutputsFrom, OutputsFromRead, Unfinished, Whole, outputs_from_read, write_outputs_from};
 
 /// The only format version this module reads and the one it writes, as `v`.
@@ -365,62 +367,15 @@ pub fn sent_build_hashes_path(root: &Path, id: Option<&str>, key: &str) -> PathB
 }
 
 /// The nothing-back record of the work folder `key`, `<root>\remote\<key>.nothing-back`: the JSON object
-/// `{"v": 1, "host": "<builder>", "configuration": …, "framework": …, "runtime": …, "built": […]}`
+/// `{"v": 1, "host": "<builder>", "configuration": …, "framework": …, "runtime": …, "built": […], "others": […]}`
 /// ([`NothingBackRecord`]). It is written when a routed dotnet build of that worktree ends without its outputs known to
-/// be brought back, and when a routed dotnet `--no-build` run whose word the builder dropped ends while no record stands.
-/// It is removed by a passing dotnet build of the whole worktree here, and under the same rule by a routed one that
-/// brought all its outputs back, so a dotnet `--no-build` run here meanwhile builds, unless a passing build of its
-/// project here added that project to `built`.
+/// be brought back, and when a routed dotnet `--no-build` run whose word the builder dropped ends; a build stands in it
+/// until a newer one there covers it. A build leaves it once a passing dotnet build of the whole worktree here, or a routed
+/// one that brought all its outputs back, covers it, and the file goes with the last one. A dotnet `--no-build`
+/// run here meanwhile builds, unless a passing build of its project here added that project to `built`.
 #[must_use]
 pub fn nothing_back_path(root: &Path, key: &str) -> PathBuf {
     remote_dir(root).join(format!("{key}.nothing-back"))
-}
-
-/// The body of a nothing-back record ([`nothing_back_path`]) after its `v`: the builder the routed build ran on, the
-/// configuration, framework and runtime its words set, each left out when they set none, and the project folders built
-/// here since the last build on a builder, left out when there are none and read as none when absent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NothingBackRecord {
-    pub host: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub configuration: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub framework: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub built: Vec<String>,
-}
-
-/// The text [`write_nothing_back`] writes for `record`.
-///
-/// # Errors
-///
-/// A record that cannot be serialized.
-pub fn nothing_back_text(record: &NothingBackRecord) -> io::Result<String> {
-    versioned_text(record)
-}
-
-/// Writes the nothing-back `record` at `path` whole or not at all, as [`write_replacing`] writes: the temp file beside
-/// it is made new, a link or junction standing at its name opened as itself rather than followed, then moved over any
-/// record there.
-///
-/// # Errors
-///
-/// A folder, temp file or move that fails.
-pub fn write_nothing_back(path: &Path, record: &NothingBackRecord) -> io::Result<()> {
-    write_versioned(path, record)
-}
-
-/// The nothing-back record a file's bytes hold, read strictly as every file of this module is; a record without the
-/// settings, written before they were, reads with none.
-///
-/// # Errors
-///
-/// Bytes that are not UTF-8 or not the record's format.
-pub fn nothing_back_record(bytes: &[u8]) -> Result<NothingBackRecord, FormatError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| FormatError::Syntax("not UTF-8".to_owned()))?;
-    parse_strict(text)
 }
 
 /// The outputs cap record of the work folder `key` on the builder whose id is `id`, `<folder>\<key>.outputs-capped` in

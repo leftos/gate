@@ -10,16 +10,22 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use gate_router::{
-    BuildSettings, CONFIGURATION_ELEMENTS, DotnetTarget, OUTPUT_PROPERTIES, PROJECT_EXTENSIONS, build_settings, dotnet_builds, dotnet_takes_solution,
-    dotnet_target, escaped, is_usable_host, positional_target, work_folder_key,
+    BuildSettings, CONFIGURATION_ELEMENTS, DotnetTarget, OUTPUT_PROPERTIES, PROJECT_EXTENSIONS, build_settings, dotnet_takes_solution, dotnet_target,
+    escaped, positional_target, work_folder_key,
 };
-use gate_state::{StateRoot, v1};
+use gate_state::v1;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use crate::dotnet_projects::has_word;
-use crate::remote::{git, hold_records};
+use crate::remote::git;
 use crate::run::{is_within, resolved};
 use crate::worktree_record::read_regular_within;
+
+mod nothing_back;
+
+pub(crate) use nothing_back::{
+    Clearing, LeftBuild, NothingBack, NothingBackStep, RoutedCommand, add_built, clearing, nothing_back_step, read_record, would_add,
+};
 
 /// The builder a drop line names when the nothing-back record names none that can be read and used.
 pub(crate) const UNKNOWN_HOST: &str = "the builder";
@@ -31,8 +37,6 @@ const WORKTREE: [&str; 3] = ["rev-parse", "--show-toplevel", "--show-prefix"];
 const GIT_LOCALE: (&str, &str) = ("LC_ALL", "C");
 /// The variable no git call here is given, as it would choose git's language over [`GIT_LOCALE`].
 const GIT_LANGUAGE: [&str; 1] = ["LANGUAGE"];
-/// The most of a nothing-back record read: a record is a few dozen bytes.
-const RECORD_CAP: u64 = 4096;
 /// The most of a built-here record read: an entry is a few dozen bytes, one a project built here.
 const BUILT_HERE_CAP: u64 = 1 << 16;
 /// The solutions a dotnet command naming nothing builds when its folder holds exactly one and no project file.
@@ -59,15 +63,6 @@ const NOT_A_REPOSITORY: &str = "not a git repository";
 /// How a git that cannot be found or started fails ([`git::Git::find`], [`git::Git::run`]).
 const CANNOT_RUN_GIT: &str = "cannot run git: ";
 
-/// A nothing-back record found: the builder it names, `None` when it names none that can be read and used as a host,
-/// the configuration, framework and runtime of the build that left it, none when it cannot be read, and the keys of the
-/// projects built here since the last build on a builder ([`project_key`]), none when it cannot be read.
-pub(crate) struct NothingBack {
-    pub host: Option<String>,
-    pub settings: BuildSettings,
-    pub built: Vec<String>,
-}
-
 /// The git worktree the gate runs in: its root as git gives it, and the gate's folder below it, empty at the root.
 pub(crate) struct Worktree {
     pub root: String,
@@ -92,9 +87,9 @@ impl Unfound {
 }
 
 /// Why a dotnet `--no-build` run here drops the word, `None` when it keeps it: the record's reason when there is a
-/// `record`, naming its builder or [`UNKNOWN_HOST`]; else the reason naming the project `without_assets` finds, which
-/// is asked only when there is no record.
-pub(crate) fn drop_reason(record: Option<NothingBack>, without_assets: impl FnOnce() -> Option<String>) -> Option<String> {
+/// `record`, the build of the nothing-back record that holds the run ([`NothingBack::holding`]), naming its builder or
+/// [`UNKNOWN_HOST`]; else the reason naming the project `without_assets` finds, which is asked only when there is none.
+pub(crate) fn drop_reason(record: Option<LeftBuild>, without_assets: impl FnOnce() -> Option<String>) -> Option<String> {
     match record {
         Some(record) => {
             let host = record.host.as_deref().unwrap_or(UNKNOWN_HOST);
@@ -102,43 +97,6 @@ pub(crate) fn drop_reason(record: Option<NothingBack>, without_assets: impl FnOn
         }
         None => without_assets().map(|project| format!(r"{project} has no obj\project.assets.json here")),
     }
-}
-
-/// The nothing-back record at `path`, `None` when there is none; a link or junction at its name is read as itself,
-/// and at most [`RECORD_CAP`] bytes of it. A record that holds no builder of its format, or one that is no usable host,
-/// names none; one not of its format sets none of the settings.
-///
-/// # Errors
-///
-/// A record that is there but cannot be opened or read, which counts as there: a record wrongly taken as there costs
-/// one build here, one wrongly taken as missing a `--no-build` run that finds no build.
-pub(crate) fn read_record(path: &Path) -> io::Result<Option<NothingBack>> {
-    let Some(bytes) = record_bytes(path)? else {
-        return Ok(None);
-    };
-    // A record of another shape is still a record: only what it would say is lost.
-    let Ok(record) = v1::nothing_back_record(&bytes) else {
-        return Ok(Some(NothingBack {
-            host: None,
-            settings: BuildSettings::default(),
-            built: Vec::new(),
-        }));
-    };
-    Ok(Some(NothingBack {
-        host: Some(record.host.clone()).filter(|host| is_usable_host(host)),
-        settings: settings_of(&record),
-        built: record.built,
-    }))
-}
-
-/// The bytes of the nothing-back record at `path`, `None` when there is none: a link or junction at its name opened as
-/// itself, and at most [`RECORD_CAP`] bytes of it read.
-///
-/// # Errors
-///
-/// A record that is there but cannot be opened or read.
-fn record_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    capped_bytes(path, RECORD_CAP)
 }
 
 /// The bytes of the file at `path`, `None` when there is none: a link or junction at its name opened as itself, and
@@ -240,10 +198,14 @@ fn solution_keys(solution: &Path, folder: &Path, root: &Path) -> Option<Vec<Stri
 
 /// The name of what the dotnet command `words` builds ([`built_projects`]) when the worktree at `root`'s built-here
 /// record, under the state root `state`, has an entry of each of its projects under the settings the words set
-/// ([`entry_stands`]): the last build of each ran here. `None` when an entry is missing or of other settings, and for
+/// ([`entry_stands`]): the last build of each ran here. `None` when an entry is missing or of other settings, for
+/// words whose configuration is not known ([`nothing_back::configuration_known`]), as any may be the one they run, and for
 /// words whose projects cannot be told, which no build here records. The one rule a routed run is sent with the PC's
 /// build or kept here by, and a run here keeps its `--no-build` by.
 pub(crate) fn last_build_ran_here(state: &Path, root: &str, words: &[String]) -> Option<String> {
+    if !nothing_back::configuration_known(words) {
+        return None;
+    }
     let (name, projects) = built_projects(words, Path::new(root))?;
     let record = read_built_here(&v1::built_here_path(state, &work_folder_key(root)));
     let settings = build_settings(words);
@@ -326,35 +288,15 @@ fn trimmed_to_cap(record: &mut v1::BuiltHereRecord, written: &[String], cap: u64
 
 /// Readies the records of the worktree whose own work-folder key is `base`, under the state root `state`, for a build on
 /// the builder, whose caller holds the worktree's records lock and makes its run call after: the nothing-back record's
-/// `built` list is emptied ([`empty_built`]), then the built-here record removed ([`clear_built_here`]), as each would name
+/// `built` list is emptied ([`nothing_back::empty_built`]), then the built-here record removed ([`clear_built_here`]), as each would name
 /// projects whose newest build is on the builder. The list goes first, so one that cannot be emptied leaves both.
 ///
 /// # Errors
 ///
 /// The line saying the routed build is not sent, and why: a record that cannot be emptied or removed.
 pub(crate) fn clear_for_routed_build(state: &Path, base: &str) -> Result<(), String> {
-    empty_built(&v1::nothing_back_path(state, base))?;
+    nothing_back::empty_built(&v1::nothing_back_path(state, base))?;
     clear_built_here(&v1::built_here_path(state, base))
-}
-
-/// Empties the `built` list of the nothing-back record at `path`, its builder and settings kept, rewriting it whole
-/// ([`v1::write_nothing_back`]). No record, one whose list is empty, and one not of its format are left alone, unwritten.
-///
-/// # Errors
-///
-/// The line saying the routed build is not sent as the record cannot be read or written, and why.
-fn empty_built(path: &Path) -> Result<(), String> {
-    let cannot = |error: io::Error| format!("gate: remote build not sent: cannot empty the nothing-back record's built list: {error}");
-    let Some(bytes) = record_bytes(path).map_err(cannot)? else {
-        return Ok(());
-    };
-    match v1::nothing_back_record(&bytes) {
-        Ok(mut record) if !record.built.is_empty() => {
-            record.built.clear();
-            v1::write_nothing_back(path, &record).map_err(cannot)
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Removes the built-here record at `path` for a build on the builder ([`remove_built_here`]).
@@ -378,195 +320,6 @@ pub(crate) fn remove_built_here(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
-}
-
-/// What a routed run on the builder does to the worktree's nothing-back record ([`nothing_back_step`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NothingBackStep {
-    /// Nothing: a command that is no dotnet build and whose `--no-build` was kept.
-    Leave,
-    /// Clears it, as a passing build here of the words would: a dotnet build that brought its outputs back.
-    Clear,
-    /// Writes it: any other dotnet build.
-    Write,
-    /// Writes it when none stands: a dotnet command whose `--no-build` the builder dropped, which built there.
-    WriteUnlessStanding,
-}
-
-/// What a routed run of the command `words` does to the nothing-back record, `dropped` when the builder dropped its
-/// `--no-build` and `brought_back` when it passed and brought everything back: judged as the run's install lets the
-/// worktree go and again at the run's end.
-pub(crate) fn nothing_back_step(dropped: bool, brought_back: bool, words: &[String]) -> NothingBackStep {
-    if dropped {
-        NothingBackStep::WriteUnlessStanding
-    } else if !dotnet_builds(words) {
-        NothingBackStep::Leave
-    } else if brought_back {
-        NothingBackStep::Clear
-    } else {
-        NothingBackStep::Write
-    }
-}
-
-/// A command that ran on the builder `host`, as its nothing-back record is written: its `words`, and its worktree's own
-/// work-folder key `base`, whose record stands in the state folder `state_dir` of the state root `state`.
-pub(crate) struct RoutedCommand<'r> {
-    pub state: &'r StateRoot,
-    pub state_dir: &'r Path,
-    pub base: &'r str,
-    pub host: &'r str,
-    pub words: &'r [String],
-}
-
-impl RoutedCommand<'_> {
-    /// Writes the worktree's nothing-back record as `step` says ([`RoutedCommand::leave_nothing_back_held`]) under its
-    /// records lock ([`hold_records`]), taken only for a step that writes. The lines to say: a lock that cannot be taken,
-    /// and a record that cannot be read or written.
-    pub(crate) fn leave_nothing_back(&self, step: NothingBackStep) -> Vec<String> {
-        if matches!(step, NothingBackStep::Leave | NothingBackStep::Clear) {
-            return Vec::new();
-        }
-        match hold_records(self.state, self.base) {
-            Ok(_records) => self.leave_nothing_back_held(step).1,
-            Err(line) => vec![line],
-        }
-    }
-
-    /// Writes the worktree's nothing-back record when `step` says so, for a caller that holds its records lock: over any
-    /// record for [`NothingBackStep::Write`], and only when none stands for [`NothingBackStep::WriteUnlessStanding`]; the
-    /// other steps write nothing. Written twice for one command, the record is as it was written once. Whether a record
-    /// then stands for the command, one written or one kept that speaks for it ([`speaks_for`]), and the lines to say: a
-    /// record that cannot be read or written.
-    pub(crate) fn leave_nothing_back_held(&self, step: NothingBackStep) -> (bool, Vec<String>) {
-        let mut said = Vec::new();
-        if matches!(step, NothingBackStep::Leave | NothingBackStep::Clear) {
-            return (false, said);
-        }
-        let path = v1::nothing_back_path(self.state_dir, self.base);
-        let kept = step == NothingBackStep::WriteUnlessStanding && record_stands(&path, &mut said);
-        let stands = if kept {
-            speaks_for(&path, self.words)
-        } else {
-            write_nothing_back(&path, self.host, self.words, &mut said)
-        };
-        (stands, said)
-    }
-}
-
-/// Whether the nothing-back record that stands at `path` speaks for a build of the command `words` too: it names no
-/// configuration, cannot be read, or names the build's own, whatever the letter case. A later `--no-build` run of the
-/// build's configuration sets a record of another one aside.
-fn speaks_for(path: &Path, words: &[String]) -> bool {
-    let standing = read_record(path).ok().flatten().and_then(|record| record.settings.configuration);
-    let own = build_settings(words).configuration;
-    standing.is_none_or(|standing| own.is_some_and(|own| own.to_lowercase() == standing.to_lowercase()))
-}
-
-/// Whether the nothing-back record at `path` stands, a presence that cannot be read added to `said` and counted as
-/// standing, so a dropped `--no-build` run never rewrites it.
-fn record_stands(path: &Path, said: &mut Vec<String>) -> bool {
-    match path.try_exists() {
-        Ok(stands) => stands,
-        Err(error) => {
-            said.push(format!("gate: cannot read {}: {error}", path.display()));
-            true
-        }
-    }
-}
-
-/// Writes the nothing-back record at `path` of a routed run on the builder `host` whose dotnet command's `words` built
-/// there and brought nothing back, naming the configuration only when the record it replaces names the same one
-/// ([`kept_configuration`]). Whether it was written; a record that cannot be read or written is added to `said`.
-fn write_nothing_back(path: &Path, host: &str, words: &[String], said: &mut Vec<String>) -> bool {
-    let settings = build_settings(words);
-    let standing = match read_record(path) {
-        Ok(standing) => standing,
-        Err(error) => {
-            said.push(format!("gate: cannot read {}: {error}", path.display()));
-            None
-        }
-    };
-    let record = v1::NothingBackRecord {
-        host: host.to_owned(),
-        configuration: kept_configuration(standing.as_ref(), &settings),
-        framework: settings.framework,
-        runtime: settings.runtime,
-        built: Vec::new(),
-    };
-    let written = v1::write_nothing_back(path, &record);
-    if let Err(error) = &written {
-        said.push(format!("gate: cannot write {}: {error}", path.display()));
-    }
-    written.is_ok()
-}
-
-/// The configuration a nothing-back record of a build under `settings` names over `standing`, the record it replaces:
-/// the build's, unless the standing one names another, compared ignoring letter case, one naming none differing from
-/// one naming a value; then none.
-fn kept_configuration(standing: Option<&NothingBack>, settings: &BuildSettings) -> Option<String> {
-    let differs = |old: &Option<String>| match (old, &settings.configuration) {
-        (Some(old), Some(new)) => old.to_lowercase() != new.to_lowercase(),
-        (None, None) => false,
-        _ => true,
-    };
-    match standing {
-        Some(record) if differs(&record.settings.configuration) => None,
-        _ => settings.configuration.clone(),
-    }
-}
-
-/// The configuration, framework and runtime `record`'s build set.
-fn settings_of(record: &v1::NothingBackRecord) -> BuildSettings {
-    BuildSettings {
-        configuration: record.configuration.clone(),
-        framework: record.framework.clone(),
-        runtime: record.runtime.clone(),
-    }
-}
-
-/// The nothing-back record at `path` when the project key `key` ([`project_key`]) of a build under `settings` may be added
-/// to its `built` list: the record's build set the same settings ([`BuildSettings::same_as`]) and it does not list the
-/// key. `None` for a key it lists already, no record, and a record not of its format, which stands as it is.
-///
-/// # Errors
-///
-/// The line saying why the record cannot be read.
-fn addable(path: &Path, key: &str, settings: &BuildSettings) -> Result<Option<v1::NothingBackRecord>, String> {
-    let bytes = record_bytes(path).map_err(|error| format!("gate: cannot read {}: {error}", path.display()))?;
-    let record = bytes.and_then(|bytes| v1::nothing_back_record(&bytes).ok());
-    Ok(record.filter(|record| settings_of(record).same_as(settings) && !record.built.iter().any(|built| built == key)))
-}
-
-/// Whether [`add_built`] would add `key` to the record at `path`, its cap aside ([`addable`]): asked for a build whose
-/// project is not added, so a miss is said only when there is one.
-///
-/// # Errors
-///
-/// The line saying why the record cannot be read.
-pub(crate) fn would_add(path: &Path, key: &str, settings: &BuildSettings) -> Result<bool, String> {
-    addable(path, key, settings).map(|record| record.is_some())
-}
-
-/// Adds the project key `key` ([`project_key`]) to the `built` list of the nothing-back record at `path` when the record
-/// may take it ([`addable`]), rewriting it whole ([`v1::write_nothing_back`]); any other record is left alone. The caller
-/// wrote the project's built-here entry and still holds the locks it wrote it under, so no build of the project on a
-/// builder is newer; the next one empties the list ([`clear_for_routed_build`]).
-///
-/// # Errors
-///
-/// The line saying why the key was not added: a record that cannot be read or written, or one the key would take past
-/// [`RECORD_CAP`] bytes, which is left as it is.
-pub(crate) fn add_built(path: &Path, key: &str, settings: &BuildSettings) -> Result<(), String> {
-    let Some(mut record) = addable(path, key, settings)? else {
-        return Ok(());
-    };
-    record.built.push(key.to_owned());
-    let cannot_write = |error: io::Error| format!("gate: cannot write {}: {error}", path.display());
-    let text = v1::nothing_back_text(&record).map_err(cannot_write)?;
-    if u64::try_from(text.len()).unwrap_or(u64::MAX) > RECORD_CAP {
-        return Err(format!("gate: cannot add to {}: the record is full", path.display()));
-    }
-    v1::write_nothing_back(path, &record).map_err(cannot_write)
 }
 
 /// The key of the project a dotnet command names (`project`, as [`DotnetTarget::Project`] holds it) in the worktree at
@@ -980,11 +733,13 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    mod nothing_back_answer;
+
     use gate_router::{BuildSettings, DotnetTarget};
     use gate_state::{StateRoot, v1};
 
     use super::{
-        NothingBack, NothingBackStep, RoutedCommand, add_built, clear_built_here, clear_for_routed_build, drop_reason, entry_stands,
+        LeftBuild, NothingBackStep, RoutedCommand, add_built, clear_built_here, clear_for_routed_build, drop_reason, entry_stands,
         first_without_assets, moves_intermediates, moves_output, named_without_assets, parse_worktree, project_key, read_built_here, read_record,
         record_built_here, record_built_here_capped, solution_keys, solution_projects,
     };
@@ -1022,7 +777,7 @@ mod tests {
     }
 
     /// A routed run writes its record as its install ends and again at its own end: under the same words the second write
-    /// changes nothing, over no record, one of the same configuration and one of another.
+    /// changes nothing, over no record, one the build does not cover and one of another configuration.
     #[test]
     fn a_nothing_back_record_written_twice_is_as_written_once() {
         let folder = scratch("written-twice");
@@ -1042,13 +797,18 @@ mod tests {
             built: vec!["one".to_owned()],
             ..release_record("mac-1")
         };
+        let earlier = |configuration: &str| v1::NothingBackBuild {
+            host: "mac-1".to_owned(),
+            configuration: Some(configuration.to_owned()),
+            ..v1::NothingBackBuild::default()
+        };
         let rows = [
-            ("no record", None, Some("Release")),
-            ("the same configuration", Some(release_record("mac-1")), Some("Release")),
-            ("another configuration", Some(debug), None),
+            ("no record", None, Vec::new()),
+            ("the same configuration", Some(release_record("mac-1")), vec![earlier("Release")]),
+            ("another configuration", Some(debug), vec![earlier("Debug")]),
         ];
 
-        for (over, standing, configuration) in rows {
+        for (over, standing, others) in rows {
             if path.exists() {
                 fs::remove_file(&path).expect("the last row's record can be removed");
             }
@@ -1063,63 +823,13 @@ mod tests {
 
             assert_eq!((said, said_again), (Vec::new(), Vec::new()), "{over}");
             let expected = v1::NothingBackRecord {
-                configuration: configuration.map(str::to_owned),
                 framework: Some("net10.0".to_owned()),
+                others,
                 ..release_record("builder")
             };
             assert_eq!(v1::nothing_back_record(&once).expect("the record reads"), expected, "{over}");
             assert_eq!(twice, once, "{over}");
         }
-        fs::remove_dir_all(&folder).expect("the folder can be removed");
-    }
-
-    /// A record that stands is kept as it is by a run whose `--no-build` was dropped, and speaks for that run only where it
-    /// names no configuration or the run's own, whatever the letter case; with none standing, the run's own is written.
-    #[test]
-    fn a_standing_record_speaks_for_a_dropped_run_only_in_its_own_configuration() {
-        let folder = scratch("standing-speaks");
-        let state = StateRoot::new(&folder.to_string_lossy(), None);
-        let path = v1::nothing_back_path(&folder, "app");
-        fs::create_dir_all(path.parent().expect("the record has a folder")).expect("the record's folder can be made");
-        let (release, unset) = (vec!["dotnet", "test", "-c", "Release"], vec!["dotnet", "test"]);
-        let naming = |configuration: Option<&str>| v1::NothingBackRecord {
-            configuration: configuration.map(str::to_owned),
-            ..release_record("mac-1")
-        };
-        let mut wrong = Vec::new();
-        for (name, words, standing, speaks) in [
-            ("none stands", &release, None, true),
-            ("the same configuration", &release, Some(naming(Some("Release"))), true),
-            ("another letter case", &release, Some(naming(Some("RELEASE"))), true),
-            ("none named", &release, Some(naming(None)), true),
-            ("another configuration", &release, Some(naming(Some("Debug"))), false),
-            ("none set over one named", &unset, Some(naming(Some("Release"))), false),
-        ] {
-            if path.exists() {
-                fs::remove_file(&path).expect("the last row's record can be removed");
-            }
-            if let Some(standing) = &standing {
-                v1::write_nothing_back(&path, standing).expect("the standing record can be written");
-            }
-            let words: Vec<String> = words.iter().map(|&word| word.to_owned()).collect();
-            let command = RoutedCommand {
-                state: &state,
-                state_dir: &folder,
-                base: "app",
-                host: "builder",
-                words: &words,
-            };
-
-            let (answer, said) = command.leave_nothing_back_held(NothingBackStep::WriteUnlessStanding);
-
-            assert_eq!(said, Vec::<String>::new(), "{name}");
-            let left = v1::nothing_back_record(&fs::read(&path).expect("a record stands")).expect("the record reads");
-            assert_eq!(left, standing.unwrap_or_else(|| release_record("builder")), "{name}");
-            if answer != speaks {
-                wrong.push(name);
-            }
-        }
-        assert_eq!(wrong, Vec::<&str>::new(), "the records whose answer is not as said");
         fs::remove_dir_all(&folder).expect("the folder can be removed");
     }
 
@@ -1140,8 +850,8 @@ mod tests {
 
         v1::write_nothing_back(&path, &release_record("builder")).expect("the record can be written");
         let record = read_record(&path).expect("the record reads").expect("the record is there");
-        assert_eq!(record.host.as_deref(), Some("builder"));
-        assert_eq!(record.settings.configuration.as_deref(), Some("Release"));
+        assert_eq!(record.top.host.as_deref(), Some("builder"));
+        assert_eq!(record.top.settings.configuration.as_deref(), Some("Release"));
 
         for (label, text) in [
             ("no host of the format", r#"{"v":1}"#),
@@ -1149,8 +859,8 @@ mod tests {
         ] {
             fs::write(&path, text).expect("the record can be written");
             let record = read_record(&path).expect("the record reads").expect("the record is there");
-            assert_eq!(record.host, None, "{label}");
-            assert_eq!(record.settings, BuildSettings::default(), "{label}");
+            assert_eq!(record.top.host, None, "{label}");
+            assert_eq!(record.top.settings, BuildSettings::default(), "{label}");
         }
 
         fs::remove_file(&path).expect("the record can be removed");
@@ -1166,7 +876,7 @@ mod tests {
         let read = |text: &str| {
             fs::write(&path, text).expect("the record can be written");
             let record = read_record(&path).expect("the record reads").expect("the record is there");
-            (record.host, record.built)
+            (record.top.host, record.built)
         };
         let builder = Some("builder".to_owned());
 
@@ -1568,10 +1278,9 @@ mod tests {
     #[test]
     fn the_record_reason_wins_and_the_assets_are_looked_for_only_without_a_record() {
         let mut asked = false;
-        let builder = Some(NothingBack {
+        let builder = Some(LeftBuild {
             host: Some("builder".to_owned()),
             settings: BuildSettings::default(),
-            built: Vec::new(),
         });
         let reason = drop_reason(builder, || {
             asked = true;
@@ -1579,11 +1288,7 @@ mod tests {
         });
         assert_eq!(reason.as_deref(), Some("the last build ran on builder and brought nothing back"));
         assert!(!asked, "a record's reason needs no project listing");
-        let unknown = NothingBack {
-            host: None,
-            settings: BuildSettings::default(),
-            built: Vec::new(),
-        };
+        let unknown = LeftBuild::default();
         assert_eq!(
             drop_reason(Some(unknown), || None).as_deref(),
             Some("the last build ran on the builder and brought nothing back")

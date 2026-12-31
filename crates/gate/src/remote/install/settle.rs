@@ -208,8 +208,8 @@ impl Settling<'_, '_> {
     }
 
     /// `record` once the install is settled, `unmoved` saying whether nothing but the install changed the outputs since the
-    /// run read them, and `nothing_back` whether a nothing-back record stands for the run. The install's own unfinished
-    /// entry goes when a record that stands for the run says the same, or when every bin came back ([`Outcome::bins_whole`]). Only while
+    /// run read them, and `nothing_back` whether the run's build was written into the nothing-back record. The install's own
+    /// unfinished entry goes when it was, as the record says the same, or when every bin came back ([`Outcome::bins_whole`]). Only while
     /// unmoved is a whole set named: the run's own claim ([`from::claimed_over`]), or the one that stood before the
     /// install, put back for a complete one after a send that landed, whose builder built nothing.
     fn settled(&self, attempt: &Attempt<'_, '_>, mut record: OutputsFrom, (unmoved, nothing_back): (bool, bool)) -> OutputsFrom {
@@ -368,8 +368,8 @@ mod tests {
         files: Vec<String>,
         marked: bool,
         nothing_back: bool,
-        /// The configuration the nothing-back record left names.
-        configuration: Option<String>,
+        /// The configurations the builds of the nothing-back record left name, the last build's first.
+        configurations: Vec<String>,
         log: String,
     }
 
@@ -498,9 +498,11 @@ mod tests {
                 files: files_below(&root),
                 marked: marker.exists(),
                 nothing_back: nothing_back.exists(),
-                configuration: fs::read(&nothing_back)
-                    .ok()
-                    .and_then(|bytes| v1::nothing_back_record(&bytes).expect("the record reads").configuration),
+                configurations: fs::read(&nothing_back)
+                    .iter()
+                    .flat_map(|bytes| v1::nothing_back_record(bytes).expect("the record reads").builds())
+                    .filter_map(|build| build.configuration)
+                    .collect(),
                 log: fs::read_to_string(&log).expect("the log can be read"),
             }
         }
@@ -696,10 +698,15 @@ mod tests {
             meanwhile: moved_on,
             ..Case::of(TOOL, both)
         };
+        let over_debug = Case {
+            standing: Some("Debug"),
+            ..short(BUILD)
+        };
         for (name, case, stays, whole) in [
             ("tool", Case::of(TOOL, both), false, true),
             ("tool-short", short(TOOL), true, false),
             ("build-short", short(BUILD), false, false),
+            ("build-short-debug", over_debug, false, false),
             ("tool-failed", failed(TOOL), false, false),
             ("build-failed", failed(BUILD), false, false),
             ("tool-raced", raced, false, false),
@@ -715,10 +722,9 @@ mod tests {
         }
     }
 
-    /// The entry of a run whose `--no-build` was dropped stays over a nothing-back record of another configuration, which says
-    /// nothing of the run's own, unless every bin came back; a record of its own configuration says the same as the entry.
+    /// The entry of a run whose `--no-build` was dropped gives way to the nothing-back record, which names the run's build.
     #[test]
-    fn a_dropped_run_s_entry_outlasts_a_standing_record_of_another_configuration() {
+    fn a_dropped_run_s_entry_gives_way_to_the_record_of_its_build_over_any_that_stood() {
         let whole = |standing| Case {
             globs: &["src/App/**"],
             dropped: true,
@@ -733,18 +739,19 @@ mod tests {
             interrupted: true,
             ..whole("Debug")
         };
-        for (name, case, stays) in [
-            ("short-debug", short("Debug"), true),
-            ("short-release", short("Release"), false),
-            ("whole-debug", whole("Debug"), false),
+        let both = &["Release", "Debug"][..];
+        for (name, case, configurations) in [
+            ("short-debug", short("Debug"), both),
+            ("short-release", short("Release"), &["Release"]),
+            ("whole-debug", whole("Debug"), both),
             // Last, as the interrupt it raises stands for the rest of the test's process.
-            ("cut-debug", cut, true),
+            ("cut-debug", cut, both),
         ] {
             let left = case.left(&format!("dropped-{name}"));
 
             let (_, entries) = left.said();
-            assert_eq!(entries.len(), usize::from(stays), "{name}: {entries:?}\n{}", left.log);
-            assert_eq!(left.configuration.as_deref(), case.standing, "{name}: the record stands as it was");
+            assert!(entries.is_empty(), "{name}: no entry stays: {entries:?}\n{}", left.log);
+            assert_eq!(left.configurations, configurations, "{name}: the record's configurations");
         }
     }
 

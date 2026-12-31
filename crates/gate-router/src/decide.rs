@@ -423,7 +423,8 @@ pub trait Facts {
 
     /// The name of what the dotnet command `words` builds when the built-here record of the worktree at `root` has an
     /// entry of each of its projects under the configuration, framework and runtime they set: its project's key, or
-    /// its solution as named. `None` when no such entries stand. Asked at most once per pick, only of a routed dotnet
+    /// its solution as named. `None` when no such entries stand, and when the words' configuration is not known: they
+    /// neither set one with `-c` nor build in place ([`builds_in_place`]). Asked at most once per pick, only of a routed dotnet
     /// `test` or `run --no-build` the routing file's `sendBuild` rule sends nothing of: on a Windows builder, where a
     /// `Some` sends the PC's build ([`RemoteRun::send`]) or, when it cannot be sent, runs the command here with its
     /// word ([`LocalReason::BuiltHere`]), and on a macOS pick, which a `Some` steers off ([`macos_kept_off`]). Never
@@ -5507,7 +5508,7 @@ const CROSS_BLOCKING_OPTIONS: [&[&str]; 3] = [&RUNTIME_PART_OPTIONS, &RUNTIME_OP
 /// The verb whose `-s` is the package source a cross build carries; `dotnet test`'s `-s` names its settings file.
 const SOURCE_SHORT_VERB: &str = "build";
 /// The configuration a dotnet build builds when its words set none.
-const DEFAULT_CONFIGURATION: &str = "Debug";
+pub const DEFAULT_CONFIGURATION: &str = "Debug";
 /// The [`OUTPUT_PROPERTIES`] that move a routed dotnet build's output out of the project's `bin` folder, which
 /// [`derived_outputs`] reads: `Platform` left out, whose build lands under `bin\{platform}\{configuration}` still.
 const DERIVED_OUTPUT_PROPERTIES: [&str; 4] = ["OutputPath", "BaseOutputPath", "UseArtifactsOutput", "OutDir"];

@@ -334,9 +334,7 @@ fn record(host: &str, configuration: Option<&str>) -> v1::NothingBackRecord {
     v1::NothingBackRecord {
         host: host.to_owned(),
         configuration: configuration.map(str::to_owned),
-        framework: None,
-        runtime: None,
-        built: Vec::new(),
+        ..v1::NothingBackRecord::default()
     }
 }
 

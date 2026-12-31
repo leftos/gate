@@ -15,7 +15,7 @@ use gate_win32::OwnedMutexGuard;
 use crate::console::{Console, Say};
 use crate::dotnet_projects;
 use crate::nesting::{Nesting, enclosing_of};
-use crate::no_build::{self, NothingBack, NothingBackStep, RoutedCommand, Unfound, Worktree};
+use crate::no_build::{self, Clearing, NothingBack, NothingBackStep, RoutedCommand, Unfound, Worktree};
 use crate::remote::{RemoteOutcome, git, hold_records, vetoed_in};
 use crate::worktree_record;
 
@@ -76,14 +76,12 @@ impl Run<'_> {
     /// Updates the worktree's nothing-back record after a routed run that ended on the builder, killed, interrupted or
     /// unreported among them. A dotnet command whose `--no-build` the builder dropped, as the client's outcome says
     /// ([`RemoteOutcome::dropped_no_build`]: a run whose send of the PC's build landed kept it), built there and brings
-    /// nothing back: it writes the record when none stands, and never rewrites or clears one. A dotnet build ([`dotnet_builds`])
+    /// nothing back: it writes the record and never clears it. A dotnet build ([`dotnet_builds`])
     /// that passed with its outputs brought back ([`brought_everything_back`]) clears the record, as a passing build here
     /// of its words would ([`Run::clear_nothing_back`]); any other dotnet build writes it, an unknown counting as not
     /// brought back. The record names the builder and the configuration, framework and runtime the words set
-    /// ([`build_settings`]), but for the configuration only when the record it replaces names the same one, compared
-    /// ignoring letter case with one naming none differing from one naming a value: a record holds the last build's
-    /// alone, so a build here of another configuration must not leave a standing record that a later `--no-build` run
-    /// of the older configuration would keep its word by. One that cannot be written, or whose presence cannot be read,
+    /// ([`RoutedCommand`]) as its last build, over the builds that stood and this one does not cover, so each
+    /// stands until a build that covers it clears it. One that cannot be read or written
     /// is said. A run whose install left the PC short wrote the same record before it let the worktree go
     /// ([`RoutedCommand::leave_nothing_back`]), and writing it again changes nothing. The command's
     /// `words`, `None` when one is not valid Unicode ([`unicode_words`]), are the caller's, so one reading of them serves
@@ -208,17 +206,15 @@ impl Run<'_> {
     }
 
     /// Why a dotnet `--no-build` run of `words` in the worktree at `root` drops the word, `None` when it keeps it: kept
-    /// when the worktree's built-here record says the last build of what the words build ran here under their settings
-    /// ([`no_build::last_build_ran_here`], the rule a routed run is kept here by); else dropped when the worktree's
+    /// when the worktree's built-here record says the last build of what the words build ran here under their settings, their
+    /// configuration being known ([`no_build::last_build_ran_here`], the rule a routed run is kept here by); else dropped when the worktree's
     /// outputs-from record names an install that did not finish, or cannot be read ([`vetoed_in`]); else dropped when the worktree has a
-    /// nothing-back record that does not list the project the words name as built here
-    /// ([`no_build::named_project_key`]) under the configuration, framework and runtime the words set
-    /// ([`BuildSettings::same_as`]), or a project it builds has no `obj\project.assets.json`
-    /// ([`Run::without_assets`]), asked only without such a record ([`no_build::drop_reason`]). A record that names a
-    /// configuration other than the one the words set (compared as the send veto compares them, ignoring letter case) is
-    /// set aside as no record: it says nothing of this build, so the obj check decides. A record naming no configuration
-    /// stands for every run, and words setting no `-c` keep the old rule, dropped by any record that stands. A record
-    /// that cannot be read counts as there, said.
+    /// nothing-back record a build of which holds the run ([`NothingBack::holding`], the project the words name being
+    /// [`no_build::named_project_key`]), the first such build giving the builder the reason names, or a project it builds has
+    /// no `obj\project.assets.json` ([`Run::without_assets`]), asked only without such a build ([`no_build::drop_reason`]). A
+    /// build of a configuration other than the run's, which is Debug where its words set none, is set aside: it says nothing
+    /// of this one, so with no other the obj check decides. A build naming no configuration holds every run, and a run whose
+    /// configuration is not known is held by any build. A record that cannot be read counts as there, said.
     fn no_build_reason(&self, root: &str, words: &[String], console: &mut impl Say) -> Option<String> {
         if no_build::last_build_ran_here(&self.root.path, root, words).is_some() {
             return None;
@@ -230,22 +226,13 @@ impl Run<'_> {
         let path = v1::nothing_back_path(&self.root.path, &work_folder_key(root));
         let record = no_build::read_record(&path).unwrap_or_else(|error| {
             console.say(&format!("gate: cannot read {}: {error}", path.display()));
-            Some(NothingBack {
-                host: None,
-                settings: BuildSettings::default(),
-                built: Vec::new(),
-            })
+            Some(NothingBack::unreadable())
         });
-        let record = record.filter(|record| {
-            let built = no_build::named_project_key(words, Path::new(root)).is_some_and(|key| record.built.contains(&key));
-            let same_settings = built && record.settings.same_as(&settings);
-            let other_configuration = matches!(
-                (&record.settings.configuration, &settings.configuration),
-                (Some(left), Some(right)) if left.to_lowercase() != right.to_lowercase()
-            );
-            !(same_settings || other_configuration)
+        let held = record.and_then(|record| {
+            let project = no_build::named_project_key(words, Path::new(root));
+            record.holding(words, project.as_deref())
         });
-        no_build::drop_reason(record, || self.without_assets(Path::new(root), words, console))
+        no_build::drop_reason(held, || self.without_assets(Path::new(root), words, console))
     }
 
     /// The first project of the worktree at `root` the dotnet command `words` builds with no `obj\project.assets.json`:
@@ -308,7 +295,7 @@ impl Run<'_> {
             Some(RecordChange::Clear {
                 path,
                 folder,
-                settings: cleared,
+                words: cleared,
             }) => self.clear_after_build_here(recorded.as_ref(), (&path, &folder), &cleared, console),
             Some(RecordChange::Add { path, folder, project }) => {
                 if let Some((_, entry)) = &recorded
@@ -321,8 +308,8 @@ impl Run<'_> {
         }
     }
 
-    /// Removes the nothing-back record at `path` of the work-folder key `folder` for a passing build of the whole worktree
-    /// here under `settings`, only while this gate holds that key and every later work folder's, so that no routed run of
+    /// Clears the nothing-back record at `path` of the work-folder key `folder` ([`clear_builds`]) for a passing build of the
+    /// whole worktree here of `words`, only while this gate holds that key and every later work folder's, so that no routed run of
     /// the worktree can write the record before the removal is done. `recorded` holds the built-here entries' locks and
     /// what that write found: a routed run in flight then, or locks it could not take, keep the record. A build with no
     /// built-here entry takes the locks here. A kept record is said in the log.
@@ -330,7 +317,7 @@ impl Run<'_> {
         &self,
         recorded: Option<&(Vec<OwnedMutexGuard>, EntryWrite)>,
         (path, folder): (&Path, &str),
-        settings: &BuildSettings,
+        words: &[String],
         console: &mut Console,
     ) {
         let mut _locks = None;
@@ -349,7 +336,7 @@ impl Run<'_> {
         };
         match kept {
             Some(why) => console.note(&format!("gate: nothing-back record kept: {why}")),
-            None => remove_nothing_back(&self.root.root, (path, folder), settings, console),
+            None => clear_builds(&self.root.root, (path, folder), words, console),
         }
     }
 
@@ -507,20 +494,20 @@ impl Run<'_> {
         self.lane.as_ref().map_or(&remote.key, |lane| &lane.base)
     }
 
-    /// Removes the worktree's nothing-back record after a routed run that brought its outputs back
+    /// Clears the worktree's nothing-back record after a routed run that brought its outputs back
     /// ([`Run::leave_nothing_back`]), when the words it ran are a dotnet build of the whole worktree that rebuilt what the
     /// record stands for ([`Run::record_change`]); a build of one project there adds nothing. A record that cannot be
     /// removed is said.
     fn clear_nothing_back(&self, here: HereWords, console: &mut Console) {
-        if let Some(RecordChange::Clear { path, folder, settings }) = self.record_change(here, console) {
-            remove_nothing_back(&self.root.root, (&path, &folder), &settings, console);
+        if let Some(RecordChange::Clear { path, folder, words }) = self.record_change(here, console) {
+            clear_builds(&self.root.root, (&path, &folder), &words, console);
         }
     }
 
     /// What a passing run of `here`'s words does to its worktree's nothing-back record (`here`'s worktree, else the one
     /// git gives, git that cannot be found or started counting as none, unsaid), for words that are an SDK dotnet build
-    /// other than `msbuild` ([`sdk_build_target`]). One of a solution, or of nothing run at the worktree's root, clears
-    /// it when it set the configuration, framework and runtime the record's build set ([`BuildSettings::same_as`]);
+    /// other than `msbuild` ([`sdk_build_target`]). One of a solution, or of nothing run at the worktree's root, built in
+    /// place, clears the builds of the record it covers ([`NothingBack::cleared_by`]);
     /// one of a single project inside the worktree, built in place ([`builds_in_place`]), adds the project's key
     /// ([`no_build::named_project_key`]), which [`no_build::add_built`] does only under the same settings rule. `None`
     /// for any other words, and when there is no record to clear; a record that cannot be read is said and left. Words
@@ -552,11 +539,8 @@ impl Run<'_> {
                 return None;
             }
         };
-        let settings = build_settings(&here.words);
-        record
-            .settings
-            .same_as(&settings)
-            .then_some(RecordChange::Clear { path, folder, settings })
+        let words = here.words;
+        record.cleared_by(&words).then_some(RecordChange::Clear { path, folder, words })
     }
 }
 
@@ -604,38 +588,39 @@ enum EntryWrite {
 
 /// What a passing run does to its worktree's nothing-back record at the path each holds ([`Run::record_change`]).
 enum RecordChange {
-    /// Removes it when it still stands for the build's `settings` ([`remove_if_still_same`]); a run here does so only
+    /// Clears the builds in it that a build of `words` covers ([`clear_still_same`]); a run here does so only
     /// while it holds the work folder's key and every later work folder's ([`Run::clear_after_build_here`]).
-    Clear {
-        path: PathBuf,
-        folder: String,
-        settings: BuildSettings,
-    },
+    Clear { path: PathBuf, folder: String, words: Vec<String> },
     /// Adds the key of the project built to its `built` list, when its built-here entry was written
     /// ([`Run::add_project`]).
     Add { path: PathBuf, folder: String, project: String },
 }
 
-/// Removes the nothing-back record at `path` of the worktree whose own work-folder key is `folder`, under the state
-/// root `state`, when it still stands for a build under `settings`, read again under the worktree's records lock
-/// ([`hold_records`], [`remove_if_still_same`]): both nothing-back clears of a run here go through it. A lock that cannot
-/// be taken is said and removes nothing.
-pub(super) fn remove_nothing_back(state: &StateRoot, (path, folder): (&Path, &str), settings: &BuildSettings, console: &mut Console) {
+/// Clears the builds a passing one of `words` covers from the nothing-back record at `path` of the worktree whose own work-folder key
+/// is `folder`, under the state root `state`, the record read again under the worktree's records lock
+/// ([`hold_records`], [`clear_still_same`]): both nothing-back clears of a run here go through it. A lock that cannot
+/// be taken is said and clears nothing.
+pub(super) fn clear_builds(state: &StateRoot, (path, folder): (&Path, &str), words: &[String], console: &mut Console) {
     match hold_records(state, folder) {
-        Ok(_records) => remove_if_still_same(path, settings, console),
+        Ok(_records) => clear_still_same(path, words, console),
         Err(line) => console.err(&line),
     }
 }
 
-/// Removes the nothing-back record at `path` when it still stands for a build under `settings`, read again under the
-/// worktree's records lock the caller holds: a record another run rewrote since the clear was decided is kept. One that
-/// cannot be read is said and kept.
-pub(super) fn remove_if_still_same(path: &Path, settings: &BuildSettings, console: &mut Console) {
-    match no_build::read_record(path) {
-        Ok(Some(record)) if record.settings.same_as(settings) => {
+/// Clears the builds a passing one of `words` covers from the nothing-back record at `path` ([`no_build::clearing`]), read again under
+/// the worktree's records lock the caller holds, so a build another run wrote since the clear was decided is judged anew:
+/// a record left with none is removed, one left with others rewritten. One that cannot be read or written is said and kept.
+pub(super) fn clear_still_same(path: &Path, words: &[String], console: &mut Console) {
+    match no_build::clearing(path, words) {
+        Ok(Clearing::Same) => {}
+        Ok(Clearing::Nothing) => {
             remove_record(path, console);
         }
-        Ok(_) => {}
+        Ok(Clearing::Less(record)) => {
+            if let Err(error) = v1::write_nothing_back(path, &record) {
+                console.err(&format!("gate: cannot write {}: {error}", path.display()));
+            }
+        }
         Err(error) => console.err(&format!("gate: cannot read {}: {error}", path.display())),
     }
 }

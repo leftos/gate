@@ -3202,7 +3202,7 @@ mod tests {
         }
 
         #[test]
-        fn an_outputs_install_of_a_dropped_no_build_leaves_a_record_only_where_none_stands() {
+        fn an_outputs_install_of_a_dropped_no_build_has_left_the_record_of_its_own_build() {
             let dropped = |standing| BuildInstalled {
                 newer_here: true,
                 dropped_no_build: true,
@@ -3212,8 +3212,8 @@ mod tests {
 
             let written = dropped(None).left("record-dropped");
             assert_eq!(written, (false, Some(release_record("builder"))), "none stood");
-            let kept = dropped(Some(release_record("mac-1"))).left("record-dropped-standing");
-            assert_eq!(kept, (false, Some(release_record("mac-1"))), "a standing record is left as it is");
+            let over = dropped(Some(release_record("mac-1"))).left("record-dropped-standing");
+            assert_eq!(over, (false, Some(release_record("builder"))), "over one of the same configuration");
         }
 
         /// A run whose send of the PC's build landed ran `--no-build`, though its call's own words lack it.
@@ -3257,8 +3257,8 @@ mod tests {
             };
             let written = dropped(None).left("record-failed-dropped");
             assert_eq!(written, (true, Some(release_record("builder"))), "none stood");
-            let kept = dropped(Some(release_record("mac-1"))).left("record-failed-dropped-standing");
-            assert_eq!(kept, (true, Some(release_record("mac-1"))), "a standing record is left as it is");
+            let over = dropped(Some(release_record("mac-1"))).left("record-failed-dropped-standing");
+            assert_eq!(over, (true, Some(release_record("builder"))), "over one of the same configuration");
         }
 
         #[test]
