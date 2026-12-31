@@ -513,6 +513,44 @@ fn a_bad_siblings_value_allows_none_and_leaves_routing_alone() {
     }
 }
 
+/// The routing file listing `g` with `repoRouting` holding `value`, its patterns read whatever that is.
+fn routing_consent(value: &str) -> Config {
+    let text = format!(r#"{{"host": "builder-1", "repos": {{"g": ["x"]}}, "repoRouting": {value}}}"#);
+    let config = Config::parse(&text).expect("routing reads the file whatever repoRouting holds");
+    assert_eq!(pattern_texts(&config, "g"), ["x"], "{value}");
+    config
+}
+
+#[test]
+fn repo_routing_lets_the_repos_it_names_declare_their_inputs() {
+    let none = Config::parse(r#"{"host": "builder-1", "repos": {}}"#).expect("usable");
+    assert_eq!(none.repo_inputs_allowed("g"), Ok(false), "no repoRouting key");
+    for (value, allowed) in [
+        (r#"{"g": ["inputs"]}"#, true),
+        (r#"{"G": ["inputs"]}"#, true),
+        (r#"{"other": ["inputs"]}"#, false),
+        (r#"{"g": []}"#, false),
+        (r#"{"other": 3, "g": ["inputs"]}"#, true),
+    ] {
+        assert_eq!(routing_consent(value).repo_inputs_allowed("g"), Ok(allowed), "{value}");
+    }
+}
+
+#[test]
+fn a_bad_repo_routing_value_consents_to_nothing_and_leaves_routing_alone() {
+    for (value, problem) in [
+        (r#"["g"]"#, "repoRouting must be a JSON object"),
+        ("null", "repoRouting must be a JSON object"),
+        (r#"{"g": "inputs"}"#, r#"repoRouting."g" is not an array of strings"#),
+        (r#"{"g": ["outputs"]}"#, r#"repoRouting."g"[0] is not a kind (inputs)"#),
+        (r#"{"g": ["inputs", "Inputs"]}"#, r#"repoRouting."g"[1] is not a kind (inputs)"#),
+        (r#"{"g": ["inputs", 3]}"#, r#"repoRouting."g"[1] is not a non-empty string"#),
+        (r#"{"g": [""]}"#, r#"repoRouting."g"[0] is not a non-empty string"#),
+    ] {
+        assert_eq!(routing_consent(value).repo_inputs_allowed("g"), Err(problem), "{value}");
+    }
+}
+
 /// A routing file whose `carriedFolders` is `value`, routing every command of `g`.
 fn carried_folders_file(value: &str) -> Config {
     Config::parse(&format!(

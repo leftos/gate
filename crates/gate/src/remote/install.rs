@@ -47,6 +47,7 @@ use super::RemoteCall;
 use super::client::{Attempt, End};
 use super::git::{Git, GitError};
 use super::outputs::{self, Archive, Bringing, Cause, Narrowed, Polled};
+use super::syncback::is_routing_file;
 use crate::outputs::archive::{Entry, PcFiles, UnpackError, below, check_folder, unpack};
 use crate::outputs::cache::{HashCache, file_time_now};
 use crate::outputs::glob::Globs;
@@ -182,8 +183,10 @@ enum Skip {
     InUse,
     /// It records the box's work folder but is not text the install can rewrite ([`Unrewritable`]).
     Unrewritable(Unrewritable),
-    /// It is this run's own log, or the log's `.err` file, which the run is writing ([`own_logs`]).
+    /// It is this run's own log, or the log's `.err` file, which the run is writing ([`never_written`]).
     OwnLog,
+    /// It is the repo's routing declaration, which says what the next run sends and no builder changes ([`never_written`]).
+    RoutingDeclaration,
     /// The run did not write it and the PC's file is newer than the box's ([`newer_here`]).
     NewerHere,
 }
@@ -197,6 +200,7 @@ impl Skip {
             Skip::Unrewritable(Unrewritable::NotText) => "cannot be rewritten (it is not UTF-8 or UTF-16 with a byte order mark)".to_owned(),
             Skip::Unrewritable(Unrewritable::TooLarge(bytes)) => format!("cannot be rewritten ({bytes} bytes, over 16 MiB)"),
             Skip::OwnLog => "is this run's own log".to_owned(),
+            Skip::RoutingDeclaration => "is the repo's routing declaration".to_owned(),
             Skip::NewerHere => "is newer here than the builder's copy".to_owned(),
         }
     }
@@ -204,12 +208,12 @@ impl Skip {
     /// Whether this skip keeps the pending marker and makes the install incomplete, so a later run asks for every output
     /// again: a file git tracks, or one in use or read-only, differs from the PC's next run, and a PC file kept as newer
     /// than the box's is not what the builder holds and may be built from an edit undone since, so no record may count it
-    /// as brought back. A file the install cannot rewrite, or this run's own log, is skipped the same way on every run, so
-    /// it needs no full send and does not stop an install counting whole.
+    /// as brought back. A file the install cannot rewrite, this run's own log or the repo's routing declaration is skipped
+    /// the same way on every run, so it needs no full send and does not stop an install counting whole.
     fn keeps_marker(self) -> bool {
         match self {
             Skip::Tracked | Skip::InUse | Skip::NewerHere => true,
-            Skip::Unrewritable(_) | Skip::OwnLog => false,
+            Skip::Unrewritable(_) | Skip::OwnLog | Skip::RoutingDeclaration => false,
         }
     }
 }
@@ -488,7 +492,7 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged, o
         &all
     };
     let log = super::inputs::relative(Path::new(attempt.call.root), attempt.call.log);
-    let (items, mut skipped) = own_logs(items, log.as_deref());
+    let (items, mut skipped) = never_written(items, log.as_deref());
     let checks = checked(&root, &items, globs, fetched.manifest).map_err(Unmet::Refused)?;
     let in_place: HashSet<&str> = checks.in_place.iter().map(String::as_str).collect();
     let items: Vec<Item> = items.into_iter().filter(|item| !in_place.contains(item.entry.path.as_str())).collect();
@@ -617,13 +621,27 @@ fn ended_plain(trees: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `entries` split into those the install goes on with and those it skips as this run's own log ([`Skip::OwnLog`]): the
-/// member whose path is `log`, the run's log as a `/`-separated path relative to the worktree, or that path with `.err`
-/// after it, compared without regard to ASCII letter case ([`is_run_log`]). A log outside the worktree (`None`) skips
-/// nothing.
-fn own_logs<M: Member>(entries: Vec<M>, log: Option<&str>) -> (Vec<M>, Vec<(String, Skip)>) {
-    let (own, kept): (Vec<M>, Vec<M>) = entries.into_iter().partition(|member| is_run_log(&member.entry().path, log));
-    (kept, own.iter().map(|member| (member.entry().path.clone(), Skip::OwnLog)).collect())
+/// `entries` split into those the install goes on with and those it never writes, whatever glob matched them. This run's
+/// own log ([`Skip::OwnLog`]) is the member whose path is `log`, the run's log as a `/`-separated path relative to the
+/// worktree, or that path with `.err` after it, compared without regard to ASCII letter case ([`is_run_log`]); a log
+/// outside the worktree (`None`) is no member. The repo's routing declaration ([`Skip::RoutingDeclaration`]) is every
+/// member [`is_routing_file`] names.
+fn never_written<M: Member>(entries: Vec<M>, log: Option<&str>) -> (Vec<M>, Vec<(String, Skip)>) {
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for member in entries {
+        let path = &member.entry().path;
+        let skip = if is_run_log(path, log) {
+            Skip::OwnLog
+        } else if is_routing_file(path) {
+            Skip::RoutingDeclaration
+        } else {
+            kept.push(member);
+            continue;
+        };
+        skipped.push((path.clone(), skip));
+    }
+    (kept, skipped)
 }
 
 /// A member of the archive as the install's checks read it: its entry, alone or in the list's item it was unpacked as.
@@ -1604,8 +1622,8 @@ mod tests {
     use super::stamp_ahead;
     use super::{
         Bringing, Checked, Index, Installed, Kind as RefusalKind, Moved, Moves, Moving, Placed, Refused, Skip, TICKS_PER_SECOND, Unmet, Unmoved,
-        Unrewritable, cached, checked, ending, install_start_line, newer_here, own_logs, reasons, rewritten, said, stage_made, success_line, tracked,
-        unmet_of, unpacked,
+        Unrewritable, cached, checked, ending, install_start_line, never_written, newer_here, reasons, rewritten, said, stage_made, success_line,
+        tracked, unmet_of, unpacked,
     };
     use crate::boxside::outputs::OUTPUTS_BUDGET;
     use crate::outputs::archive::{Entry, PcFiles, UnpackError, pack};
@@ -1833,7 +1851,7 @@ mod tests {
                 .map(entry)
                 .collect::<Vec<Entry>>()
         };
-        let (kept, skipped) = own_logs(entries(), Some(".tmp/gate-build.log"));
+        let (kept, skipped) = never_written(entries(), Some(".tmp/gate-build.log"));
         let kept: Vec<&str> = kept.iter().map(|entry| entry.path.as_str()).collect();
         assert_eq!(kept, [".tmp/gate-build.log.1", "bin/a.dll"], "every other member goes on");
         assert_eq!(
@@ -1844,7 +1862,7 @@ mod tests {
             ],
             "the log and its .err are skipped, in any letter case"
         );
-        let (all, none) = own_logs(entries(), None);
+        let (all, none) = never_written(entries(), None);
         assert_eq!((all.len(), none), (4, Vec::new()), "a log outside the worktree skips nothing");
         let installed = Installed {
             count: 0,

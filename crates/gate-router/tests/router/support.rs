@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gate_router::balance::{self, BuilderFigures};
 use gate_router::desktop::DesktopDeclaration;
+use gate_router::routing_file::RoutingProblem;
 use gate_router::windows::WindowsChange;
 use gate_router::{
     Builder, CarriedSibling, Config, ConfigProblem, CrossTarget, Facts, FolderId, FolderSends, GitignoredInput, Inputs, Nested, OtherTree, Pattern,
@@ -95,6 +96,9 @@ pub fn light(words: &[String]) -> Inputs<'_> {
     }
 }
 
+/// What a tree's routing declaration gives: its globs, `None` for no list, or its problem.
+pub type DeclaredInputs = Result<Option<Vec<String>>, String>;
+
 #[expect(clippy::struct_excessive_bools, reason = "each bool is one fact a case sets, read by one method")]
 pub struct FakeFacts {
     pub config: Result<Option<Config>, ConfigProblem>,
@@ -125,6 +129,10 @@ pub struct FakeFacts {
     pub local: Result<Vec<Pattern>, String>,
     /// How many times the local file was read, kept apart from [`FakeFacts::asked`].
     pub local_read: Cell<u32>,
+    /// What `.gate/routing.toml` of the tree at each of these roots gives; every other tree has none.
+    pub routing_files: Vec<(String, DeclaredInputs)>,
+    /// Each root whose routing declaration was read, in order, kept apart from [`FakeFacts::asked`].
+    pub routing_read: RefCell<Vec<String>>,
     /// Each root asked whether a git worktree is there, in order, kept apart from [`FakeFacts::asked`].
     pub presence_asked: RefCell<Vec<String>>,
     /// The folders that hold a `.git`: the nearest of them a path lies in is its worktree.
@@ -218,6 +226,8 @@ impl FakeFacts {
             desktop_read: Cell::new(0),
             local: Ok(Vec::new()),
             local_read: Cell::new(0),
+            routing_files: Vec::new(),
+            routing_read: RefCell::new(Vec::new()),
             presence_asked: RefCell::new(Vec::new()),
             trees: Vec::new(),
             trees_asked: RefCell::new(Vec::new()),
@@ -276,6 +286,12 @@ impl FakeFacts {
 
     pub fn asked(&self) -> Vec<String> {
         self.asked.borrow().clone()
+    }
+
+    /// Fails the case when the routing file does not let `repo`'s own file declare its inputs.
+    fn assert_routing_consent(&self, repo: &str) {
+        let config = self.config.as_ref().expect("the routing file is usable").as_ref().expect("there is one");
+        assert_eq!(config.repo_inputs_allowed(repo), Ok(true), "{repo}'s file is read without its consent");
     }
 
     fn ask(&self, question: String) {
@@ -442,6 +458,21 @@ impl Facts for FakeFacts {
     fn local(&self, _place: &Place) -> Result<Vec<Pattern>, String> {
         self.local_read.set(self.local_read.get() + 1);
         self.local.clone()
+    }
+
+    /// What [`FakeFacts::routing_files`] says of the tree, named by its full path for a sibling's; fails the case when the
+    /// routing file does not let the repo's own file declare its inputs.
+    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<Vec<String>>, RoutingProblem> {
+        self.assert_routing_consent(repo);
+        self.routing_read.borrow_mut().push(root.to_owned());
+        let found = self.routing_files.iter().find(|(known, _)| known == root);
+        let below = if root == ROOT { String::new() } else { format!("{root}/") };
+        found.map_or(Ok(None), |(_, read)| {
+            read.clone().map_err(|problem| RoutingProblem {
+                file: format!("{below}.gate/routing.toml"),
+                problem,
+            })
+        })
     }
 
     fn declaration_said(&self, _place: &Place, name: &str) -> String {

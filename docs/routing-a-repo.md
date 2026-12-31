@@ -88,7 +88,15 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
    A change to the builder's toolchains, tools, work root or git config is also made in `tools/builder/install-toolchains.ps1` in the same item, so a new builder gets the same setup. A change to the machine's provisioning goes to claude-config as a repo inbox note with what changed and the exact commands. Run `gate check --builder <alias>` from the repo (the builder's `remote.json` host).
 3. Add the repo's patterns with `gate remote add repos <repo> <pattern>...`, plus `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `siblings`, `desktop` and `desktopSession` entries the same way where the repo needs them ([design.md, `gate remote`](design.md#gate-remote)).
 
-   It backs `remote.json` up beside it (`remote.json.bak-[<tag>-]<UTC stamp>`), re-reads the file just before writing and changes only that one list: other sessions edit it too. `warmup`, `hooks`, `commits` and `sendBuild` consent are flat lists it does not edit; add those by hand, after a backup of your own. `gate remote match <repo> "<text>"` prints the first pattern of the repo that matches a text (a journal line's `sentWords`) and exits 0, or prints nothing and exits 1.
+
+
+   It backs `remote.json` up beside it (`remote.json.bak-[<tag>-]<UTC stamp>`), re-reads the file just before writing and changes only that one list: other sessions edit it too.
+
+   `warmup`, `hooks`, `commits` and `sendBuild` consent are flat lists and `repoRouting` is its own object, none of which it edits; add those by hand, after a backup of your own. `gate remote match <repo> "<text>"` prints the first pattern of the repo that matches a text (a journal line's `sentWords`) and exits 0, or prints nothing and exits 1.
+
+   A repo can declare its `inputs` itself in a tracked `.gate/routing.toml`, such as `inputs = ["game/Content/Imported/**"]`, once this PC's `remote.json` consents with `"repoRouting": {"<repo>": ["inputs"]}`.
+
+   The declared list replaces `remote.json`'s for that repo on every builder, and `inputs = []` sends none. Each tree of a sibling pair takes its list from its own file under its own repo's consent. A consented repo's file with a problem keeps the run here ([design.md, remote.json](design.md#remotejson), the `.gate` readers, which give the globs' rules).
 
    Routing is opt-out: a repo routes each test, lint, check and format verb whole (`cargo nextest run *`, `dotnet test *`), and what must stay here goes in its `.gate/local.toml` ([A repo with a command that stays on this PC](#a-repo-with-a-command-that-stays-on-this-pc)). A build routes whole when `outputs` bring back everything this PC uses from it; otherwise its pattern names the builds that qualify.
 

@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::key::{is_layout_char, is_layout_name};
 use crate::like::{Pattern, eq_ignoring_case};
+use crate::routing_file::{RepoRouting, read_consent};
 
 /// The output globs of a repo the `outputs` key does not name.
 pub const DEFAULT_OUTPUTS: [&str; 2] = ["**/bin/**", "**/.godot/mono/temp/bin/**"];
@@ -138,6 +139,8 @@ pub struct Config {
     send_build: Result<Vec<String>, String>,
     /// Each repo name's declarations folder, as written, or why `declarations` cannot be used, which names none.
     declarations: Result<Vec<(String, String)>, String>,
+    /// Each repo name's consent for its own `.gate/routing.toml`, or why `repoRouting` cannot be used, which consents to none.
+    repo_routing: RepoRouting,
 }
 
 /// A routing file that is there but cannot be used: not a file, unreadable, or refused by [`Config::parse`].
@@ -191,7 +194,8 @@ impl Config {
     /// reason, and a bad `sendBuild`, letting no repo send its build, and
     /// [`Config::send_build_allowed`] gives its reason, and a bad `noOutputs`, declaring no command, and
     /// [`Config::no_outputs`] gives its reason, and a bad `declarations`, naming no folder, and
-    /// [`Config::declarations_folder`] gives its reason. A `builders` entry's bad `crossBuild` (no object, on an entry
+    /// [`Config::declarations_folder`] gives its reason, and a bad `repoRouting`, consenting to no repo's own routing
+    /// file, and [`Config::repo_inputs_allowed`] gives its reason. A `builders` entry's bad `crossBuild` (no object, on an entry
     /// whose `os` is not `macos`, a value that is no string or no runtime identifier, or a repo without a non-empty
     /// list in the entry's `outputs`) leaves the file usable too, cross-building none of that entry's repos, and
     /// [`Config::cross_build_rid`] gives its reason.
@@ -250,7 +254,22 @@ impl Config {
             ssh: read_ssh(&data),
             send_build: read_names(&data, "sendBuild"),
             declarations: read_declarations(&data),
+            repo_routing: read_consent(property(&data, "repoRouting")),
         })
+    }
+
+    /// Whether `repoRouting` lets `repo`'s own `.gate/routing.toml` declare its input globs, its repo name matched in any
+    /// letter case: `false` when it does not name the repo or there is no such key.
+    ///
+    /// # Errors
+    ///
+    /// Why the consent cannot be used: `repoRouting` is not an object, or the repo's entry is not an array holding only the
+    /// kind `inputs`. Such a table consents to no repo, such an entry to nothing for its own, and the rest of the file is
+    /// read whatever they hold.
+    pub fn repo_inputs_allowed(&self, repo: &str) -> Result<bool, &str> {
+        let table = self.repo_routing.as_ref().map_err(String::as_str)?;
+        let entry = table.iter().find(|(name, _)| eq_ignoring_case(name, repo));
+        entry.map_or(Ok(false), |(_, allowed)| allowed.as_ref().copied().map_err(String::as_str))
     }
 
     /// The folder `declarations` names for `repo`, as written, its repo name matched in any letter case: `None` when it
@@ -1767,6 +1786,11 @@ fn read_pattern(key: &str, item: &Value) -> Result<Pattern, &'static str> {
     let Some(text) = item.as_str().filter(|text| !text.is_empty()) else {
         return Err("is not a non-empty string");
     };
+    judge_glob(key, text)
+}
+
+/// The pattern of the non-empty text `text` of the list `key`, or what is wrong with it, as [`read_pattern`] says it.
+pub(crate) fn judge_glob(key: &str, text: &str) -> Result<Pattern, &'static str> {
     let pattern = Pattern::parse(text).map_err(|_| "is not a valid wildcard pattern")?;
     if text.contains(['[', ']']) {
         match key {

@@ -8,7 +8,8 @@
 //! declaration ([`desktop`]). It holds too the caller's
 //! environment a routed run does not send ([`dropped_env`]) and the repo's declaration of the prefixes its commands
 //! read ([`env`]), of the commands that stay on this PC ([`local`]), of the paths whose change keeps a run off a
-//! macOS builder ([`windows`]) and of the folders the box's clear after an interrupted command spares ([`spare`]).
+//! macOS builder ([`windows`]) of the folders the box's clear after an interrupted command spares ([`spare`]) and of the
+//! input globs a routed run sends ([`routing_file`]).
 //! The order a run tries the builders able to run it in is the earliest expected finish first ([`balance`]).
 //!
 //! The crate is pure: it reads no file, runs no git or other process and reads no environment or clock. The decision
@@ -27,6 +28,7 @@ mod like;
 mod list;
 pub mod local;
 mod rewrite;
+pub mod routing_file;
 pub mod spare;
 pub mod warm;
 mod watch;

@@ -10,6 +10,7 @@ mod key;
 mod like;
 mod pre_restore;
 mod rewrite;
+mod routing_file;
 mod spare;
 mod support;
 mod trial;

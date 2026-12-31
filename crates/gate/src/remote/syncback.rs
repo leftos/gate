@@ -40,6 +40,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gate_inputs::lfs::{ATTRIBUTES, SLICE_CAP, attribute_values, slices_asking};
+use gate_inputs::names::{alias_stem, components};
+use gate_router::routing_file::ROUTING_NAME;
 use gate_router::{FolderId, escaped, repo_name};
 use gate_win32::OwnedMutexGuard;
 use gate_wire::{BACK_COMMITS_FAILED, BACK_COMMITS_PREFIX, ordinal_upper};
@@ -2236,17 +2238,27 @@ fn advertised(lines: &[String], reference: &str) -> Option<String> {
 
 /// The first path the back commit's `diff-tree -r -z --raw` listing names that a sync-back never writes: one with a
 /// component whose name starts with `.git`, its letter case aside, a `.lfsconfig` at any depth, which git-lfs reads
-/// from the worktree, either named as Windows opens it or by a name shaped as its 8.3 alias, or one the back commit
-/// makes a symbolic link or a submodule. `None` when every path may be written.
+/// from the worktree, or the repo's routing declaration ([`is_routing_file`]), each named as Windows opens it or by a
+/// name shaped as its 8.3 alias, or one the back commit makes a symbolic link or a submodule. `None` when every path may be written.
 pub(crate) fn forbidden(listing: &str) -> Option<String> {
     entries(listing).into_iter().find_map(|entry| {
         let link = LINK_MODES.contains(&entry.new_mode);
         entry
             .paths
             .into_iter()
-            .find(|path| link || is_git_s(path) || is_lfs_config(path))
+            .find(|path| link || is_git_s(path) || is_lfs_config(path) || is_routing_file(path))
             .map(str::to_owned)
     })
+}
+
+/// Whether `path` is `.gate/routing.toml` at the root of the tree, each name read by [`components`] and compared in any
+/// letter case, or shaped as its 8.3 alias: a builder never changes what the next run sends.
+pub(super) fn is_routing_file(path: &str) -> bool {
+    let mut names = components(path);
+    let next_is = |name: Option<&str>, spelled: &str, alias: &str| {
+        name.is_some_and(|name| name.eq_ignore_ascii_case(spelled) || alias_stem(name).is_some_and(|stem| alias.starts_with(&stem)))
+    };
+    next_is(names.next(), ".gate", "GATE") && next_is(names.next(), ROUTING_NAME, "ROUTING") && names.next().is_none()
 }
 
 /// Whether the back commit whose `rev-list --parents -n 1` line is `parents` was made from `snapshot`: one parent, and
@@ -7239,11 +7251,26 @@ mod tests {
             "sub/gitatt~1",
             "GIT~1/config",
             "G~1",
+            ".gate/routing.toml",
+            ".GATE/Routing.TOML",
+            ".gate./routing.toml. ",
+            ".gate/routing.toml:stream",
+            "GATE~1/ROUTIN~1.TOM",
         ] {
             let listing = entry("000000", "100644", "A", &[path]);
             assert_eq!(forbidden(&listing), Some(path.to_owned()), "{path}");
         }
-        for path in [".lfsconfig/x", "x.lfsconfig", "A~1.txt", "notes~1.txt", "sub/lfs~x", "agit~1"] {
+        for path in [
+            ".lfsconfig/x",
+            "x.lfsconfig",
+            "A~1.txt",
+            "notes~1.txt",
+            "sub/lfs~x",
+            "agit~1",
+            "sub/.gate/routing.toml",
+            ".gate/local.toml",
+            ".gate/routing.toml/x",
+        ] {
             let listing = entry("000000", "100644", "A", &[path]);
             assert_eq!(forbidden(&listing), None, "{path}");
         }

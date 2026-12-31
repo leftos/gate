@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::remote_client::{
     Tuned, builder_drain, client_case, client_gate, client_gate_tuned, drain_entries, fallbacks, godot_csproj, godot_root, no_pin_warning,
 };
-use crate::routing::{CONTROL_C_EXIT, HOST, path_map, repo, routed_case};
+use crate::routing::{CONTROL_C_EXIT, HOST, consent_to_routing_file, path_map, repo, routed_case, routing_file};
 use crate::support::{
     ANSWERING, Case, FAKE_SSH, GATE, GATE_VARIABLE, Go, LOCAL_REASON, Outcome, PREFLIGHT_SEAMS_VARIABLE, Running, STEPS_VARIABLE, build_version,
     calls, events, finish, git, heavy_words, hold_folder_mutex, junction, log_texts, nothing_back, shown, ssh_steps, start, write_remote_json,
@@ -737,7 +737,7 @@ fn a_warm_up_refused_at_the_cap_leaves_a_worktree_record() {
 }
 
 #[test]
-fn a_warm_up_whose_routing_entry_changes_while_it_waits_is_withdrawn() {
+fn a_warm_up_whose_inputs_change_in_remote_json_while_it_waits_is_withdrawn() {
     for background in [false, true] {
         let case = warm_case(if background { "warm-entry-bg" } else { "warm-entry" });
         let call = case.folder().join("call.json");
@@ -754,7 +754,7 @@ fn a_warm_up_whose_routing_entry_changes_while_it_waits_is_withdrawn() {
         drop(cap);
         let outcome = running.finish();
 
-        let line = format!("gate: warm: remote.json's entry for {} changed\n", repo(&case));
+        let line = format!("gate: warm: the inputs of {} changed while the warm-up waited\n", repo(&case));
         let expected = if background { (Some(0), String::new()) } else { (Some(2), line) };
         assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
         assert_eq!(record(&case), None, "no record");
@@ -869,6 +869,24 @@ fn a_warm_up_whose_siblings_change_while_it_waits_says_so() {
         );
 
         let line = format!("gate: warm: the siblings of {} changed while the warm-up waited\n", repo(&case));
+        let expected = if background { (Some(0), String::new()) } else { (Some(2), line) };
+        assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
+        assert_eq!(record(&case), None, "no record");
+        assert!(!call.exists(), "nothing is sent");
+    }
+}
+
+#[test]
+fn a_warm_up_whose_inputs_change_while_it_waits_is_withdrawn() {
+    for background in [false, true] {
+        let (case, call, outcome) = waiting_on_the_cap(
+            if background { "warm-inputs-bg" } else { "warm-inputs" },
+            background,
+            |case| consent_to_routing_file(case, "inputs = ['old/**']\n"),
+            |case| routing_file(case, "inputs = ['new/**']\n"),
+        );
+
+        let line = format!("gate: warm: the inputs of {} changed while the warm-up waited\n", repo(&case));
         let expected = if background { (Some(0), String::new()) } else { (Some(2), line) };
         assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
         assert_eq!(record(&case), None, "no record");

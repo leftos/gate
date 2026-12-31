@@ -16,6 +16,7 @@ use crate::escape::escaped;
 use crate::key::{is_layout_name, lane_key, repo_name, work_folder_key};
 use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
+use crate::routing_file::{RoutingProblem, tree_inputs};
 use crate::windows::{WINDOWS_NAME, WindowsChange};
 
 mod pre_restore;
@@ -529,6 +530,18 @@ pub trait Facts {
     /// saying so.
     fn local(&self, place: &Place) -> Result<Vec<Pattern>, String>;
 
+    /// The input globs `.gate/routing.toml` of the tree at `root`, a worktree of `repo`, declares, read from disk as it
+    /// stands: `None` when there is no such file or it declares no list. Asked only of a repo whose own file `remote.json`
+    /// lets declare them ([`Config::repo_inputs_allowed`]), once the siblings pass their checks: of each carried sibling,
+    /// in declared order, then of the worktree, but never of the worktree of a commit's stage, which carries none of its
+    /// globs.
+    ///
+    /// # Errors
+    ///
+    /// The file's first problem, when it cannot be read, does not parse or has any problem, and how the lines name the
+    /// file; the gate then runs here, saying so.
+    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<Vec<String>>, RoutingProblem>;
+
     /// How the lines name the declaration file `name` (`siblings.toml`, `desktop.toml` or `local.toml`) of the worktree
     /// at `place`, as [`Facts::siblings`], [`Facts::desktop`] or [`Facts::local`] read it: `.gate/<name>` for the
     /// worktree's own, else the full path of the copy it was read from. Asked once that file was read, for a line about
@@ -599,9 +612,9 @@ pub struct FolderId {
 
 /// A sibling a routed run carries: its folder name as declared, its root as [`sibling_root`] spells it, the id
 /// [`Facts::sibling_folder`] gave its folder, its repo's name (its main checkout's folder name, as [`Place::checkout`]
-/// names the run's own, read by [`Facts::checkout_of`]; its declared name when that cannot be read), and the `inputs`
-/// globs the same routing file gives that repo, which apply to the sibling's own tree; a routed run's are followed by
-/// the exact path of each gitignored file the command names in that tree, after [`CARRIED_INPUT`] ([`carried_inputs`]).
+/// names the run's own, read by [`Facts::checkout_of`]; its declared name when that cannot be read), and the input globs
+/// of its own tree ([`tree_inputs`]), which apply to that tree alone; a routed run's are followed by the exact path of
+/// each gitignored file the command names in that tree, after [`CARRIED_INPUT`] ([`carried_inputs`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarriedSibling {
     pub name: String,
@@ -881,6 +894,9 @@ pub enum LocalReason {
     SiblingsNotAllowed { names: Vec<String>, problem: Option<String> },
     /// The worktree root, which declares siblings, has a folder name `leaf` the builder cannot lay out.
     LeafNotLaidOut { leaf: String },
+    /// A tree's routing declaration `file` ([`Facts::declared_inputs`]) cannot be read or has a problem; `problem` is its
+    /// first, on one line.
+    RepoRoutingDeclaration { file: String, problem: String },
     /// The desktop file `file` ([`Facts::declaration_said`]) cannot be read or has a problem; `problem` is its first,
     /// on one line.
     DesktopFile { file: String, problem: String },
@@ -958,9 +974,10 @@ impl LocalReason {
             Self::NothingSent { subfolder, ignored: false } => format!("{subfolder} holds nothing the snapshot sends"),
             Self::NothingSent { subfolder, ignored: true } => format!("{subfolder} is gitignored, so the snapshot does not send it"),
             Self::Failed { reason } => reason.clone(),
-            Self::SiblingsFile { file, problem } | Self::DesktopFile { file, problem } | Self::LocalFile { file, problem } => {
-                format!("{file}: {problem}")
-            }
+            Self::SiblingsFile { file, problem }
+            | Self::RepoRoutingDeclaration { file, problem }
+            | Self::DesktopFile { file, problem }
+            | Self::LocalFile { file, problem } => format!("{file}: {problem}"),
             Self::DeclaredLocal { file, pattern } => format!("{file} keeps it here ({})", escaped(pattern)),
             Self::GitignoredPastCap { path, bytes, files, pair } => format!(
                 "{} is gitignored and a command's inputs carry at most {} MiB in {CARRIED_FILES} files; its files hold {} MiB in \
@@ -1109,7 +1126,7 @@ pub struct RemoteRun {
     /// for the repo on the builder, none when it names none or `noOutputs` lists the command
     /// ([`RemoteRun::declared_no_outputs`]); kept for a dotnet `--no-build` command.
     pub failure_outputs: Vec<String>,
-    /// The input globs the run sends: the repo's `inputs` list, none when it has no entry, then the exact path of each
+    /// The input globs the run sends: the worktree's own ([`tree_inputs`]), then the exact path of each
     /// gitignored file the command names, then `<folder>/**` for each `carriedFolders` folder a word names a path in,
     /// each after [`CARRIED_INPUT`]; kept for a dotnet `--no-build` command, whose outputs alone are withheld.
     pub inputs: Vec<String>,
@@ -1545,11 +1562,14 @@ fn windows_builders(config: &Config, repo: &str) -> Vec<(Builder, String)> {
         .collect()
 }
 
-/// A commit stage's run of the worktree at `place` on `builder`, its target settled as any run's ([`settle`]), with no
-/// later candidates; else why the worktree cannot be opened or settled, and the commit runs as it would with no stage.
+/// A commit stage's run of the worktree at `place` on `builder`, its target settled as any run's but for the worktree's
+/// own input globs ([`settle_without_inputs`]), with no later candidates. A commit that stages the routing declaration
+/// runs its hooks here (the commit stage judges the staged paths), and one that does not stage it routes even while the
+/// worktree's file is bad. Else why the worktree cannot be opened or settled, and the commit runs as it would with no
+/// stage.
 fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts) -> Result<RemoteRun, String> {
     let opened = open(config, place, facts, |repo| config.is_routed(repo)).map_err(why_skipped)?;
-    let target = settle(config, opened, builder, facts).map_err(why_skipped)?;
+    let target = settle_without_inputs(config, opened, builder, facts).map_err(why_skipped)?;
     Ok(RemoteRun {
         builder: target.builder,
         key: target.key,
@@ -1609,7 +1629,7 @@ pub struct Target {
     pub absent_siblings: Vec<String>,
     /// The builder's work folder ([`work_folder_key`]).
     pub key: String,
-    /// The input globs sent: the repo's `inputs` list, none when it has no entry.
+    /// The input globs sent: the worktree's own ([`tree_inputs`]).
     pub inputs: Vec<String>,
 }
 
@@ -1628,9 +1648,10 @@ pub struct BuilderWords {
 }
 
 /// The target of the worktree at `place` under the routing file `config`, on `host`, asked of the facts in the order a
-/// routed run asks them: the siblings file, then each sibling's folder and the root's id. A repo the routing file's
+/// routed run asks them: the siblings file, then each sibling's folder and the root's id, then each tree's routing
+/// declaration. A repo the routing file's
 /// top-level `repos` does not list has none, saying nothing, even when a `builders` entry lists it; a siblings problem
-/// keeps the work here as it keeps a routed run ([`decide`]).
+/// or one of a routing declaration keeps the work here as it keeps a routed run ([`decide`]).
 ///
 /// # Errors
 ///
@@ -4496,8 +4517,17 @@ fn carried_pairs(siblings: &[CarriedSibling]) -> impl Iterator<Item = (&str, &st
     siblings.iter().map(|sibling| (sibling.name.as_str(), sibling.root.as_str()))
 }
 
-/// The target on `builder` of an opened worktree once its siblings pass their checks ([`check_siblings`]).
+/// The target on `builder` of an opened worktree once its siblings pass their checks ([`check_siblings`]), with the input
+/// globs of each tree ([`tree_inputs`]).
 fn settle(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<Target, Here> {
+    let mut target = settle_without_inputs(config, opened, builder, facts)?;
+    target.inputs = tree_inputs(config, facts, &target.place.root, &target.repo)?;
+    Ok(target)
+}
+
+/// The target [`settle`] gives, with no input globs of the worktree's own, whose routing declaration is not read; each
+/// sibling carries its own.
+fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<Target, Here> {
     let Opened {
         place,
         repo,
@@ -4519,38 +4549,34 @@ fn settle(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) 
     let siblings = siblings
         .into_iter()
         .zip(ids)
-        .map(
-            |(
-                OpenedSibling {
-                    root: SiblingRoot { name, root },
-                    ..
-                },
-                id,
-            )| {
-                let repo = facts
-                    .checkout_of(Path::new(&root))
-                    .map_or_else(|| repo_name(&name), |checkout| repo_name(&checkout));
-                let inputs = config.inputs(&repo);
-                CarriedSibling {
-                    name,
-                    root,
-                    id,
-                    repo,
-                    inputs,
-                }
-            },
-        )
-        .collect();
+        .map(|(sibling, id)| carried_sibling(config, sibling.root, id, facts))
+        .collect::<Result<_, _>>()?;
     Ok(Target {
         builder,
         key: work_folder_key(&place.root),
-        inputs: config.inputs(&repo),
+        inputs: Vec::new(),
         place,
         repo,
         leaf,
         root_id,
         siblings,
         absent_siblings: absent,
+    })
+}
+
+/// The checked sibling whose folder has the id `id`, as a run carries it, with the input globs of its own tree under its
+/// own repo's name ([`tree_inputs`]).
+fn carried_sibling(config: &Config, SiblingRoot { name, root }: SiblingRoot, id: FolderId, facts: &dyn Facts) -> Result<CarriedSibling, LocalReason> {
+    let repo = facts
+        .checkout_of(Path::new(&root))
+        .map_or_else(|| repo_name(&name), |checkout| repo_name(&checkout));
+    let inputs = tree_inputs(config, facts, &root, &repo)?;
+    Ok(CarriedSibling {
+        name,
+        root,
+        id,
+        repo,
+        inputs,
     })
 }
 

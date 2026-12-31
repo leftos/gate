@@ -7586,6 +7586,26 @@ fn a_back_commit_that_touches_a_git_file_is_kept_and_fails_a_passing_run() {
     assert!(!outcome.stderr.contains("gate: synced back "), "{outcome:?}");
 }
 
+#[test]
+fn a_back_commit_that_touches_the_routing_file_is_not_applied() {
+    let case = client_case("client-back-routing-file");
+    write(&case, ".gate/routing.toml", "inputs = []\n");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+    let command = [r".\tool.exe", "write", ".gate/routing.toml", "box", "write", "made-on-box.txt", "box"];
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &command));
+
+    assert_eq!(outcome.code, Some(1), "a passing run becomes 1: {outcome:?}");
+    let line = "gate: remote changes not applied: they touch .gate/routing.toml, which a sync-back never writes; see git diff ";
+    assert!(outcome.stderr.contains(line), "{outcome:?}");
+    assert_eq!(
+        worktree_text(&case, ".gate/routing.toml"),
+        "inputs = []\n",
+        "the worktree's file is untouched"
+    );
+    assert!(!case.folder().join("made-on-box.txt").exists(), "nothing of the back commit is applied");
+}
+
 /// The box makes `made-on-box.txt`, which this worktree holds already but excludes in its own `.git/info/exclude`: the
 /// snapshot leaves it out, so the worktree still matches it, and `git apply` refuses to make a file that is there.
 #[test]
@@ -12203,6 +12223,58 @@ fn a_tracked_member_a_bring_tracked_glob_matches_is_installed() {
     assert_eq!(worktree_text(&case, r"bin\kept.txt"), "box", "the tracked file is installed");
     assert_eq!(outputs_leftovers(&case), Vec::<PathBuf>::new(), "the archive and the stage are removed");
     assert!(!pending_marker(&case).exists(), "the marker is cleared: {outcome:?}");
+}
+
+/// What the PC holds at `.gate/routing.toml` before a run whose box's archive carries that file.
+#[derive(Clone, Copy)]
+enum Declaration {
+    None,
+    Untracked,
+    Committed,
+}
+
+/// Whatever the output globs and `--bring-tracked` reach, a builder's archive never brings the repo's routing
+/// declaration: a file the PC does not hold is not made, one it holds keeps its text, the skip is said under the
+/// member's own spelling, and the marker clears.
+#[test]
+fn an_archive_never_brings_a_repo_s_routing_declaration() {
+    let rows: [(&str, Declaration, &[&str], &str); 3] = [
+        ("none", Declaration::None, &[], ".gate/routing.toml"),
+        ("untracked", Declaration::Untracked, &[], ".GATE/Routing.toml"),
+        ("tracked", Declaration::Committed, &["--bring-tracked", "**/*.toml"], ".gate/routing.toml"),
+    ];
+    for (name, held, extra, member) in rows {
+        let case = outputs_case(&format!("client-outputs-declaration-{name}"), &["**/*.toml", "bin/**"]);
+        if !matches!(held, Declaration::None) {
+            write(&case, r".gate\routing.toml", "inputs = []\n");
+        }
+        if matches!(held, Declaration::Committed) {
+            git(&case, &["add", "--force", ".gate/routing.toml"]);
+            git(&case, &["commit", "--quiet", "-m", "check in the routing declaration"]);
+        }
+
+        let outcome = swapped_archive_run(&case, extra, member);
+
+        assert_eq!(outcome.code, Some(0), "{name}: {outcome:?}");
+        let skipped = format!("gate: remote outputs not fully brought back: {member} is the repo's routing declaration");
+        assert!(outcome.stderr.contains(&skipped), "{name}: {outcome:?}");
+        assert!(!outcome.stderr.contains("not brought back:"), "{name}: {outcome:?}");
+        if matches!(held, Declaration::None) {
+            assert!(!case.folder().join(".gate").join("routing.toml").exists(), "{name}: no file is made");
+        } else {
+            assert_eq!(
+                worktree_text(&case, r".gate\routing.toml"),
+                "inputs = []\n",
+                "{name}: the PC's text stands"
+            );
+        }
+        assert_eq!(
+            outputs_leftovers(&case),
+            Vec::<PathBuf>::new(),
+            "{name}: the archive and the stage are removed"
+        );
+        assert!(!pending_marker(&case).exists(), "{name}: the marker is cleared: {outcome:?}");
+    }
 }
 
 /// The box's command writes a coverage file in its `.tmp`, which a glob names: the install moves it into the PC's

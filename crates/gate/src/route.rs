@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use gate_args::{GATE_SET_NAMES, RunRequest, Slot, TestSeams, env_refusal};
 use gate_router::balance::{Balanced, BalancedEntry, BuilderFigures, tenths};
 use gate_router::desktop::DesktopDeclaration;
+use gate_router::routing_file::{ROUTING_NAME, RoutingProblem, inputs_line, read_inputs};
 use gate_router::warm::FileRead;
 use gate_router::windows::{self, WindowsChange};
 use gate_router::{
@@ -67,6 +68,8 @@ const GITIGNORED_FOLDER: &str = "gitignored folder";
 const COULD_NOT_DECIDE: &str = "could not decide";
 /// The `notRouted` value of a matched command kept here because its siblings file cannot be read or has a problem.
 const SIBLINGS_FILE: &str = "siblings file";
+/// The `notRouted` value of a matched command kept here because a routing declaration cannot be read or has a problem.
+const ROUTING_DECLARATION: &str = "routing declaration";
 /// The `notRouted` value of a matched command kept here because a declared sibling cannot be carried.
 const SIBLING_REFUSED: &str = "sibling refused";
 /// The `notRouted` value of a matched command kept here because the routing file does not allow its declared siblings.
@@ -764,6 +767,8 @@ fn consented_hash(remote: &RemoteRun, machine: &Machine<'_>) -> Option<String> {
 /// - `could not decide`: a fact the decision needed could not be read, or a word is not valid Unicode
 ///   ([`LocalReason::Failed`]);
 /// - `siblings file`: a siblings file that cannot be read or has a problem ([`LocalReason::SiblingsFile`]);
+/// - `routing declaration`: a routing declaration, `.gate/routing.toml`, of the worktree or a carried sibling that
+///   cannot be read or has a problem ([`LocalReason::RepoRoutingDeclaration`]);
 /// - `sibling refused`: a declared sibling that cannot be carried ([`LocalReason::SiblingRefused`]);
 /// - `sibling absent`: a sibling the routing file requires is not beside the worktree ([`LocalReason::SiblingAbsent`]);
 /// - `sibling not allowed`: declared siblings the routing file does not allow ([`LocalReason::SiblingsNotAllowed`]);
@@ -799,6 +804,7 @@ pub(crate) fn not_routed(route: &Route, sent: Option<&Sent>) -> Option<String> {
             LocalReason::NothingSent { ignored: true, .. } => GITIGNORED_FOLDER,
             LocalReason::Failed { .. } => COULD_NOT_DECIDE,
             LocalReason::SiblingsFile { .. } => SIBLINGS_FILE,
+            LocalReason::RepoRoutingDeclaration { .. } => ROUTING_DECLARATION,
             LocalReason::SiblingRefused { .. } => SIBLING_REFUSED,
             LocalReason::SiblingAbsent { .. } => SIBLING_ABSENT,
             LocalReason::SiblingsNotAllowed { .. } => SIBLING_NOT_ALLOWED,
@@ -2588,6 +2594,25 @@ impl Facts for Machine<'_> {
         read_patterns(self.declaration(place, "local.toml"), gate_router::local::read_local)
     }
 
+    /// A list taken from the file is noted for the log, as where the file was read from is.
+    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<Vec<String>>, RoutingProblem> {
+        let (read, source) = read_declaration(Path::new(root), repo, self.config.borrow().as_ref(), ROUTING_NAME);
+        let own = self.found.borrow().place().is_none_or(|own| own.root == root);
+        let file = match source.origin {
+            Origin::Repo if !own => format!("{root}/.gate/{ROUTING_NAME}"),
+            _ => source.said(ROUTING_NAME),
+        };
+        let mut notes = self.notes.borrow_mut();
+        notes.extend(source.log_lines(repo, ROUTING_NAME));
+        match read_patterns(read, read_inputs) {
+            Ok(declared) => {
+                notes.extend(declared.is_some().then(|| inputs_line(&file)));
+                Ok(declared)
+            }
+            Err(problem) => Err(RoutingProblem { file, problem }),
+        }
+    }
+
     /// As the last read of `name` named it; `.gate/<name>` when it was not read.
     fn declaration_said(&self, _place: &Place, name: &str) -> String {
         self.said
@@ -2940,7 +2965,7 @@ impl Source {
 /// answers that there is none. Only when `.gate` is absent, or is a folder without the file, is the copy in the
 /// declarations folder `config` names for `repo` read ([`read_declarations_copy`]). A file of the worktree's own, its
 /// problem included, notes the copy it shadows, when there is one ([`declared_copy`]). Routing, `gate warm` and `gate
-/// check` read `siblings.toml`, `desktop.toml` and `warmup.toml` through this, routing `local.toml` and `env.toml` too,
+/// check` read `siblings.toml`, `desktop.toml` and `warmup.toml` through this, routing `local.toml`, `routing.toml` and `env.toml` too,
 /// and `gate check` `toolchain.toml`.
 pub(crate) fn read_declaration(root: &Path, repo: &str, config: Option<&Config>, name: &str) -> (Result<Option<Vec<u8>>, String>, Source) {
     match read_repo_file(root, name) {
@@ -5206,6 +5231,7 @@ mod tests {
             ),
             (LocalReason::Failed { reason: x() }, "could not decide"),
             (LocalReason::SiblingsFile { file: x(), problem: x() }, "siblings file"),
+            (LocalReason::RepoRoutingDeclaration { file: x(), problem: x() }, "routing declaration"),
             (LocalReason::SiblingRefused { name: x(), reason: x() }, "sibling refused"),
             (
                 LocalReason::SiblingAbsent {

@@ -706,7 +706,7 @@ fn noted(mut log: File, path: &Path, notes: &[String]) -> Result<File, String> {
 /// Consent, the routing entry and the file read again, just before the builder is called: the file's late read, whose
 /// bytes alone give the commands, their hash and the record; else why the warm-up is withdrawn. Consent is checked
 /// first, as it is before the first read; a target that cannot be read says its own line, as `prepare` says it, and a
-/// sibling list that changed says so on a line of its own.
+/// sibling list or a list of input globs that changed says so on a line of its own.
 fn recheck(prepared: &Prepared<'_>) -> Result<Warmup, End> {
     let early = &prepared.target;
     let config = routing(prepared.environment).map_err(End::quiet)?;
@@ -731,8 +731,14 @@ fn recheck(prepared: &Prepared<'_>) -> Result<Warmup, End> {
             escaped(&early.repo)
         )));
     }
-    if late.key != early.key || late.inputs != early.inputs {
+    if late.key != early.key {
         return Err(changed());
+    }
+    if late.inputs != early.inputs {
+        return Err(End::Quiet(format!(
+            "gate: warm: the inputs of {} changed while the warm-up waited",
+            escaped(&early.repo)
+        )));
     }
     read_file(early, &prepared.machine, &config)
 }

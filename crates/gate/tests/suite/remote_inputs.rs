@@ -20,6 +20,7 @@ use crate::remote_client::{
     CLIENT_IGNORED, HOST, SENT_TEST, Tuned, client_case, client_gate, client_gate_tuned, dotnet_gate, fallbacks, hold_box_lock, key_of, pair_case,
     sent_build_case, sibling_repository, work_folder, write,
 };
+use crate::routing::{consent_to_routing_file, routing_file};
 use crate::support::{
     Case, Go, Outcome, Running, assert_in_order, beside, calls, events, finish, free_channel_port, git, log_texts, shown, ssh_steps, start,
     write_remote_json,
@@ -623,6 +624,55 @@ fn a_run_whose_inputs_list_became_empty_deletes_the_globbed_copies() {
     assert_eq!(carried_markers(&case.root()), Vec::<PathBuf>::new(), "the marker is removed");
     assert!(has_line(&log_of(&case, "second.log"), REMOVED), "{outcome:?}");
     assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
+}
+
+/// A client case holding the ignored input [`INPUT`], which only its own `.gate/routing.toml` declares.
+fn declaring_case(name: &str) -> Case {
+    let case = client_case(name);
+    with_input(&case);
+    unlisted(&case);
+    consent_to_routing_file(&case, "inputs = ['secrets/**']\n");
+    case
+}
+
+#[test]
+fn a_repo_s_routing_file_sends_its_inputs() {
+    let case = declaring_case("client-inputs-routing-file");
+
+    globbed_run(&case);
+
+    let log = log_of(&case, "first.log");
+    assert!(has_line(&log, "gate: inputs from .gate/routing.toml"), "{log}");
+}
+
+#[test]
+fn a_routing_file_without_the_consent_changes_nothing() {
+    let case = inputs_case("client-inputs-routing-file-unconsented");
+    routing_file(&case, "inputs = [\n");
+
+    globbed_run(&case);
+
+    let log = log_of(&case, "first.log");
+    assert!(!log.contains("routing.toml"), "{log}");
+}
+
+#[test]
+fn a_branch_without_the_routing_file_removes_the_copies_it_sent() {
+    let case = declaring_case("client-inputs-routing-file-gone");
+    globbed_run(&case);
+    fs::remove_file(case.folder().join(".gate").join("routing.toml")).expect("the routing declaration can be removed");
+    let second = run_kept(&case, "second", &["ok", "ok"]);
+
+    let outcome = finish(client_gate(&case, "second.log", &second, &RAN));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(
+        calls(&second),
+        ["preflight", "inputs", "run"],
+        "the diff of an empty manifest alone: {outcome:?}"
+    );
+    assert_eq!(on_builder(&case), None, "the copy is deleted");
+    assert!(has_line(&log_of(&case, "second.log"), REMOVED), "{outcome:?}");
 }
 
 #[test]
