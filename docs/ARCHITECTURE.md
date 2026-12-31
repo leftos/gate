@@ -52,7 +52,7 @@ Find the area of the change, then read its doc: it holds the area's tasks, layer
 
 - **Change what counts as a WSL command** → `is_wsl_command` (`crates/gate-watchdog`) is used by `watch.rs` for the local W6 rule and by `boxside/run/flow.rs` (`One::wsl`) for the box heartbeat's VM rule; a change to it changes both.
 - **Change the cmd.exe word rules** → the gate and `gate box` share them in `gate-args`; a fix in one place is a fix in both, and its test covers both callers.
-- **Compare a path against git's worktree root** → git names the worktree by its real path from any spelling (a `subst` drive, a junction), so the path goes through `run::resolved` first. The four `is_within` callers are `run/program.rs`, `no_build.rs`, `remote/client.rs` and `remote/git.rs`.
+- **Compare a path against git's worktree root** → git names the worktree by its real path from any spelling (a `subst` drive, a junction), so the path goes through `run::resolved` first. The four `is_within` callers are `run/program.rs`, `no_build.rs`, `remote/client/said.rs` and `remote/git.rs`.
 - **Change the slot marker or a kernel object name** → nested gates (`crates/gate/src/nesting.rs::parse` reads the marker, and `nesting/binding.rs` opens the parent's job by the same name to check the marker binds to it), `gate stop-tree` and ops-tower's mutex probe all read names; the root hash rule in [design.md, State root](design.md#state-root) applies to every name.
 - **Build the gate or the desktop helper** → the gate's version text comes from `gate-wire` (`build_version`, the package version from `[workspace.package]` plus `GATE_BUILD_ID`; `gate`, `gate-desktop` and `gate-box-unix` all print it), and the helper's `Hello` carries it, for the box to compare with its own.
 

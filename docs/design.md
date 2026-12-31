@@ -4285,7 +4285,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The failure's reason is built from the end alone, never from a line the builder or the commands said: `command stopped with status {n}`, `the builder ended the warm-up before its commands with status {n}`, `the box did not confirm the warm hash`, `the builder refused: {reason}`, `the warm-up was killed: it ran out of its budget or went silent`, `the connection to the builder was lost`, `the client could not send the warm-up` or `the client failed`.
 
-    A warm-up touches no outputs state (it reads, saves and marks none, whatever globs the call holds) and syncs nothing back; a lost connection is handled as a run's is. The key mutex a caller holds around it can be taken with a wait (`hold_key_waiting` in `remote/client.rs`): it waits in slices of 100 ms, looks at the console interrupt between them, and a Ctrl+C ends the wait.
+    A warm-up touches no outputs state (it reads, saves and marks none, whatever globs the call holds) and syncs nothing back; a lost connection is handled as a run's is. The key mutex a caller holds around it can be taken with a wait (`hold_key_waiting` in `remote/client/locks.rs`): it waits in slices of 100 ms, looks at the console interrupt between them, and a Ctrl+C ends the wait.
   - **Outputs.** In `remote/outputs.rs`, for a run with output globs or failure output globs (`failureOutputs`); a run without either sends `Outputs` `[]` and `OutputsFull` false, no manifest, and says nothing here, and writes no marker unless the route withheld its outputs (a dotnet `--no-build` command the builder built): that run writes the pending marker after the push, as below, and no end of it clears the marker.
 
     A command `noOutputs` lists is such a run too, and in the worktree's own work folder it writes the pending marker after the push, whether or not a send of the PC's build landed, since its command may write files there that the PC lacks. No end of it clears the marker, so the next run that brings outputs back sends `OutputsFull`. In a later work folder it writes none, as no run that brings outputs back uses that folder.
@@ -4640,7 +4640,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The fetch is capped at zstd's worst case for the box's outputs budget, `gate_inputs::archive::sent_limit(outputs_budget)` (`limit + limit/64 + 1 MiB`, saturating, about 50.8 GiB for the 50 GiB budget), the one formula `read_members` in the same module also uses, so every archive the box can legitimately send fits.
 
-    A counting writer around the relay's sink (`remote/client.rs`) writes no byte past the cap and raises a flag, and the watch cuts the call, including one that exits between ticks.
+    A counting writer around the relay's sink (`remote/client/feed.rs`) writes no byte past the cap and raises a flag, and the watch cuts the call, including one that exits between ticks.
 
     The partial archive is removed and the gate says `gate: remote outputs not brought back: the archive passed <cap>` (`the archive passed 50.8 GiB` at the real cap); nothing is installed and the outputs-pending marker stays.
 
@@ -4839,7 +4839,7 @@ A command that names none of those, whose first positional word is a folder that
 
   Two pre-banner failures of the run call fall back `unreachable`; the sync-back's `ls-remote` and `fetch` are retried the same way, up to three times (four attempts in all), and a call that fails before the banner on all four ends the run with status 1. A connection failure of either that gets past the banner is retried as a transfer after the command (under the sync-back).
 
-  **The watchdog** (`remote/watchdog.rs`, `remote/client.rs`) watches the preflight, the push, the run call, the sync-back's fetch and the outputs fetch by the run's stall window and two limits (the run call's backstop and the transfer ceiling) on three clocks.
+  **The watchdog** (`remote/watchdog.rs`, `remote/client.rs`, `remote/client/{limits,watched}.rs`) watches the preflight, the push, the run call, the sync-back's fetch and the outputs fetch by the run's stall window and two limits (the run call's backstop and the transfer ceiling) on three clocks.
 
   The setup (the preflight and the push) is cut at the transfer ceiling, 1800 s whatever `--timeout` says, counted from the attempt's start.
 
