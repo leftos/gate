@@ -14,8 +14,10 @@
 use serde_json::Value;
 
 use crate::config::{Config, judge_glob};
-use crate::decide::{Facts, LocalReason, fold_lines};
+use crate::decide::{Facts, LocalReason, Place, fold_lines};
 use crate::escape::escaped;
+use crate::key::repo_name;
+use crate::like::eq_ignoring_case;
 use crate::list::{not_a_key, read_entries, table_of};
 
 /// The file's name in `.gate`.
@@ -28,6 +30,24 @@ const INPUTS: &str = "inputs";
 /// `remote.json`'s `repoRouting` table: each repo name with whether its own file may declare its input globs, or why its
 /// entry cannot be used; or why the whole table cannot be.
 pub(crate) type RepoRouting = Result<Vec<(String, Result<bool, String>)>, String>;
+
+/// The list the file of one tree declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredInputs {
+    /// How the lines name the file: `.gate/routing.toml` for the worktree's own, else its full path.
+    pub file: String,
+    /// Its input globs, in file order.
+    pub globs: Vec<String>,
+}
+
+/// The input globs of one tree and where they are listed.
+pub(crate) struct TreeInputs {
+    /// The globs a routed run sends of the tree.
+    pub(crate) globs: Vec<String>,
+    /// How the lines name the tree's routing declaration when it gave the globs ([`DeclaredInputs::file`]); `None` when
+    /// they are `remote.json`'s.
+    pub(crate) file: Option<String>,
+}
 
 /// Why the file of one tree cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,13 +77,18 @@ fn judge_kinds(repo: &str, kinds: &Value) -> Result<bool, String> {
         return Err(format!("repoRouting.{repo:?} is not an array of strings"));
     };
     for (index, kind) in kinds.iter().enumerate() {
-        match kind.as_str() {
-            Some(INPUTS) => {}
-            Some(text) if !text.is_empty() => return Err(format!("repoRouting.{repo:?}[{index}] is not a kind ({INPUTS})")),
-            _ => return Err(format!("repoRouting.{repo:?}[{index}] is not a non-empty string")),
-        }
+        judge_kind(kind).map_err(|reason| format!("repoRouting.{repo:?}[{index}] {reason}"))?;
     }
     Ok(!kinds.is_empty())
+}
+
+/// Whether the item `kind` of a `repoRouting` entry is a kind; else why it is none.
+pub(crate) fn judge_kind(kind: &Value) -> Result<(), &'static str> {
+    match kind.as_str() {
+        Some(INPUTS) => Ok(()),
+        Some(text) if !text.is_empty() => Err("is not a kind (inputs)"),
+        _ => Err("is not a non-empty string"),
+    }
 }
 
 /// The input globs the routing declaration whose bytes are `bytes` declares, in file order, as written, a leading byte
@@ -83,6 +108,13 @@ pub fn read_inputs(bytes: &[u8]) -> Result<Option<Vec<String>>, String> {
         inputs = Some(read_entries(value, INPUTS, MOST_INPUTS, &glob_of)?);
     }
     Ok(inputs)
+}
+
+/// Whether the routing declaration whose bytes are `bytes` can be read whole: UTF-8 text that is TOML, whatever problem
+/// [`read_inputs`] finds in what it declares.
+#[must_use]
+pub fn reads_whole(bytes: &[u8]) -> bool {
+    table_of(bytes).is_ok()
 }
 
 /// The glob the non-empty entry `text` at `index` gives; `Err` with its problem when the file may not declare it.
@@ -121,15 +153,31 @@ pub fn inputs_line(file: &str) -> String {
 /// # Errors
 ///
 /// The reason to keep the run here, when a file that may declare them cannot be read or has a problem.
-pub(crate) fn tree_inputs(config: &Config, facts: &dyn Facts, root: &str, repo: &str) -> Result<Vec<String>, LocalReason> {
+pub(crate) fn tree_inputs(config: &Config, facts: &dyn Facts, root: &str, repo: &str) -> Result<TreeInputs, LocalReason> {
+    let listed = || TreeInputs {
+        globs: config.inputs(repo),
+        file: None,
+    };
     if config.repo_inputs_allowed(repo) != Ok(true) {
-        return Ok(config.inputs(repo));
+        return Ok(listed());
     }
     match facts.declared_inputs(root, repo) {
-        Ok(declared) => Ok(declared.unwrap_or_else(|| config.inputs(repo))),
+        Ok(declared) => Ok(declared.map_or_else(listed, |DeclaredInputs { file, globs }| TreeInputs { globs, file: Some(file) })),
         Err(RoutingProblem { file, problem }) => Err(LocalReason::RepoRoutingDeclaration {
             file: escaped(&file),
             problem: escaped(&fold_lines(&problem)),
         }),
     }
+}
+
+/// How the lines name the routing declaration whose list governs the worktree at `place` in place of the `inputs` that
+/// `config` lists for `repo` ([`tree_inputs`]). `None` when `config`'s list governs, when the file has a problem, or
+/// when the worktree is not one of `repo`: its main checkout's [`repo_name`] is compared with `repo` in any letter case.
+#[must_use]
+pub fn shadowing_file(repo: &str, config: &Config, place: &Place, facts: &dyn Facts) -> Option<String> {
+    let own = repo_name(&place.checkout);
+    if !eq_ignoring_case(&own, repo) {
+        return None;
+    }
+    tree_inputs(config, facts, &place.root, &own).ok()?.file
 }

@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::key::{is_layout_char, is_layout_name};
 use crate::like::{Pattern, eq_ignoring_case};
-use crate::routing_file::{RepoRouting, read_consent};
+use crate::routing_file::{RepoRouting, judge_kind, read_consent};
 
 /// The output globs of a repo the `outputs` key does not name.
 pub const DEFAULT_OUTPUTS: [&str; 2] = ["**/bin/**", "**/.godot/mono/temp/bin/**"];
@@ -1679,7 +1679,7 @@ impl SoftProblem {
 }
 
 /// Every problem of the soft tables an edit can change: `siblings`, `carriedFolders`, `desktop`, `desktopSession`,
-/// `critical`, `noOutputs` and each `builders` entry's `crossBuild`, in that order.
+/// `critical`, `noOutputs`, `repoRouting` and each `builders` entry's `crossBuild`, in that order.
 pub(crate) fn soft_table_problems(file: &Value) -> Vec<SoftProblem> {
     let Some(data) = file.as_object() else {
         return Vec::new();
@@ -1691,6 +1691,7 @@ pub(crate) fn soft_table_problems(file: &Value) -> Vec<SoftProblem> {
     collect_item_table(data, "desktopSession", judge_consent_pattern, &mut problems);
     collect_item_table(data, "critical", judge_command_pattern, &mut problems);
     collect_item_table(data, "noOutputs", judge_command_pattern, &mut problems);
+    collect_item_table(data, "repoRouting", judge_kind, &mut problems);
     collect_cross_build(data, &mut problems);
     problems
 }

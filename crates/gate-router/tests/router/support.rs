@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gate_router::balance::{self, BuilderFigures};
 use gate_router::desktop::DesktopDeclaration;
-use gate_router::routing_file::RoutingProblem;
+use gate_router::routing_file::{self, RoutingProblem};
 use gate_router::windows::WindowsChange;
 use gate_router::{
     Builder, CarriedSibling, Config, ConfigProblem, CrossTarget, Facts, FolderId, FolderSends, GitignoredInput, Inputs, Nested, OtherTree, Pattern,
@@ -50,6 +50,7 @@ pub fn carried(name: &str) -> CarriedSibling {
         root,
         repo: name.to_owned(),
         inputs: Vec::new(),
+        inputs_file: None,
     }
 }
 
@@ -462,17 +463,17 @@ impl Facts for FakeFacts {
 
     /// What [`FakeFacts::routing_files`] says of the tree, named by its full path for a sibling's; fails the case when the
     /// routing file does not let the repo's own file declare its inputs.
-    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<Vec<String>>, RoutingProblem> {
+    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<routing_file::DeclaredInputs>, RoutingProblem> {
         self.assert_routing_consent(repo);
         self.routing_read.borrow_mut().push(root.to_owned());
         let found = self.routing_files.iter().find(|(known, _)| known == root);
         let below = if root == ROOT { String::new() } else { format!("{root}/") };
-        found.map_or(Ok(None), |(_, read)| {
-            read.clone().map_err(|problem| RoutingProblem {
-                file: format!("{below}.gate/routing.toml"),
-                problem,
-            })
-        })
+        let file = format!("{below}.gate/routing.toml");
+        match found.map(|(_, read)| read.clone()) {
+            None => Ok(None),
+            Some(Ok(globs)) => Ok(globs.map(|globs| routing_file::DeclaredInputs { file, globs })),
+            Some(Err(problem)) => Err(RoutingProblem { file, problem }),
+        }
     }
 
     fn declaration_said(&self, _place: &Place, name: &str) -> String {

@@ -3055,6 +3055,24 @@ fn a_failing_routed_run_names_the_gitignored_file_its_words_point_at() {
 }
 
 #[test]
+fn the_gitignored_hint_names_the_routing_declaration() {
+    let case = routed_case("routing-hint-declaration");
+    ignore_and_write(&case, ".tmp/\n", ".tmp/a.jsonl");
+    let hint = ignored_hint(".tmp/a.jsonl");
+    for (declares, expected) in [
+        ("inputs = ['other/**']\n", hint.replace("remote.json", ".gate/routing.toml")),
+        ("# no list\n", hint.clone()),
+    ] {
+        consent_to_routing_file(&case, declares);
+
+        let (outcome, log) = run_routed_ending(&case, &["status 1"], &["--", ".tmp/a.jsonl"]);
+
+        assert_eq!(outcome.code, Some(1), "{outcome:?}");
+        assert_eq!(hint_lines(&log), [expected.as_str()], "{declares}: {log}");
+    }
+}
+
+#[test]
 fn a_failing_routed_run_naming_a_submodule_file_still_hints_the_gitignored_one() {
     let case = routed_case("routing-hint-ignored-beside-submodule");
     with_submodule(&case);

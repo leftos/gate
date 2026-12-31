@@ -16,7 +16,7 @@ use crate::escape::escaped;
 use crate::key::{is_layout_name, lane_key, repo_name, work_folder_key};
 use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
-use crate::routing_file::{RoutingProblem, tree_inputs};
+use crate::routing_file::{DeclaredInputs, RoutingProblem, TreeInputs, tree_inputs};
 use crate::windows::{WINDOWS_NAME, WindowsChange};
 
 mod pre_restore;
@@ -531,17 +531,17 @@ pub trait Facts {
     /// saying so.
     fn local(&self, place: &Place) -> Result<Vec<Pattern>, String>;
 
-    /// The input globs `.gate/routing.toml` of the tree at `root`, a worktree of `repo`, declares, read from disk as it
-    /// stands: `None` when there is no such file or it declares no list. Asked only of a repo whose own file `remote.json`
-    /// lets declare them ([`Config::repo_inputs_allowed`]), once the siblings pass their checks: of each carried sibling,
-    /// in declared order, then of the worktree, but never of the worktree of a commit's stage, which carries none of its
-    /// globs.
+    /// The input globs `.gate/routing.toml` of the tree at `root`, a worktree of `repo`, declares and how the lines name
+    /// the file, read from disk as it stands: `None` when there is no such file or it declares no list. Asked only of a
+    /// repo whose own file `remote.json` lets declare them ([`Config::repo_inputs_allowed`]), once the siblings pass their
+    /// checks: of each carried sibling, in declared order, then of the worktree, but never of the worktree of a commit's
+    /// stage, which carries none of its globs.
     ///
     /// # Errors
     ///
     /// The file's first problem, when it cannot be read, does not parse or has any problem, and how the lines name the
     /// file; the gate then runs here, saying so.
-    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<Vec<String>>, RoutingProblem>;
+    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<DeclaredInputs>, RoutingProblem>;
 
     /// How the lines name the declaration file `name` (`siblings.toml`, `desktop.toml` or `local.toml`) of the worktree
     /// at `place`, as [`Facts::siblings`], [`Facts::desktop`] or [`Facts::local`] read it: `.gate/<name>` for the
@@ -615,7 +615,8 @@ pub struct FolderId {
 /// [`Facts::sibling_folder`] gave its folder, its repo's name (its main checkout's folder name, as [`Place::checkout`]
 /// names the run's own, read by [`Facts::checkout_of`]; its declared name when that cannot be read), and the input globs
 /// of its own tree ([`tree_inputs`]), which apply to that tree alone; a routed run's are followed by the exact path of
-/// each gitignored file the command names in that tree, after [`CARRIED_INPUT`] ([`carried_inputs`]).
+/// each gitignored file the command names in that tree, after [`CARRIED_INPUT`] ([`carried_inputs`]). Its `inputs_file` is
+/// how the lines name the tree's routing declaration when that gave the globs, `None` when `remote.json` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarriedSibling {
     pub name: String,
@@ -623,6 +624,7 @@ pub struct CarriedSibling {
     pub id: FolderId,
     pub repo: String,
     pub inputs: Vec<String>,
+    pub inputs_file: Option<String>,
 }
 
 /// A declared sibling's folder as [`Facts::sibling_folder`] found it.
@@ -1131,6 +1133,9 @@ pub struct RemoteRun {
     /// gitignored file the command names, then `<folder>/**` for each `carriedFolders` folder a word names a path in,
     /// each after [`CARRIED_INPUT`]; kept for a dotnet `--no-build` command, whose outputs alone are withheld.
     pub inputs: Vec<String>,
+    /// How the lines name the worktree's routing declaration when it gave the run's own input globs; `None` when
+    /// `remote.json` did.
+    pub inputs_file: Option<String>,
     /// Whether `--no-build` was dropped from the builder's words.
     pub dropped_no_build: bool,
     /// The send that lets a Windows builder keep a routed dotnet `test` or `run`'s `--no-build` ([`send_bin`]), for a
@@ -1591,6 +1596,7 @@ fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts)
         outputs: Vec::new(),
         failure_outputs: Vec::new(),
         inputs: Vec::new(),
+        inputs_file: None,
         dropped_no_build: false,
         send: None,
         outputs_withheld: false,
@@ -1632,6 +1638,8 @@ pub struct Target {
     pub key: String,
     /// The input globs sent: the worktree's own ([`tree_inputs`]).
     pub inputs: Vec<String>,
+    /// How the lines name the worktree's routing declaration when it gave the globs; `None` when `remote.json` did.
+    pub inputs_file: Option<String>,
 }
 
 /// A command's words for the builder of a [`Target`] ([`builder_words`]).
@@ -4522,7 +4530,9 @@ fn carried_pairs(siblings: &[CarriedSibling]) -> impl Iterator<Item = (&str, &st
 /// globs of each tree ([`tree_inputs`]).
 fn settle(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<Target, Here> {
     let mut target = settle_without_inputs(config, opened, builder, facts)?;
-    target.inputs = tree_inputs(config, facts, &target.place.root, &target.repo)?;
+    let TreeInputs { globs, file } = tree_inputs(config, facts, &target.place.root, &target.repo)?;
+    target.inputs = globs;
+    target.inputs_file = file;
     Ok(target)
 }
 
@@ -4556,6 +4566,7 @@ fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, fact
         builder,
         key: work_folder_key(&place.root),
         inputs: Vec::new(),
+        inputs_file: None,
         place,
         repo,
         leaf,
@@ -4571,13 +4582,14 @@ fn carried_sibling(config: &Config, SiblingRoot { name, root }: SiblingRoot, id:
     let repo = facts
         .checkout_of(Path::new(&root))
         .map_or_else(|| repo_name(&name), |checkout| repo_name(&checkout));
-    let inputs = tree_inputs(config, facts, &root, &repo)?;
+    let TreeInputs { globs, file } = tree_inputs(config, facts, &root, &repo)?;
     Ok(CarriedSibling {
         name,
         root,
         id,
         repo,
-        inputs,
+        inputs: globs,
+        inputs_file: file,
     })
 }
 
@@ -5043,6 +5055,7 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         outputs,
         failure_outputs,
         inputs: target.inputs,
+        inputs_file: target.inputs_file,
         dropped_no_build,
         send,
         outputs_withheld,

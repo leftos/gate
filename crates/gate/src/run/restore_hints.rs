@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gate_wire::CEILING_FILE_VARIABLE;
 
 use gate_inputs::glob::names_tmp;
-use gate_router::{CARRIED_INPUT, DEFAULT_OUTPUTS, RemoteRun, builds_in_place, dotnet_builds, named_tree_paths};
+use gate_router::{CARRIED_INPUT, DEFAULT_OUTPUTS, RemoteRun, builds_in_place, dotnet_builds, escaped, named_tree_paths};
 use gate_win32::{Interrupt, Launch};
 
 use crate::console::Console;
@@ -221,17 +221,20 @@ pub(super) struct HintCheck {
     bounds: git::GitBounds,
 }
 
-/// A tree [`HintCheck`] checks: its root, the files the run carried in it and its repo's `inputs` globs.
+/// A tree [`HintCheck`] checks: its root, the files the run carried in it, its repo's `inputs` globs and how the lines
+/// name the routing declaration that gave them, `None` when `remote.json` did.
 pub(super) struct HintTree {
     root: String,
     pub(super) carried: Vec<String>,
     pub(super) globs: Vec<String>,
+    file: Option<String>,
 }
 
 impl HintTree {
-    /// The tree at `root` whose run's input globs are `inputs`: the exact paths after [`CARRIED_INPUT`] carried, the
-    /// rest globs, the repo's own and each carried folder's (`<folder>/**`, the only carried entry holding a `*`).
-    pub(super) fn of(root: &str, inputs: &[String]) -> HintTree {
+    /// The tree at `root` whose run's input globs are `inputs`, given by the routing declaration `file` when there is one:
+    /// the exact paths after [`CARRIED_INPUT`] carried, the rest globs, the repo's own and each carried folder's
+    /// (`<folder>/**`, the only carried entry holding a `*`).
+    pub(super) fn of(root: &str, inputs: &[String], file: Option<&str>) -> HintTree {
         let (carried, globs) = inputs.iter().fold((Vec::new(), Vec::new()), |(mut carried, mut globs), input| {
             match input.strip_prefix(CARRIED_INPUT) {
                 Some(folder) if folder.contains('*') => globs.push(folder.to_owned()),
@@ -244,7 +247,13 @@ impl HintTree {
             root: root.to_owned(),
             carried,
             globs,
+            file: file.map(str::to_owned),
         }
+    }
+
+    /// The file that lists the tree's inputs, as the hint names it.
+    fn listed_in(&self) -> String {
+        self.file.as_deref().map_or_else(|| "remote.json".to_owned(), escaped)
     }
 }
 
@@ -259,11 +268,14 @@ impl HintCheck {
         HintCheck {
             prefix,
             words: remote.fallback.clone(),
-            main: HintTree::of(&remote.root, &remote.inputs),
+            main: HintTree::of(&remote.root, &remote.inputs, remote.inputs_file.as_deref()),
             siblings: remote
                 .siblings
                 .iter()
-                .map(|sibling| (sibling.name.clone(), sibling.repo.clone(), HintTree::of(&sibling.root, &sibling.inputs)))
+                .map(|sibling| {
+                    let tree = HintTree::of(&sibling.root, &sibling.inputs, sibling.inputs_file.as_deref());
+                    (sibling.name.clone(), sibling.repo.clone(), tree)
+                })
                 .collect(),
             bounds,
         }
@@ -274,10 +286,10 @@ impl HintCheck {
 /// ([`named_tree_paths`]) that is a file in its tree (the worktree's, or a carried sibling's), git reports ignored
 /// there, no `inputs` glob of that tree's repo covers and the run did not carry, so the builder's snapshot had no copy
 /// of it. A path in a sibling is named from the worktree root (`../<sibling>/<path>`), and its hint says to add it to
-/// that sibling's repo's inputs, by the repo's name as the routing file keys it. A folder is never named: its files may
-/// have been carried or covered one by one. At most [`HINTED_PATHS`] are named, the first in word order, then a line
-/// counting the rest. When git cannot tell which are ignored, or a tree's inputs globs cannot be read, the log says
-/// why and the run hints nothing.
+/// that sibling's repo's inputs, by the repo's name as the routing file keys it. Each hint names the file that lists its
+/// tree's inputs ([`HintTree::listed_in`]). A folder is never named: its files may have been carried or covered one by
+/// one. At most [`HINTED_PATHS`] are named, the first in word order, then a line counting the rest. When git cannot tell
+/// which are ignored, or a tree's inputs globs cannot be read, the log says why and the run hints nothing.
 fn ignored_hint_lines(check: &HintCheck, console: &mut Console) -> Vec<String> {
     let cannot_tell = |why: &str, console: &mut Console| console.note(&format!("gate: cannot tell which words are gitignored: {why}"));
     let names: Vec<&str> = check.siblings.iter().map(|(name, _, _)| name.as_str()).collect();
@@ -314,25 +326,29 @@ fn ignored_hint_lines(check: &HintCheck, console: &mut Console) -> Vec<String> {
             }
         }
     }
-    // Each hinted path from the worktree root, with whose inputs would carry it: the repo's, or the sibling's repo.
+    // Each hinted path from the worktree root, with whose inputs would carry it, the repo's or the sibling's repo's, and
+    // the file that lists them.
     let hinted: Vec<(String, String)> = named
         .iter()
         .filter(|(tree, path)| ignored.iter().any(|(of, paths)| of == tree && paths.contains(path)))
         .map(|(tree, path)| match tree {
-            None => (path.clone(), "the repo's".to_owned()),
-            Some(index) => (format!("../{}/{path}", names[*index]), format!("{}'s", check.siblings[*index].1)),
+            None => (path.clone(), format!("the repo's inputs in {}", check.main.listed_in())),
+            Some(index) => {
+                let (name, repo, tree) = &check.siblings[*index];
+                (format!("../{name}/{path}"), format!("{repo}'s inputs in {}", tree.listed_in()))
+            }
         })
         .collect();
     let mut lines: Vec<String> = hinted
         .iter()
         .take(HINTED_PATHS)
-        .map(|(path, whose)| {
+        .map(|(path, listed)| {
             format!(
                 concat!(
                     "gate: hint: {} is gitignored, so the builder had no copy of it; ",
-                    "if the command reads it, add it to {} inputs in remote.json, or rerun with --local"
+                    "if the command reads it, add it to {}, or rerun with --local"
                 ),
-                path, whose
+                path, listed
             )
         })
         .collect();

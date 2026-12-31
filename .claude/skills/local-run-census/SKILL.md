@@ -72,7 +72,7 @@ Read `remote.json` (`%LOCALAPPDATA%\gate\remote.json`) and each repo's `.gate/lo
 
 | State | Evidence that puts a family there | The note names |
 |---|---|---|
-| **ready to route** | No `notRouted` reason left, or one a config change removes: a `remote.json` pattern the repo lacks, an `outputs` or `inputs` glob. A family that already routes and whose local runs carry no reason is here too, with no change. | The config change, or "routes already". |
+| **ready to route** | No `notRouted` reason left, or one a config change removes: a `remote.json` pattern the repo lacks, an `outputs` glob, or an `inputs` glob (in the repo's `.gate/routing.toml` when `repoRouting` consents, else in `remote.json`). A family that already routes and whose local runs carry no reason is here too, with no change. | The config change, or "routes already". |
 | **blocked on work** | A reason work can remove: a tool or SDK the builder lacks, a fallback reason that repeats, an outputs list that would need to grow, a `--local` reason showing a routing gap, a window or GL the desktop route can serve. | The blocker in one line, with the run count. |
 | **truly local** | The command names this PC's own state (its WSL state, an install into this PC's folders, a rig or measurement of this PC's own processes, a `git` command, or a `prek` one naming no files, writing this checkout's refs, a `git commit` with no gate nested in it), or its local median is shorter than what routing adds. | The reason. For the time case: the same repo's routed median minus local median of a comparable family, and which family. |
 

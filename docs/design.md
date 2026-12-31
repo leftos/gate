@@ -38,7 +38,7 @@ A `--help` or `-h` before the `--` of a `run`, `stop-tree`, `cutover`, `push`, `
 | `gate drain` | Raise a barrier on a builder and wait until no routed run is going there, so it can be redeployed; `--lift` lifts it, `--status` reports ([`gate drain`](#gate-drain)). |
 | `gate desktop hold` | Hold a Windows builder's desktop lock for an agent driving apps on its console desktop, so locked desktop runs wait for it, until the gate ends or its ceiling passes ([`gate desktop hold`](#gate-desktop-hold)). |
 | `gate prune --builders` | Mark the worktree records whose worktree is gone, and prune the work folder of each one that has been gone an hour on every builder `remote.json` lists, then remove what this PC keeps of the key ([`gate prune`](#gate-prune)). |
-| `gate remote` | Add or remove entries (patterns, names or folder globs) in one list of `remote.json`, keeping the rest of the file as it is, or ask which pattern of a repo matches a text with `match` ([`gate remote`](#gate-remote)). |
+| `gate remote` | Add or remove entries (patterns, names, folder globs or kinds) in one list of `remote.json`, keeping the rest of the file as it is, or ask which pattern of a repo matches a text with `match` ([`gate remote`](#gate-remote)). |
 | `gate check` | Say what this PC lacks for the repo in the current folder, and how to install it. |
 | `gate burn` | Spin the CPU for a set time, for the load-burn tool. |
 | `gate expect` | Print the expected time of a command here and on each builder, from the durations store. |
@@ -444,9 +444,9 @@ A word prints `gate: unexpected argument <word>` and any option, `--state-dir` i
 
 The repo is the git worktree root of the working folder, as routing finds it.
 
-Outside a git worktree it prints `check: not in a git repository` on stderr and exits 1; a working folder or git that cannot be read prints `check: <why>` on stderr and exits 1. The repo's `.gate/toolchain.toml`, `.gate/siblings.toml`, `.gate/warmup.toml` and root `global.json` are read from the worktree on disk, so an uncommitted edit counts.
+Outside a git worktree it prints `check: not in a git repository` on stderr and exits 1; a working folder or git that cannot be read prints `check: <why>` on stderr and exits 1. The repo's `.gate/toolchain.toml`, `.gate/siblings.toml`, `.gate/warmup.toml`, `.gate/routing.toml` and root `global.json` are read from the worktree on disk, so an uncommitted edit counts.
 
-Any of those three `.gate` files that the worktree lacks is read from the repo's declarations folder when `remote.json` names one ([remote.json](#remotejson), Declarations folder).
+Any of those four `.gate` files that the worktree lacks is read from the repo's declarations folder when `remote.json` names one ([remote.json](#remotejson), Declarations folder).
 
 For a manifest that gives `rust` a minimum, the root's `rust-toolchain` or `rust-toolchain.toml` is read too, for the version it pins ([Toolchain manifest](#routing)), as `global.json` is: a link refused and 64 KiB the most. One that cannot be read pins nothing and is no problem of the check.
 
@@ -461,17 +461,23 @@ On stdout, each line prefixed `check: here: `, `here` being this PC, in this ord
    A line `check: here: .gate/<name>: read from <full path>` follows for each file taken from the declarations folder, and `check: here: .gate/<name>: the worktree's copy wins over <full path>` for each file of the worktree's own that shadows a copy there, readable or not.
 
    The same lines, with the builder's name for `here`, come from `gate check --builder`.
-2. One line per item, every item printed, the ones that are fine included: the manifest's tools in manifest order, then the .NET SDK, then the workloads, then the `remote.json` item when it applies, then `declarations for <repo>: <why>` when the repo's declarations folder cannot be used, judged on every check whether or not a read reaches it (counted missing, so the exit is 1; `<why>` is the reason the log line gives), then one `remote.json: builders[N].crossBuild…` line per `builders` entry whose `crossBuild` cannot be used (whatever the repo, control characters escaped, counted missing; a routed run says nothing of it), then the siblings, then the warm-up's items ([The warm-up items](#the-warm-up-items)).
-3. One `install: here: <subject>: <command>` hint line per missing or too-old item, in item order.
-4. The summary: `check: here: nothing missing` or `check: here: <n> missing, <n> too old`, with `, <n> skipped` added when any item was skipped; with nothing missing and some skipped it is `check: here: nothing missing (<n> skipped)`. When a file could not be read it is `check: here: could not read <files>; <n> missing, <n> too old`, `, <n> skipped` added as above, the files comma separated in the order `.gate/toolchain.toml`, `.gate/siblings.toml`, `.gate/warmup.toml`, `global.json`.
+2. One line per item, every item printed, the ones that are fine included: the manifest's tools in manifest order, then the .NET SDK, then the workloads, then the `remote.json` item when it applies.
 
-The problems of the files go to stderr, one per line, before the item lines: `check: .gate/<file>: <problem>`, `<file>` being `toolchain.toml`, `siblings.toml` or `warmup.toml` and `<problem>` the text the file's reader gives ([Toolchain manifest](#routing), [Sibling worktrees](#routing), [remote.json](#remotejson)), or why the file could not be read at all (`.gate is not a folder`, for the manifest, when `.gate` is a file).
+   After those come `declarations for <repo>: <why>` when the repo's declarations folder cannot be used, judged on every check whether or not a read reaches it (counted missing, so the exit is 1; `<why>` is the reason the log line gives), then one `remote.json: builders[N].crossBuild…` line per `builders` entry whose `crossBuild` cannot be used (whatever the repo, control characters escaped, counted missing; a routed run says nothing of it), then the routing declaration's items ([The routing declaration items](#the-routing-declaration-items)), then the siblings, then the warm-up's items ([The warm-up items](#the-warm-up-items)).
+3. One `install: here: <subject>: <command>` hint line per missing or too-old item, in item order.
+4. The summary: `check: here: nothing missing` or `check: here: <n> missing, <n> too old`, with `, <n> skipped` added when any item was skipped; with nothing missing and some skipped it is `check: here: nothing missing (<n> skipped)`.
+
+   When a file could not be read it is `check: here: could not read <files>; <n> missing, <n> too old`, `, <n> skipped` added as above, the files comma separated in the order `.gate/toolchain.toml`, `.gate/siblings.toml`, `.gate/warmup.toml`, `global.json`, `.gate/routing.toml`.
+
+The problems of the files go to stderr, one per line, before the item lines: `check: .gate/<file>: <problem>`, `<file>` being `toolchain.toml`, `siblings.toml`, `warmup.toml` or `routing.toml` and `<problem>` the text the file's reader gives ([Toolchain manifest](#routing), [Sibling worktrees](#routing), [remote.json](#remotejson)), or why the file could not be read at all (`.gate is not a folder`, for the manifest, when `.gate` is a file).
 
 A file with problems is still used for what reads, and the rest is still checked. For a file taken from the declarations folder the problem line and the `could not read` summary name its full path in place of `.gate/<file>`; lines for the repo's own files are unchanged.
 
 A `remote.json` that cannot be used is said on stderr too, as `check: remote.json: ignored <path>: <reason>`, with the exit code unchanged and no declarations folder read.
 
 Every problem of `.gate/warmup.toml` is said, whether `remote.json` consents to warm-ups or not. A warm-up file that cannot be read whole (a link or junction, over 64 KiB, not UTF-8 or not TOML) fails the check whatever the consent, and the summary names it. One that reads with problems of its keys or commands is counted missing only with consent, and without consent only informs.
+
+Every problem of `.gate/routing.toml` is said the same way, whether `remote.json`'s `repoRouting` consents or not. One that cannot be read whole (a link or junction, over 64 KiB, unreadable, not UTF-8 or not TOML) fails the check whatever the consent, and the summary names it.
 
 The `global.json` ones are `check: global.json: <reason>`, `<reason>` being `is larger than 64 KiB`, `cannot read it: <error>`, `is a link, a junction or not a file`, `is not UTF-8`, `does not parse as JSON`, `its sdk is not an object`, `its sdk.version is not a version dotnet reads`, `its sdk.rollForward is not a policy gate knows` or `its sdk.allowPrerelease is not true or false`.
 
@@ -525,6 +531,19 @@ A `desktopSession` value of `remote.json` that cannot be used is said the same w
 A `critical` value that cannot be used is said the same way, `check: here: remote.json: <problem>` counted missing; with `--builder` it is not said. A `noOutputs` value that cannot be used is said the same way, `check: here: remote.json: <problem>` counted missing, whatever the repo. With `--builder` it is not said.
 
 An `ssh` value that cannot be used is said as `check: here: remote.json: <problem>`, and a named ssh that does not exist as `check: here: remote.json: ssh <path> does not exist`, both counted missing.
+
+#### The routing declaration items
+
+This PC's check alone says them, never `--builder`'s. Each is one line prefixed `check: here: `.
+
+- `remote.json: <problem>`, counted missing, when `repoRouting` cannot be used for the repo ([remote.json](#remotejson) gives the reasons). The file's line below then reads as without the consent.
+- With no `.gate/routing.toml` (nor a copy in the declarations folder), no `inputs:` line.
+- `inputs: <file> is not used: remote.json's repoRouting does not name <repo>`, without the consent, whatever the file holds; it only informs.
+- `inputs: <file> has a problem, so every run of <repo> stays here`, counted missing.
+- `inputs: <file> declares none, so remote.json's list is used`, for a file with no `inputs` key; it only informs.
+- `inputs: <file> declares <n>`, ok, when `remote.json` lists no `inputs` glob for the repo, else `inputs: <file> declares <n>, so remote.json's <m> are not used`, ok.
+
+`<file>` is `.gate/routing.toml`, or the full path of the declarations-folder copy; `<n>` and `<m>` count globs.
 
 #### The warm-up items
 
@@ -911,9 +930,9 @@ The text is taken as it stands, without the path rewrite a run's words get. The 
 
 A missing or unusable `remote.json` prints one `remote: ` line on stderr (the refusal texts below for the file) and exits 1. It takes no `--builder`, `--tag` or `--dry-run`. The local-run watcher asks it in place of a matcher of its own.
 
-`<section>` is one of `repos`, `first`, `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `desktop`, `desktopSession`, `critical`, `siblings` or `carriedFolders`, and `<repo>` a key of that section.
+`<section>` is one of `repos`, `first`, `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `desktop`, `desktopSession`, `critical`, `siblings`, `carriedFolders` or `repoRouting`, and `<repo>` a key of that section.
 
-A section's entries are the patterns of a command-matching list, the folder names of `siblings` or the folder globs of `carriedFolders`; the word `<pattern>` stands for any of them.
+A section's entries are the patterns of a command-matching list, the folder names of `siblings`, the folder globs of `carriedFolders` or the kinds of `repoRouting`; the word `<pattern>` stands for any of them.
 
 With `--builder <host>` (a `builders` entry matched by host in ASCII case) the list is the entry's own, and only `repos`, `first`, `outputs` and `failureOutputs` exist there. The flat lists (`warmup`, `hooks`, `commits`, `sendBuild`) are not edited by it. A repo key and a section name match in any letter case, not ASCII's alone, as the router matches them, and keep their spelling; a missing repo or section is appended at the end.
 
@@ -925,7 +944,9 @@ The file is rewritten as it stood: key order, indent (spaces or tabs), line endi
 
 Before it writes, the command checks that the result passes the router's parse, changes nothing outside the one list and adds no problem the file did not have, then re-reads the file and compares its bytes with what it edited. The write is `gate_state::write_text_replacing_synced`, an atomic replace whose temporary file is flushed to disk first.
 
-A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `critical`, `noOutputs` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
+A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `critical`, `noOutputs`, `repoRouting` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
+
+`gate remote add repoRouting <repo> inputs` gives the consent for the repo's `.gate/routing.toml` ([remote.json](#remotejson)). A value that is no kind is refused with `the result has a problem the file did not have: repoRouting."<repo>"[<i>] is not a kind (inputs)`.
 
 A write that changes the file first makes a backup beside it, `remote.json.bak-[<tag>-]<yyyyMMddTHHmmssZ>` (UTC; `-2` to `-99` is appended when the name is taken), created new before the replace. `--tag` names the backup (1 to 40 of `A-Za-z0-9_-`) and is for `add` only. A no-op or a `--dry-run` makes no backup and writes nothing.
 
@@ -933,11 +954,15 @@ Output on stdout, one line per pattern: `remote: <section>.<repo>: + <pattern>`,
 
 Then `remote: backup <path>` and `remote: wrote <path>`, or `remote: dry run; nothing written`. Adding a present pattern or removing an absent one is not an error (exit 0).
 
+An `add` or `remove` of `inputs` run inside a worktree of `<repo>` whose routing declaration gives the list there ([remote.json](#remotejson), the `.gate` readers) prints one more stdout line, last: `remote: inputs.<repo>: no effect in this worktree, whose <file> declares its own list`. It is said for a dry run and an unchanged list too, and leaves the exit status alone.
+
+It is not said outside a worktree, in another repo's, without the consent, for a file with a problem or with no `inputs` key, or when git cannot give the worktree.
+
 Exit 0 on success, 1 on a refusal and 2 on usage.
 
 Usage errors print their `gate: ` line before the usage: `gate: remote: missing the verb add, remove or match` (likewise a missing section, repo, pattern or, for `match`, `the text`), `unknown verb <v>; add, remove or match`, `<option> is for add and remove only; match changes nothing`, `match takes a repo and one text, and not <word>`.
 
-Others are `unknown section <s>; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, desktopSession, critical, siblings, carriedFolders`, `a builder has no section <s>; with --builder, one of repos, first, outputs, failureOutputs`, `--tag is for add only; remove makes no backup to name` and `--tag must be 1 to 40 ASCII letters, digits, '_' and '-', got '<v>'`.
+Others are `unknown section <s>; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, desktopSession, critical, siblings, carriedFolders, repoRouting`, `a builder has no section <s>; with --builder, one of repos, first, outputs, failureOutputs`, `--tag is for add only; remove makes no backup to name` and `--tag must be 1 to 40 ASCII letters, digits, '_' and '-', got '<v>'`.
 
 The shared `--<opt> is given twice`, `unknown option <w>` and `--<opt> needs a value` are also said (an option word or `--` after `--tag` or `--builder` is never its value).
 
@@ -1287,9 +1312,11 @@ The lines of a run that starts its command:
   It is not said after a failed build (an exit 0 whose log reports a failure included), a fallback or a command that is not a build, and it neither writes nor clears the nothing-back record. A walk of the worktree that fails says `gate: routed build may have left stale output; could not list it: <reason>` instead, after the folders line.
 
   A pair's sibling whose walk fails says `gate: routed build may have left stale output in ../<sibling>; could not list it: <reason>` on a line of its own, after the folders line and after the main's failure line; the folders of the trees that could be listed are still named. A run of one repo says the same lines as without siblings.
-- The gitignored hint, on stderr and in the log, before `gate: FAILED (status N)`, when a routed run's command failed on its builder (not on a fallback, a kill, a transfer failure, the warm-up or an interrupt): `gate: hint: <path> is gitignored, so the builder had no copy of it; if the command reads it, add it to the repo's inputs in remote.json, or rerun with --local`.
+- The gitignored hint, on stderr and in the log, before `gate: FAILED (status N)`, when a routed run's command failed on its builder (not on a fallback, a kill, a transfer failure, the warm-up or an interrupt): `gate: hint: <path> is gitignored, so the builder had no copy of it; if the command reads it, add it to the repo's inputs in <listed>, or rerun with --local`.
 
-  A gitignored file of a sibling is named `../<sibling>/<path>` and the advice names that sibling's repo: `add it to <sibling-repo>'s inputs in remote.json`.
+  `<listed>` is the file that lists that tree's inputs: `remote.json`, or the routing declaration the decision read (`.gate/routing.toml`, a sibling's file or a declarations-folder copy by its full path, escaped).
+
+  A gitignored file of a sibling is named `../<sibling>/<path>` and the advice names that sibling's repo and the file that lists its tree's inputs: `add it to <sibling-repo>'s inputs in <listed>`.
 
   A path qualifies when a word of the run names it (any value of any word after the program word, words after `--` included, script text excluded, and before a dotnet command's own `--` no output option's value), it is a file in the worktree (a folder never is), git reports it ignored, no `inputs` glob covers it, it was not carried and it lies in no carried folder (a folder a `carriedFolders` glob made the run carry whole).
 

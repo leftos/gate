@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gate_args::{GATE_SET_NAMES, RunRequest, Slot, TestSeams, env_refusal};
 use gate_router::balance::{Balanced, BalancedEntry, BuilderFigures, tenths};
 use gate_router::desktop::DesktopDeclaration;
-use gate_router::routing_file::{ROUTING_NAME, RoutingProblem, inputs_line, read_inputs};
+use gate_router::routing_file::{DeclaredInputs, ROUTING_NAME, RoutingProblem, inputs_line, read_inputs};
 use gate_router::warm::FileRead;
 use gate_router::windows::{self, WindowsChange};
 use gate_router::{
@@ -2595,7 +2595,7 @@ impl Facts for Machine<'_> {
     }
 
     /// A list taken from the file is noted for the log, as where the file was read from is.
-    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<Vec<String>>, RoutingProblem> {
+    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<DeclaredInputs>, RoutingProblem> {
         let (read, source) = read_declaration(Path::new(root), repo, self.config.borrow().as_ref(), ROUTING_NAME);
         let own = self.found.borrow().place().is_none_or(|own| own.root == root);
         let file = match source.origin {
@@ -2607,7 +2607,7 @@ impl Facts for Machine<'_> {
         match read_patterns(read, read_inputs) {
             Ok(declared) => {
                 notes.extend(declared.is_some().then(|| inputs_line(&file)));
-                Ok(declared)
+                Ok(declared.map(|globs| DeclaredInputs { file, globs }))
             }
             Err(problem) => Err(RoutingProblem { file, problem }),
         }
@@ -2965,8 +2965,8 @@ impl Source {
 /// answers that there is none. Only when `.gate` is absent, or is a folder without the file, is the copy in the
 /// declarations folder `config` names for `repo` read ([`read_declarations_copy`]). A file of the worktree's own, its
 /// problem included, notes the copy it shadows, when there is one ([`declared_copy`]). Routing, `gate warm` and `gate
-/// check` read `siblings.toml`, `desktop.toml` and `warmup.toml` through this, routing `local.toml`, `routing.toml` and `env.toml` too,
-/// and `gate check` `toolchain.toml`.
+/// check` read `siblings.toml`, `desktop.toml` and `warmup.toml` through this, routing and `gate check`
+/// `routing.toml` too, routing `local.toml` and `env.toml`, and `gate check` `toolchain.toml`.
 pub(crate) fn read_declaration(root: &Path, repo: &str, config: Option<&Config>, name: &str) -> (Result<Option<Vec<u8>>, String>, Source) {
     match read_repo_file(root, name) {
         RepoRead::File(Ok(None)) => read_declarations_copy(repo, config, name),
@@ -3489,11 +3489,13 @@ mod tests {
                     id,
                     repo: (*name).to_owned(),
                     inputs: Vec::new(),
+                    inputs_file: None,
                 })
                 .collect(),
             absent_siblings: Vec::new(),
             key: "k".to_owned(),
             inputs: Vec::new(),
+            inputs_file: None,
         }
     }
 

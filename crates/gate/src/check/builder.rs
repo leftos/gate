@@ -674,6 +674,7 @@ impl Answer<'_> {
             critical_problem: None,
             no_outputs_problem: None,
             cross_build_problems: Vec::new(),
+            routing: None,
             root_problem: None,
             read_from: Vec::new(),
             shadowed: Vec::new(),

@@ -92,9 +92,9 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 
    It backs `remote.json` up beside it (`remote.json.bak-[<tag>-]<UTC stamp>`), re-reads the file just before writing and changes only that one list: other sessions edit it too.
 
-   `warmup`, `hooks`, `commits` and `sendBuild` consent are flat lists and `repoRouting` is its own object, none of which it edits; add those by hand, after a backup of your own. `gate remote match <repo> "<text>"` prints the first pattern of the repo that matches a text (a journal line's `sentWords`) and exits 0, or prints nothing and exits 1.
+   `warmup`, `hooks`, `commits` and `sendBuild` consent are flat lists none of which it edits; add those by hand, after a backup of your own. `gate remote match <repo> "<text>"` prints the first pattern of the repo that matches a text (a journal line's `sentWords`) and exits 0, or prints nothing and exits 1.
 
-   A repo can declare its `inputs` itself in a tracked `.gate/routing.toml`, such as `inputs = ["game/Content/Imported/**"]`, once this PC's `remote.json` consents with `"repoRouting": {"<repo>": ["inputs"]}`.
+   A repo can declare its `inputs` itself in a tracked `.gate/routing.toml`, such as `inputs = ["game/Content/Imported/**"]`, once this PC's `remote.json` consents with `"repoRouting": {"<repo>": ["inputs"]}`: give the consent with `gate remote add repoRouting <repo> inputs`, commit the file, and run `gate check` in the repo, whose `check: here: inputs:` line says whose list is used ([design.md, gate check](design.md#the-routing-declaration-items)).
 
    The declared list replaces `remote.json`'s for that repo on every builder, and `inputs = []` sends none. Each tree of a sibling pair takes its list from its own file under its own repo's consent. A consented repo's file with a problem keeps the run here ([design.md, remote.json](design.md#remotejson), the `.gate` readers, which give the globs' rules).
 

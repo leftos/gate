@@ -415,6 +415,7 @@ pub(super) mod tests {
                         id: id_of(&self.folder(name)),
                         repo: (*name).to_owned(),
                         inputs: Vec::new(),
+                        inputs_file: None,
                     })
                     .collect(),
                 absent_siblings: Vec::new(),
@@ -430,6 +431,7 @@ pub(super) mod tests {
                 program_named: false,
                 outputs: Vec::new(),
                 inputs: Vec::new(),
+                inputs_file: None,
                 dropped_no_build: false,
                 send: None,
                 outputs_withheld: false,

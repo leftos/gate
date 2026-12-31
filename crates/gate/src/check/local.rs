@@ -3,7 +3,8 @@
 //! an uncommitted edit counts, the root `global.json`'s SDK pin, the manifest's tools probed as a builder probes them
 //! ([`probe::probe`]) while this PC's SDK list is read, both with the worktree's own folders dropped from `PATH`, each
 //! sibling looked for by routing's rule, and the warm-up: `.gate/warmup.toml`, `remote.json`'s consent and the work
-//! folder's warm-up record and lock, judged for where its warm-up stands ([`judge`]). It runs only version commands
+//! folder's warm-up record and lock, judged for where its warm-up stands ([`judge`]), and `.gate/routing.toml` against
+//! `remote.json`'s consent and list ([`routing`]). It runs only version commands
 //! and installs nothing.
 
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use crate::answer::FAILED_STATUS;
 use crate::boxside::probe;
 use crate::check::prune;
 use crate::check::report::{self, Checked, Found, Problem, Sdk, Sibling, Tool, Warmup};
+use crate::check::routing;
 use crate::console::Console;
 use crate::environment::Variables;
 use crate::remote::toolchain::{self, Manifest, Pin, Reported, ToolNeed, Version};
@@ -131,8 +133,8 @@ impl Declared {
 /// The repo's declarations folder as this PC's routing file names it, and what the reads through it found
 /// ([`route::read_declaration`]): the files taken from that folder, and why it cannot be used.
 pub(super) struct Declarations {
-    repo: String,
-    config: Option<Config>,
+    pub repo: String,
+    pub config: Option<Config>,
     /// Each file taken from the declarations folder, as the lines name it in `.gate`, with its full path there.
     pub read_from: Vec<(&'static str, String)>,
     /// Each file of the worktree's own that shadows a copy in the declarations folder, as the lines name it in `.gate`,
@@ -174,7 +176,7 @@ impl Declarations {
 
     /// The bytes of the declaration file `name` of the worktree `root`, the lines naming it `said`: the repo's own,
     /// else its declarations folder's, noted when taken from there or when the repo's own shadows it.
-    fn read(&mut self, root: &Path, name: &str, said: &'static str) -> Result<Option<Vec<u8>>, String> {
+    pub(super) fn read(&mut self, root: &Path, name: &str, said: &'static str) -> Result<Option<Vec<u8>>, String> {
         let (read, source) = route::read_declaration(root, &self.repo, self.config.as_ref(), name);
         if let Origin::Declarations(path) = source.origin {
             self.read_from.push((said, path.to_string_lossy().into_owned()));
@@ -334,7 +336,10 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
     };
     let (siblings, siblings_unreadable) = read_siblings(&place.root, allowed.as_deref(), &mut declarations, &mut declared.problems);
     let consent_problem = consent_problem.filter(|_| !siblings.is_empty());
+    let routing = routing::read(root, &mut declarations, &mut declared.problems);
     let warmed = warmup(&place.root, WarmSources::from_process(&repo, declarations), None, &mut declared.problems);
+    let mut unreadable = declared.unreadable(siblings_unreadable, warmed.unreadable);
+    unreadable.extend(routing.unreadable().then_some(report::ROUTING));
     Checked {
         repo,
         root: place.root.clone(),
@@ -342,7 +347,7 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
         shadowed: warmed.declarations.shadowed,
         declarations_problem: warmed.declarations.problem,
         declares_toolchain: declared.declares_toolchain,
-        unreadable: declared.unreadable(siblings_unreadable, warmed.unreadable),
+        unreadable,
         problems: declared.problems,
         tools,
         godot: declared.godot,
@@ -362,6 +367,7 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
         critical_problem,
         no_outputs_problem,
         cross_build_problems,
+        routing: Some(routing),
         root_problem: None,
         siblings,
         created: Vec::new(),

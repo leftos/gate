@@ -1359,6 +1359,58 @@ fn check_says_an_unusable_no_outputs_value() {
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
 }
 
+/// A routing file that lists `app` with two input globs and lets its own routing declaration replace them.
+const CONSENTED_ROUTING: &str =
+    r#"{"host": "builder-1", "repos": {"app": ["*"]}, "inputs": {"app": ["a/**", "b"]}, "repoRouting": {"app": ["inputs"]}}"#;
+
+/// The repo's own routing declaration governs once `remote.json` consents, and the check says whose list it replaces.
+#[test]
+fn check_says_the_routing_declaration_that_shadows_remote_json() {
+    let case = repo_case("check_routing_declaration");
+    write_remote_json(&case, CONSENTED_ROUTING);
+    write(&case, ".gate/routing.toml", "inputs = ['c/**']\n");
+
+    let outcome = check(&case, &[], &[]);
+
+    assert_eq!(
+        lines(&outcome.stdout)[1..],
+        [
+            "check: here: app declares no toolchain",
+            "check: here: inputs: .gate/routing.toml declares 1, so remote.json's 2 are not used",
+            "check: here: nothing missing",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+}
+
+/// A consented routing declaration with a problem keeps every run here, so it fails the check.
+#[test]
+fn check_a_consented_routing_declaration_with_a_problem_exits_1() {
+    let case = repo_case("check_routing_declaration_problem");
+    write_remote_json(&case, CONSENTED_ROUTING);
+    write(&case, ".gate/routing.toml", "outputs = []\n");
+
+    let outcome = check(&case, &[], &[]);
+
+    assert_eq!(
+        lines(&outcome.stdout)[1..],
+        [
+            "check: here: app declares no toolchain",
+            "check: here: inputs: .gate/routing.toml has a problem, so every run of app stays here",
+            "check: here: 1 missing, 0 too old",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(
+        lines(&outcome.stderr),
+        ["check: .gate/routing.toml: outputs is not a key (inputs)"],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+}
+
 /// A routing file whose `commits` is no array of repo names.
 const BAD_COMMITS_ROUTING: &str = r#"{"host": "builder-1", "repos": {"app": ["*"]}, "commits": "app"}"#;
 

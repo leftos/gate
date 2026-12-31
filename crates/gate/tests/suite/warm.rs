@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gate_router::warm::warmup_hash;
-use gate_router::work_folder_key;
+use gate_router::{repo_name, work_folder_key};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
@@ -891,6 +891,38 @@ fn a_warm_up_whose_inputs_change_while_it_waits_is_withdrawn() {
         assert_eq!((outcome.code, outcome.stderr.clone()), expected, "{outcome:?}");
         assert_eq!(record(&case), None, "no record");
         assert!(!call.exists(), "nothing is sent");
+    }
+}
+
+#[test]
+fn a_warm_up_whose_sibling_s_list_only_moves_to_its_own_file_goes_on() {
+    for background in [false, true] {
+        let name = if background { "warm-sibling-list-bg" } else { "warm-sibling-list" };
+        let (case, call, outcome) = waiting_on_the_cap(
+            name,
+            background,
+            |case| {
+                let (sibling, beside) = sibling_plan(case);
+                sibling_folder(&beside);
+                declare_sibling(case, &sibling);
+                let path = case.local_app_data().join("gate").join("remote.json");
+                let text = fs::read_to_string(&path).expect("the routing file can be read");
+                let mut routing: Value = serde_json::from_str(&text).expect("the routing file is JSON");
+                routing["inputs"] = json!({ repo_name(&sibling): ["data/**"] });
+                routing["repoRouting"] = json!({ repo_name(&sibling): ["inputs"] });
+                write_remote_json(case, &routing.to_string());
+            },
+            |case| {
+                let folder = sibling_plan(case).1.join(".gate");
+                fs::create_dir_all(&folder).expect("the sibling's .gate folder can be made");
+                fs::write(folder.join("routing.toml"), "inputs = ['data/**']\n").expect("the sibling's declaration can be written");
+            },
+        );
+
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+        assert!(call.exists(), "the warm-up is sent: {outcome:?}");
+        let record = record(&case).expect("a record");
+        assert_eq!(record["state"], json!("warm"), "{record}");
     }
 }
 

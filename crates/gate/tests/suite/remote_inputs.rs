@@ -1562,6 +1562,31 @@ fn a_failing_pair_run_names_a_gitignored_sibling_file_and_the_sibling_s_inputs()
     assert!(outcome.stderr.contains(&hint), "{outcome:?}");
 }
 
+#[test]
+fn a_failing_pair_run_names_the_sibling_s_own_routing_declaration() {
+    let (case, _, name, sibling) = pair_inputs_case("client-inputs-pair-hint-declared", &[], &[]);
+    let path = case.local_app_data().join("gate").join("remote.json");
+    let mut routing: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("the case has a routing file")).expect("the routing file is JSON");
+    routing["repoRouting"] = json!({ repo_name(&name): ["inputs"] });
+    write_remote_json(&case, &routing.to_string());
+    for (folder, file, text) in [(".tmp", "a.jsonl", "{}"), (".gate", "routing.toml", "inputs = ['other/**']\n")] {
+        fs::create_dir_all(sibling.join(folder)).expect("the sibling's folder can be made");
+        fs::write(sibling.join(folder).join(file), text).expect("the sibling's file can be written");
+    }
+    let steps = ssh_steps(&case, "ssh", &["ok"; 4]);
+    let word = format!(r"..\{name}\.tmp\a.jsonl");
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "exit", "1", &word]));
+    remove_sibling(&sibling);
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    let named = format!("add it to {}'s inputs in ", repo_name(&name));
+    let file = format!("/{name}/.gate/routing.toml, or rerun with --local");
+    let hinted = |line: &str| line.starts_with("gate: hint: ") && line.contains(&named) && line.ends_with(&file);
+    assert!(outcome.stderr.lines().any(hinted), "{outcome:?}");
+}
+
 /// Removes the pair case's sibling folder.
 fn remove_sibling(sibling: &Path) {
     fs::remove_dir_all(sibling).expect("the sibling can be removed");

@@ -1,6 +1,7 @@
 //! What `gate check` says, as a pure function of where it looked ([`At`]) and what it found ([`Checked`]): a header, a
 //! builder's created folders, each item's line in the order manifest tools, the .NET SDK, workloads, the routing file's
-//! `siblings` problem, siblings, the warm-up's items (`warm-up: ...`), a builder's Tailscale path
+//! `siblings` problem, whose list of input globs this PC's runs use (`inputs: ...`), siblings, the warm-up's items
+//! (`warm-up: ...`), a builder's Tailscale path
 //! (`tailscale path: ...`), a builder's held slots (`box slots: ...`, then a `box slot <n>: ...` line per holder), a
 //! builder's pending reboot (`a reboot is pending (Windows updates); ask the owner, then drain the builder before
 //! rebooting`) when its preflight said one, a builder's data channel (`data channel: ...`), this PC's background prune
@@ -19,6 +20,7 @@ use gate_wire::slots::{BoxSlots, Claim, Holder};
 
 use crate::answer::FAILED_STATUS;
 use crate::check::prune::PruneLine;
+use crate::check::routing::{self, Routing};
 use crate::remote::toolchain::{Pin, Pinned, Reported, Standing, ToolNeed, Version, pinned, standing};
 use crate::tailscale::{self, PeerPath};
 
@@ -93,6 +95,8 @@ pub(crate) enum Found {
 pub(crate) const TOOLCHAIN: &str = ".gate/toolchain.toml";
 /// How the lines name the siblings file.
 pub(crate) const SIBLINGS: &str = ".gate/siblings.toml";
+/// How the lines name the repo's own routing declaration.
+pub(crate) const ROUTING: &str = ".gate/routing.toml";
 /// How the lines name the root SDK pin file.
 pub(crate) const GLOBAL_JSON: &str = "global.json";
 /// How the lines name the warm-up file.
@@ -160,7 +164,7 @@ pub(crate) struct Checked {
     /// Whether the repo has a `.gate/toolchain.toml`, readable or not.
     pub declares_toolchain: bool,
     /// The files that are there but cannot be read whole, so their items could not be checked, in the order the
-    /// summary names them: the manifest, its siblings, the root `global.json`.
+    /// summary names them: the manifest, its siblings, the warm-up file, the root `global.json`, the routing declaration.
     pub unreadable: Vec<&'static str>,
     /// The problems of the files the check reads, in the order found.
     pub problems: Vec<Problem>,
@@ -209,6 +213,8 @@ pub(crate) struct Checked {
     /// Why each `builders` entry's `crossBuild` in this PC's routing file cannot be used, one per such entry in file
     /// order; none for a builder.
     pub cross_build_problems: Vec<String>,
+    /// The repo's own routing declaration and this PC's routing file's consent to it; `None` for a builder.
+    pub routing: Option<Routing>,
     /// Why a builder's box refused its work root: not locked down, naming the installer step that locks it, or busy;
     /// `None` for this PC and for a builder that took its root.
     pub root_problem: Option<String>,
@@ -253,7 +259,7 @@ impl Checked {
 
     /// How the problem lines and the summary name the file `file`: its full path when it was taken from the
     /// declarations folder, escaped, else as it is.
-    fn named(&self, file: &str) -> String {
+    pub(super) fn named(&self, file: &str) -> String {
         self.read_from
             .iter()
             .find(|(said, _)| *said == file)
@@ -277,7 +283,7 @@ pub(crate) struct Said {
 
 /// How an item counts toward the summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Ok,
     Missing,
     TooOld,
@@ -287,14 +293,14 @@ enum Kind {
 }
 
 /// One item's line, how it counts, and its install hint: the subject and the command.
-struct Item {
-    text: String,
-    kind: Kind,
+pub(super) struct Item {
+    pub(super) text: String,
+    pub(super) kind: Kind,
     hint: Option<(String, String)>,
 }
 
 impl Item {
-    fn new(text: String, kind: Kind) -> Item {
+    pub(super) fn new(text: String, kind: Kind) -> Item {
         Item { text, kind, hint: None }
     }
 
@@ -426,6 +432,7 @@ fn items(at: At<'_>, checked: &Checked) -> Vec<Item> {
     for problem in &checked.cross_build_problems {
         items.push(Item::new(format!("remote.json: {}", escaped(problem)), Kind::Missing));
     }
+    items.extend(routing::items(checked));
     if let Some(problem) = &checked.root_problem {
         items.push(Item::new(escaped(problem), Kind::Missing));
     }
@@ -899,6 +906,7 @@ mod tests {
             critical_problem: None,
             no_outputs_problem: None,
             cross_build_problems: Vec::new(),
+            routing: None,
             root_problem: None,
             siblings: Vec::new(),
             created: Vec::new(),

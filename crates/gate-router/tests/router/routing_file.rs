@@ -1,8 +1,8 @@
 //! The repo's own routing declaration, `.gate/routing.toml`: the input globs it names and the problems it can have, and
 //! what the decision makes of it under `remote.json`'s consent.
 
-use gate_router::routing_file::{inputs_line, read_inputs};
-use gate_router::{BuilderOs, Config, Inputs, LocalReason, PinRefusal, RemoteRun, Route, decide, later_run};
+use gate_router::routing_file::{inputs_line, read_inputs, reads_whole, shadowing_file};
+use gate_router::{BuilderOs, Config, Facts, Inputs, LocalReason, PinRefusal, RemoteRun, Route, decide, later_run};
 
 use crate::support::{FakeFacts, ROOT, heavy, sibling_root, words};
 
@@ -187,6 +187,61 @@ fn a_consented_routing_file_s_list_replaces_the_pc_s() {
         let facts = facts(YAAT, &files);
         assert_eq!(run(&facts).inputs, expected, "{case}");
         assert_eq!(*facts.routing_read.borrow(), [ROOT], "{case}: read once");
+    }
+}
+
+#[test]
+fn a_run_names_the_file_each_tree_s_list_came_from() {
+    let sibling = sibling_root("b");
+    let own: (&str, Read<'_>) = (ROOT, Ok(Some(&["own/**"])));
+    let beside: (&str, Read<'_>) = (&sibling, Ok(Some(&[])));
+    let beside_file = format!("{sibling}/.gate/routing.toml");
+    for (case, extra, files, expected) in [
+        ("no consent", "", vec![], (None, None)),
+        ("consent and no file", BOTH, vec![], (None, None)),
+        ("no inputs key", BOTH, vec![(ROOT, Ok(None))], (None, None)),
+        ("the worktree declares", BOTH, vec![own], (Some(".gate/routing.toml"), None)),
+        (
+            "the sibling declares an empty list",
+            BOTH,
+            vec![beside],
+            (None, Some(beside_file.as_str())),
+        ),
+    ] {
+        let run = run(&pair_facts(extra, &files));
+        let named = (run.inputs_file.as_deref(), run.siblings[0].inputs_file.as_deref());
+        assert_eq!(named, expected, "{case}");
+    }
+}
+
+#[test]
+fn a_routing_declaration_shadows_the_pc_s_list_only_where_it_governs() {
+    let list: Read<'_> = Ok(Some(&["own/**"]));
+    let own = Some(".gate/routing.toml");
+    for (case, repo, extra, file, expected) in [
+        ("its own repo", "yaat", YAAT, Some(list), own),
+        ("another letter case", "YAAT", YAAT, Some(list), own),
+        ("an empty list", "yaat", YAAT, Some(Ok(Some(&[][..]))), own),
+        ("another repo", "b", BOTH, Some(list), None),
+        ("no consent", "yaat", B, Some(list), None),
+        ("no file", "yaat", YAAT, None, None),
+        ("no inputs key", "yaat", YAAT, Some(Ok(None)), None),
+        ("a problem", "yaat", YAAT, Some(Err("bad")), None),
+    ] {
+        let files: Vec<(&str, Read<'_>)> = file.into_iter().map(|read| (ROOT, read)).collect();
+        let facts = facts(extra, &files);
+        let place = facts.place().expect("the place reads").expect("there is a worktree");
+        assert_eq!(shadowing_file(repo, &config(extra), &place, &facts).as_deref(), expected, "{case}");
+    }
+}
+
+#[test]
+fn a_file_with_a_bad_entry_still_reads_whole_and_one_that_is_no_toml_does_not() {
+    for whole in [&b""[..], b"inputs = ['a/**']\n", b"inputs = ['/a']\n", b"outputs = []\n"] {
+        assert!(reads_whole(whole), "{whole:?}");
+    }
+    for broken in [&b"inputs = [\n"[..], b"inputs = ['\xff']\n"] {
+        assert!(!reads_whole(broken), "{broken:?}");
     }
 }
 

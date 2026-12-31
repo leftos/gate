@@ -16,6 +16,7 @@ mod builder;
 mod local;
 mod prune;
 mod report;
+mod routing;
 
 /// Checks this PC, or the builder the request names, and returns the exit status.
 pub(crate) fn check(request: &CheckRequest, console: &mut Console) -> u32 {

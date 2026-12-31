@@ -330,7 +330,7 @@ fn an_unknown_section_is_refused() {
     assert_eq!(
         refusal.to_string(),
         "unknown section nonsense; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, \
-         desktopSession, critical, siblings, carriedFolders"
+         desktopSession, critical, siblings, carriedFolders, repoRouting"
     );
 }
 
@@ -396,6 +396,44 @@ fn a_carried_folder_glob_is_added_and_a_bad_one_refused() {
         refusal,
         r#"the result has a problem the file did not have: carriedFolders."gate"[0] is not a non-empty string"#
     );
+}
+
+#[test]
+fn a_repo_s_consent_to_its_routing_declaration_is_added_and_removed_and_a_builder_has_no_such_section() {
+    let edited = add(BASE, "repoRouting", "gate", &["inputs"]).expect("no table: the edit is made");
+    assert_eq!(edited.lines, ["remote: repoRouting.gate: + inputs"]);
+    assert_eq!(value(&edited.text)["repoRouting"], serde_json::json!({ "gate": ["inputs"] }));
+    let config = Config::parse(&edited.text).expect("the result is usable");
+    assert_eq!(config.repo_inputs_allowed("gate"), Ok(true));
+
+    let beside = add(&with_table("repoRouting", r#"{"other": ["inputs"]}"#), "repoRouting", "gate", &["inputs"]).expect("the edit is made");
+    assert_eq!(
+        value(&beside.text)["repoRouting"],
+        serde_json::json!({ "other": ["inputs"], "gate": ["inputs"] })
+    );
+
+    let removed = remove(&beside.text, "repoRouting", "gate", &["inputs"]).expect("the edit is made");
+    assert_eq!(
+        removed.lines,
+        ["remote: repoRouting.gate: - inputs", "remote: repoRouting.gate: removed the empty list"]
+    );
+    assert_eq!(value(&removed.text)["repoRouting"], serde_json::json!({ "other": ["inputs"] }));
+
+    assert_eq!(
+        edit(NEW_BUILDER_LIST, EditVerb::Add, "repoRouting", Some("two@example"), "gate", &["inputs"]),
+        Err(EditRefusal::NotABuilderSection("repoRouting".to_owned()))
+    );
+}
+
+#[test]
+fn a_consent_to_no_kind_the_router_reads_is_refused() {
+    for (bad, why) in [("outputs", "is not a kind (inputs)"), ("", "is not a non-empty string")] {
+        let refusal = add(BASE, "repoRouting", "gate", &[bad]).expect_err(bad).to_string();
+        assert_eq!(
+            refusal,
+            format!(r#"the result has a problem the file did not have: repoRouting."gate"[0] {why}"#)
+        );
+    }
 }
 
 #[test]
@@ -479,7 +517,7 @@ struct SoftTable {
 }
 
 /// The list tables `gate remote` edits whose problems the soft-problem guard compares.
-const SOFT_TABLES: [SoftTable; 6] = [
+const SOFT_TABLES: [SoftTable; 7] = [
     SoftTable {
         section: "siblings",
         good: "src",
@@ -533,6 +571,15 @@ const SOFT_TABLES: [SoftTable; 6] = [
         planted_bad_json: r#""[a""#,
         added_bad: "[b",
         reason: "is not a valid wildcard pattern",
+    },
+    SoftTable {
+        section: "repoRouting",
+        good: "inputs",
+        bad: "outputs",
+        other_bad_json: r#""desktop""#,
+        planted_bad_json: r#""outputs""#,
+        added_bad: "desktop",
+        reason: "is not a kind (inputs)",
     },
 ];
 

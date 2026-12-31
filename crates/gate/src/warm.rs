@@ -26,7 +26,7 @@ use gate_args::{DEFAULT_STALL_SECONDS, Spelling, TestSeams, WarmRequest};
 use gate_router::warm::{
     DEFAULT_TIMEOUT_SECONDS, FailureClass, FileRead, Record, RecordRead, RecordState, WarmupFile, never_sent_problem, read_warmup, warmup_hash,
 };
-use gate_router::{Config, Facts, Place, Target, builder_words, escaped, names_git_or_prek, repo_name, target};
+use gate_router::{CarriedSibling, Config, Facts, Place, Target, builder_words, escaped, names_git_or_prek, repo_name, target};
 use gate_state::FallbackReason;
 use gate_state::v1::{self, WarmFailure, WarmRecord, WarmState};
 use gate_win32::{Interrupt, OwnedMutexGuard};
@@ -725,7 +725,7 @@ fn recheck(prepared: &Prepared<'_>) -> Result<Warmup, End> {
         Err(Some(reason)) => return Err(End::Usage(reason.line())),
         Err(None) => return Err(changed()),
     };
-    if late.siblings != early.siblings {
+    if !same_siblings(&late.siblings, &early.siblings) {
         return Err(End::Quiet(format!(
             "gate: warm: the siblings of {} changed while the warm-up waited",
             escaped(&early.repo)
@@ -741,6 +741,23 @@ fn recheck(prepared: &Prepared<'_>) -> Result<Warmup, End> {
         )));
     }
     read_file(early, &prepared.machine, &config)
+}
+
+/// Whether the warm-up carries the siblings `late` as it would have carried `early`: the same ones in the same order, each
+/// with the same input globs, whichever file lists them.
+fn same_siblings(late: &[CarriedSibling], early: &[CarriedSibling]) -> bool {
+    late.len() == early.len()
+        && late.iter().zip(early).all(|(late, early)| {
+            let CarriedSibling {
+                name,
+                root,
+                id,
+                repo,
+                inputs,
+                inputs_file: _,
+            } = early;
+            late.name == *name && late.root == *root && late.id == *id && late.repo == *repo && late.inputs == *inputs
+        })
 }
 
 /// The client's warm call of `prepared`'s target, from the worktree root, writing `log`, under the ceiling `timeout`.

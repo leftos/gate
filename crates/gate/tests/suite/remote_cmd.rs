@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::routing::{declare_local, repo};
+use crate::routing::{consent_to_routing_file, declarations_holding, declare_local, name_declarations, repo, routing_file};
 use crate::support::{Case, Outcome, git_init, write_remote_json};
 
 /// A routing file as the rewrite lays it out.
@@ -252,6 +252,65 @@ fn local_case(name: &str, listed: Option<&str>, local: &str) -> Case {
     write_remote_json(&case, &routing.to_string());
     declare_local(&case, local);
     case
+}
+
+/// A case with a git repo of its own that its `remote.json` lists, with no `inputs` and no `repoRouting`.
+fn inputs_edit_case(name: &str) -> Case {
+    let case = Case::new(name);
+    git_init(&case);
+    let routing = json!({ "host": "builder@example", "repos": { repo(&case): ["cargo test*"] } });
+    write_remote_json(&case, &routing.to_string());
+    case
+}
+
+#[test]
+fn remote_cmd_an_inputs_edit_a_routing_declaration_shadows_says_so() {
+    let case = inputs_edit_case("remote_cmd_inputs_shadowed");
+    consent_to_routing_file(&case, "inputs = ['own/**']\n");
+    let repo = repo(&case);
+    let line = |file: &str| format!("remote: inputs.{repo}: no effect in this worktree, whose {file} declares its own list");
+    let own = line(".gate/routing.toml");
+
+    for (words, first) in [
+        (vec!["add", "inputs", &repo, "data/**", "--dry-run"], "+ data/**"),
+        (vec!["add", "inputs", &repo, "data/**"], "+ data/**"),
+        (vec!["add", "inputs", &repo, "data/**"], "unchanged (already has data/**)"),
+        (vec!["remove", "inputs", &repo, "data/**"], "- data/**"),
+    ] {
+        let outcome = case.run(&[&["remote"], words.as_slice()].concat());
+
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+        let said = lines(&outcome.stdout);
+        assert_eq!(said.first(), Some(&format!("remote: inputs.{repo}: {first}").as_str()), "{outcome:?}");
+        assert_eq!(said.last(), Some(&own.as_str()), "{outcome:?}");
+        assert_eq!(said.iter().filter(|said| **said == own).count(), 1, "said once: {outcome:?}");
+        assert_eq!(outcome.stderr, "", "{outcome:?}");
+    }
+
+    fs::remove_file(case.folder().join(".gate").join("routing.toml")).expect("the routing declaration can be removed");
+    let folder = declarations_holding(&case, &[("routing.toml", "inputs = []\n")]);
+    name_declarations(&case, &folder);
+    let outcome = case.run(&["remote", "add", "inputs", &repo, "data/**", "--dry-run"]);
+    let copy = line(&folder.join("routing.toml").to_string_lossy());
+    assert_eq!(lines(&outcome.stdout).last(), Some(&copy.as_str()), "{outcome:?}");
+}
+
+#[test]
+fn remote_cmd_an_inputs_edit_without_the_consent_says_nothing_of_the_file() {
+    let case = inputs_edit_case("remote_cmd_inputs_unconsented");
+    routing_file(&case, "inputs = ['own/**']\n");
+    let repo = repo(&case);
+
+    let outcome = case.run(&["remote", "add", "inputs", &repo, "data/**", "--dry-run"]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let added = format!("remote: inputs.{repo}: + data/**");
+    assert_eq!(
+        lines(&outcome.stdout),
+        [added.as_str(), "remote: dry run; nothing written"],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
 }
 
 #[test]

@@ -42,7 +42,7 @@ fn a_hint_tree_reads_a_carried_folder_as_a_glob() {
         format!("{}.tmp/a.targets", gate_router::CARRIED_INPUT),
         format!("{}.tmp/mocks/a-src/**", gate_router::CARRIED_INPUT),
     ];
-    let tree = super::HintTree::of("X:/dev/r", &inputs);
+    let tree = super::HintTree::of("X:/dev/r", &inputs, None);
     assert_eq!(tree.carried, [".tmp/a.targets"], "an exact path is carried");
     assert_eq!(
         tree.globs,
