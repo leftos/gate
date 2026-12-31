@@ -498,6 +498,12 @@ An `--env` value that is one whole drive-absolute path inside the worktree, or a
 
 A gitignored folder such as `.tmp` may not exist in the builder's copy, so the command creates it before writing there, and a file it writes there comes back only through one of the repo's outputs globs.
 
+## A .NET repo that recompiles everything after each commit
+
+The .NET SDK writes HEAD's commit sha into every assembly's informational version, so any commit, an empty one too, makes every project of a solution compile again, routed or here. A routed commit hook that builds meets a new sha on nearly every run.
+
+One property in the root `Directory.Build.props` keeps the sha out: `<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>`. A project that shows or compares the sha sets it back to `true` for itself, so only that project compiles again.
+
 ## Keeping a killed run's finished work on the builder
 
 When a command is ended mid-run (killed at its ceiling, or its client lost), the Windows builder's next run clears every file that command wrote in the work folder. A repo whose builds keep a slow cache there names its folders in a tracked `.gate/spare.toml`, `folders = ["build/cache"]`, at most 32 entries, each a `/`-separated folder below the worktree root written as a `carriedFolders` entry is (`*` and `?` within a name, matched ignoring letter case, no `.`, `..` or `**` name). An entry spares everything below every folder it matches; on a pair run the list is the main repo's.

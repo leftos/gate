@@ -42,3 +42,7 @@ tools/builder-copy/builder-copy.ps1
 
 # Placeholders.
 X.rs
+
+# Files a .NET web build writes into its output folders.
+*.staticwebassets.runtime.json
+*.staticwebassets.endpoints.json
