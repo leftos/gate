@@ -229,7 +229,7 @@ pub(in crate::boxside) fn stopped_status(request: &Request<'_>, beat: &Beat<'_>,
 }
 
 /// One of a list's commands seen to its end as [`command`] sees it, under the interrupted-command record
-/// ([`command_record`]): written just before the command is resumed when there is none ([`One::recorded`]), and then
+/// ([`command_record`]): written while the command is still suspended when there is none ([`One::recorded`]), and then
 /// removed once the command ended clean ([`removed_if_clean`]); one already there, or a name that cannot be looked at,
 /// is left as it is. `Err` as [`command`] gives it.
 fn warm_command(request: &Request<'_>, one: &One<'_>, beat: &Beat<'_>, console: &mut Console) -> Result<Ran, u32> {

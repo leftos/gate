@@ -9,14 +9,14 @@ use std::time::Instant;
 
 use gate_args::BoxSeams;
 use gate_router::escaped;
-use gate_win32::{Donor, Job, LaunchError, NamedEvent, PipedConsole, PipedLaunch, PipedSuspended, RestrictedToken, Running, Utf8Console};
+use gate_win32::{Donor, Job, LaunchError, NamedEvent, PipedConsole, PipedLaunch, PipedSuspended, RestrictedToken, Running, Suspended, Utf8Console};
 
 use crate::boxside::ceiling::{Ceiling, Spec};
 use crate::boxside::forward::OutputLock;
 use crate::boxside::run::{
     ACCESS_DENIED, Beat, ERROR_ACCESS_DENIED, FAILED_STATUS, FORCED, LFS_OWN_TOKEN, Of, One, PARK_LIMIT, PARK_STEP, Prepared, Ran, Request,
     STARTING_COMMAND, Started, StopSignal, box_run_job, ceiling_record, command_record, command_token, ended_whole, failed, not_started,
-    own_token_line, prepared, ran_written, record_failed, unstarted_record_removed, watch_of, written_command_record,
+    own_token_line, prepared, ran_record, ran_written, record_failed, unstarted_record_removed, watch_of, written_command_record,
 };
 use crate::boxside::stamping::{self, ProcessLines};
 use crate::boxside::stop::{Ending, STOPPED, stop_event_name, terminate_and_wait};
@@ -89,6 +89,7 @@ pub(super) fn command(request: &Request<'_>, one: &One<'_>, beat: &Beat<'_>, con
         program: &program,
         marker: (one.of == Of::Run).then_some(request.nonce),
         record: one.recorded.then_some(record.as_str()),
+        work: request.work,
         refuse_token: beat.seams.refuse_token,
         keep_restricted: request.carries_lfs(),
     };
@@ -105,7 +106,6 @@ pub(super) fn command(request: &Request<'_>, one: &One<'_>, beat: &Beat<'_>, con
             return answer.map(Ran::NotStarted);
         }
     };
-    ran_written(request.work, beat, console);
     let mut stopper = Stopper { job: &job, armed: true };
     let keep: Vec<u32> = donor.as_ref().map(Donor::pid).into_iter().collect();
     let spec = Spec {
@@ -148,11 +148,13 @@ fn reading_ended(reading: Option<CeilingReading>, beat: &Beat<'_>, console: &mut
 }
 /// The command to start: its launch, its job and the job's stop signal, the word and program a start failure names,
 /// the run's nonce its start marker names, `None` for a warm-up's command, whose marker was said before its first
-/// command, the interrupted-command record written just before its resume, `None` for none ([`One::recorded`]), and
+/// command, the interrupted-command record written while it is still suspended, `None` for none ([`One::recorded`]), and
 /// whether the token seam refuses its start with the restricted token.
 struct Start<'a> {
     launch: PipedLaunch,
     record: Option<&'a str>,
+    /// The work folder, whose ran record is written just before the command's resume.
+    work: &'a str,
     job: &'a Job,
     stop: &'a StopSignal<'a>,
     word: &'a str,
@@ -180,34 +182,28 @@ fn console_donor(job: &Job, token: Option<&RestrictedToken>, seams: &BoxSeams) -
 }
 
 /// Starts the command on `donor`'s UTF-8 console, or, when the console cannot be had (`donor` may say why none
-/// started), on the plain hidden console, which is said and never fails the run. A stop signalled before the command
-/// is resumed keeps it from starting ([`launch`]), which stops the job and fails the run with status 1. What the launch
-/// has to say is said once it is over and the box is home ([`Ended::say`]). The start marker is said first, before the
-/// launch and while the box is home, so the client hears it before any output of the command; a launch then refused or
-/// stopped has said it too, which only keeps the client from making the call again. The command started, or the run's
-/// answer: `Ok(127)` for a command that could not be started, `Err` with the status of the box's own failure, its line
-/// said.
+/// started), on the plain hidden console, which is said and never fails the run. The command is created suspended and
+/// put in its job ([`made`]), the box returns to its own console, and only then is the command let go ([`launch`]): a
+/// stop signalled before that keeps it from starting, which stops the job and fails the run with status 1. Everything
+/// the launch has to say is said while the command is still suspended, so a client that reads nothing holds up a
+/// command that has not started, never one that runs unwatched. The start marker is said first, before the launch, so
+/// the client hears it before any output of the command; a launch then refused or stopped has said it too, which only
+/// keeps the client from making the call again. The command started, or the run's answer: `Ok(127)` for a command that
+/// could not be started, `Err` with the status of the box's own failure, its line said.
 fn start_command(start: &mut Start<'_>, donor: Result<&Donor, &str>, beat: &Beat<'_>, console: &mut Console) -> Result<Launched, Result<u32, u32>> {
     if let Some(nonce) = start.marker {
         beat.say_protocol(console, &started_line(nonce));
     }
-    let ended = match donor {
-        Ok(donor) => on_utf8_console(start, donor, beat, console),
-        Err(reason) => Ended {
+    let made = match donor {
+        Ok(donor) => on_utf8_console(start, donor, beat),
+        Err(reason) => Made {
             fallback: Some(reason.to_owned()),
-            ..launch(start, PipedConsole::Hidden)
+            ..made(start, PipedConsole::Hidden)
         },
     };
-    ended.say(console);
-    match ended.how {
+    match launch(start, made, beat, console) {
         LaunchEnd::Started(launched) => Ok(launched),
-        LaunchEnd::Refused(error) => {
-            // The record may have been written before a resume that failed: the command never ran.
-            if let Some(record) = start.record {
-                unstarted_record_removed(record, beat, console);
-            }
-            Err(start_refused(console, start, error))
-        }
+        LaunchEnd::Refused(error) => Err(start_refused(console, start, error)),
         LaunchEnd::Unrecorded(record, error) => {
             let status = record_failed("write", &record, &error, beat, console);
             // A write that failed part way may have left a record: the command never ran.
@@ -218,12 +214,12 @@ fn start_command(start: &mut Start<'_>, donor: Result<&Donor, &str>, beat: &Beat
     }
 }
 
-/// The launch on `donor`'s UTF-8 console, the box's own output held from just before the box leaves its console until
-/// it is home again, since its standard handles may point at the donor's console meanwhile; on the plain hidden
-/// console when the UTF-8 one cannot be had, as when the output's lock is not free within the console's wait. How the
-/// launch ended, with why the UTF-8 console could not be had, for the caller to say. The console's keeper runs with the
-/// command's token when it has one, as the donor does.
-fn on_utf8_console(start: &mut Start<'_>, donor: &Donor, beat: &Beat<'_>, console: &mut Console) -> Ended {
+/// The command made on `donor`'s UTF-8 console, the box's own output held from just before the box leaves its console
+/// until it is home again, since its standard handles may point at the donor's console meanwhile; on the plain hidden
+/// console when the UTF-8 one cannot be had, as when the output's lock is not free within the console's wait. The box
+/// is home again when this returns, the command still suspended; nothing is said here, a return that failed being among
+/// the launch lines. The console's keeper runs with the command's token when it has one, as the donor does.
+fn on_utf8_console(start: &mut Start<'_>, donor: &Donor, beat: &Beat<'_>) -> Made {
     let lock = beat.lock;
     let hold = || match lock.try_lock() {
         Ok(guard) => Some(guard),
@@ -232,47 +228,30 @@ fn on_utf8_console(start: &mut Start<'_>, donor: &Donor, beat: &Beat<'_>, consol
     };
     match Utf8Console::enter(donor, start.launch.token.as_ref(), hold) {
         Ok(utf8) => {
-            let ended = launch(start, PipedConsole::Attached);
-            if let Err(problem) = utf8.leave() {
-                stamping::err(console, &format!("gate: remote {problem}"));
+            let made = made(start, PipedConsole::Attached);
+            Made {
+                not_home: utf8.leave().err().map(|problem| format!("gate: remote {problem}")),
+                ..made
             }
-            ended
         }
-        Err(reason) => Ended {
+        Err(reason) => Made {
             fallback: Some(reason),
-            ..launch(start, PipedConsole::Hidden)
+            ..made(start, PipedConsole::Hidden)
         },
     }
 }
 
-/// How a launch ended, and what the box says of it once it is home: never while it is away on the donor's console,
-/// where the client does not hear it.
-struct Ended {
-    how: LaunchEnd,
-    /// Why the command could not have a UTF-8 console, when it was launched on the plain hidden one.
+/// The command as [`made`] made it, still suspended, and what the box has to say of that before it lets it go.
+struct Made {
+    /// The command and whether it went in its job, or why it could not be created.
+    created: Result<(PipedSuspended, Result<(), LaunchError>), LaunchError>,
+    /// The line saying the box could not return to its own console, when it could not.
+    not_home: Option<String>,
+    /// Why the command could not have a UTF-8 console, when it was created on the plain hidden one.
     fallback: Option<String>,
     /// The line saying the command runs with the box's own token, when its start with the restricted one was refused;
     /// for a run with LFS content, the line saying it was not started instead.
     own_token: Option<String>,
-    /// The line saying the job's stop signal could not be read, when it could not.
-    unread: Option<String>,
-}
-
-impl Ended {
-    /// Says the fallback, then that the command runs with the box's own token, unless the launch was stopped, so
-    /// neither line comes before a stop line; then that the stop signal could not be read.
-    fn say(&self, console: &mut Console) {
-        let not_stopped = !matches!(self.how, LaunchEnd::Stopped);
-        if let Some(reason) = self.fallback.as_deref().filter(|_| not_stopped) {
-            say_fallback(console, reason);
-        }
-        if let Some(line) = self.own_token.as_deref().filter(|_| not_stopped) {
-            stamping::err(console, line);
-        }
-        if let Some(line) = &self.unread {
-            stamping::err(console, line);
-        }
-    }
 }
 
 /// How a launch ended.
@@ -288,46 +267,124 @@ enum LaunchEnd {
     Unrecorded(String, io::Error),
 }
 
-/// Creates the command suspended on the console `on`, puts it in its job, then, unless the job's stop signal says a
-/// stop came first ([`look`]), resumes it. A stop that comes after the look terminates the job, the command in it.
-/// Nothing is said here, as the box may be away on the donor's console: a signal that could not be read is in the
-/// [`Ended`], for the caller to say once the box is home.
-fn launch(start: &mut Start<'_>, on: PipedConsole) -> Ended {
+/// Creates the command suspended on the console `on` and puts it in its job. Nothing is said here, as the box may be
+/// away on the donor's console, where the client does not hear it.
+fn made(start: &mut Start<'_>, on: PipedConsole) -> Made {
     start.launch.console = on;
     let (created, own_token) = create_suspended(start);
-    let ended = |how, unread| Ended {
-        how,
+    let created = created.map(|piped| {
+        let assigned = piped.suspended.assign(start.job);
+        (piped, assigned)
+    });
+    Made {
+        created,
+        not_home: None,
         fallback: None,
         own_token,
-        unread,
-    };
-    let PipedSuspended { suspended, stdout, stderr } = match created {
-        Ok(created) => created,
-        Err(error) => return ended(LaunchEnd::Refused(error), None),
-    };
-    let assigned = suspended.assign(start.job);
-    // Whether the command went in the job or the stopped job refused it, it never runs: it is ended as it is dropped.
-    let unread = match start.stop.look(STARTING_COMMAND) {
-        Look::Stopped => return ended(LaunchEnd::Stopped, None),
-        Look::Go(unread) => unread,
-    };
-    if let Err(error) = assigned {
-        return ended(LaunchEnd::Refused(error), unread);
     }
-    // Written only now that the command is in its job and about to run, so a command that never starts leaves none.
-    if let Some(record) = start.record
-        && let Err(error) = written_command_record(record, start.job.name())
-    {
-        return ended(LaunchEnd::Unrecorded(record.to_owned(), error), unread);
+}
+
+/// Lets the command `made` run, the box home again. Its interrupted-command record is written first ([`recorded`]), as
+/// the launch lines said next may block for as long as the client reads nothing: a box killed meanwhile leaves the
+/// suspended command behind, in a job the record names. The launch lines are said ([`say_launch`]) unless a stop had
+/// come by the first look, so neither the fallback nor the own-token line comes before that stop's line; a command
+/// that may not run has ended by then. The job's stop signal is looked at again after them, and a stop found there ends
+/// the command and takes the record back. Then the command is resumed ([`resumed`]), and nothing is said once it runs:
+/// a stop that comes after the last look terminates the job, the command in it.
+fn launch(start: &Start<'_>, made: Made, beat: &Beat<'_>, console: &mut Console) -> LaunchEnd {
+    let Made {
+        created,
+        not_home,
+        fallback,
+        own_token,
+    } = made;
+    let (ready, unread) = recorded(start, created);
+    if matches!(ready, Err(LaunchEnd::Stopped)) {
+        return LaunchEnd::Stopped;
     }
-    let how = match suspended.resume() {
+    say_launch(not_home.as_deref(), fallback.as_deref(), own_token.as_deref(), unread.as_deref(), console);
+    let PipedSuspended { suspended, stdout, stderr } = match ready {
+        Ok(piped) => piped,
+        Err(end) => return end,
+    };
+    if start.stop.seen(STARTING_COMMAND, console) {
+        // Ended before its record goes, so no suspended command is ever without one.
+        drop(suspended);
+        if let Some(record) = start.record {
+            unstarted_record_removed(record, beat, console);
+        }
+        return LaunchEnd::Stopped;
+    }
+    match resumed(suspended, start.record, start.work, beat, console) {
         Ok(running) => LaunchEnd::Started(Launched {
             running,
             pipes: Pipes { stdout, stderr },
         }),
         Err(error) => LaunchEnd::Refused(error),
+    }
+}
+
+/// The command `created`, still suspended, in its job and its interrupted-command record written when it has one, no
+/// stop come by a look at the job's stop signal before the write; else how its launch ended, the command ended, as it
+/// is dropped here. With either, the line saying the signal could not be read, unsaid.
+fn recorded(
+    start: &Start<'_>,
+    created: Result<(PipedSuspended, Result<(), LaunchError>), LaunchError>,
+) -> (Result<PipedSuspended, LaunchEnd>, Option<String>) {
+    let (piped, assigned) = match created {
+        Ok(created) => created,
+        Err(error) => return (Err(LaunchEnd::Refused(error)), None),
     };
-    ended(how, unread)
+    // Looked at whether the command went in the job or the stopped job refused it.
+    let unread = match start.stop.look(STARTING_COMMAND) {
+        Look::Stopped => return (Err(LaunchEnd::Stopped), None),
+        Look::Go(unread) => unread,
+    };
+    if let Err(error) = assigned {
+        return (Err(LaunchEnd::Refused(error)), unread);
+    }
+    if let Some(record) = start.record
+        && let Err(error) = written_command_record(record, start.job.name())
+    {
+        return (Err(LaunchEnd::Unrecorded(record.to_owned(), error)), unread);
+    }
+    (Ok(piped), unread)
+}
+
+/// Says the launch lines there are: that the box could not return to its own console, why the command has no UTF-8
+/// console, that it runs with the box's own token or was not started for it, and that the stop signal could not be read.
+fn say_launch(not_home: Option<&str>, fallback: Option<&str>, own_token: Option<&str>, unread: Option<&str>, console: &mut Console) {
+    if let Some(line) = not_home {
+        stamping::err(console, line);
+    }
+    if let Some(reason) = fallback {
+        say_fallback(console, reason);
+    }
+    for line in own_token.into_iter().chain(unread) {
+        stamping::err(console, line);
+    }
+}
+
+/// Resumes the command `suspended`, whose interrupted-command record `record`, when it has one, is written by now, the ran
+/// record of the work folder `work` written just before ([`ran_written`]): nothing is said once the command runs. A
+/// resume that fails leaves neither the interrupted-command record nor a ran record this run wrote, as the command
+/// never ran.
+pub(super) fn resumed(
+    suspended: Suspended,
+    record: Option<&str>,
+    work: &str,
+    beat: &Beat<'_>,
+    console: &mut Console,
+) -> Result<Running, LaunchError> {
+    let wrote = ran_written(work, beat, console);
+    suspended.resume().inspect_err(|_| {
+        if let Some(record) = record {
+            unstarted_record_removed(record, beat, console);
+        }
+        if wrote {
+            unstarted_record_removed(&ran_record(work), beat, console);
+        }
+    })
 }
 
 /// Creates the command suspended: with its restricted token when it has one, and when `CreateProcessAsUserW` refuses

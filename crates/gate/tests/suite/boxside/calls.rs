@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -16,11 +16,12 @@ use base64::engine::general_purpose::STANDARD;
 use gate_win32::StoppableProcess;
 use gate_wire::stamp::{Tag, is_process_line, unstamped};
 use serde_json::{Value, json};
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, PIPE_WAIT, PeekNamedPipe, SetNamedPipeHandleState};
 
 use super::fixtures::SUITE_GIT_LONG_MS;
 use crate::support::{
-    Case, GIT_REDIRECTS, HANG_GUARD, Outcome, Running, StderrCloser, shown, start_with_closable_stderr, start_with_closed_stdout, start_with_stdin,
+    Case, GIT_REDIRECTS, HANG_GUARD, Outcome, Running, StderrCloser, shown, start_with_closable_stderr, start_with_closed_stdout,
+    start_with_stderr_to, start_with_stdin,
 };
 
 pub(super) const BOX_USAGE: &str = concat!(
@@ -87,6 +88,140 @@ impl BoxCall {
         let (running, mut stdin, stderr) = start_with_closable_stderr(self.command);
         send_request(&mut stdin, &self.request);
         (running, stdin, stderr)
+    }
+
+    /// Starts the box as a client that can stall hears it: its stderr a pipe only the case reads ([`StallingClient`]),
+    /// its request line written and its stdin then closed.
+    pub(super) fn start_with_stalling_client(self) -> StallingClient {
+        let (stderr, writer) = io::pipe().expect("the stderr pipe is made");
+        let boxs = writer.try_clone().expect("the pipe's write end can be copied for the box");
+        let (running, mut stdin) = start_with_stderr_to(self.command, boxs);
+        send_request(&mut stdin, &self.request);
+        StallingClient {
+            running,
+            stderr,
+            writer,
+            said: Vec::new(),
+            filler: 0,
+        }
+    }
+}
+
+/// How many bytes [`StallingClient::stall_after`] writes at a time, before it tops the pipe up a byte at a time.
+const FILL_CHUNK: usize = 4096;
+
+/// How long [`ran_ahead`] gives a command that should not have started to show that it did.
+const HEAD_START: Duration = Duration::from_secs(2);
+
+/// Whether the command that writes `pid_file` ran within [`HEAD_START`] while its box's client is stalled. One that
+/// starts later is missed, so a slow machine can only hide a command that started, never make one up.
+pub(super) fn ran_ahead(pid_file: &Path) -> bool {
+    let started = Instant::now();
+    while !pid_file.exists() && started.elapsed() < HEAD_START {
+        thread::sleep(Duration::from_millis(5));
+    }
+    pid_file.exists()
+}
+
+/// A box's client whose stderr the case reads itself, so it can stop reading at a line of its choice: the case holds the
+/// pipe's write end too, and fills it while the box is parked. A case that fails before its box ended ends the box and
+/// what it started, as [`Running`]'s drop does, and closes the pipe.
+pub(super) struct StallingClient {
+    /// Declared first, so the box is ended before its pipe closes.
+    running: Running,
+    stderr: PipeReader,
+    writer: PipeWriter,
+    /// The box's stderr read so far.
+    said: Vec<u8>,
+    /// How many bytes of the case's own fill are still in the pipe, ahead of what the box says next.
+    filler: usize,
+}
+
+impl StallingClient {
+    /// Reads the box's stderr as it comes until `holds` is true of all of it so far; fails naming `what` when the box
+    /// ends first or after the hang guard.
+    pub(super) fn read_until(&mut self, what: &str, holds: impl Fn(&str) -> bool) {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            // Looked at before the read, so what the box said by then is read before the case goes on.
+            let ended = !self.running.is_running();
+            let held = holds(&String::from_utf8_lossy(&self.said));
+            self.read_waiting();
+            if held {
+                return;
+            }
+            let said = String::from_utf8_lossy(&self.said);
+            assert!(!ended, "the box ended before {what}: {said}");
+            assert!(Instant::now() < deadline, "{what} did not happen within the hang guard: {said}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Reads the bytes waiting in the pipe, and no more, so it never waits; the case's own fill is left out.
+    fn read_waiting(&mut self) {
+        let mut waiting = vec![0; unread_in(&self.stderr) as usize];
+        self.stderr.read_exact(&mut waiting).expect("the box's stderr is read");
+        let fill = self.filler.min(waiting.len());
+        self.filler -= fill;
+        self.said.extend_from_slice(&waiting.split_off(fill));
+    }
+
+    /// Stops reading: fills the pipe so that the box can write `room` more bytes and then blocks. The box must be parked,
+    /// as the pipe does not wait for room meanwhile, for the box either.
+    pub(super) fn stall_after(&mut self, room: usize) {
+        self.read_waiting();
+        // Only an empty pipe can be told not to wait for room.
+        self.set_wait(PIPE_NOWAIT);
+        // A chunk of its own, so reading it back frees exactly its bytes.
+        let mut first = vec![b'x'; room];
+        self.writer.write_all(&first).expect("the pipe has room for the first chunk");
+        for chunk in [&[b'x'; FILL_CHUNK][..], b"x"] {
+            loop {
+                let wrote = self.writer.write(chunk).expect("the pipe is filled");
+                self.filler += wrote;
+                if wrote < chunk.len() {
+                    break;
+                }
+            }
+        }
+        self.set_wait(PIPE_WAIT);
+        self.stderr.read_exact(&mut first).expect("the first chunk is read back");
+    }
+
+    /// Sets the wait mode `mode` (`PIPE_WAIT` or `PIPE_NOWAIT`) on the pipe's write end, the box's copy of it included.
+    fn set_wait(&self, mode: u32) {
+        // SAFETY: the handle is open while `writer` lives; the mode is read only, and the two limits are not given.
+        let set = unsafe { SetNamedPipeHandleState(self.writer.as_raw_handle(), &raw const mode, std::ptr::null(), std::ptr::null()) };
+        assert!(set != 0, "the pipe's wait mode is set: {}", io::Error::last_os_error());
+    }
+
+    /// Whether the box has said something since [`StallingClient::stall_after`].
+    pub(super) fn said_more(&self) -> bool {
+        unread_in(&self.stderr) as usize > self.filler
+    }
+
+    /// Reads on to the end of the box, and gives its outcome as [`read_back`] does; fails with what the box said so far
+    /// after the hang guard.
+    pub(super) fn finish_read(mut self) -> Outcome {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            // Looked at before the read, so all the box said is read once it has ended.
+            let ended = !self.running.is_running();
+            self.read_waiting();
+            if ended {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the box did not end within the hang guard once its output was read: {}",
+                String::from_utf8_lossy(&self.said)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        read_back(&Outcome {
+            stderr: String::from_utf8_lossy(&self.said).into_owned(),
+            ..self.running.finish()
+        })
     }
 }
 

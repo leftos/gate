@@ -1,18 +1,21 @@
 //! How a box run starts its command, on which token and console, and how `gate box stop` ends it.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use gate_win32::{OpenedJob, StoppableProcess};
 use proc_table::Win32ProcessTable;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::calls::{ReadBack, box_call, gate_box, path_for_run, payload};
+use super::calls::{ReadBack, StallingClient, box_call, gate_box, path_for_run, payload, ran_ahead};
 use super::fixtures::{
-    after_checkout, back_none_said, field, let_go, marks, peak_left_out, renamed, restricted_dacl_line, run_box, run_box_with_env, run_box_with_path,
-    snapshot, spawned_pid, start_box, started_line, status_said, stopped_line_for, wait_until_gone,
+    after_checkout, back_none_said, command_record, field, let_go, marks, peak_left_out, renamed, restricted_dacl_line, run_box, run_box_with_env,
+    run_box_with_path, snapshot, spawned_pid, start_box, started_line, status_said, stopped_line_for, wait_until_gone,
 };
 use super::stubs::{IN_BOX_LINE, assert_took_no_slot, box_run_of_a_gate};
-use crate::support::{Case, Escapee, FAKE_TOOL, allow_breakaway, box_payload, copy_tool, shown, wait_until, wait_until_closed};
+use crate::support::{
+    Case, Escapee, FAKE_TOOL, Outcome, allow_breakaway, assert_in_order, box_payload, copy_tool, shown, wait_until, wait_until_closed,
+};
 
 #[test]
 fn box_run_refuses_a_batch_word_cmd_would_expand() {
@@ -378,6 +381,119 @@ fn stop_before_the_launch(name: &str, seams: &[&str]) {
     }
     assert!(!count.exists(), "the command never ran");
     wait_until_closed(Path::new(field(&payload, "Lock")));
+}
+
+/// How many bytes past the start marker's line fit in a stalled client's pipe: fewer than any line that follows.
+const PAST_THE_MARKER: usize = 8;
+
+/// A run whose client stopped reading after the start marker, so its box blocks in the first line of its launch.
+struct StalledLaunch {
+    client: StallingClient,
+    payload: Value,
+    /// The file the run's command writes its pid to first.
+    pid_file: PathBuf,
+}
+
+/// Starts the run of `case` whose client stalls there, both lines of the launch forced by seams.
+fn stalled_launch(case: &Case) -> StalledLaunch {
+    let park = case.folder().join("park");
+    let parked = case.folder().join("park.parked");
+    let pid_file = case.folder().join("pid");
+    let (park_word, pid_word) = (shown(&park), shown(&pid_file));
+    let mut payload = box_payload(case, "k", &[FAKE_TOOL, "pid-to", &pid_word, "err", "the command ran"]);
+    snapshot(case, &mut payload, &[("a.txt", "a\n")]);
+    let seams = ["--test-box-console", "fail-before", "--test-box-token", "refused"];
+    let args = [&["box"], &seams[..], &["--test-box-park-launch", &park_word, "run"]].concat();
+    let mut client = box_call(case, &args, &self::payload(&payload)).start_with_stalling_client();
+    client.read_until("the box parked before the launch", |_| parked.exists());
+    client.stall_after(started_line(&payload).len() + PAST_THE_MARKER);
+    let_go(&park);
+    StalledLaunch { client, payload, pid_file }
+}
+
+/// Checks `outcome`, of the run of `payload`, said the start marker, the two lines of the launch, then `last`.
+fn said_its_launch_lines(outcome: &Outcome, payload: &Value, last: &str) {
+    assert_in_order(
+        &outcome.stderr,
+        &[
+            &started_line(payload),
+            "gate: remote could not give the command a UTF-8 console",
+            "gate: the command runs with the builder session's own token: ",
+            last,
+        ],
+    );
+}
+
+/// Waits until the interrupted-command record of the run of `payload` names its job.
+fn wait_until_recorded(payload: &Value) {
+    let record = command_record(payload);
+    // Unreadable while the box still writes it.
+    wait_until("the interrupted-command record naming the run's job", || {
+        fs::read_to_string(&record).is_ok_and(|text| text.ends_with(&format!(" {}", field(payload, "Job"))))
+    });
+}
+
+/// A client that stops reading after the start marker holds up the launch's lines, and with them a command that has not
+/// started, rather than one that runs with no watch.
+#[test]
+fn a_command_whose_launch_lines_are_unread_does_not_start() {
+    let case = Case::new("box_launch_lines_unread");
+    let StalledLaunch { client, payload, pid_file } = stalled_launch(&case);
+
+    wait_until("the command created in the run's job", || {
+        pid_file.exists() || holds_a_process(field(&payload, "Job"))
+    });
+    let ran_ahead = ran_ahead(&pid_file);
+    let outcome = client.finish_read();
+
+    assert!(!ran_ahead, "the command waits for its launch lines to be read: {outcome:?}");
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    said_its_launch_lines(&outcome, &payload, "the command ran");
+}
+
+/// A box killed while its launch lines block leaves the suspended command behind, so the record that names its job is
+/// written before them.
+#[test]
+fn a_box_waiting_to_say_its_launch_lines_has_recorded_its_command() {
+    let case = Case::new("box_launch_lines_recorded");
+    let StalledLaunch { client, payload, pid_file } = stalled_launch(&case);
+
+    wait_until("the command created in the run's job", || holds_a_process(field(&payload, "Job")));
+    wait_until_recorded(&payload);
+    let outcome = client.finish_read();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    said_its_launch_lines(&outcome, &payload, "the command ran");
+    assert!(pid_file.exists(), "the command ran once its lines were read: {outcome:?}");
+    assert!(!command_record(&payload).exists(), "the ended command's record is gone: {outcome:?}");
+}
+
+#[test]
+fn a_stop_while_the_launch_lines_are_unread_starts_nothing_and_leaves_no_record() {
+    let case = Case::new("box_launch_lines_stopped");
+    let StalledLaunch { client, payload, pid_file } = stalled_launch(&case);
+    // Written after the first look at the stop signal, so the stop is for the look after the lines to find.
+    wait_until_recorded(&payload);
+
+    let stopped = gate_box(&case, "stop", &self::payload(&payload), None);
+    let outcome = client.finish_read();
+
+    assert_eq!(stopped.code, Some(0), "{stopped:?}");
+    assert_eq!(outcome.code, Some(1), "a stop before the command starts fails the run: {outcome:?}");
+    said_its_launch_lines(&outcome, &payload, &stopped_line_for(field(&payload, "Job")));
+    assert!(!command_record(&payload).exists(), "no interrupted-command record: {outcome:?}");
+    assert!(
+        !Path::new(&format!("{}.ran", field(&payload, "Work"))).exists(),
+        "no ran record: {outcome:?}"
+    );
+    assert!(!pid_file.exists(), "the command never ran: {outcome:?}");
+}
+
+/// Whether the job `job` exists and holds a process.
+fn holds_a_process(job: &str) -> bool {
+    OpenedJob::open_to_list(job)
+        .expect("the job can be looked for")
+        .is_some_and(|job| !job.process_ids().expect("the job's processes are listed").is_empty())
 }
 
 #[test]

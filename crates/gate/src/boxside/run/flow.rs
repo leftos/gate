@@ -231,8 +231,8 @@ pub(super) struct One<'w> {
     pub(super) place: &'w Path,
     pub(super) timeout: Option<u64>,
     pub(super) of: Of,
-    /// Whether the interrupted-command record ([`command_record`]) is written once the command's job exists and just
-    /// before the command is resumed, so only a command that can be running has one.
+    /// Whether the interrupted-command record ([`command_record`]) is written once the command is in its job, before the
+    /// box says anything of the launch, so a command left behind, suspended or running, has one.
     pub(super) recorded: bool,
 }
 

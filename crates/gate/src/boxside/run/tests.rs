@@ -7,19 +7,21 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 
+use super::launching::resumed;
 use super::{
-    BackGit, CLOSED_STATUS, DesktopTake, GIT_CONFIG_COUNT, GODOT_PATH, Look, Of, One, PATH_VARIABLE, Payload, Request, SHARING_VIOLATION,
-    STARTING_COMMAND, StopSignal, UE_ROOT, WorkGit, before_the_job, client_gone, command_spent, command_variables, gap_spent, handed_job, is_cut,
-    look, prepared, remaining_budget, resolved_command, with_git_bin_first, with_path_first, with_safe_directory, with_unreal, without_engine,
-    written_retrying,
+    BackGit, Beat, CLOSED_STATUS, DesktopTake, GIT_CONFIG_COUNT, GODOT_PATH, Look, Of, One, PATH_VARIABLE, Payload, Request, SHARING_VIOLATION,
+    STARTING_COMMAND, StopSignal, UE_ROOT, WorkGit, before_the_job, client_gone, command_record, command_spent, command_variables, gap_spent,
+    handed_job, is_cut, look, prepared, ran_record, remaining_budget, resolved_command, with_git_bin_first, with_path_first, with_safe_directory,
+    with_unreal, without_engine, written_retrying,
 };
-use gate_args::{EnvRefusal, env_refusal};
+use gate_args::{BoxSeams, EnvRefusal, env_refusal};
+use gate_win32::{EnvironmentBlock, Job, Launch, LaunchOutput, StoppableProcess};
 use gate_wire::{EngineKind, engine_env_name_refused};
 
 use crate::boxside::forward::{ClientGone, OutputLock};
@@ -700,4 +702,88 @@ fn a_prepared_command_carries_the_callers_env_pairs() {
         "the caller's pair is in the environment: {:?}",
         console.take_notes()
     );
+}
+
+/// How long the refused-resume cases wait for a terminated command to end before they call it hung.
+const END_GUARD: Duration = Duration::from_secs(600);
+
+/// Calls [`resumed`] for the work folder `work` on a command its job's terminate ended while it was suspended, so its
+/// resume is refused, its interrupted-command record written.
+#[expect(clippy::expect_used, reason = "a case that cannot make or end its command must fail loudly")]
+fn resume_refused(work: &str) {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is set"));
+    let suspended = Launch {
+        application: system.join(r"System32\cmd.exe"),
+        command_line: "cmd.exe /d /c exit 0".encode_utf16().collect(),
+        directory: system,
+        environment: EnvironmentBlock::new(std::env::vars_os()).expect("the block is built"),
+        output: LaunchOutput::Pipes,
+        priority: None,
+    }
+    .start_suspended()
+    .expect("the command is created");
+    let name = format!(r"Local\gate-test-refused-resume-{}-{}", std::process::id(), suspended.pid());
+    let job = Job::create(&name).expect("the job is made");
+    suspended.assign(&job).expect("the command goes in its job");
+    let process = StoppableProcess::open(suspended.pid())
+        .expect("the command is looked for")
+        .expect("the suspended command is there");
+    job.terminate(1).expect("the job is terminated");
+    assert!(process.wait(END_GUARD).expect("the command can be waited for"), "the command ended");
+    let record = command_record(work);
+    fs::write(&record, "a start and a job").expect("the interrupted-command record is made");
+    let event = gate_win32::NamedEvent::create_new_manual(&format!("{name}-stopped")).expect("the stop signal is made");
+    let (lock, gone, seams) = (OutputLock::default(), ClientGone::default(), BoxSeams::default());
+    let beat = Beat {
+        lock: &lock,
+        gone: &gone,
+        pump: None,
+        seams: &seams,
+        stop: StopSignal::sharing(&event, &name, &Rc::new(Cell::new(false))),
+        adjusted: Cell::new(None),
+        started: Instant::now(),
+        admitted: None,
+        load_said: Cell::new(false),
+    };
+    let mut console = Console::new();
+
+    let refused = resumed(suspended, Some(&record), work, &beat, &mut console);
+
+    let refused = refused.map(|running| running.pid()).map_err(|error| error.to_string());
+    assert!(
+        refused.as_ref().is_err_and(|why| why.contains("resume the command")),
+        "the ended command's resume is refused: {refused:?}"
+    );
+    assert!(!Path::new(&record).exists(), "no interrupted-command record of a command that never ran");
+    assert!(console.take_notes().is_empty(), "nothing is said");
+}
+
+/// The path of a work folder of its own for the test `test`, beside which its records lie.
+#[expect(clippy::expect_used, reason = "a scratch folder that is not Unicode must fail loudly")]
+fn scratch_work(test: &str) -> String {
+    scratch_record(test)
+        .with_extension("")
+        .to_str()
+        .expect("the scratch folder is Unicode")
+        .to_owned()
+}
+
+#[test]
+fn a_refused_resume_takes_back_the_ran_record_it_wrote() {
+    let work = scratch_work("refused-resume-new");
+
+    resume_refused(&work);
+
+    assert!(!Path::new(&ran_record(&work)).exists(), "the folder has run nothing");
+}
+
+#[test]
+#[expect(clippy::expect_used, reason = "a test that cannot make or read its record must fail loudly")]
+fn a_refused_resume_leaves_an_older_ran_record_as_it_was() {
+    let work = scratch_work("refused-resume-older");
+    fs::write(ran_record(&work), "an older start").expect("the older record is made");
+
+    resume_refused(&work);
+
+    assert_eq!(fs::read_to_string(ran_record(&work)).expect("the older record stands"), "an older start");
 }

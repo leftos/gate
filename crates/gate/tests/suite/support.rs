@@ -1,7 +1,7 @@
 //! The harness: a [`Case`] with its own state root, the programs under test, and order-only assertions.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, PipeWriter, Read, Write};
 use std::net::Ipv4Addr;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, RawHandle};
@@ -320,6 +320,26 @@ pub fn start_with_stdin(mut command: Command) -> (Running, ChildStdin) {
     command.stdin(Stdio::piped());
     let mut running = gathered(command);
     let stdin = running.child.stdin.take().expect("stdin is piped");
+    (running, stdin)
+}
+
+/// Starts `command` as [`start_with_stdin`] does, but for its stderr, which it writes to `stderr`, a pipe the case reads
+/// itself: none of it is in the outcome.
+pub fn start_with_stderr_to(mut command: Command, stderr: PipeWriter) -> (Running, ChildStdin) {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr);
+    let stop_tree = stop_tree_of(&command);
+    let journal = journal_mark_of(&command);
+    let mut child = command.spawn().expect("the program starts");
+    let stdin = child.stdin.take().expect("stdin is piped");
+    let (stdout, reader) = gather(child.stdout.take().expect("stdout is piped"));
+    let running = Running {
+        child,
+        stdout,
+        stderr: Buffer::default(),
+        readers: vec![reader],
+        stop_tree,
+        journal,
+    };
     (running, stdin)
 }
 

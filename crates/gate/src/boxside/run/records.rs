@@ -54,9 +54,10 @@ fn retried<T>(mut step: impl FnMut() -> io::Result<T>, mut between: impl FnMut()
     }
 }
 
-/// The interrupted-command record of the work folder `work`, `{work}.command`: `{UTC start} {job}`, written just before
-/// a command starts and removed only once it ended without its run being cut ([`removed_if_clean`]), so a record
-/// found by a later run is of a command that was ended mid-run, whose leftovers that run clears
+/// The interrupted-command record of the work folder `work`, `{work}.command`: `{UTC start} {job}`, written once a
+/// command is in its job, still suspended, and removed only when it never ran ([`unstarted_record_removed`]) or once it
+/// ended without its run being cut ([`removed_if_clean`]). So a record found by a later run is of a command that was
+/// ended mid-run, or whose box died before it let it run, and that run clears what it left
 /// ([`WorkGit::cleared_interrupted`]).
 pub(in crate::boxside) fn command_record(work: &str) -> String {
     format!("{work}{COMMAND_SUFFIX}")
@@ -70,38 +71,40 @@ pub(super) fn ceiling_record(work: &Path) -> PathBuf {
     PathBuf::from(record)
 }
 
-/// Writes the interrupted-command record `record` for a command of the job `job` starting now, flushed to the disk,
-/// tried again while another process holds it ([`retried`]).
+/// Writes the interrupted-command record `record` for a command suspended in the job `job`, flushed to the disk, tried
+/// again while another process holds it ([`retried`]).
 pub(super) fn written_command_record(record: &str, job: &str) -> io::Result<()> {
     let text = format!("{} {job}", boot::round_trip(jiff::Timestamp::now()));
     retried(|| tools::write_record_synced(record, &text), || thread::sleep(WARM_WRITE_WAIT))
 }
 
 /// The ran record of the work folder `work`, `{work}.ran`: the UTC start, in RFC 3339, of the first command of a run or
-/// a warm-up started in the folder since it was laid out, written once it started ([`ran_written`]) and removed with
-/// the warm record when a run lays the folder out again or a tree in it is made anew ([`WorkGit::lay_out`],
-/// [`preflight::ready_tree`]). The preflight says the folder new while no plain file is at its ran record, as no
-/// command has started there, so a folder a run laid out for a command that never started stays new until a command
-/// starts in it.
+/// a warm-up started in the folder since it was laid out, written just before the command is resumed ([`ran_written`]),
+/// taken back when that resume fails, and removed with the warm record when a run lays the folder out again or a tree
+/// in it is made anew ([`WorkGit::lay_out`], [`preflight::ready_tree`]). The preflight says the folder new while no
+/// plain file is at its ran record, as no command has started there, so a folder a run laid out for a command that
+/// never started stays new until a command starts in it.
 pub(in crate::boxside) fn ran_record(work: &str) -> String {
     format!("{work}{RAN_SUFFIX}")
 }
 
-/// Writes the ran record of the work folder `work` ([`ran_record`]) for a command that just started, unless a plain
-/// file is there already, as the warm record
-/// is written ([`tools::write_record_file`]), tried again while another process holds it ([`retried`]). A write that
-/// fails is said under the box's output lock and changes nothing else: the command runs on, and the next preflight
-/// says the folder new once more.
-pub(super) fn ran_written(work: &str, beat: &Beat<'_>, console: &mut Console) {
+/// Writes the ran record of the work folder `work` ([`ran_record`]) for a command about to be resumed, unless a plain
+/// file is there already, as the warm record is written ([`tools::write_record_file`]), tried again while another
+/// process holds it ([`retried`]). A write that fails is said under the box's output lock and changes nothing else: the
+/// command runs all the same, and the next preflight says the folder new once more. Whether this call made the record,
+/// one a failed write left part way included, for the caller to remove when the command never runs.
+pub(super) fn ran_written(work: &str, beat: &Beat<'_>, console: &mut Console) -> bool {
     let record = ran_record(work);
+    let stands = || fs::symlink_metadata(&record).is_ok_and(|metadata| metadata.is_file());
     // Written once: a folder that has run keeps its record, so a warm folder's runs cost no write.
-    if fs::symlink_metadata(&record).is_ok_and(|metadata| metadata.is_file()) {
-        return;
+    if stands() {
+        return false;
     }
     let start = boot::round_trip(jiff::Timestamp::now());
     let written = retried(|| tools::write_record_file(&record, &start), || thread::sleep(WARM_WRITE_WAIT));
     // Said when it fails; the command's run stands.
     let _ = record_step(written, "write", &record, beat, console);
+    stands()
 }
 
 /// Whether the command whose wait just ended with an exit ended clean: the run's stop signal unset when read now, as a
@@ -246,8 +249,9 @@ pub(in crate::boxside) fn record_failed(what: &str, record: &str, error: &io::Er
     FAILED_STATUS
 }
 
-/// Removes the interrupted-command record `record` of a command that was never resumed, so no later run takes it for
-/// one ended mid-run; a removal that fails is said ([`record_failed`]) and changes nothing else.
+/// Removes the record `record` of a command that never ran, its interrupted-command record, so no later run takes it
+/// for one ended mid-run, or the ran record its run wrote; a removal that fails is said
+/// ([`record_failed`]) and changes nothing else.
 pub(in crate::boxside) fn unstarted_record_removed(record: &str, beat: &Beat<'_>, console: &mut Console) {
     if let Err(error) = preflight::remove_entry(Path::new(record)) {
         // Said; the run's own failure is its answer.

@@ -5566,13 +5566,17 @@ Built verbs:
 
   The warm record is removed before a warm-up's first command, when a run finds the layout changed (before `changing` is written) and when the work folder is missing and the run makes it, so it never outlives the folder state it describes. The preflight reads it without taking the lock, sharing reading, writing and deletion.
 
-  The ran record `<Work>.ran` holds one RFC 3339 UTC time (for example `2026-10-29T12:34:56.1234567Z`, no line end): when a command was first started in the folder. A run or a warm-up writes it once its command has started (after the launch succeeds, and after the resume in a desktop run's hand-off), only when no plain file is at the name already; a command that cannot start leaves none. A failed write says `gate: remote could not write <Work>.ran: <error>` and the command runs on.
+  The ran record `<Work>.ran` holds one RFC 3339 UTC time (for example `2026-10-29T12:34:56.1234567Z`, no line end): when a command was first started in the folder. A run or a warm-up writes it just before it resumes its command, a desktop run's hand-off too, only when no plain file is at the name already.
+
+  A command that cannot start leaves none: a resume that fails takes back a record this run wrote, and an older one stays. A failed write says `gate: remote could not write <Work>.ran: <error>`, and the command is resumed all the same.
 
   It is removed with `.warm` when a tree is made anew (a missing `.git` or `.git\HEAD`) by the lay-out of a run, `inputs` or `lfs`, when a run relays the folder for another layout, and when a run finds the folder missing; a folder at the name is removed rather than refusing the run. The interrupted-command clear leaves it, as a folder a command ran in is not new.
 
-  The interrupted-command record `<Work>.command` holds `{UTC start, round-trip format} {job}`, the job being the run's `Local\gate-remote-{key}-{nonce}` name. The box writes it, flushed to the disk, just before it resumes a command, once the command is in its job, and removes it when the run was not cut. A run is cut when its client went away or its stop signal reads as set; an unreadable stop signal is not a cut.
+  The interrupted-command record `<Work>.command` holds `{UTC start, round-trip format} {job}`, the job being the run's `Local\gate-remote-{key}-{nonce}` name. The box writes it, flushed to the disk, once a command is in its job, still suspended, and removes it when the command never ran or once it ended with its run not cut. A run is cut when its client went away or its stop signal reads as set; an unreadable stop signal is not a cut.
 
-  A command whose launch is refused, or whose record cannot be written, leaves none (a partial one is removed; a write failure says `gate: remote could not write <Work>.command: <error>` and exits 1). A warm-up's command writes one only when none is at the name, and removes only its own. A record found by a later run is therefore of a command that was ended mid-run: killed at its ceiling, or its client lost.
+  A command whose launch is refused, or whose record cannot be written, leaves none (a partial one is removed; a write failure says `gate: remote could not write <Work>.command: <error>` and exits 1). A warm-up's command writes one only when none is at the name, and removes only its own. A resume that fails leaves none either.
+
+  A record found by a later run is therefore of a command that was ended mid-run (killed at its ceiling, or its client lost), or whose box died before it let the command run.
 
   The interrupted-command clear: under the lock, with the work folder held and its layout the run's, a run that finds the record clears what that command left before any tree is readied.
 
@@ -5960,9 +5964,9 @@ Built verbs:
 
   The stop event `<job>-stopped` ([Kernel object names](#kernel-object-names)) is a manual-reset event the run creates, unset, right after it takes the work-folder lock, before the fetch and checkout; one that cannot be created prints `gate: the gate failed while running the command: cannot create the event <job>-stopped: <error>` and exits 1.
 
-  `gate box stop` sets it whether or not the job exists yet (a missing event is silent), then terminates the job when there is one. The run looks at it once just before it creates the job (set: the stop line and exit 1, nothing started), and again after the command is assigned to the job and before it is resumed, on every launch.
+  `gate box stop` sets it whether or not the job exists yet (a missing event is silent), then terminates the job when there is one. The run looks at it once just before it creates the job (set: the stop line and exit 1, nothing started), and again after the command is assigned to the job and before it is resumed, on every launch. A launch in the box's own session looks once more just before the resume, after it has said its launch lines ([the console](#the-box-side)).
 
-  Set means a `stop` came first: the command is ended unstarted, the job is terminated, and the run prints `gate: the gate failed while running the command: the job <name> was stopped before the command started` and exits 1. An event that cannot be read prints `gate: remote cannot read the stop signal of job <name>: <error>; starting the command`, and the command starts.
+  Set means a `stop` came first: the command is ended unstarted, an interrupted-command record already written for it is removed, the job is terminated, and the run prints `gate: the gate failed while running the command: the job <name> was stopped before the command started` and exits 1. An event that cannot be read prints `gate: remote cannot read the stop signal of job <name>: <error>; starting the command`, and the command starts.
 
   The run's job, and the desktop hand-off's, is made with an explicit DACL (`gate_win32::box_job_descriptor`, through `Job::create_secured` and `Job::create_kill_on_close_secured`): SYSTEM and Administrators full access. The box's user gets `JOB_OBJECT_QUERY` only when the box's token is elevated, and full access when it is not, since `gate box stop` and the job-name wait reopen the job as that user and an in-box gate lists the job to judge it.
 
@@ -6497,9 +6501,13 @@ The console: `gate box run` gives the command a UTF-8 console through a donor co
 
 To create the command the box starts a console keeper `cmd.exe` on its own console, so that console stays alive, then takes the output lock, waiting at most 10 s. It leaves its console, attaches to the donor's and sets the input and output code pages to 65001.
 
-It creates the command suspended in the job, without `CREATE_NO_WINDOW`, so the command inherits the donor's console, then checks the stop event and resumes it. It then returns to its own console, the console keeper's, tried again for up to 10 s while the keeper lives, since a console's server may refuse for a moment (`AttachConsole(ATTACH_PARENT_PROCESS)` as the last resort), ends the console keeper, and puts back its standard handles that were not console handles.
+It creates the command suspended in the job, without `CREATE_NO_WINDOW`, so the command inherits the donor's console. With the command still suspended, the box returns to its own console, the console keeper's, tried again for up to 10 s while the keeper lives, since a console's server may refuse for a moment (`AttachConsole(ATTACH_PARENT_PROCESS)` as the last resort), ends the console keeper, and puts back its standard handles that were not console handles.
 
-Before the command starts, a donor that cannot start, an attach or code page that fails, or an output lock not had in 10 s (reason `the box's output is blocked`) does not fail the run: the command runs on the plain hidden console and the box says `gate: remote could not give the command a UTF-8 console (<reason>); running it on the box's default code page`. The line comes after the launch, and only when the launch was not stopped.
+Only once it is home does the box look at the stop event, write the interrupted-command record, say its launch lines, look at the stop event again, write the ran record and resume the command. The launch lines say that the box could not return to its own console, why there is no UTF-8 console, that the command runs with the builder session's own token, and that the stop event cannot be read.
+
+From the resume to the first look of its watch the box writes nothing to the client, so a client that reads nothing holds up a command that has not started, never one running with no ceiling. A console the box cannot return to is said before the first look.
+
+Before the command starts, a donor that cannot start, an attach or code page that fails, or an output lock not had in 10 s (reason `the box's output is blocked`) does not fail the run: the command runs on the plain hidden console and the box says `gate: remote could not give the command a UTF-8 console (<reason>); running it on the box's default code page`. The line is one of the launch lines, said while the command is still suspended, and not when the first look found a stop.
 
 There is no fallback after the command has started and no relaunch: a command that never shows on the console (a GUI program, one that calls `FreeConsole`, a slow starter) runs once.
 
@@ -6523,7 +6531,7 @@ The rules behind the desktop run (GATE-231) that a later change to the helper, t
 - A desktop payload never runs in session 0. The desktop branch is its own function and never reaches the piped launch, the own-token retry or the console donor; a box that cannot get the desktop refuses. The PC's exact-version check keeps an older box, which would ignore the unknown `Desktop` key, from running the command in session 0.
 - A start the helper cannot set up (the hidden desktop, a launch that fails before `CreateProcessW`) sends `setup_failed`, whose `error` field the box's refusal line says, and the helper exits `SetupFailed`; like `child`'s `desktop`, it is at most 256 characters with no control character.
 - A helper's `Failed` is the command's own start failure, so it goes straight to the start marker and `could not start` (127), never through the check for a box job that refuses breakaway: that check asks about the box's own job, which says nothing of a process the helper created.
-- The marker is said after adoption and before the stop look and the resume, which is as safe as saying it before the process exists: a suspended child runs nothing, and what waits in its pipes is forwarded after the marker.
+- The marker is said after adoption and before the stop look and the resume, which is as safe as saying it before the process exists: a suspended child runs nothing, and what waits in its pipes is forwarded after the marker. The box writes the ran record just before the resume and says nothing between the resume and its watch.
 
 **Adopting the child.**
 

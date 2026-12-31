@@ -38,9 +38,10 @@ use crate::boxside::desktop::lines::{DesktopRefusal, Limits, TaskVerdict, could_
 use crate::boxside::desktop::verify::{
     ExpectedHelper, Facts, FileIdentity, HelperFacts, Reported, WrongFact, WrongHelper, sweep_targets, verify, verify_helper,
 };
+use crate::boxside::run::launching::resumed;
 use crate::boxside::run::{
     Beat, Launched, Look, One, Pipes, Prepared, Ran, Request, STARTING_COMMAND, Started, Stopper, box_run_job, command_record, failed, job_made,
-    not_started, ran_written, record_failed, stopped_before_start, unstarted_record_removed, wait_for_path, watch, written_command_record,
+    not_started, record_failed, stopped_before_start, unstarted_record_removed, wait_for_path, watch, written_command_record,
 };
 use crate::boxside::stamping;
 use crate::console::Console;
@@ -194,8 +195,9 @@ enum Exchanged {
 ///
 /// The job is created kill-on-close, so a box that dies ends the command too, and holds the command alone: no console
 /// donor, and no restricted token, as the helper starts the command with the console user's own. The start marker is
-/// said once the command is taken into the job, still suspended, and before the stop signal is looked at; a command
-/// the helper could not create is said after the marker, as a command that could not be started (127).
+/// said once the command is taken into the job, still suspended, and before the stop signal is looked at, and nothing
+/// is said between the command's resume ([`resumed`]) and its watch; a command the helper could not create is said after
+/// the marker, as a command that could not be started (127).
 pub(super) fn hand_off(here: &Here<'_, '_>, console: &mut Console) -> Result<Ran, DesktopEnd> {
     here.beat.hold_lasts(console).map_err(DesktopEnd::Ended)?;
     let program = identity_of(&here.prepared.application).map_err(|error| here.machinery(with_error(PROGRAM_UNREAD, &error), console))?;
@@ -239,15 +241,10 @@ pub(super) fn hand_off(here: &Here<'_, '_>, console: &mut Console) -> Result<Ran
             DesktopEnd::Ended(status)
         })?;
     }
-    let running = suspended.resume().map_err(|error| {
-        if let Some(record) = &record {
-            unstarted_record_removed(record, beat, console);
-        }
-        DesktopEnd::Ended(failed(console, &error.to_string()))
-    })?;
-    ran_written(here.request.work, beat, console);
-    let launched = Launched { running, pipes };
+    let running = resumed(suspended, record.as_deref(), here.request.work, beat, console)
+        .map_err(|error| DesktopEnd::Ended(failed(console, &error.to_string())))?;
     let mut stopper = Stopper { job: &job, armed: true };
+    let launched = Launched { running, pipes };
     let spec = Spec {
         timeout: here.one.timeout,
         hold_left: beat.hold_left(),

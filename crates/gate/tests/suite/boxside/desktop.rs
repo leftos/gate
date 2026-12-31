@@ -12,6 +12,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ReadBack;
+use super::calls::ran_ahead;
 use super::slots::{T, claim, counted, critical, preflight_passes, root_of, set_admitted, timed_out_tag};
 use super::{
     BoxCall, ENGINE_ENV_NAME, GIT_BIN_STAND_IN, IN_BOX_LINE, QUIET_CLIENT_GONE_GUARD, STALE_ENGINE_ENV, adjusted_seconds, assert_took_no_slot,
@@ -835,6 +836,38 @@ fn a_desktop_run_parks_after_the_command_is_adopted_and_before_it_runs() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert_eq!(outcome.stdout, "ran\n", "{outcome:?}");
     ran_its_command(&outcome, &payload);
+}
+
+/// How many bytes past the start marker's line fit in a stalled client's pipe: fewer than any line that follows.
+const PAST_THE_MARKER: usize = 8;
+
+/// A ran record that cannot be written is said before the command starts, so a client that stops reading there holds up
+/// a command that has not started, rather than one that runs with no watch.
+#[test]
+fn a_desktop_command_whose_ran_record_fails_unread_does_not_start() {
+    let case = Case::new("desktop_ran_record_unread");
+    let park = case.folder().join("park");
+    let parked = case.folder().join("park.parked");
+    let pid_file = case.folder().join("pid");
+    let (park_word, pid_word) = (shown(&park), shown(&pid_file));
+    let payload = ready_payload(&case, &[FAKE_TOOL, "pid-to", &pid_word, "err", "the command ran"]);
+    let marker = started_line(&payload);
+    let mut client = desktop_call(&case, &payload, "ok", &["--test-box-park-launch", &park_word]).start_with_stalling_client();
+    // The command's process line comes from a thread of its own, so it is waited for too: it would take the room left.
+    client.read_until("the box parked, the command's process line said", |said| {
+        parked.exists() && said.contains("spawn pid=")
+    });
+    fs::create_dir(format!("{}.ran", field(&payload, "Work"))).expect("a folder is made at the ran record's name");
+    client.stall_after(marker.len() + PAST_THE_MARKER);
+
+    let_go(&park);
+    wait_until("the start marker said", || client.said_more());
+    let ran_ahead = ran_ahead(&pid_file);
+    let outcome = client.finish_read();
+
+    assert!(!ran_ahead, "the command waits for the record's line to be read: {outcome:?}");
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_in_order(&outcome.stderr, &[&marker, "gate: remote could not write ", "the command ran"]);
 }
 
 #[test]
