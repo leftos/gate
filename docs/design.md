@@ -4344,7 +4344,7 @@ A command that names none of those, whose first positional word is a folder that
 
     Its limits are a run's, from the call's `timeout`. `gate warm` makes such a call. A routed run's call of a repo whose warm-up is set up carries `warmth: {"consented": <hash>}` instead, which only words the cold note.
 
-    The run call's end is classed by `warm_end` in `remote/client.rs` and handed back as `RemoteOutcome.warm`. It is warm only on status 0, after the start marker, with the call's last stderr line that is neither a heartbeat nor a protocol line exactly `gate: remote warm {H}` for the `WarmHash` sent. A Ctrl+C is deleted: it leaves no record.
+    The run call's end is classed by `warm_end` in `remote/client/ends.rs` and handed back as `RemoteOutcome.warm`. It is warm only on status 0, after the start marker, with the call's last stderr line that is neither a heartbeat nor a protocol line exactly `gate: remote warm {H}` for the `WarmHash` sent. A Ctrl+C is deleted: it leaves no record.
 
     On the box a warm-up skips `RunOutputs::read`, `back_commit` and `bring_back`, since it brings nothing back and changes no PC worktree state, but it still clears the back refs.
 
@@ -4642,7 +4642,7 @@ A command that names none of those, whose first positional word is a folder that
 
       A held `index.lock` (the file exists, found by `rev-parse --git-path index.lock`) says `gate: commit refused: another git process held the index; nothing was written` instead, never git's advice to delete the lock.
 
-  - **Outputs fetch.** In `remote/outputs.rs` and `remote/client.rs`, after a passing run whose box said an accepted outputs line naming an archive and a passing sync-back.
+  - **Outputs fetch.** In `remote/outputs.rs` and `remote/client/ends.rs`, after a passing run whose box said an accepted outputs line naming an archive and a passing sync-back.
 
     After a failed run it fetches only when the box packed an archive (see the box side), the PC's manifest was built and a glob of the run's outputs names a `TestResults` folder or the run has failure output globs; a failed sync-back that returned a status does not stop it. A failed run whose box said no outputs line or `gate-remote-outputs: 0`, whose manifest was not built, or with neither kind of glob says nothing about outputs.
 
@@ -4912,7 +4912,7 @@ A command that names none of those, whose first positional word is a folder that
 
   Two pre-banner failures of the run call fall back `unreachable`; the sync-back's `ls-remote` and `fetch` are retried the same way, up to three times (four attempts in all), and a call that fails before the banner on all four ends the run with status 1. A connection failure of either that gets past the banner is retried as a transfer after the command (under the sync-back).
 
-  **The watchdog** (`remote/watchdog.rs`, `remote/client.rs`, `remote/client/{limits,watched}.rs`) watches the preflight, the push, the run call, the sync-back's fetch and the outputs fetch by the run's stall window and two limits (the run call's backstop and the transfer ceiling) on three clocks.
+  **The watchdog** (`remote/watchdog.rs`, `remote/client/{run_call,started,limits,watched}.rs`) watches the preflight, the push, the run call, the sync-back's fetch and the outputs fetch by the run's stall window and two limits (the run call's backstop and the transfer ceiling) on three clocks.
 
   The setup (the preflight and the push) is cut at the transfer ceiling, 1800 s whatever `--timeout` says, counted from the attempt's start.
 

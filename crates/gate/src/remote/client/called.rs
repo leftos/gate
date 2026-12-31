@@ -74,7 +74,7 @@ pub(in crate::remote) struct Called {
     pub(super) peak_commit: Option<u64>,
     /// The command's whole exit code the box's last status line on standard error said ([`gate_wire::status_line`]);
     /// `None` when it said none, as for a kill, or a box too old to say it. [`Called::status`] stays ssh's code, which
-    /// keeps only the low byte of the box's exit; only [`status_end`](super::status_end) reads this one, and only where the two agree.
+    /// keeps only the low byte of the box's exit; only [`status_end`](super::ends::status_end) reads this one, and only where the two agree.
     pub(super) whole: Option<u32>,
     /// The bytes its job had written at the last look, for a call whose watch caps them; `None` for any other call, or
     /// when no look succeeded.
