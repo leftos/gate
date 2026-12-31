@@ -502,7 +502,9 @@ A gitignored folder such as `.tmp` may not exist in the builder's copy, so the c
 
 The .NET SDK writes HEAD's commit sha into every assembly's informational version, so any commit, an empty one too, makes every project of a solution compile again, routed or here. A routed commit hook that builds meets a new sha on nearly every run.
 
-One property in the root `Directory.Build.props` keeps the sha out: `<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>`. A project that shows or compares the sha sets it back to `true` for itself, so only that project compiles again.
+Two properties in the root `Directory.Build.props` keep the sha out: `<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>` and `<EnableSourceLink>false</EnableSourceLink>`. With a GitHub remote the SDK also writes the sha into each project's source link file, a compiler input, so the first property alone changes nothing there.
+
+A project that shows or compares the sha sets the first back to `true` for itself, so only that project compiles again. A repo that publishes packages or symbols for others to debug into keeps source link on for its release build.
 
 ## Keeping a killed run's finished work on the builder
 

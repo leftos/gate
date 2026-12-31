@@ -181,6 +181,10 @@
 - [ ] GATE-625 Redact the journal's command field and the kill diagnostics' command lines
 - [ ] GATE-626 Journal the rest of where a run's time went: phase bytes, nested gates, ready time
 - [ ] GATE-627 Read a repo's routing settings from its tracked .gate/, not remote.json
+  - [/] GATE-1455 Read a repo's inputs globs from its tracked .gate/routing.toml
+  - [ ] GATE-1456 Read a repo's outputs and failure outputs from its .gate/routing.toml
+  - [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml
+  - [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml
 - [ ] GATE-633 Give a commit hook gate's heavy fallback build its durations
 - [ ] GATE-639 Test the macOS snapshot from a subfolder and list the repo once per decision
 - [ ] GATE-640 Refuse a macOS builder root holding ':' when remote.json is read
@@ -331,7 +335,6 @@
   - [ ] GATE-1390 Merge two runs' outputs by snapshot time
   - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes
   - [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back
-- [ ] GATE-1331 Ask the other .NET repos to keep the commit sha out of their assemblies
 - [!] GATE-1334 Give the Test-capable Unreal 5.9 a place on the Windows builder that a routed run can choose
 - [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
@@ -343,10 +346,12 @@
 - [!] GATE-1435 Give the Windows builder a fixed 64 GB page file at its next reboot
 - [ ] GATE-1440 Tie outputs-from's whole claim to the output globs it was made under
 - [ ] GATE-1444 Keep files that name this PC's folders out of routed inputs
-- [/] GATE-1445 Start the box's watch before it writes anything about the started command
+- [ ] GATE-1445 Start the box's watch before it writes anything about the started command
   - [ ] GATE-1452 Write nothing to the client between two looks of the Windows box's wait
   - [ ] GATE-1453 Start the Unix box's watch before it writes about the started command
 - [/] GATE-1447 Leave a nothing-back record that stands for a dropped --no-build run over one of another configuration
+- [/] GATE-1459 Let a nothing-back record name every configuration it stands for
+- [ ] GATE-1460 Keep a commit stage from removing globbed inputs in a repo with submodules
 
 ## Cutover sweep
 
@@ -509,7 +514,7 @@
 - [ ] GATE-1395 Split or map the oversized remote, router and suite files agents re-read
   - [ ] GATE-1449 Split docs/design.md by subject, behind the area docs
   - [ ] GATE-1450 Split the suite's remote_client.rs by what the client does
-  - [ ] GATE-1451 Split remote/client.rs by the phases of an attempt
+  - [/] GATE-1451 Split remote/client.rs by the phases of an attempt
 - [ ] GATE-1425 Count the queue and an unreadable claim in an unknown builder's wait
 - [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
 - [ ] GATE-1446 Stop reading -s as a package source in the cross build of dotnet build
