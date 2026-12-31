@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Makes the macOS (Apple-silicon) builder's home mode 0700, and installs its toolchains at pinned versions from official
 # release URLs, its login PATH, its git config, its cargo config (build.incremental = false, so routed cargo runs build
-# without incremental compilation) and the gate's work root, all as the builder user without sudo. A
-# separate System step, run only under sudo with --system, keeps the machine awake, raises the open-file limits, turns
-# on Remote Login and installs the launchd job dev.gate.prune-work, which runs the box's prune of the work root every
+# without incremental compilation) and the gate's work root, and mutes its default sound output, all as the builder
+# user without sudo. A separate System step, run only under sudo with --system, keeps the machine awake, raises the open-file
+# limits, turns on Remote Login and installs the launchd job dev.gate.prune-work, which runs the box's prune of the work root every
 # two hours as the builder user.
 # Two more steps, Homebrew and FFmpeg, need an admin account and change the machine only under --admin.
 #
@@ -662,6 +662,20 @@ step_gate_root() {
     done
 }
 
+# Routed runs of games play sound, and the builder may stand in a room with someone in it. A mute holds until a person
+# or a program changes it, so the step reads it back rather than trusting the set. An output without a mute control
+# (some HDMI displays) reads "missing value".
+step_mute_sound() {
+    local muted
+    osascript -e 'set volume output muted true' || fail 'osascript could not mute the default sound output'
+    muted=$(osascript -e 'output muted of (get volume settings)') || fail 'osascript could not read the volume settings'
+    case "$muted" in
+        true) log 'the default sound output is muted' ;;
+        'missing value') skip 'the default sound output has no mute control: turn its volume down at the device' ;;
+        *) fail "the default sound output is not muted: its muted setting reads '$muted'" ;;
+    esac
+}
+
 maxfiles_plist_path='/Library/LaunchDaemons/limit.maxfiles.plist'
 maxfiles_plist() {
     printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
@@ -974,6 +988,7 @@ step 'Login PATH' step_login_path
 step 'Git config' step_git_config
 step 'Cargo config' step_cargo_config
 step 'Gate work root' step_gate_root
+step 'Mute sound' step_mute_sound
 step 'Playwright 1.65.1 Chromium' step_playwright_1651
 step 'Playwright 1.60.0 Chromium' step_playwright_1600
 step 'Playwright 1.66.1 Chromium' step_playwright_1661

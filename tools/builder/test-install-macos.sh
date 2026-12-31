@@ -3,8 +3,9 @@
 # and FFmpeg steps' dry run, their --admin refusals, the System step's dry run with its prune-job plist (linted where
 # plutil exists), the builder-home parse of dscl's output, the Login PATH block in a temporary HOME, the Cargo config
 # step's build.incremental merge in a temporary CARGO_HOME, the Private home step, the PowerShell startup profile step
-# against a stub pwsh (the profile installed read-only and replaced on rerun, no profile written, no pwsh) and the root
-# refusal. Runs on macOS and in Git Bash.
+# against a stub pwsh (the profile installed read-only and replaced on rerun, no profile written, no pwsh), the Mute sound
+# step against a stub osascript (muted, not muted, no mute control, a set that fails) and the root refusal. Runs on macOS
+# and in Git Bash.
 # Usage: bash tools/builder/test-install-macos.sh
 set -euo pipefail
 
@@ -112,6 +113,7 @@ Login PATH
 Git config
 Cargo config
 Gate work root
+Mute sound
 Playwright 1.65.1 Chromium
 Playwright 1.60.0 Chromium
 Playwright 1.66.1 Chromium
@@ -496,6 +498,58 @@ case_pwsh_profile_no_pwsh() {
     expect rc_is 1 && expect has "$prefix/bin/pwsh is missing: run the PowerShell step first"
 }
 
+osascript_calls="$scratch/osascript-calls"
+
+# Makes $1 a prefix whose bin/osascript logs each call's arguments to $osascript_calls, exits with $3 on the set and
+# answers the read with $2. The call log starts empty.
+osascript_stub() {
+    mkdir -p "$1/bin"
+    printf '%s\n' '#!/usr/bin/env bash' \
+        "printf '%s\\n' \"\$*\" >>'$osascript_calls'" \
+        "case \"\$2\" in" \
+        "    'set volume output muted true') exit $3 ;;" \
+        "    'output muted of (get volume settings)') echo '$2' ;;" \
+        'esac' >"$1/bin/osascript"
+    chmod +x "$1/bin/osascript"
+    rm -f "$osascript_calls"
+}
+
+case_mute_sound() {
+    local prefix="$scratch/p-mute" calls
+    osascript_stub "$prefix" true 0
+    run --prefix "$prefix" --only 'Mute sound'
+    calls=$(printf '%s\n' '-e set volume output muted true' '-e output muted of (get volume settings)')
+    expect rc_is 0 &&
+        expect has 'the default sound output is muted' &&
+        expect has 'OK Mute sound' &&
+        expect [ "$(cat "$osascript_calls")" = "$calls" ]
+}
+
+case_mute_sound_not_muted() {
+    local prefix="$scratch/p-mute-false"
+    osascript_stub "$prefix" false 0
+    run --prefix "$prefix" --only 'Mute sound'
+    expect rc_is 1 &&
+        expect has "FAIL Mute sound: the default sound output is not muted: its muted setting reads 'false'"
+}
+
+case_mute_sound_no_control() {
+    local prefix="$scratch/p-mute-none"
+    osascript_stub "$prefix" 'missing value' 0
+    run --prefix "$prefix" --only 'Mute sound'
+    expect rc_is 0 &&
+        expect has 'SKIP Mute sound: the default sound output has no mute control: turn its volume down at the device'
+}
+
+case_mute_sound_set_fails() {
+    local prefix="$scratch/p-mute-set"
+    osascript_stub "$prefix" true 1
+    run --prefix "$prefix" --only 'Mute sound'
+    expect rc_is 1 &&
+        expect has 'FAIL Mute sound: osascript could not mute the default sound output' &&
+        expect [ "$(cat "$osascript_calls")" = '-e set volume output muted true' ]
+}
+
 # zoa-reference-cli points Playwright at ~/.zoa-ref/browsers itself, so a Chromium in Playwright's default folder leaves its
 # browser tests skipped. The stub uv writes the folder and the version each step hands it.
 case_playwright_zoa_folder() {
@@ -644,6 +698,10 @@ check 'a home that is a link is refused' case_private_home_refuses_a_link
 check 'the PowerShell startup profile step installs the profile read-only, and again on rerun' case_pwsh_profile
 check 'a pwsh that writes no startup profile fails the step and leaves the old one' case_pwsh_profile_not_written
 check 'the PowerShell startup profile step without pwsh fails' case_pwsh_profile_no_pwsh
+check 'the Mute sound step mutes the default output, then reads it back' case_mute_sound
+check 'an output that reads unmuted after the set fails the step' case_mute_sound_not_muted
+check 'an output without a mute control is skipped' case_mute_sound_no_control
+check 'a set that fails fails the step and reads nothing back' case_mute_sound_set_fails
 check "zoa-reference-cli's Playwright steps install into its own browser folder" case_playwright_zoa_folder
 check 'a toolchain step as root is refused' case_root_refused
 check 'a toolchain step beside System under --system as root is refused' case_root_step_beside_system_refused
