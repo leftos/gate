@@ -338,8 +338,10 @@ pub fn sibling_inputs_hashes_paths(root: &Path, id: Option<&str>, key: &str) -> 
 }
 
 /// The carried marker of the work folder `key` on the builder whose id is `id`, `<folder>\<key>.inputs-carried` in its
-/// folder ([`builder_cache_dir`]), beside the inputs hash cache: an empty file, there once an inputs step that carried a
-/// path a command named landed, until a run with no inputs has removed the copies it put.
+/// folder ([`builder_cache_dir`]), beside the inputs hash cache: there from before a single repo's inputs manifest that
+/// names a file is sent, or once a step that carried a path a command named landed, until a run with no inputs has
+/// removed the copies. It holds the line `globs` when the copies are of globbed files alone, and is empty when they may
+/// include a path a command named or a submodule's files.
 #[must_use]
 pub fn inputs_carried_path(root: &Path, id: Option<&str>, key: &str) -> PathBuf {
     builder_cache_dir(root, id).join(format!("{key}.inputs-carried"))

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use gate_inputs::manifest::{refused_path, tree_split};
 use gate_inputs::names::{is_git_s, is_plain_path};
 use gate_router::{CARRIED_INPUT, PAIR_CAPS, escaped, work_folder_key};
-use gate_state::{FallbackReason, v1};
+use gate_state::{FallbackReason, v1, write_text_replacing};
 use gate_win32::Interrupt;
 use gate_wire::layout_text;
 use sha2::{Digest, Sha256};
@@ -125,17 +125,51 @@ impl Tree {
 /// What a landed inputs step does with its work folder's carried marker ([`v1::inputs_carried_path`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Marking {
-    /// Nothing: the step carried no path a command named, or it is a sibling pair's, whose pair inputs marker sweeps
-    /// the paths it carried ([`pair_marked`]).
+    /// Nothing: a single repo's step named no file and carried no path a command named, or it is a sibling pair's, whose
+    /// pair inputs marker sweeps the paths it carried ([`pair_marked`]).
     Leave,
-    /// Writes the marker: a single repo's step carried a path a command named, or an initialized submodule's files.
-    Write,
-    /// Removes the marker and the inputs hash cache: the step was the empty manifest that removed the carried copies.
+    /// Writes the marker for the copies the value names once the step landed: a single repo's step carried a path a
+    /// command named or an initialized submodule's files, or sent globbed files. One that names a file has the marker
+    /// cover those copies before it is sent too ([`carried_marked`]).
+    Write(Stands),
+    /// Removes the marker and the inputs hash cache: the step was the empty manifest that removed the input copies.
     Clear,
     /// Removes the pair inputs marker and every inputs hash cache of the work folder: the step was a sibling pair's
     /// empty manifest, which removed the copies an earlier pair run's inputs put, so the next run with no inputs sends
     /// none.
     Swept,
+}
+
+/// Which copies a work folder's carried marker stands for, told by what it holds ([`standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stands {
+    /// Copies of a path a command named or of a submodule's files, beside any globbed ones: the marker is empty.
+    Carried,
+    /// Copies of globbed files alone: the marker holds the line `globs` ([`GLOBS`]).
+    Globs,
+}
+
+impl Stands {
+    /// What the marker of these copies holds.
+    fn held(self) -> &'static str {
+        match self {
+            Stands::Carried => "",
+            Stands::Globs => GLOBS,
+        }
+    }
+}
+
+/// What the carried marker of copies sent by globs alone holds.
+const GLOBS: &str = "globs\n";
+
+/// Which copies the carried marker at `marker` stands for: one that cannot be read, or holds anything but [`GLOBS`],
+/// counts as an empty one.
+fn standing(marker: &Path) -> Stands {
+    if fs::read(marker).is_ok_and(|held| held == GLOBS.as_bytes()) {
+        Stands::Globs
+    } else {
+        Stands::Carried
+    }
 }
 
 /// What a single repo's run sends for its inputs ([`single`]): the manifest built, or none, with the lines its build
@@ -191,9 +225,13 @@ fn built(asked: &Asked<'_>, finder: &Finder<'_>, carried: &Carried, go_on: &impl
     let merged = with_submodules(asked, &mut picked, carried, go_on)?;
     let Picked { kept, said, marking, .. } = picked;
     let (manifest, line, kept, marking) = if let Some((manifest, line, files)) = merged {
-        (manifest, line, files, Marking::Write)
+        (manifest, line, files, Marking::Write(Stands::Carried))
     } else {
         let (manifest, line) = globbed_manifest(asked, &kept, go_on)?;
+        let marking = match marking {
+            Marking::Leave if !kept.is_empty() => Marking::Write(Stands::Globs),
+            marking => marking,
+        };
         (manifest, line, kept, marking)
     };
     let (digest, _) = sha256_of(line.trim_end_matches('\n').as_bytes()).map_err(|error| Unbuilt::Failed(error.to_string()))?;
@@ -305,7 +343,8 @@ fn said_carried(said: &mut Vec<String>, carried: &Carried, nested: &BTreeMap<Str
 }
 
 /// The files `asked`'s globs choose before any is hashed: the matched files git reports ignored, outside any folder
-/// holding a `.git` of its own; the log-only lines the choice said; and what its landing does with the carried marker.
+/// holding a `.git` of its own; the log-only lines the choice said; and what a path a command named has its landing do
+/// with the carried marker.
 struct Picked {
     kept: Vec<Found>,
     said: Vec<String>,
@@ -378,7 +417,7 @@ fn picked(asked: &Asked<'_>, finder: &Finder<'_>) -> Result<Picked, Unbuilt> {
             .map(|file| format!("gate: inputs: {} is in the snapshot; not sent as an input", escaped(&file.path))),
     );
     let marking = if asked_globs.iter().any(|glob| glob.starts_with(CARRIED_INPUT)) {
-        Marking::Write
+        Marking::Write(Stands::Carried)
     } else {
         Marking::Leave
     };
@@ -1044,7 +1083,7 @@ pub(super) fn run_refused(attempt: &mut Attempt<'_, '_>) -> End {
 
 /// The inputs manifest of `attempt`'s run, its lines logged: its globs' files and its initialized submodules' files
 /// ([`single`]). A run with no input globs and no submodule file carried sends the empty manifest when an earlier run's
-/// carried copies are to be removed ([`emptied`]), else none. A sibling pair's run sends each repo's inputs and its
+/// input copies are to be removed ([`emptied`]), else none. A sibling pair's run sends each repo's inputs and its
 /// initialized submodules' files in its own tree ([`pair_sent`]), to a Windows or a macOS builder alike. A manifest
 /// that cannot be built or is past a cap refuses the route `inputs` before anything is sent.
 pub(super) fn sent(attempt: &mut Attempt<'_, '_>) -> Result<Option<Built>, End> {
@@ -1167,30 +1206,34 @@ fn pair_emptied(attempt: &mut Attempt<'_, '_>, layout: String, trees: &[PairTree
     logged_built(attempt, swept)
 }
 
-/// The empty inputs manifest of a run with no inputs whose work folder holds copies a command's carried paths put, its
+/// The empty inputs manifest of a run with no inputs whose work folder holds input copies an earlier run put, its
 /// carried marker there ([`v1::inputs_carried_path`]): the box's diff, needing nothing, deletes those copies, and
-/// [`send`] removes the marker once it landed. `None` when there is no marker. A digest that cannot be made refuses the
-/// route `inputs`.
+/// [`send`] removes the marker once it landed. `None` when there is no marker, and for a commit stage, which carries
+/// none of its repo's globs, when the marker stands for globbed copies alone ([`standing`]). A digest that cannot be
+/// made refuses the route `inputs`.
 fn emptied(attempt: &mut Attempt<'_, '_>) -> Result<Option<Built>, End> {
     let call = attempt.call;
-    if !v1::inputs_carried_path(call.state_dir, call.builder.id.as_deref(), call.key).exists() {
+    let marker = v1::inputs_carried_path(call.state_dir, call.builder.id.as_deref(), call.key);
+    if !marker.exists() || (call.commit_stage && standing(&marker) == Stands::Globs) {
         return Ok(None);
     }
     let cleared = empty_built(Manifest::default(), Marking::Clear, Vec::new());
     logged_built(attempt, cleared)
 }
 
-/// The log line of a run whose empty manifest removed the copies an earlier run carried.
-const REMOVED: &str = "gate: inputs: removed the carried copies of an earlier run";
+/// The log line of a run whose empty manifest removed the input copies an earlier run put.
+const REMOVED: &str = "gate: inputs: removed the input copies of an earlier run";
 /// The log line of a sibling pair's run whose empty manifest removed the copies earlier runs' inputs put.
 const SWEPT: &str = "gate: inputs: removed the old copies of every tree";
 
-/// Does what the landed inputs step's `marking` says with `attempt`'s work folder's markers: a step that carried a path
-/// a command named writes the carried marker ([`marker_written`]); a sibling pair's manifest naming no file, whose diff
-/// removed every copy an earlier pair run put, removes the pair inputs marker, which a pair manifest naming a file wrote
-/// before it was sent ([`pair_marked`]); a pair's empty manifest sweeps ([`swept_landed`]); the empty manifest that
-/// removed carried copies clears ([`cleared`]). A marker that cannot be written, or a file that cannot be removed, is
-/// said in the log: a later run then sends the empty manifest once fewer, or once more.
+/// Does what the landed inputs step's `marking` says with `attempt`'s work folder's markers: a single repo's step that
+/// named a file or carried a path a command named writes the carried marker as its own kind ([`marker_written`]), over
+/// what stood or was written before the send ([`carried_marked`]); a sibling pair's
+/// manifest naming no file, whose diff removed every copy an earlier pair run put, removes the pair inputs marker, which
+/// a pair manifest naming a file wrote before it was sent ([`pair_marked`]); a pair's empty manifest sweeps
+/// ([`swept_landed`]); the empty manifest that removed input copies clears ([`cleared`]). A marker that cannot be
+/// written, or a file that cannot be removed, is said in the log: a later run then sends the empty manifest once fewer,
+/// or once more.
 fn landed(attempt: &mut Attempt<'_, '_>, built: &Built) {
     let call = attempt.call;
     let id = call.builder.id.as_deref();
@@ -1200,21 +1243,56 @@ fn landed(attempt: &mut Attempt<'_, '_>, built: &Built) {
             removed(attempt, &v1::pair_inputs_path(call.state_dir, id, call.key));
         }
         Marking::Leave => {}
-        Marking::Write => marker_written(attempt, &v1::inputs_carried_path(call.state_dir, id, call.key), "carried marker"),
+        Marking::Write(stands) => marker_written(attempt, &v1::inputs_carried_path(call.state_dir, id, call.key), stands),
         Marking::Clear => cleared(attempt),
     }
 }
 
-/// Writes the empty marker at `marker`, its folder made; else why not.
-fn marker_made(marker: &Path) -> io::Result<()> {
-    marker.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(marker, ""))
+/// Writes the marker at `marker` holding `held`, its folder made, replacing it whole so no reader finds part of one;
+/// nothing when it holds that already. Else why not.
+fn marker_made(marker: &Path, held: &str) -> io::Result<()> {
+    if fs::read(marker).is_ok_and(|now| now == held.as_bytes()) {
+        return Ok(());
+    }
+    write_text_replacing(marker, held)
 }
 
-/// Writes the empty marker at `marker` ([`marker_made`]); one that cannot be written is said in the log, named `what`.
-fn marker_written(attempt: &mut Attempt<'_, '_>, marker: &Path, what: &str) {
-    if let Err(error) = marker_made(marker) {
-        attempt.logged(&format!("gate: inputs: cannot write the {what} {}: {error}", marker.display()));
+/// Makes the carried marker at `marker` cover the copies `stands` names, before they are sent: none, or one standing
+/// for globbed copies alone when `stands` is more, is written as `stands`; one that covers them already is left.
+fn marker_covers(marker: &Path, stands: Stands) -> io::Result<()> {
+    if marker.exists() && standing(marker) == Stands::Carried {
+        return Ok(());
     }
+    marker_made(marker, stands.held())
+}
+
+/// Writes the carried marker at `marker` for the copies `stands` names ([`marker_made`]).
+fn marker_written(attempt: &mut Attempt<'_, '_>, marker: &Path, stands: Stands) {
+    let written = marker_made(marker, stands.held());
+    marker_said(attempt, marker, written);
+}
+
+/// A carried marker at `marker` that could not be written, as `written` says, is said in the log.
+fn marker_said(attempt: &mut Attempt<'_, '_>, marker: &Path, written: io::Result<()>) {
+    if let Err(error) = written {
+        attempt.logged(&format!("gate: inputs: cannot write the carried marker {}: {error}", marker.display()));
+    }
+}
+
+/// Before a single repo's manifest `built` that names a file is sent: makes the carried marker cover its copies
+/// ([`marker_covers`]), so a later run with no inputs removes them even when this run never sees the put land. Nothing
+/// for any other manifest. A marker that cannot be written is said in the log and the run goes on.
+fn carried_marked(attempt: &mut Attempt<'_, '_>, built: &Built) {
+    let Marking::Write(stands) = built.marking else {
+        return;
+    };
+    if built.manifest.files().next().is_none() {
+        return;
+    }
+    let call = attempt.call;
+    let marker = v1::inputs_carried_path(call.state_dir, call.builder.id.as_deref(), call.key);
+    let written = marker_covers(&marker, stands);
+    marker_said(attempt, &marker, written);
 }
 
 /// Before a sibling pair's manifest `built` that names a file is sent: writes the pair inputs marker
@@ -1227,7 +1305,7 @@ fn pair_marked(attempt: &Attempt<'_, '_>, built: &Built) -> Result<(), String> {
     }
     let call = attempt.call;
     let marker = v1::pair_inputs_path(call.state_dir, call.builder.id.as_deref(), call.key);
-    marker_made(&marker).map_err(|error| format!("cannot write the pair inputs marker {}: {error}", marker.display()))
+    marker_made(&marker, "").map_err(|error| format!("cannot write the pair inputs marker {}: {error}", marker.display()))
 }
 
 /// After a sibling pair's empty manifest landed: removes the pair inputs marker and every inputs hash cache of the work
@@ -1243,7 +1321,7 @@ fn swept_landed(attempt: &mut Attempt<'_, '_>) {
     attempt.logged(SWEPT);
 }
 
-/// After the empty manifest that removed an earlier run's carried copies landed: removes the carried marker, the pair
+/// After the empty manifest that removed an earlier run's input copies landed: removes the carried marker, the pair
 /// inputs marker and every inputs hash cache of the work folder ([`key_caches`]), so the next run with no inputs sends
 /// none, and says [`REMOVED`].
 fn cleared(attempt: &mut Attempt<'_, '_>) {
@@ -1296,10 +1374,12 @@ fn unsent_why(unsent: &Unsent) -> String {
 }
 
 /// Sends `inputs`, when the run has some, to the work folder at `location` for the run of `nonce`: the diff call,
-/// then, when the box needs any file, the put of an archive of exactly those, timed in the run's split; a sibling pair's manifest naming a file
-/// writes the pair inputs marker first, one that cannot be written refusing the route `inputs` before any call
-/// ([`pair_marked`]); once it landed, the carried marker is kept as `built` says ([`landed`]). Whether it landed, so the run call carries its digest. A Ctrl+C ends the run. Any other
-/// failure of an empty manifest that removes copies, carried ones ([`Marking::Clear`]) or a sibling pair's old ones
+/// then, when the box needs any file, the put of an archive of exactly those, timed in the run's split. A manifest naming
+/// a file has its marker written first: a sibling pair's writes the pair inputs marker, one that cannot be written
+/// refusing the route `inputs` before any call ([`pair_marked`]); a single repo's makes the carried marker cover its
+/// copies, one that cannot be written said in the log ([`carried_marked`]). Once it landed, the markers are kept as
+/// `built` says ([`landed`]). Whether it landed, so the run call carries its digest. A Ctrl+C ends the run. Any other
+/// failure of an empty manifest that removes copies, input ones ([`Marking::Clear`]) or a sibling pair's old ones
 /// ([`Marking::Swept`]), is said in the log and the run goes on without it, its marker kept so a later run sends it
 /// again; of any other manifest, it refuses the route `inputs`, its reason in the log. An end no inputs call returns
 /// fails the run.
@@ -1325,7 +1405,7 @@ pub(super) fn send(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &s
         }
         Err(Unsent::Ended(End::Interrupted)) => Err(End::Interrupted),
         Err(unsent) if matches!(built.marking, Marking::Clear | Marking::Swept) => {
-            let copies = if built.marking == Marking::Clear { "carried" } else { "old" };
+            let copies = if built.marking == Marking::Clear { "input" } else { "old" };
             let why = unsent_why(&unsent);
             attempt.logged(&format!("gate: inputs: the {copies} copies were not removed: {}", escaped(&why)));
             Ok(false)
@@ -1395,7 +1475,8 @@ fn left_out<'b>(root: &Path, first: &'b Built, anew: Option<&Built>) -> Option<&
         .find(|path| !matches!(fs::symlink_metadata(root.join(path)), Err(error) if error.kind() == io::ErrorKind::NotFound))
 }
 
-/// One try of the send of `built`, `again` for the second, a pair's marker written first ([`pair_marked`]).
+/// One try of the send of `built`, `again` for the second, its marker written first: a pair's ([`pair_marked`]) or a
+/// single repo's ([`carried_marked`]).
 fn tried(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &str, built: Option<&Built>, again: bool) -> Result<Result<(), Unsent>, End> {
     let Some(built) = built else {
         return Ok(Ok(()));
@@ -1403,6 +1484,7 @@ fn tried(attempt: &mut Attempt<'_, '_>, location: &Location, nonce: &str, built:
     if let Err(why) = pair_marked(attempt, built) {
         return Err(refused(attempt, &why));
     }
+    carried_marked(attempt, built);
     let request = Request {
         location,
         nonce,
@@ -1697,7 +1779,7 @@ fn sent_to(attempt: &mut Attempt<'_, '_>, request: &Request<'_>, built: &Built) 
         .map_err(|error| Unsent::Refused(format!("cannot hold {}: {error}", folder.display())))?;
     let needed = diffed(attempt, request, built)?;
     if needed.is_empty() {
-        // The empty manifest that removes carried copies says so once it landed ([`landed`]).
+        // The empty manifest that removes copies says so once it landed ([`landed`]).
         if !matches!(built.marking, Marking::Clear | Marking::Swept) {
             attempt.logged(&format!("gate: {}: {} file(s) unchanged", kind.label(), built.manifest.files().count()));
         }
@@ -2054,8 +2136,8 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        Asked, Built, Caps, End, Marking, PAST_THE_CAP, Pack, PairAsked, PairTree, Single, Unsent, built_pair, carried_form, gitmodules_at,
-        installed_all, made_in_tmp, needed, packed, relative, single,
+        Asked, Built, Caps, End, Marking, PAST_THE_CAP, Pack, PairAsked, PairTree, Single, Stands, Unsent, built_pair, carried_form, gitmodules_at,
+        installed_all, made_in_tmp, marker_covers, marker_made, needed, packed, relative, single,
     };
     use crate::outputs::hash::sha256_of;
     use crate::outputs::walk::Found;
@@ -2068,13 +2150,14 @@ mod tests {
     /// builds (`Attempt::for_tests` and the local transport).
     #[cfg(feature = "test-seams")]
     mod seams {
+        use std::fs;
         use std::path::Path;
         use std::sync::LazyLock;
 
-        use gate_state::StateRoot;
+        use gate_state::{StateRoot, v1};
 
-        use super::super::build_built;
-        use super::{KEY, failure, paths, put, worktree};
+        use super::super::{build_built, sent};
+        use super::{KEY, Marking, failure, paths, put, worktree};
         use crate::remote::client::Attempt;
         use crate::remote::transport::Local;
         use crate::remote::{RemoteCall, Warmth};
@@ -2145,6 +2228,46 @@ mod tests {
             match build_built(&mut attempt, "app/bin/Debug") {
                 Ok(built) => Ok(paths(&built).into_iter().map(str::to_owned).collect()),
                 Err(unbuilt) => Err(failure(Err(unbuilt))),
+            }
+        }
+
+        /// What a run with no inputs sends in a worktree `name` whose carried marker holds `held`, or has none, as a
+        /// commit stage when `commit_stage` says so: what its landing does, and the count of files it names.
+        fn sent_with_marker(name: &str, held: Option<&str>, commit_stage: bool) -> Option<(Marking, usize)> {
+            let root = worktree(name, "state/\n");
+            let (root_text, state, log) = (root.to_string_lossy().into_owned(), root.join("state"), root.join("run.log"));
+            let call = RemoteCall {
+                commit_stage,
+                ..call_in(&root_text, &state, &log)
+            };
+            if let Some(held) = held {
+                let marker = v1::inputs_carried_path(&state, call.builder.id.as_deref(), KEY);
+                fs::create_dir_all(marker.parent().expect("the marker has a folder")).expect("the folder can be made");
+                fs::write(marker, held).expect("the marker can be written");
+            }
+            let transport = Local::new(r"local:C:\builder", None).expect("a local transport");
+            let mut attempt = Attempt::for_tests(&call, &transport);
+
+            let built = sent(&mut attempt);
+
+            assert!(built.is_ok(), "the run goes on");
+            built.ok().flatten().map(|built| (built.marking, built.manifest.files().count()))
+        }
+
+        #[test]
+        fn a_run_with_no_inputs_sends_the_empty_manifest_for_the_marker_standing() {
+            let removal = Some((Marking::Clear, 0));
+            let cases = [
+                ("no-marker", None, false, None),
+                ("empty", Some(""), false, removal),
+                ("globs", Some("globs\n"), false, removal),
+                ("other", Some("something else"), false, removal),
+                ("stage-globs", Some("globs\n"), true, None),
+                ("stage-empty", Some(""), true, removal),
+                ("stage-other", Some("something else"), true, removal),
+            ];
+            for (name, held, commit_stage, expected) in cases {
+                assert_eq!(sent_with_marker(&format!("standing-{name}"), held, commit_stage), expected, "{name}");
             }
         }
 
@@ -2428,6 +2551,85 @@ mod tests {
         );
     }
 
+    /// What the landing of the inputs of `globs` does with the carried marker, in a worktree `name` holding the ignored
+    /// `probe/a.txt` and, when `submodule` says so, an initialized submodule.
+    fn marking_of(name: &str, globs: &[&str], submodule: bool) -> Marking {
+        let root = worktree(name, "probe/\nlogs/\nstate/\n");
+        put(&root, "probe/a.txt", "a");
+        if submodule {
+            with_submodule(&root);
+        }
+        build(&root, globs).map_err(|unbuilt| failure(Err(unbuilt))).expect("built").marking
+    }
+
+    /// A case of [`marking_of`]: its name, the globs, whether there is a submodule, and the marking expected.
+    type MarkingCase<'a> = (&'a str, &'a [&'a str], bool, Marking);
+
+    #[test]
+    fn the_marking_says_which_copies_the_marker_stands_for() {
+        let named = format!("{CARRIED_INPUT}probe/a.txt");
+        let named = named.as_str();
+        let cases: [MarkingCase<'_>; 6] = [
+            ("globs-kept", &["probe/**"], false, Marking::Write(Stands::Globs)),
+            ("globs-unmatched", &["gone/**"], false, Marking::Leave),
+            ("named", &[named], false, Marking::Write(Stands::Carried)),
+            ("named-and-globs", &[named, "probe/**"], false, Marking::Write(Stands::Carried)),
+            ("submodule", &[], true, Marking::Write(Stands::Carried)),
+            ("submodule-and-globs", &["probe/**"], true, Marking::Write(Stands::Carried)),
+        ];
+        for (name, globs, submodule, expected) in cases {
+            assert_eq!(marking_of(&format!("marking-{name}"), globs, submodule), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn before_a_send_the_marker_is_made_to_cover_the_copies() {
+        let cases: [(Option<&str>, Stands, &str); 8] = [
+            (None, Stands::Globs, "globs\n"),
+            (None, Stands::Carried, ""),
+            (Some("globs\n"), Stands::Globs, "globs\n"),
+            (Some("globs\n"), Stands::Carried, ""),
+            (Some(""), Stands::Globs, ""),
+            (Some(""), Stands::Carried, ""),
+            (Some("something else"), Stands::Globs, "something else"),
+            (Some("something else"), Stands::Carried, "something else"),
+        ];
+        let folder = scratch("marker-covers");
+        for (at, (standing, stands, expected)) in cases.into_iter().enumerate() {
+            let marker = folder.join(at.to_string()).join("app.inputs-carried");
+            if let Some(held) = standing {
+                marker_made(&marker, held).expect("the standing marker is written");
+            }
+
+            marker_covers(&marker, stands).expect("the marker is made to cover");
+
+            let held = fs::read_to_string(&marker).expect("the marker is there");
+            assert_eq!(held, expected, "{standing:?} {stands:?}");
+        }
+    }
+
+    #[test]
+    fn a_marker_that_holds_the_text_is_not_written_again() {
+        let marker = scratch("marker-kept").join("state").join("app.inputs-carried");
+        marker_made(&marker, "globs\n").expect("the marker is written");
+        let before = SystemTime::now() - Duration::from_hours(1);
+        let file = fs::File::options().write(true).open(&marker).expect("the marker can be opened");
+        file.set_modified(before).expect("its last write can be set");
+        drop(file);
+        let modified = || {
+            fs::metadata(&marker)
+                .and_then(|held| held.modified())
+                .expect("the marker's last write is read")
+        };
+        let set = modified();
+
+        marker_made(&marker, "globs\n").expect("the marker stands");
+
+        assert_eq!(modified(), set, "the same text is not written again");
+        marker_made(&marker, "").expect("the marker is replaced");
+        assert_eq!(fs::read(&marker).expect("the marker is read"), b"", "another kind replaces it");
+    }
+
     #[test]
     fn a_carried_path_the_exclusions_match_is_neither_sent_nor_missing() {
         let root = worktree("carried-excluded", "*.log\n*.err\n.tmp/\nprobe/\n");
@@ -2468,7 +2670,11 @@ mod tests {
             "the folder's files alone, and a folder that is not there is no failure"
         );
         let built = built.expect("built");
-        assert_eq!(built.marking, Marking::Write, "a carried folder writes the carried marker");
+        assert_eq!(
+            built.marking,
+            Marking::Write(Stands::Carried),
+            "a carried folder writes the carried marker"
+        );
         assert!(
             !built
                 .said
@@ -2651,7 +2857,7 @@ mod tests {
                 "gate: inputs: submodule tools/shared: 2 files sent as inputs",
             ]
         );
-        assert_eq!(built.marking, Marking::Write, "a later run with none removes the copies");
+        assert_eq!(built.marking, Marking::Write(Stands::Carried), "a later run with none removes the copies");
     }
 
     #[test]
@@ -3015,7 +3221,7 @@ mod tests {
 
         assert_eq!(paths(&built), ["tools/shared/tracked.txt"]);
         assert_eq!(built.said, ["gate: inputs: submodule tools/shared: 1 file sent as inputs"]);
-        assert_eq!(built.marking, Marking::Write);
+        assert_eq!(built.marking, Marking::Write(Stands::Carried));
     }
 
     #[test]

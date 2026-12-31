@@ -384,7 +384,7 @@ fn carried_run(case: &Case) {
 }
 
 /// The log line of a run that removed the copies an earlier run carried.
-const REMOVED: &str = "gate: inputs: removed the carried copies of an earlier run";
+const REMOVED: &str = "gate: inputs: removed the input copies of an earlier run";
 
 #[test]
 fn a_run_with_no_inputs_after_a_carried_run_deletes_the_carried_copies() {
@@ -582,11 +582,72 @@ fn a_removal_of_carried_copies_the_box_fails_still_routes_and_keeps_the_marker()
     assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
     let said = log_of(&case, "second.log");
     assert!(
-        has_line(&said, "gate: inputs: the carried copies were not removed: the inputs request is refused"),
+        has_line(&said, "gate: inputs: the input copies were not removed: the inputs request is refused"),
         "{said}"
     );
     assert_eq!(kept_inputs_digest(&steps), None, "the run call carries no inputs digest");
     assert_eq!(carried_markers(&case.root()).len(), 1, "the marker is kept for a later run");
+}
+
+/// Writes the routing file that sends the case's `*tool*` commands to the builder with no input glob for its repo.
+fn unlisted(case: &Case) {
+    let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let routing = json!({ "host": "builder", "slots": 2, "repos": { &repo: ["*tool*"] }, "outputs": { &repo: [] } });
+    write_remote_json(case, &routing.to_string());
+}
+
+/// Runs the case's command with its input glob, which puts the input in the builder's work folder.
+fn globbed_run(case: &Case) {
+    let first = ssh_steps(case, "first", &["ok"; 4]);
+    let sent = finish(client_gate(case, "first.log", &first, &RAN));
+    assert_eq!(sent.code, Some(0), "{sent:?}");
+    assert_eq!(on_builder(case).as_deref(), Some("one"), "the globbed run installed the input: {sent:?}");
+}
+
+#[test]
+fn a_run_whose_inputs_list_became_empty_deletes_the_globbed_copies() {
+    let case = inputs_case("client-inputs-list-emptied");
+    globbed_run(&case);
+    unlisted(&case);
+    let second = run_kept(&case, "second", &["ok", "ok"]);
+
+    let outcome = finish(client_gate(&case, "second.log", &second, &RAN));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(
+        calls(&second),
+        ["preflight", "inputs", "run"],
+        "the diff of an empty manifest alone: {outcome:?}"
+    );
+    assert_eq!(on_builder(&case), None, "the globbed copy is deleted");
+    assert_eq!(carried_markers(&case.root()), Vec::<PathBuf>::new(), "the marker is removed");
+    assert!(has_line(&log_of(&case, "second.log"), REMOVED), "{outcome:?}");
+    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new());
+}
+
+#[test]
+fn a_run_that_still_has_its_globs_sends_no_empty_manifest() {
+    let case = inputs_case("client-inputs-list-kept");
+    globbed_run(&case);
+    let second = run_kept(&case, "second", &["ok", "ok"]);
+
+    let outcome = finish(client_gate(&case, "second.log", &second, &RAN));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&second), ["preflight", "inputs", "run"], "the diff alone: {outcome:?}");
+    assert!(has_line(&log_of(&case, "second.log"), UNCHANGED), "{outcome:?}");
+    assert_ne!(
+        kept_inputs_digest(&second),
+        Some(sha256_hex(br#"{"files":{}}"#)),
+        "the manifest of the input, not the empty one"
+    );
+    assert_eq!(on_builder(&case).as_deref(), Some("one"), "the copy stays");
+    let markers = carried_markers(&case.root());
+    let held: Vec<String> = markers
+        .iter()
+        .map(|marker| fs::read_to_string(marker).expect("the marker can be read"))
+        .collect();
+    assert_eq!(held, ["globs\n"], "the marker says which copies it stands for");
 }
 
 #[test]
@@ -1046,6 +1107,30 @@ fn a_pair_put_whose_landing_is_lost_still_sweeps_once_its_list_is_emptied() {
     );
     assert_eq!(in_tree(&case, &leaf, INPUT), None, "the main repo's copy is swept");
     assert_eq!(in_tree(&case, &name, SIBLING_INPUT.0), None, "and the sibling's");
+    assert_eq!(fallbacks(&events(&case)), ["inputs"], "the second run does not fall back");
+}
+
+#[test]
+fn a_put_whose_landing_is_lost_is_still_removed_once_the_list_is_emptied() {
+    let case = inputs_case("client-inputs-landing-lost");
+    let first = ssh_steps(&case, "first", &["ok", "ok", "truncate 0", "exit 1", "exit 1", "exit 1"]);
+    let lost = finish(client_gate(&case, "first.log", &first, &RAN));
+    assert_eq!(fallbacks(&events(&case)), ["inputs"], "{lost:?}");
+    assert_eq!(
+        on_builder(&case).as_deref(),
+        Some("one"),
+        "the box installed the put the PC lost: {:?}",
+        calls(&first)
+    );
+    unlisted(&case);
+    let second = run_kept(&case, "second", &["ok", "ok"]);
+
+    let outcome = finish(client_gate(&case, "second.log", &second, &RAN));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&second), ["preflight", "inputs", "run"], "the removal's diff, then the run");
+    assert!(has_line(&log_of(&case, "second.log"), REMOVED), "{outcome:?}");
+    assert_eq!(on_builder(&case), None, "the copy is deleted");
     assert_eq!(fallbacks(&events(&case)), ["inputs"], "the second run does not fall back");
 }
 
