@@ -181,7 +181,6 @@
 - [ ] GATE-625 Redact the journal's command field and the kill diagnostics' command lines
 - [ ] GATE-626 Journal the rest of where a run's time went: phase bytes, nested gates, ready time
 - [ ] GATE-627 Read a repo's routing settings from its tracked .gate/, not remote.json
-  - [/] GATE-1455 Read a repo's inputs globs from its tracked .gate/routing.toml
   - [ ] GATE-1456 Read a repo's outputs and failure outputs from its .gate/routing.toml
   - [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml
   - [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml
@@ -349,9 +348,8 @@
 - [ ] GATE-1445 Start the box's watch before it writes anything about the started command
   - [ ] GATE-1452 Write nothing to the client between two looks of the Windows box's wait
   - [ ] GATE-1453 Start the Unix box's watch before it writes about the started command
-- [/] GATE-1447 Leave a nothing-back record that stands for a dropped --no-build run over one of another configuration
-- [/] GATE-1459 Let a nothing-back record name every configuration it stands for
 - [ ] GATE-1460 Keep a commit stage from removing globbed inputs in a repo with submodules
+- [ ] GATE-1462 Hold --no-build runs after builds whose configuration the nothing-back record cannot tell
 
 ## Cutover sweep
 
@@ -514,7 +512,6 @@
 - [ ] GATE-1395 Split or map the oversized remote, router and suite files agents re-read
   - [ ] GATE-1449 Split docs/design.md by subject, behind the area docs
   - [ ] GATE-1450 Split the suite's remote_client.rs by what the client does
-  - [/] GATE-1451 Split remote/client.rs by the phases of an attempt
 - [ ] GATE-1425 Count the queue and an unreadable claim in an unknown builder's wait
 - [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
 - [ ] GATE-1446 Stop reading -s as a package source in the cross build of dotnet build
