@@ -56,7 +56,7 @@ Take the first row that holds, then record the decision with `watch_local.py mar
 | 5b | `matched=yes` and `reason=none` | A matching command stayed here with no reason given. Book it, mark `booked`. |
 | 6 | The command drives this PC's own state: a window, a GPU session, an install into this PC's folders, a rig or measurement of its own processes, a build whose exes are started on this PC by a repo with no `outputs` for them | Mark `local`, the reason as the note. |
 | 7 | The repo is `(no repo)` | No repo owns it. Mark `local`, note `no repo`. |
-| 7a | The repo is not a key of `remote.json`'s `repos` | **Add** one High issue in the project `Remote` for the repo, unless an open one names it, mark `booked`. |
+| 7a | The repo is not a key of `remote.json`'s `repos` | **Add** one issue in the project `Remote` for the repo, labelled `to-place`, unless an open one names it, mark `booked`. |
 | 8 | The shape holds `.tmp/*` | Scratch work. The shape hides the script, so read the name from the journal, and add up `seconds` across every shape of one script, counting the parts of one job (`rerun_a` to `rerun_d`) as one. Look at the script once, whatever its time: if row 6 fits, take it. Else, under 600, mark `local`, note `scratch`; at 600 or more, ask the repo by inbox to run such jobs from `.tmp/routed/<name>/`, one request per repo for all its scripts, and mark `booked`. A script no longer on disk is judged by its arguments. |
 | 9 | The clear-route test below passes | Apply the pattern, mark `routed`. |
 | 10 | Anything else | Book what blocks the route, mark `booked`. |
@@ -75,9 +75,9 @@ A repo that runs a family of scripts with one reason that holds for all of them 
 
 Settle only a reason that holds whatever the command is, best one the repo's own docs state as a rule. "scratch" or "short" says nothing of the next command, so such a shape is marked alone, and so is one of `(no repo)` or `(gone)`, which stand for many folders. Marking a shape of that reason `booked` or `routed` takes the settling back.
 
-**Book by where the work sits.** A change in the caller repo (a tracked wrapper script, an `inputs` or `.gate/stage.toml` declaration) is a repo inbox request to that repo. A change in the gate or a builder is a High GATE issue. One booking covers every shape with the same cause: mark them all with it.
+**Book by where the work sits.** A change in the caller repo (a tracked wrapper script, an `inputs` or `.gate/stage.toml` declaration) is a repo inbox request to that repo. A change in the gate or a builder is a GATE issue. One booking covers every shape with the same cause: mark them all with it.
 
-**A GATE booking is then worked, in this session.** Booking records the cause; it does not finish the shape. Start the issue once the batch is decided, under the usual orchestrator rules, and stop only for what needs the owner or another repo.
+**A GATE booking follows the release fence** (`gate-nextup`, "Plan and tracker"). Breakage, a routed run that fails or falls back where it should not, is High and worked in this session once the batch is decided. Any other cause is booked with `--label to-place` and no priority, and placed by the owner at the checkpoint.
 
 ## The clear-route test
 
@@ -107,7 +107,7 @@ The repo is public. An issue names the repo and the family, never a raw shape, s
 ## Common mistakes
 
 - Marking a shape `local` because routing it needs work. That is `booked`.
-- Reporting a batch of bookings and stopping. A booked GATE issue is worked next.
+- Reporting a batch of bookings and stopping while one of them is breakage. That one is worked next.
 - Adding one exact command when the verb's wildcard is what the repo needs. The next variation would then run here for a week before anyone sees it.
 - Blaming a missing pattern for a run that fell back. `fellBack=` means it matched and was routed; book the fallback.
 - Leaving the watch ended after a report: it does not re-arm itself.

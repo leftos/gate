@@ -16,12 +16,15 @@ linear: gate
 
   Project order, which is the order the queue is worked: `Design`, `gate-state move`, `Local gate`, `Remote`, `Cutover sweep`, `After cutover`, `Backlog` (claude-config's `docs/plans/gate-rust-port.md`, "Steps"). `After cutover` holds the Rust gate's new features (cores hint, learned durations, `--slot auto`), built once GATE-9 has landed.
 - **What the Mac mini runs.** A route sends a repo's tests, format and lint to the Mac mini. A build whose outputs are launched on the PC afterwards stays on the Windows builder or the PC, except that a repo opted in through `crossBuild` may have it go to the Mac as a cross build of one project (`docs/routing-a-repo.md`, "A macOS builder"). On a Windows builder, a routed `dotnet build` of a project brings that project's `bin` back even when the repo's `outputs` list leaves it out (GATE-788).
-- **The routing path goes first by priority, with no fence.** Work that gets a caller repo's runs onto a builder (a repo `remote.json` does not list yet, a command family that still runs here, a failed trial) is an issue in the project `Remote` at High, or Urgent when it breaks a repo's routed runs, so **read queue** works it before anything else.
+- **gate ships versions, and an open release fences the work** ("Releases" below; `~/.claude/docs/plan-operations.md`, "Release fence"). A session works the items of `vNext`, and without asking only one thing more: **breakage**, meaning gate or a repo's routed runs fail today, or a test is flaky. Breakage is booked High or Urgent and joins `vNext` at once.
 
-  While every path item waits on another repo (Blocked, or open on another repo's work), the loop works the rest of the queue in project order; nothing holds other work back.
+  Everything else that turns up (another repo's request, urgent or not, a finding, a pattern a repo would like) is **add**ed with `--label to-place` and no priority, and placed with the owner in the one round at the checkpoint. It is never booked High, since `sync-priority` puts every High issue into `vNext`.
+- **The routing path goes first inside the release.** Work that gets a caller repo's runs onto a builder (a repo `remote.json` does not list yet, a command family that still runs here, a failed trial) is an issue in the project `Remote`. Once the owner has placed it in `vNext` it goes to High, so **read queue** works it before the rest of the release; one that breaks a repo's routed runs is Urgent.
+
+  While every path item waits on another repo (Blocked, or open on another repo's work), the loop works the rest of the release in project order.
 - The port is the owner's top priority. claude-config's CC-212 is its umbrella; the PowerShell gate in `~/.claude/tools/gate/` is frozen to bug fixes, which stay claude-config's.
 - Routing a repo (its builder setup, `remote.json` entry, routing trial and what stays local) follows [docs/routing-a-repo.md](../../../docs/routing-a-repo.md); a trial runs the full command routed once and reruns locally only what failed. A new input glob goes in the repo's own `.gate/routing.toml`, with its consent from `gate remote add repoRouting <repo> inputs`; `remote.json`'s `inputs` stays for a repo without that file.
-- An issue that blocks a caller repo's adoption of remote gates, reported by another repo's agents (a repo inbox request, a trial failure), is created High, or raised to High, without asking the owner: this is the owner's standing ask for that class, which puts it ahead of the rest of the queue.
+- A request of another repo's agents that reports breakage (a healthy run killed, a route that fails, a wrong result) is created High without asking. One that asks for more (a new route, a new option, a repo's adoption) is placed by the owner like any other idea.
 - A steer or a finding the item does not fix gets an **add**, in the project whose files it shares, else in `Backlog`. A change another repo needs (claude-config's launcher, docs or skills; ops-tower's use of `gate-state`) goes as a repo inbox request.
 - Tracker: **triage** as plan-operations says.
 
@@ -41,7 +44,7 @@ A builder reboot is never part of that permission. A session asks the owner with
 
 A change to a builder's toolchains, tools, work root or git config is also made in this repo's `tools/builder/install-toolchains.ps1` in the same item, so a new builder gets the same setup. A change to the machine's provisioning (the private half) still goes to claude-config as a repo inbox note with what changed and the exact commands. The repo-is-public rule still holds: no builder host, address or user goes into a commit or an issue.
 
-The primary goal is remote gates working for every caller repo under `X:\dev` as soon as possible. When ordering, splitting or merging work, prefer whatever routes the next repo soonest, and say the choice in one line.
+The primary goal is remote gates working for every caller repo under `X:\dev` as soon as possible. When ordering, splitting or merging the work of a release, prefer whatever routes the next repo soonest, and say the choice in one line.
 
 Functional work comes before edge cases and hardening. The owner is the gate's only user, so new behaviour and routing more of the callers' work outrank security hardening and fixes for edge cases no caller's run hits today.
 
@@ -59,10 +62,10 @@ Merging is the agents' call too. Once every item under a feature marker has land
 
 Every start arms both watches as soon as this profile is loaded, before anything else in `nextup`'s step 0. They are not pre-loop hooks: a quick start arms them too.
 
-- **Inbox.** Invoke the `monitor-inbox` skill and keep its Monitor armed for the whole run. A request it brings is worked when it arrives, ahead of the queue, not only booked.
+- **Inbox.** Invoke the `monitor-inbox` skill and keep its Monitor armed for the whole run. A request that reports breakage is worked when it arrives, ahead of the queue. Any other is booked with `to-place`, and the sender is told that it waits for a place in a release.
 
   At a context pause, `nextup`'s checkpoint handoff takes the place of the `/handoff monitor-inbox` that skill names.
-- **Local runs.** Invoke the `route-local-runs` skill and arm its watch. Each report is handled ahead of the queue, and the watch is armed again after it.
+- **Local runs.** Invoke the `route-local-runs` skill and arm its watch. Each report is handled ahead of the queue, and the watch is armed again after it. A pattern added to `remote.json` is configuration and done at once; a GATE issue it books follows the fence above.
 
 ## Pre-loop hooks
 
@@ -71,7 +74,7 @@ Every start arms both watches as soon as this profile is loaded, before anything
 
   Compare each with the pins in `tools/builder/install-toolchains.ps1` and `tools/builder/install-macos.sh` and with `dotnet --list-sdks` on each builder over ssh. A channel this PC has and the builders lack counts as behind: a repo with no SDK pin needs this PC's newest major there.
 
-  When a pin or a builder is behind, book the bump High and work it: the pins and their hashes, `tools/builder/test-install-macos.sh` and `docs/routing-a-repo.md` in one commit, then the changed installer step on every builder ("Reinstall"). A fetch that fails is said in one line and skipped. The builders keep SDK 8 while a caller repo still targets `net8.0`.
+  When a pin or a builder is behind, book the bump with `--label ships-when-ready`, which the fence lets through without holding the cut, and work it: the pins and their hashes, `tools/builder/test-install-macos.sh` and `docs/routing-a-repo.md` in one commit, then the changed installer step on every builder ("Reinstall"). A fetch that fails is said in one line and skipped. The builders keep SDK 8 while a caller repo still targets `net8.0`.
 - **Trade testing and Rust lessons with the other projects.** On a full start, run the user-level `conventions-sync` skill once with `--stack testing,rust`, before the queue is read. When it changed anything, `docs/TESTING_CONVENTIONS.md`, `docs/RUST_CONVENTIONS.md` and their `docs/.conventions-sync-<stack>.json` ledgers land on `main` as their own `docs:` commit, staged by name, before the first worktree is cut; the skill commits its side of `~/.claude` itself. The repo is public, so a rule's origin in a private project reads "another project".
 
 ## Gates
@@ -242,7 +245,17 @@ A commit goes through the gate: `-Slot light -TimeoutSeconds 300 -- git commit -
 
 The repo is public: no build-box host, address, ssh user or key, provider name, or personal machine path goes into a commit or a GATE issue.
 
-There is no changelog.
+## Changelog
+
+`CHANGELOG.md` is for people first: plain bullets on what gate does for someone who runs commands through it, with no option, file or crate names but `gate`'s own subcommands. Its last heading in each section, "For agents", lists what a calling session must know: changed options, output lines, exit codes and file formats.
+
+An item that changes what a user or a caller sees adds or folds its bullet in its own commit, under `## Unreleased`. Until 0.2.0 is out that section describes the whole tool, so an item changes the line it makes untrue, or adds one for something new, and takes no "Fixed" bullet. Hardening, tests, docs and refactors take none.
+
+## Releases
+
+A release is a version tag with its notes on GitHub, cut by the repo's `prepare-release` skill. The session runs that skill by itself once `vNext` holds no open issue and nothing is in flight, and asks the owner afterwards to plan the next one.
+
+Between releases this PC and the builders run the latest `main`: "Reinstall" below goes on after each landing that needs it, and is the release step that the test mode and `monitor-inbox`'s Ship mean. Neither of them cuts a version.
 
 ## Reinstall
 
