@@ -6,7 +6,7 @@
 //! names, a line for each user tool its `UserTools` names, the path line when no trusted Git `bin` was found for the
 //! command's `PATH`, and the line of the memory the system has committed.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -2053,16 +2053,19 @@ fn git_ran(
         running: &running,
         forwarders: readers.forwarders,
         watching: Watching::Git,
+        kept: RefCell::default(),
     };
     let mut bound = Bound::new(step);
     let end = waited(&watched, &mut bound, signal.as_ref(), shared, console);
-    let Watched { forwarders, .. } = watched;
+    let Watched { forwarders, kept, .. } = watched;
+    let kept = kept.into_inner();
     let bounded = matches!(end, WaitEnd::Killed(GitEnd::Bound));
     let failure = match end {
         WaitEnd::Exited { code, stopped: false } => {
             let ended = drained(forwarders);
             // Whatever git left running ends with its job, so the readers of the other streams reach their ends.
             drop(job);
+            say_hung(&kept, shared.lock, console);
             let ran = GitOutput {
                 code: code.cast_signed(),
                 stdout: joined(readers.stdout)?,
@@ -2087,6 +2090,7 @@ fn git_ran(
     let hung = if bounded { still_ran(&job, &job_name(step)) } else { Vec::new() };
     let failure = ended(&job, forwarders, failure, step, shared.lock, console);
     say_hung(&hung, shared.lock, console);
+    say_hung(&kept, shared.lock, console);
     Err(failure)
 }
 
@@ -2136,7 +2140,7 @@ fn waited(watched: &Watched<'_>, bound: &mut Bound, signal: Option<&StopSignal<'
     loop {
         let end = watched.wait(
             signal,
-            |_| {
+            || {
                 heartbeat::probe_stderr(shared.lock, shared.gone);
                 if bound.fired() {
                     return Some(GitEnd::Bound);
@@ -2196,8 +2200,12 @@ fn still_ran(job: &Job, name: &str) -> Vec<String> {
     }
 }
 
-/// Says the lines `hung` of [`still_ran`] under `lock`, once the step's job is ended.
+/// Says under `lock`, once the step's job is ended, the lines `hung` of [`still_ran`] or those its wait kept
+/// ([`Watched::kept`]); for none, the lock is not taken, so a reader still behind on it holds nothing up.
 fn say_hung(hung: &[String], lock: &OutputLock, console: &mut Console) {
+    if hung.is_empty() {
+        return;
+    }
     let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
     for line in hung {
         stamping::err(console, line);
@@ -2362,6 +2370,7 @@ fn sdks(limit: Duration, drain: Duration) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write as _};
     use std::os::windows::fs::OpenOptionsExt;
@@ -2706,6 +2715,7 @@ mod tests {
             running: &running,
             forwarders: readers.forwarders,
             watching: Watching::Git,
+            kept: RefCell::default(),
         };
 
         let mut bound = Bound {

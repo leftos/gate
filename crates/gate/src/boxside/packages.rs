@@ -14,6 +14,7 @@
 //! output fails. An install that fails or cannot start refuses the run with status 75, as a failed tool restore does, so
 //! the gate falls back to a local run.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -615,16 +616,22 @@ fn install(request: &Request<'_>, lockfile: &Lockfile<'_>, key: &str, beat: &Bea
         running: &running,
         forwarders,
         watching: Watching::Packages,
+        kept: RefCell::default(),
     };
     // No ceiling watches the install, so no kill ends its wait.
-    Ok(match watched.wait(Some(&beat.stop), |_| None::<Infallible>, console) {
-        WaitEnd::Failed { status, .. } => Installed::Ended(status),
+    Ok(match watched.wait(Some(&beat.stop), || None::<Infallible>, console) {
+        WaitEnd::Failed { status, .. } => {
+            Watched::say_kept(&watched.kept.take(), console);
+            Installed::Ended(status)
+        }
         WaitEnd::ClientGone => Installed::Ended(watched.client_gone(console)),
         WaitEnd::Exited { stopped: true, .. } => Installed::Ended(stopped(watched, beat.lock, console)),
         WaitEnd::Exited { code, stopped: false } => {
             let took = started.elapsed();
+            let kept = watched.kept.take();
             let drained = watched.drained(console);
             end_job(&job, console);
+            Watched::say_kept(&kept, console);
             match drained {
                 Ok(()) => {
                     let place = if key == "." { String::new() } else { format!(" in {}", escaped(key)) };
@@ -714,6 +721,7 @@ fn start(
 fn stopped(watched: Watched<'_>, lock: &OutputLock, console: &mut Console) -> u32 {
     let ending = terminate_and_wait(watched.job);
     watched.forwarders.drain(DRAIN);
+    Watched::say_kept(&watched.kept.into_inner(), console);
     said_stopped(watched.job, ending, lock, console)
 }
 

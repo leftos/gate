@@ -176,8 +176,8 @@ impl Ending {
 /// Ends every process of `job` with [`STOPPED`], again on every look, and looks every [`POLL`] for at most
 /// [`STOP_WAIT`] until it holds none, so a process that joins the job late is ended within one look; how many it
 /// still holds. Only the first terminate's failure fails the wait: a later one is kept in the [`Ending`] and the wait
-/// goes on counting. Shared by a stop and a run whose client closed the connection, which stops the job through the
-/// handle it holds, never one opened by name.
+/// goes on counting. Shared by a stop and by every kill ([`end_for_kill`]), which stops the job through the handle it
+/// holds, never one opened by name.
 pub(crate) fn terminate_and_wait(job: &impl StoppableJob) -> io::Result<Ending> {
     let started = Instant::now();
     job.terminate(STOPPED)?;

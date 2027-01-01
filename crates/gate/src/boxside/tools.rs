@@ -20,6 +20,7 @@
 //! A run whose `PreRestore` restores a framework override runs those words the same way, in the sent restore's job
 //! ([`update_pre`]); one that fails refuses the run `tools`, so the PC runs the command itself.
 
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fs;
@@ -208,8 +209,9 @@ enum Restored {
 
 /// How the restore's `dotnet`, once started, ended ([`ran`]).
 enum Ran {
-    /// It exited with `code` after `took`, its output drained.
-    Exited { code: u32, took: Duration },
+    /// It exited with `code` after `took`, its output drained. `kept` are the lines its wait had to say
+    /// ([`Watched::kept`]), unsaid: its job is ended first, and an `emptied` restore's is [`restore`]'s to end.
+    Exited { code: u32, took: Duration, kept: Vec<String> },
     /// The box could not wait for it: the status to answer, its line already said.
     Unwatched(u32),
     /// A stop or a client that closed the connection ended it, its job ended and waited for: the status to answer, its
@@ -290,7 +292,9 @@ fn restore(request: &Request<'_>, place: &Path, one: &OneRestore<'_>, beat: &Bea
     let _stopper = Stopper { job: &job, armed: true };
     let ran = ran(&launch, one, &job, beat, console);
     let left = one.emptied && !matches!(ran, Ok(Ran::Ended(_))) && !emptied(&job, beat, console);
-    if let Ok(Ran::Exited { took, .. }) = &ran {
+    if let Ok(Ran::Exited { took, kept, .. }) = &ran {
+        // The job is ended by now, so a client that takes no more output cannot keep what dotnet left in it alive.
+        Watched::say_kept(kept, console);
         // Said after the restore's own output and before any line saying it failed.
         stamping::err(console, &format!("gate: {} took {:.1} s", one.called, took.as_secs_f64()));
     }
@@ -324,19 +328,27 @@ fn ran(launch: &PipedLaunch, one: &OneRestore<'_>, job: &Job, beat: &Beat<'_>, c
         running: &running,
         forwarders,
         watching: Watching::Restore,
+        kept: RefCell::default(),
     };
     // No ceiling watches the restore, so no kill ends its wait.
-    Ok(match watched.wait(Some(&beat.stop), |_| None::<Infallible>, console) {
-        WaitEnd::Failed { status, .. } => Ran::Unwatched(status),
+    Ok(match watched.wait(Some(&beat.stop), || None::<Infallible>, console) {
+        WaitEnd::Failed { status, .. } => {
+            Watched::say_kept(&watched.kept.take(), console);
+            Ran::Unwatched(status)
+        }
         WaitEnd::ClientGone => Ran::Ended(watched.client_gone(console)),
         WaitEnd::Exited { stopped: true, .. } => Ran::Ended(stopped(watched, beat.lock, console)),
         WaitEnd::Exited { code, stopped: false } => {
             let took = started.elapsed();
+            let kept = watched.kept.take();
             let drained = watched.drained(console);
             end_unless_emptied(one, job, console);
             match drained {
-                Ok(()) => Ran::Exited { code, took },
-                Err(status) => Ran::Ended(status),
+                Ok(()) => Ran::Exited { code, took, kept },
+                Err(status) => {
+                    Watched::say_kept(&kept, console);
+                    Ran::Ended(status)
+                }
             }
         }
     })
@@ -371,6 +383,7 @@ fn emptied(job: &Job, beat: &Beat<'_>, console: &mut Console) -> bool {
 fn stopped(watched: Watched<'_>, lock: &OutputLock, console: &mut Console) -> u32 {
     let ending = terminate_and_wait(watched.job);
     watched.forwarders.drain(DRAIN);
+    Watched::say_kept(&watched.kept.into_inner(), console);
     said_stopped(watched.job, ending, lock, console)
 }
 

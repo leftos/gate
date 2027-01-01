@@ -1,5 +1,6 @@
 //! Watching a started command to its end: the wait on its process, its output readers and the job it left.
 
+use std::cell::RefCell;
 use std::io;
 use std::sync::Arc;
 
@@ -10,9 +11,9 @@ use gate_wire::stamp::Tag;
 use crate::boxside::ceiling::Ceiling;
 use crate::boxside::forward::{DRAIN, Forwarders};
 use crate::boxside::preflight;
-use crate::boxside::run::{Beat, CLOSED_STATUS, FAILED_STATUS, Launched, Of, StopSignal, WAIT_STEP, end_job, failed};
+use crate::boxside::run::{Beat, CLOSED_STATUS, FAILED_STATUS, Launched, Look, Of, StopSignal, WAIT_STEP, failed};
 use crate::boxside::stamping;
-use crate::boxside::stop::{Ending, end_for_kill, terminate_and_wait};
+use crate::boxside::stop::{Ending, STOPPED, end_for_kill, terminate_and_wait};
 use crate::console::Console;
 use crate::remote::{CpuUsed, cpu_line, peak_commit_line, status_line};
 use crate::resolve::{self, Environment};
@@ -86,12 +87,13 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
         running: &running,
         forwarders,
         watching: Watching::Command,
+        kept: RefCell::default(),
     };
     beat.watch(job, wsl);
     // No stop is looked for: a stop ends the command through its job, and the status it ends with passes.
     let waited = watched.wait(
         None,
-        |_| {
+        || {
             let kill = ceiling.as_mut()?.look()?;
             ceiling.take().map(|ceiling| (kill, ceiling))
         },
@@ -249,12 +251,21 @@ fn end_what_it_left(job: &Job, keep: &[u32], console: &mut Console) {
     if let Ok(root) = resolve::root(None, &Environment::from_process()) {
         end_leftovers(job, &root.root, keep, console);
     } else {
+        // Ended before anything is said, so a client that takes no more output cannot keep the job alive.
+        let ended = job.terminate(STOPPED);
         stamping::err(
             console,
             "gate: cannot end the run's job: the box's state root cannot be resolved; ending the whole job",
         );
-        end_job(job, console);
+        if let Err(error) = ended {
+            stamping::err(console, &unterminated(job, &error));
+        }
     }
+}
+
+/// The line saying the job of a process could not be terminated, for `error`.
+fn unterminated(job: &Job, error: &io::Error) -> String {
+    format!("gate: and could not terminate the job {}: {error}", job.name())
 }
 
 /// Which process the box watches, as its lines name it.
@@ -306,6 +317,9 @@ pub(in crate::boxside) struct Watched<'a> {
     pub(in crate::boxside) running: &'a Running,
     pub(in crate::boxside) forwarders: Forwarders,
     pub(in crate::boxside) watching: Watching,
+    /// The lines the wait had to say, unsaid: each ending says them ([`Watched::say_kept`]) once the job is ended and its
+    /// output drained.
+    pub(in crate::boxside) kept: RefCell<Vec<String>>,
 }
 
 /// How the wait for a watched process's main process ended, a look for a kill finding a `K`.
@@ -323,14 +337,23 @@ pub(in crate::boxside) enum WaitEnd<K> {
 }
 
 impl Watched<'_> {
+    /// Says the lines a wait kept ([`Watched::kept`]), once its process's job is ended and its output drained.
+    pub(in crate::boxside) fn say_kept(kept: &[String], console: &mut Console) {
+        for line in kept {
+            stamping::err(console, line);
+        }
+    }
+
     /// Waits for the main process to exit, looking every [`WAIT_STEP`] whether the client is still there and, when
     /// `stop` is given, whether a stop came: a stop terminates the job, so the main process exits and the wait sees it,
     /// and is looked at once more as it exits, so a stop that ended the job before the box looked counts too. Each look
-    /// while the process runs also asks `look` for a kill, which ends the wait.
+    /// while the process runs also asks `look` for a kill, which ends the wait. Nothing is written between two looks,
+    /// so a client that takes no more output cannot hold back a kill: what the wait has to say is kept
+    /// ([`Watched::kept`]). Only a wait that failed, its job already ended, says its line on `console`.
     pub(in crate::boxside) fn wait<K>(
         &self,
         stop: Option<&StopSignal<'_>>,
-        mut look: impl FnMut(&mut Console) -> Option<K>,
+        mut look: impl FnMut() -> Option<K>,
         console: &mut Console,
     ) -> WaitEnd<K> {
         let mut stopped = false;
@@ -338,9 +361,11 @@ impl Watched<'_> {
             if let Some(end) = self.step(stopped, stop, &mut look, console) {
                 return end;
             }
-            if !stopped && self.stop_seen(stop, console) {
+            if !stopped && self.stop_seen(stop) {
                 stopped = true;
-                end_job(self.job, console);
+                if let Err(error) = end_for_kill(self.job) {
+                    self.kept.borrow_mut().push(unterminated(self.job, &error));
+                }
             }
         }
     }
@@ -351,7 +376,7 @@ impl Watched<'_> {
         &self,
         stopped: bool,
         stop: Option<&StopSignal<'_>>,
-        look: &mut impl FnMut(&mut Console) -> Option<K>,
+        look: &mut impl FnMut() -> Option<K>,
         console: &mut Console,
     ) -> Option<WaitEnd<K>> {
         match self.running.wait(WAIT_STEP) {
@@ -359,10 +384,10 @@ impl Watched<'_> {
             // wait ended its job.
             Ok(Some(code)) => Some(WaitEnd::Exited {
                 code,
-                stopped: stopped || (!matches!(self.watching, Watching::Git) && self.stop_seen(stop, console)),
+                stopped: stopped || (!matches!(self.watching, Watching::Git) && self.stop_seen(stop)),
             }),
             Ok(None) if self.forwarders.client_gone() => Some(WaitEnd::ClientGone),
-            Ok(None) => look(console).map(WaitEnd::Killed),
+            Ok(None) => look().map(WaitEnd::Killed),
             Err(error) => {
                 let why = format!("cannot wait for {}: {error}", self.watching.what());
                 // git's step ends its own job and says a terminate that failed with its own line.
@@ -375,9 +400,16 @@ impl Watched<'_> {
         }
     }
 
-    /// Whether `stop`, when given, says a stop came, the line saying it cannot be read said the first time.
-    fn stop_seen(&self, stop: Option<&StopSignal<'_>>, console: &mut Console) -> bool {
-        stop.is_some_and(|stop| stop.seen(self.watching.while_waiting(), console))
+    /// Whether `stop`, when given, says a stop came, the line saying it cannot be read kept the first time.
+    fn stop_seen(&self, stop: Option<&StopSignal<'_>>) -> bool {
+        match stop.map(|stop| stop.look(self.watching.while_waiting())) {
+            Some(Look::Stopped) => true,
+            Some(Look::Go(unread)) => {
+                self.kept.borrow_mut().extend(unread);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Once the main process exited: drains the readers as [`Forwarders::drain`] does — up to [`DRAIN`], and past it
@@ -387,7 +419,7 @@ impl Watched<'_> {
     pub(in crate::boxside) fn drained(self, console: &mut Console) -> Result<(), u32> {
         let drained = self.forwarders.drain(DRAIN);
         if drained.client_gone {
-            return Err(closed_connection(self.job, terminate_and_wait(self.job), console));
+            return Err(closed_connection(self.job, end_for_kill(self.job), console));
         }
         if !drained.all_ended {
             stamping::err(console, self.watching.leftover());
@@ -412,12 +444,15 @@ impl Watched<'_> {
         Ok(ending)
     }
 
-    /// The client closed the connection: the job is stopped first, then the readers drain as [`Forwarders::drain`]
-    /// does — up to [`DRAIN`], and past it up to its hang guard for a reader that is only behind; [`CLOSED_STATUS`].
+    /// The client closed the connection: the job is ended first ([`end_for_kill`]), then the readers drain as
+    /// [`Forwarders::drain`] does — up to [`DRAIN`], and past it up to its hang guard for a reader that is only behind;
+    /// the closed connection is said, then what the wait kept; [`CLOSED_STATUS`].
     pub(in crate::boxside) fn client_gone(self, console: &mut Console) -> u32 {
-        let ending = terminate_and_wait(self.job);
+        let ending = end_for_kill(self.job);
         self.forwarders.drain(DRAIN);
-        closed_connection(self.job, ending, console)
+        let status = closed_connection(self.job, ending, console);
+        Watched::say_kept(&self.kept.into_inner(), console);
+        status
     }
 
     /// The wait for the main process failed, its line said: the job is ended and waited for, then the readers drain
@@ -467,4 +502,115 @@ fn closed_connection(job: &Job, ending: io::Result<Ending>, console: &mut Consol
         Err(error) => stamping::err(console, &format!("gate: remote could not stop job {}: {error}", job.name())),
     }
     CLOSED_STATUS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gate_win32::{Job, NamedEvent, PipedConsole, Running};
+
+    use super::{WaitEnd, Watched, Watching};
+    use crate::boxside::forward::{ClientGone, Forwarders, OutputLock, Sink};
+    use crate::boxside::preflight::Git;
+    use crate::boxside::run::StopSignal;
+    use crate::boxside::stamping;
+    use crate::console::Console;
+    use crate::remote::launch;
+
+    /// Starts git with `args` in a job of its own, its input held open and its output forwarded: its job, its process,
+    /// the readers of its output and the write end of its input.
+    #[expect(clippy::expect_used, reason = "a test whose git cannot be started must fail loudly")]
+    fn started_git(args: &[&str]) -> (Job, Running, Forwarders, Option<File>) {
+        let command = Git::find().command(args).expect("git is on PATH; the unit tests need it");
+        let launch = launch::piped_launch(&command, PipedConsole::Attached).expect("git's launch is built");
+        let job = launch::call_job(false).expect("git's job is made");
+        let (suspended, stdout, stderr, stdin) = launch::launched(&launch, &job, true).expect("git is created");
+        let running = suspended.assign_and_resume(&job).expect("git runs");
+        let (lock, gone) = (OutputLock::default(), ClientGone::default());
+        let sink = Sink::Own { lock: &lock, gone: &gone };
+        let forwarders = Forwarders::start(stdout, stderr, stamping::forwarded(), sink).expect("git's output is read");
+        (job, running, forwarders, stdin)
+    }
+
+    /// Runs git with `args` ([`started_git`]) and waits for it as a restore is waited for, against a stop signal that
+    /// cannot be read; `exits` lets git end before the wait, else the look ends the wait on its second call. The wait's
+    /// end, the notes it said and the lines it kept.
+    #[expect(clippy::expect_used, reason = "a test whose git or event cannot be made must fail loudly")]
+    fn waited_on_an_unread_stop(args: &[&str], exits: bool) -> (WaitEnd<()>, Vec<String>, Vec<String>) {
+        let (job, running, forwarders, stdin) = started_git(args);
+        if exits {
+            assert!(running.wait(Duration::from_secs(600)).expect("git is waited for").is_some(), "git exits");
+        }
+        let name = format!(r"Local\gate-test-unread-stop-{}-{exits}", std::process::id());
+        let _made = NamedEvent::create_new_manual(&name).expect("the event is made");
+        // Opened to be set only, so a look cannot read it.
+        let event = NamedEvent::open_to_set(&name).expect("the event opens").expect("the event is there");
+        let signal = StopSignal::sharing(&event, "k", &Rc::default());
+        let watched = Watched {
+            job: &job,
+            running: &running,
+            forwarders,
+            watching: Watching::Restore,
+            kept: RefCell::default(),
+        };
+        let mut console = Console::new();
+        let mut looks = 0;
+
+        let end = watched.wait(
+            Some(&signal),
+            || {
+                looks += 1;
+                (looks > 1).then_some(())
+            },
+            &mut console,
+        );
+
+        drop(stdin);
+        (end, console.take_notes(), watched.kept.take())
+    }
+
+    #[test]
+    fn a_wait_on_a_running_process_keeps_the_line_of_an_unread_stop_signal() {
+        let (end, notes, kept) = waited_on_an_unread_stop(&["hash-object", "--stdin"], false);
+
+        assert!(matches!(end, WaitEnd::Killed(())), "the look ended the wait");
+        assert_eq!(notes, Vec::<String>::new());
+        assert_eq!(kept.len(), 1, "{kept:?}");
+    }
+
+    #[test]
+    fn a_wait_on_an_exited_process_keeps_the_line_of_an_unread_stop_signal() {
+        let (end, notes, kept) = waited_on_an_unread_stop(&["--version"], true);
+
+        assert!(matches!(end, WaitEnd::Exited { stopped: false, .. }), "git ran to its end, unstopped");
+        assert_eq!(notes, Vec::<String>::new());
+        assert_eq!(kept.len(), 1, "{kept:?}");
+    }
+
+    #[test]
+    fn a_client_gone_says_the_kept_lines_once_after_the_closed_connection() {
+        let (job, running, forwarders, stdin) = started_git(&["hash-object", "--stdin"]);
+        let watched = Watched {
+            job: &job,
+            running: &running,
+            forwarders,
+            watching: Watching::Restore,
+            kept: RefCell::new(vec!["gate: a kept line".to_owned()]),
+        };
+        let mut console = Console::new();
+
+        watched.client_gone(&mut console);
+
+        drop(stdin);
+        let notes = console.take_notes();
+        let at = |line: &str| notes.iter().position(|note| note.starts_with(line));
+        let closed = at("gate: remote the client closed the connection;");
+        assert!(closed.is_some_and(|closed| at("gate: a kept line") > Some(closed)), "{notes:?}");
+        assert_eq!(notes.last().map(String::as_str), Some("gate: a kept line"), "{notes:?}");
+        assert_eq!(notes.iter().filter(|note| *note == "gate: a kept line").count(), 1, "{notes:?}");
+    }
 }
