@@ -120,8 +120,8 @@ pub enum KernelObject {
     /// The mutex a routed run holds from before its preflight to its end, by its work-folder key's [`key_hash`], so a
     /// second routed run of one worktree finds it taken, and waits for it or takes a later work folder.
     Routed { hash: u64 },
-    /// The mutex a gate holds for the milliseconds it reads and rewrites a worktree's built-here or nothing-back record, by
-    /// the worktree's own work-folder key's [`key_hash`], so two routed runs in two of its work folders and a run here
+    /// The mutex a gate holds for the milliseconds it reads and rewrites a worktree's built-here, Godot built-here or
+    /// nothing-back record, by the worktree's own work-folder key's [`key_hash`], so two routed runs in two of its work folders and a run here
     /// never interleave their writes. No other lock is taken while it is held.
     Records { hash: u64 },
     /// The mutex a routed run holds around each part that reads or writes a worktree, the main one's or a sibling's: its

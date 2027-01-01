@@ -585,6 +585,8 @@ A repo that exports with a template of its own keeps it at `C:\godot-templates\<
 
 The gate makes no folder for an export's target: `.tmp/export/` is gitignored, so a routed export runs through a tracked script that creates it first, and the repo's `outputs` name it.
 
+A play or import that would route runs on the PC instead, saying why, while the PC's Debug build of its project is the newer one, as after a Debug build that ran here; a routed Debug build of the project that passes lets it route again. Only a command whose first word is Godot is read, so a wrapper script routes as it did ([design.md, Routing](design.md#routing), the Godot built-here record).
+
 A repo that tests under two engines runs its suite once per version with `gate run --godot <x.y.z>`, which uses the builder's install of that version in place of the repo's Godot pins and never runs on the PC. It picks the engine only, not the `Godot.NET.Sdk` version a C# project builds with.
 
 The two engines share the worktree's one work folder, `.godot` included, as they do in one checkout on a PC, and such runs take turns on it. A caller that wants them apart, or running at once, uses a worktree per engine.

@@ -10,12 +10,13 @@ use gate_wire::build_version;
 
 use gate_args::{Ceiling, RunRequest, Slot};
 use gate_router::warm::{RecordRead, RecordState};
-use gate_router::{LaterCandidate, RemoteRun};
+use gate_router::{LaterCandidate, RemoteRun, misses_godot_s_build};
 use gate_state::{Estimate, FallbackReason, FellBackMissing, JournalEvent, RemoteTag, v1};
 use gate_win32::Interrupt;
 
 use crate::console::Console;
 use crate::durations::{Resolved, Usual, resolve_ceiling};
+use crate::godot_built_here;
 use crate::installed;
 use crate::log::Log;
 use crate::machine::Machine;
@@ -540,6 +541,7 @@ impl<'r> Run<'r> {
             Ok(taken) => taken,
             Err(remotely) => return (remotely, None),
         };
+        self.godot_seen = self.seen_godot_marks(remote, in_lane.is_some(), console);
         let remote = in_lane.as_ref().unwrap_or(remote);
         loop {
             // Before each attempt, whose builder may plan another drop, so a run killed on the builder leaves its
@@ -1428,6 +1430,7 @@ impl<'r> Run<'r> {
         self.cold = outcome.raised.is_some();
         let words = unicode_words(&self.request.command);
         self.leave_nothing_back(remote, outcome, words.as_deref(), console);
+        self.clear_godot_marks(remote, outcome, console);
         // A cold run's line names the ceiling the box was given.
         let ceiling = outcome.raised.unwrap_or(figures.ceiling);
         self.restore_after = restore_candidate(remote, outcome, words.as_deref(), ceiling, started);
@@ -1441,6 +1444,32 @@ impl<'r> Run<'r> {
         };
         self.builder_call = BuilderCall::Ended;
         Attempt::Done(Remotely::Ended(self.remote_ended(outcome, passing, wall, console)))
+    }
+
+    /// The marks of the Godot projects whose Debug build the routed run `remote` makes, before its first attempt
+    /// ([`godot_built_here::seen`]): none for a run `in_lane`, a later work folder of its worktree, which no play of the
+    /// worktree's own folder reads, none for a build Godot does not load ([`misses_godot_s_build`]), and none, saying why
+    /// in the log, for a record that cannot be read.
+    fn seen_godot_marks(&self, remote: &RemoteRun, in_lane: bool, console: &mut Console) -> godot_built_here::Seen {
+        let Some(words) = unicode_words(&self.request.command).filter(|words| !in_lane && !misses_godot_s_build(words)) else {
+            return godot_built_here::Seen::default();
+        };
+        let projects = godot_built_here::debug_built(&words, &remote.root, &remote.subfolder);
+        godot_built_here::seen(&self.root.path, &remote.key, &projects).unwrap_or_else(|line| {
+            console.note(&line);
+            godot_built_here::Seen::default()
+        })
+    }
+
+    /// Removes the marks the routed run saw ([`Run::seen_godot_marks`]) once its command exited 0 on the builder of
+    /// `remote`, a transfer that failed after it included: that build is the newer one. Marks that cannot be removed are
+    /// said, and keep the project's plays here.
+    fn clear_godot_marks(&self, remote: &RemoteRun, outcome: &RemoteOutcome, console: &mut Console) {
+        if (outcome.status == 0 || outcome.transfer_failed)
+            && let Err(line) = godot_built_here::clear(&self.root.root, &self.root.path, &remote.key, &self.godot_seen)
+        {
+            console.err(&line);
+        }
     }
 
     /// Drops the work folder's warm-up record after the client's refusal for `reason`, while the run still holds the

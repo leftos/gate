@@ -82,9 +82,9 @@ pub(super) const PARK_HANG_GUARD: Duration = Duration::from_secs(600);
 const RECORDS_WAIT: Duration = Duration::from_secs(10);
 
 /// The records lock of the worktree whose own work-folder key is `base`, under the state root `state`: the mutex every
-/// read and rewrite of its built-here, nothing-back and outputs-from records holds ([`KernelObject::Records`]), waited for up to
-/// [`RECORDS_WAIT`], a Ctrl+C never ending the wait, so a record is never left half rewritten. Nothing else is taken
-/// while it is held.
+/// read and rewrite of its built-here, Godot built-here, nothing-back and outputs-from records holds
+/// ([`KernelObject::Records`]), waited for up to [`RECORDS_WAIT`], a Ctrl+C never ending the wait, so a record is never
+/// left half rewritten. Nothing else is taken while it is held.
 ///
 /// # Errors
 ///

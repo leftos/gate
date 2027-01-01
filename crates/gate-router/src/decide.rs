@@ -13,6 +13,7 @@ use crate::balance::{self, Balanced, BuilderFigures};
 use crate::config::{Builder, BuilderOs, CARGO_OUTPUTS, Config, ConfigProblem, DEFAULT_OUTPUTS, FolderGlob, UserToolKind, ignored_line};
 use crate::desktop::{DesktopDeclaration, DesktopMode};
 use crate::escape::escaped;
+use crate::godot::{self, GodotAhead};
 use crate::key::{is_layout_name, lane_key, repo_name, work_folder_key};
 use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
@@ -434,6 +435,11 @@ pub trait Facts {
     /// word ([`LocalReason::BuiltHere`]), and on a macOS pick, which a `Some` steers off ([`macos_kept_off`]). Never
     /// asked of a run pinned with `--builder`.
     fn built_here(&self, root: &str, words: &[String]) -> Option<String>;
+
+    /// Why this PC's Debug build of the Godot project in `folder` ([`GodotRun::Play`](crate::GodotRun::Play)) of the
+    /// worktree at `place` is taken for newer than a builder's; `None` when nothing says so, or this PC holds no such
+    /// build. Asked of every Godot play about to route, one given `--builder` or `--os` among them.
+    fn godot_built_here(&self, place: &Place, folder: &str) -> Option<GodotAhead>;
 
     /// Whether a test project the `dotnet test` command `words` would run is Windows-only, read from its project files:
     /// the project or solution the words name, else their folder argument, else the gate's folder at `place`, each read
@@ -936,6 +942,8 @@ pub enum LocalReason {
     /// Windows builder left once a macOS pick is steered off. `project` names what the run builds: its project's key,
     /// or its solution as named.
     BuiltHere { project: String },
+    /// A Godot play whose project's Debug build on this PC is newer than a builder's ([`Facts::godot_built_here`]).
+    GodotBuiltHere(GodotAhead),
     /// A gate a parent gate's slot covers runs here with its parent, though its command matches `pattern`, the first
     /// declared desktop pattern it matches that `remote.json` allows the repo ([`desktop_under_parent`]).
     DesktopUnderParent { pattern: String },
@@ -996,6 +1004,7 @@ impl LocalReason {
             ),
             Self::GitignoredUnsent { path, why } => format!("{} is gitignored and its files cannot be sent: {why}", escaped(path)),
             Self::BuiltHere { project } => format!("the last build of {} ran here; --no-build kept", escaped(project)),
+            Self::GodotBuiltHere(ahead) => ahead.reason(),
             Self::DesktopUnderParent { pattern } => format!(
                 "a desktop command runs on this PC because its parent gate runs here (desktop pattern '{}')",
                 escaped(pattern)
@@ -2521,7 +2530,8 @@ fn built(config: &Config, mut opened: Opened, sent: Rewritten, kept: Kept, facts
 }
 
 /// The routed run of the `matched` command, as the decision ends: here, saying why, when a word names a path outside
-/// the worktree ([`outside_reason`]), when the gate's folder below the root holds nothing the snapshot sends, or when a
+/// the worktree ([`outside_reason`]), when it plays a Godot project whose newer Debug build is here
+/// ([`godot::stays_by_build`]), when the gate's folder below the root holds nothing the snapshot sends, or when a
 /// word names a gitignored project input the run cannot carry ([`carried_inputs`]); else the run on its builder
 /// ([`remote_run`]), for the command as `given`, its input globs followed by the exact paths of the gitignored files
 /// it carries, then a `<folder>/**` entry for each of the repo's `carriedFolders` folders a word names a path in
@@ -2534,6 +2544,7 @@ fn ended(config: &Config, matched: Matched, given: &[String], facts: &dyn Facts)
         return Err(Some(outside_reason(config, word, &matched, facts)));
     }
     let place = &matched.target.place;
+    godot::stays_by_build(place, given, facts)?;
     let subfolder = place.prefix.trim_end_matches('/').to_owned();
     if !place.prefix.is_empty() {
         match facts.folder_sends(place).map_err(|reason| Some(failed(&reason)))? {
@@ -5488,7 +5499,7 @@ fn builds(words: &[String]) -> bool {
 /// Whether one of `words` sets the `MSBuild` property `name`: its property list ([`property_list`]) is a `;`- or
 /// `,`-separated list in which one setting's name (the text before its `=`, the whole setting when it has none, white
 /// space and double quotes around it trimmed) is `name`, the case ignored.
-fn sets_property(words: &[String], name: &str) -> bool {
+pub(crate) fn sets_property(words: &[String], name: &str) -> bool {
     words.iter().enumerate().any(|(at, word)| {
         property_list(word, words.get(at + 1)).is_some_and(|list| {
             list.split([',', ';']).any(|setting| {

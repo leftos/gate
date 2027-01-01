@@ -6,6 +6,7 @@
 mod config;
 mod decide;
 mod edit;
+mod godot;
 mod key;
 mod like;
 mod pre_restore;

@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 use gate_wire::CEILING_FILE_VARIABLE;
 
 use gate_inputs::glob::names_tmp;
-use gate_router::{CARRIED_INPUT, DEFAULT_OUTPUTS, Declared, RemoteRun, builds_in_place, dotnet_builds, escaped, named_tree_paths};
+use gate_router::{
+    CARRIED_INPUT, DEFAULT_OUTPUTS, Declared, RemoteRun, builds_in_place, dotnet_builds, escaped, is_godot_build, named_tree_paths, work_folder_key,
+};
 use gate_win32::{Interrupt, Launch};
 
 use crate::console::Console;
 use crate::environment::SLOT_HELD_VARIABLE;
+use crate::godot_built_here;
 use crate::no_build;
 use crate::outputs::glob::Globs;
 use crate::outputs::{stale, walk::walk_outputs};
@@ -54,19 +57,45 @@ impl Run<'_> {
     }
 
     /// Ends a run that went through as `ended`, with the words `here` a run here ran: lets its `hold` go, restores here
-    /// when a routed build needs it and says the verdict's closing lines ([`Run::restore_and_close`]), updates the
+    /// when a routed build needs it and says the verdict's closing lines ([`Run::restore_and_close`]), marks the
+    /// Godot projects a passing run here built ([`Run::mark_godot_builds`]), updates the
     /// worktree's nothing-back record after a passing run here ([`Run::settle_nothing_back`]) and rebuilds the duration
     /// history; the gate's exit status.
     pub(super) fn ended_through(&mut self, hold: Hold, ended: &Ended, here: Option<HereWords>, console: &mut Console) -> u32 {
         self.release(hold, Some(ended), console);
         self.restore_and_close(ended, console);
         if ended.status == 0
-            && let Some(here) = here
+            && let Some(mut here) = here
         {
+            self.mark_godot_builds(&mut here, console);
             self.settle_nothing_back(here, console);
         }
         self.rebuild_durations(console);
         exit_status(ended.status)
+    }
+
+    /// Marks the Godot projects whose Debug build the passing run here of `here`'s words made, whoever holds the work
+    /// folder, so a later play of one does not go to a builder's older copy ([`godot_built_here::mark`]). `here`'s
+    /// worktree is looked up when it has none and kept in it. A mark that cannot be written is said.
+    fn mark_godot_builds(&self, here: &mut HereWords, console: &mut Console) {
+        if !godot_built_here::may_build_debug(&here.words) {
+            return;
+        }
+        if here.worktree.is_none() {
+            here.worktree = if is_godot_build(&here.words) {
+                self.worktree(true, console)
+            } else {
+                // The built-here record's update looks a dotnet build's worktree up again, and says why it cannot be found.
+                no_build::worktree(git::limit(&self.request.test_seams)).ok().flatten()
+            };
+        }
+        let Some(worktree) = &here.worktree else {
+            return;
+        };
+        let projects = godot_built_here::debug_built(&here.words, &worktree.root, &worktree.prefix);
+        if let Err(line) = godot_built_here::mark(&self.root.root, &self.root.path, &work_folder_key(&worktree.root), &projects) {
+            console.err(&line);
+        }
     }
 
     /// The restore here of `build` ([`Run::restore_and_close`]), when its target needs one ([`restore_due`]), which says

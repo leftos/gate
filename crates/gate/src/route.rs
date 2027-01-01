@@ -19,9 +19,9 @@ use gate_router::routing_file::{DeclaredInputs, ROUTING_NAME, RoutingProblem, in
 use gate_router::warm::FileRead;
 use gate_router::windows::{self, WindowsChange};
 use gate_router::{
-    Builder, BuilderOs, Config, ConfigProblem, CrossTarget, ElsewhereRead, Facts, FolderId, FolderSends, GitignoredInput, Inputs, LaterCandidate,
-    LocalReason, Nested, OtherTree, Pattern, PinRefusal, Place, RemoteRun, Route, SiblingFolder, SiblingRoot, Target, TreePath, decide, dropped_env,
-    dropped_env_line, escaped, is_input_file, is_project_or_solution, repo_name, work_folder_key,
+    Builder, BuilderOs, Config, ConfigProblem, CrossTarget, ElsewhereRead, Facts, FolderId, FolderSends, GitignoredInput, GodotAhead, Inputs,
+    LaterCandidate, LocalReason, Nested, OtherTree, Pattern, PinRefusal, Place, RemoteRun, Route, SiblingFolder, SiblingRoot, Target, TreePath,
+    decide, dropped_env, dropped_env_line, escaped, is_input_file, is_project_or_solution, repo_name, work_folder_key,
 };
 use gate_win32::Share;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -33,6 +33,7 @@ use crate::commit::stage;
 use crate::console::Console;
 use crate::dotnet_projects;
 use crate::durations::LocalUsual;
+use crate::godot_built_here;
 use crate::no_build;
 use crate::outputs::glob::Globs;
 use crate::outputs::walk::walk;
@@ -82,7 +83,8 @@ const DESKTOP_FILE: &str = "desktop file";
 const DESKTOP_NOT_ALLOWED: &str = "desktop not allowed";
 /// The `notRouted` value of a hidden run kept here because no pattern of `.gate/desktop.toml` routes it.
 const NO_DESKTOP_PATTERN: &str = "no desktop pattern";
-/// The `notRouted` value of a dotnet `--no-build` run kept here because its last build ran here and cannot be sent.
+/// The `notRouted` value of a dotnet `--no-build` run kept here because its last build ran here and cannot be sent,
+/// and of a Godot play whose project's newer Debug build is here.
 const BUILT_HERE: &str = "built here";
 /// The `notRouted` value of a command none of its repo's patterns matched.
 const NO_PATTERN: &str = "no pattern";
@@ -781,7 +783,8 @@ fn consented_hash(remote: &RemoteRun, machine: &Machine<'_>) -> Option<String> {
 ///   ([`LocalReason::DeclaredLocal`], [`LocalReason::LocalFile`]);
 /// - `gitignored input`: one whose word names a gitignored project input it cannot carry
 ///   ([`LocalReason::GitignoredPastCap`], [`LocalReason::GitignoredUnsent`]);
-/// - `built here`: a `--no-build` run whose last build ran here and cannot be sent ([`LocalReason::BuiltHere`]).
+/// - `built here`: a `--no-build` run whose last build ran here and cannot be sent ([`LocalReason::BuiltHere`]), or a Godot
+///   play whose project's newer Debug build is here ([`LocalReason::GodotBuiltHere`]).
 ///
 /// An unusable routing file ([`LocalReason::Ignored`]), a desktop command under a parent gate
 /// ([`LocalReason::DesktopUnderParent`]) and a routable command under one ([`LocalReason::RoutableUnderParent`]) write
@@ -814,7 +817,7 @@ pub(crate) fn not_routed(route: &Route, sent: Option<&Sent>) -> Option<String> {
             LocalReason::NoDesktopPattern => NO_DESKTOP_PATTERN,
             LocalReason::LocalFile { .. } | LocalReason::DeclaredLocal { .. } => DECLARED_LOCAL,
             LocalReason::GitignoredPastCap { .. } | LocalReason::GitignoredUnsent { .. } => GITIGNORED_INPUT,
-            LocalReason::BuiltHere { .. } => BUILT_HERE,
+            LocalReason::BuiltHere { .. } | LocalReason::GodotBuiltHere(_) => BUILT_HERE,
         },
         Route::Local { reason: None } if sent.is_some_and(|sent| !sent.matched) => NO_PATTERN,
         _ => return None,
@@ -2473,6 +2476,11 @@ impl Facts for Machine<'_> {
     /// The rule a run here keeps `--no-build` by ([`no_build::last_build_ran_here`]); no state root finds no build.
     fn built_here(&self, root: &str, words: &[String]) -> Option<String> {
         no_build::last_build_ran_here(self.state.as_deref()?, root, words)
+    }
+
+    /// The mark a Debug build here left ([`godot_built_here::ahead`]); no state root finds none.
+    fn godot_built_here(&self, place: &Place, folder: &str) -> Option<GodotAhead> {
+        godot_built_here::ahead(self.state.as_deref()?, &place.root, folder)
     }
 
     /// A project that cannot be read counts as Windows-only, saying why in the log.

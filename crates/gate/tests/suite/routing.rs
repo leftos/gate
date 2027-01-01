@@ -29,6 +29,7 @@ use crate::support::{
 };
 
 mod ask_again;
+mod godot;
 mod nothing_back;
 
 pub(crate) const HOST: &str = "builder";

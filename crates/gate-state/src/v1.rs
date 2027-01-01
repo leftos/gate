@@ -22,9 +22,11 @@ use crate::counts::{PoolCount, WRITE_ATTEMPTS, ignored_line, remove_if_present, 
 use crate::model::{SlotCount, SlotCounts, SlotKind};
 use crate::root::{KernelObject, PoolId};
 
+mod godot_built_here;
 mod nothing_back;
 mod outputs_from;
 
+pub use godot_built_here::{GodotBuiltHere, godot_built_here_path, read_godot_built_here, write_godot_built_here};
 pub use nothing_back::{NothingBackBuild, NothingBackRecord, nothing_back_record, nothing_back_text, write_nothing_back};
 pub use outputs_from::{OUTPUTS_FROM_LIMIT, OutputsFrom, OutputsFromRead, Unfinished, Whole, outputs_from_read, write_outputs_from};
 

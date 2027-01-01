@@ -8,8 +8,8 @@ use gate_router::desktop::DesktopDeclaration;
 use gate_router::routing_file::{self, RoutingProblem};
 use gate_router::windows::WindowsChange;
 use gate_router::{
-    Builder, CarriedSibling, Config, ConfigProblem, CrossTarget, Facts, FolderId, FolderSends, GitignoredInput, Inputs, Nested, OtherTree, Pattern,
-    Place, SiblingFolder, SiblingRoot, Slot, Target,
+    Builder, CarriedSibling, Config, ConfigProblem, CrossTarget, Facts, FolderId, FolderSends, GitignoredInput, GodotAhead, Inputs, Nested,
+    OtherTree, Pattern, Place, SiblingFolder, SiblingRoot, Slot, Target,
 };
 
 /// The worktree root the fixtures use.
@@ -181,6 +181,10 @@ pub struct FakeFacts {
     pub built_here: Option<String>,
     /// How many times that was asked, kept apart from [`FakeFacts::asked`].
     pub built_here_asked: Cell<u32>,
+    /// Why the PC's Debug build of any Godot project is the newer one; `None` unless a case says otherwise.
+    pub godot_built_here: Option<GodotAhead>,
+    /// Each project folder that was asked of, in order, kept apart from [`FakeFacts::asked`].
+    pub godot_built_here_asked: RefCell<Vec<String>>,
     /// The project files every folder holds, by name.
     pub project_files: Vec<String>,
     /// Whether a build file names a `Configuration` property, which counts only for a command that sets none.
@@ -251,6 +255,8 @@ impl FakeFacts {
             named_asked: RefCell::new(Vec::new()),
             built_here: None,
             built_here_asked: Cell::new(0),
+            godot_built_here: None,
+            godot_built_here_asked: RefCell::new(Vec::new()),
             project_files: Vec::new(),
             sets_configuration: false,
             figures: Vec::new(),
@@ -347,6 +353,12 @@ impl Facts for FakeFacts {
     fn built_here(&self, _root: &str, _words: &[String]) -> Option<String> {
         self.built_here_asked.set(self.built_here_asked.get() + 1);
         self.built_here.clone()
+    }
+
+    /// What [`FakeFacts::godot_built_here`] says.
+    fn godot_built_here(&self, _place: &Place, folder: &str) -> Option<GodotAhead> {
+        self.godot_built_here_asked.borrow_mut().push(folder.to_owned());
+        self.godot_built_here.clone()
     }
 
     /// What [`FakeFacts::windows_only`] says.

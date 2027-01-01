@@ -266,7 +266,7 @@ impl Run<'_> {
 
     /// The git worktree the gate runs in ([`no_build::worktree`]); `None` outside a repository, and when git cannot be
     /// asked or fails otherwise, which is said, unless `quiet_without_git` and git cannot be found or started.
-    fn worktree(&self, quiet_without_git: bool, console: &mut Console) -> Option<Worktree> {
+    pub(super) fn worktree(&self, quiet_without_git: bool, console: &mut Console) -> Option<Worktree> {
         match no_build::worktree(git::limit(&self.request.test_seams)) {
             Ok(worktree) => worktree,
             Err(Unfound::NoGit(_)) if quiet_without_git => None,
@@ -549,7 +549,7 @@ impl Run<'_> {
 /// nothing-back record once the run passes ([`Run::clear_nothing_back`]).
 pub(super) struct HereWords {
     pub(super) words: Vec<String>,
-    worktree: Option<Worktree>,
+    pub(super) worktree: Option<Worktree>,
     pub(super) dropped: Option<String>,
 }
 

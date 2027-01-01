@@ -170,6 +170,7 @@ fn pc_files(case: &Case) -> PcFiles {
             v1::remote_dir(&state).join(format!("{KEY}.outputs-from")),
             v1::remote_dir(&state).join(format!("{KEY}.outputs-installed")),
             v1::remote_dir(&state).join(format!("{KEY}.built-here")),
+            v1::remote_dir(&state).join(format!("{KEY}.godot-built-here")),
         ],
     };
     for path in files.host.iter().chain(&files.other).chain(&files.shared) {
@@ -354,6 +355,7 @@ fn keyed(case: &Case, key: &str, (root, common): (&str, &str)) -> (PathBuf, Vec<
         v1::outputs_from_path(&state, key),
         v1::remote_dir(&state).join(format!("{key}.outputs-installed")),
         v1::built_here_path(&state, key),
+        v1::godot_built_here_path(&state, key),
     ];
     for file in &shared {
         fs::write(file, "x").expect("the file can be written");

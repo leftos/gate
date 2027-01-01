@@ -24,6 +24,7 @@ use crate::boxside::forward::Forwarders;
 use crate::console::Console;
 use crate::covered::Covered;
 use crate::durations::{Resolved, RunDurations, ceiling_hint, expected_line, raised_ceiling_line};
+use crate::godot_built_here;
 use crate::journal::RunJournal;
 use crate::late::LateSlot;
 use crate::log::Log;
@@ -242,6 +243,7 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot, started
         rerouted_for: None,
         lane: None,
         may_reroute: false,
+        godot_seen: godot_built_here::Seen::default(),
         restore_after: None,
         hint_after: None,
         closing: Vec::new(),
@@ -424,6 +426,9 @@ struct Run<'a> {
     /// ([`Run::route`]) when it kept the run here, never when it routed it, as a run that routed and fell back here
     /// already had its turn on a builder; cleared once the run has asked, so it asks at most once.
     may_reroute: bool,
+    /// The marks of this PC's Debug builds of the Godot projects a routed build makes, as they stood before its first
+    /// attempt, which it removes when it passes ([`Run::clear_godot_marks`]); empty for every other run.
+    godot_seen: godot_built_here::Seen,
     /// The routed dotnet build that passed and brought everything back, whose target a restore here may need once the
     /// run has let its remote hold go ([`Run::restore_and_close`]); `None` for every other run.
     restore_after: Option<RoutedBuild>,
