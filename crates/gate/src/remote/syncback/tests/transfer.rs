@@ -30,6 +30,7 @@ fn a_ctrl_c_during_a_sync_back_call_to_the_builder_is_an_interrupt() {
         subfolder: "",
         words: &[],
         outputs: &[],
+        outputs_list: None,
         outputs_withheld: false,
         bins_withheld: false,
         given: &[],

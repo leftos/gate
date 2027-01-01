@@ -17,7 +17,7 @@ use crate::godot::{self, GodotAhead};
 use crate::key::{is_layout_name, lane_key, repo_name, work_folder_key};
 use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
-use crate::routing_file::{DeclaredInputs, RoutingProblem, TreeInputs, tree_inputs};
+use crate::routing_file::{DeclaredFile, ListedOutputs, RoutingProblem, TreeInputs, own_lists, sibling_inputs};
 use crate::windows::{WINDOWS_NAME, WindowsChange};
 
 mod pre_restore;
@@ -541,17 +541,17 @@ pub trait Facts {
     /// saying so.
     fn local(&self, place: &Place) -> Result<Vec<Pattern>, String>;
 
-    /// The input globs `.gate/routing.toml` of the tree at `root`, a worktree of `repo`, declares and how the lines name
-    /// the file, read from disk as it stands: `None` when there is no such file or it declares no list. Asked only of a
-    /// repo whose own file `remote.json` lets declare them ([`Config::repo_inputs_allowed`]), once the siblings pass their
-    /// checks: of each carried sibling, in declared order, then of the worktree, but never of the worktree of a commit's
-    /// stage, which carries none of its globs.
+    /// The lists `.gate/routing.toml` of the tree at `root`, a worktree of `repo`, declares and how the lines name the
+    /// file, read from disk as it stands: no list when there is no such file. Asked once the siblings pass their checks, of
+    /// each carried sibling whose own file `remote.json` lets declare its input globs ([`Config::repo_kinds`]), in declared
+    /// order, then of the worktree when its own may declare any kind, but never of the worktree of a commit's stage, which
+    /// carries none of its globs.
     ///
     /// # Errors
     ///
     /// The file's first problem, when it cannot be read, does not parse or has any problem, and how the lines name the
     /// file; the gate then runs here, saying so.
-    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<DeclaredInputs>, RoutingProblem>;
+    fn declared_lists(&self, root: &str, repo: &str) -> Result<DeclaredFile, RoutingProblem>;
 
     /// How the lines name the declaration file `name` (`siblings.toml`, `desktop.toml` or `local.toml`) of the worktree
     /// at `place`, as [`Facts::siblings`], [`Facts::desktop`] or [`Facts::local`] read it: `.gate/<name>` for the
@@ -633,7 +633,7 @@ pub struct FolderId {
 /// A sibling a routed run carries: its folder name as declared, its root as [`sibling_root`] spells it, the id
 /// [`Facts::sibling_folder`] gave its folder, its repo's name (its main checkout's folder name, as [`Place::checkout`]
 /// names the run's own, read by [`Facts::checkout_of`]; its declared name when that cannot be read), and the input globs
-/// of its own tree ([`tree_inputs`]), which apply to that tree alone; a routed run's are followed by the exact path of
+/// of its own tree ([`sibling_inputs`]), which apply to that tree alone; a routed run's are followed by the exact path of
 /// each gitignored file the command names in that tree, after [`CARRIED_INPUT`] ([`carried_inputs`]). Its `inputs_file` is
 /// how the lines name the tree's routing declaration when that gave the globs, `None` when `remote.json` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -917,7 +917,7 @@ pub enum LocalReason {
     SiblingsNotAllowed { names: Vec<String>, problem: Option<String> },
     /// The worktree root, which declares siblings, has a folder name `leaf` the builder cannot lay out.
     LeafNotLaidOut { leaf: String },
-    /// A tree's routing declaration `file` ([`Facts::declared_inputs`]) cannot be read or has a problem; `problem` is its
+    /// A tree's routing declaration `file` ([`Facts::declared_lists`]) cannot be read or has a problem; `problem` is its
     /// first, on one line.
     RepoRoutingDeclaration { file: String, problem: String },
     /// The desktop file `file` ([`Facts::declaration_said`]) cannot be read or has a problem; `problem` is its first,
@@ -1162,11 +1162,16 @@ pub struct RemoteRun {
     /// name a `TestResults` folder for one `onlyReports` lists ([`RemoteRun::declared`]); for a dotnet `--no-build` command
     /// whose word was dropped, only those that name no `bin` folder ([`names_bin_folder`]).
     pub outputs: Vec<String>,
-    /// The failure output globs a failed run brings back beside its test reports: the routing file's `failureOutputs`
-    /// for the repo on the builder, none when it names none or `noOutputs` lists the command
+    /// The digest of the list the worktree's own file declares ([`ListedOutputs::list`]) when that list gave the run its
+    /// output globs, whatever of them the command brings back; `None` when the routing file's or a default list did, and for
+    /// a commit's stage.
+    pub outputs_list: Option<String>,
+    /// The failure output globs a failed run brings back beside its test reports: those the worktree's own file
+    /// declares ([`Target::declared_failure_outputs`]), else the routing file's `failureOutputs` for the repo on the
+    /// builder, none when it names none or `noOutputs` lists the command
     /// ([`RemoteRun::declared`]); kept for a dotnet `--no-build` command and for one `onlyReports` lists.
     pub failure_outputs: Vec<String>,
-    /// The input globs the run sends: the worktree's own ([`tree_inputs`]), then the exact path of each
+    /// The input globs the run sends: the worktree's own ([`own_lists`]), then the exact path of each
     /// gitignored file the command names, then `<folder>/**` for each `carriedFolders` folder a word names a path in,
     /// each after [`CARRIED_INPUT`]; kept for a dotnet `--no-build` command, whose outputs alone are withheld.
     pub inputs: Vec<String>,
@@ -1634,6 +1639,7 @@ fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts)
         fallback: stage_words(),
         program_named: false,
         outputs: Vec::new(),
+        outputs_list: None,
         failure_outputs: Vec::new(),
         inputs: Vec::new(),
         inputs_file: None,
@@ -1676,10 +1682,15 @@ pub struct Target {
     pub absent_siblings: Vec<String>,
     /// The builder's work folder ([`work_folder_key`]).
     pub key: String,
-    /// The input globs sent: the worktree's own ([`tree_inputs`]).
+    /// The input globs sent: the worktree's own ([`own_lists`]).
     pub inputs: Vec<String>,
     /// How the lines name the worktree's routing declaration when it gave the globs; `None` when `remote.json` did.
     pub inputs_file: Option<String>,
+    /// The output globs the worktree's routing declaration gives a builder with no `builders` entry of its own, in place
+    /// of the top-level ones ([`own_lists`]); `None` when it gives none.
+    pub declared_outputs: Option<Vec<String>>,
+    /// The failure output globs, as [`Target::declared_outputs`].
+    pub declared_failure_outputs: Option<Vec<String>>,
 }
 
 /// A command's words for the builder of a [`Target`] ([`builder_words`]).
@@ -4598,12 +4609,14 @@ fn carried_pairs(siblings: &[CarriedSibling]) -> impl Iterator<Item = (&str, &st
 }
 
 /// The target on `builder` of an opened worktree once its siblings pass their checks ([`check_siblings`]), with the input
-/// globs of each tree ([`tree_inputs`]).
+/// globs of each tree ([`own_lists`], [`sibling_inputs`]).
 fn settle(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<Target, Here> {
     let mut target = settle_without_inputs(config, opened, builder, facts)?;
-    let TreeInputs { globs, file } = tree_inputs(config, facts, &target.place.root, &target.repo)?;
-    target.inputs = globs;
-    target.inputs_file = file;
+    let own = own_lists(config, facts, &target.place.root, &target.repo)?;
+    target.inputs = own.inputs.globs;
+    target.inputs_file = own.inputs.file;
+    target.declared_outputs = own.outputs;
+    target.declared_failure_outputs = own.failure_outputs;
     Ok(target)
 }
 
@@ -4638,6 +4651,8 @@ fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, fact
         key: work_folder_key(&place.root),
         inputs: Vec::new(),
         inputs_file: None,
+        declared_outputs: None,
+        declared_failure_outputs: None,
         place,
         repo,
         leaf,
@@ -4648,12 +4663,12 @@ fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, fact
 }
 
 /// The checked sibling whose folder has the id `id`, as a run carries it, with the input globs of its own tree under its
-/// own repo's name ([`tree_inputs`]).
+/// own repo's name ([`sibling_inputs`]).
 fn carried_sibling(config: &Config, SiblingRoot { name, root }: SiblingRoot, id: FolderId, facts: &dyn Facts) -> Result<CarriedSibling, LocalReason> {
     let repo = facts
         .checkout_of(Path::new(&root))
         .map_or_else(|| repo_name(&name), |checkout| repo_name(&checkout));
-    let TreeInputs { globs, file } = tree_inputs(config, facts, &root, &repo)?;
+    let TreeInputs { globs, file } = sibling_inputs(config, facts, &root, &repo)?;
     Ok(CarriedSibling {
         name,
         root,
@@ -5071,6 +5086,7 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
     let fallback = without_no_build(given.to_vec());
     let Globs {
         mut outputs,
+        list: outputs_list,
         mut failure_outputs,
         declared,
     } = run_globs(config, &target, (&sent, &matched_text), &subfolder);
@@ -5119,6 +5135,7 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         fallback,
         program_named,
         outputs,
+        outputs_list,
         failure_outputs,
         inputs: target.inputs,
         inputs_file: target.inputs_file,
@@ -5141,6 +5158,8 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
 /// out.
 struct Globs {
     outputs: Vec<String>,
+    /// The digest of the worktree's own list that gave the output globs ([`ListedOutputs::list`]).
+    list: Option<String>,
     failure_outputs: Vec<String>,
     /// What the routing file declares that the command brings back.
     declared: Declared,
@@ -5165,12 +5184,13 @@ fn withheld(outputs: &mut Vec<String>, declared: Declared, dropped: bool) -> boo
 /// glob, only the output globs that name a `TestResults` folder ([`names_test_results_folder`]), all of them or none, with
 /// the failure output globs as they are. A section that cannot be used lists no command: `gate check` says why.
 fn run_globs(config: &Config, target: &Target, (sent, matched_text): (&[String], &str), subfolder: &str) -> Globs {
-    let mut outputs = run_outputs(config, target, sent, subfolder, is_cargo(sent));
-    let failure_outputs = config.failure_outputs_on(&target.builder, &target.repo);
+    let ListedOutputs { globs: mut outputs, list } = run_outputs(config, target, sent, subfolder, is_cargo(sent));
+    let failure_outputs = config.failure_outputs_on(&target.builder, &target.repo, target.declared_failure_outputs.as_deref());
     let lists = |section: Result<&[Pattern], &str>| section.is_ok_and(|patterns| first_match_text(patterns, matched_text).is_some());
     if lists(config.no_outputs(&target.repo)) && !(outputs.is_empty() && failure_outputs.is_empty()) {
         return Globs {
             outputs: Vec::new(),
+            list,
             failure_outputs: Vec::new(),
             declared: Declared::Nothing,
         };
@@ -5182,28 +5202,32 @@ fn run_globs(config: &Config, target: &Target, (sent, matched_text): (&[String],
     }
     Globs {
         outputs,
+        list,
         failure_outputs,
         declared,
     }
 }
 
 /// The output globs of the routed run of `sent` (its rewritten words, `cargo` whether it is a cargo command) from the
-/// gate's folder `subfolder` on `target` ([`remote_run`]): the repo's own globs on that builder, else none on a macOS
+/// gate's folder `subfolder` on `target` ([`remote_run`]): the repo's own globs on that builder, from its own file or the
+/// routing file ([`Target::declared_outputs`]), else none on a macOS
 /// builder, else the cargo or the default globs; on a Windows builder with own globs that are not empty, each glob the
-/// command's words derive ([`derived_outputs`], [`switch_outputs`]) added after them, once.
-fn run_outputs(config: &Config, target: &Target, sent: &[String], subfolder: &str, cargo: bool) -> Vec<String> {
-    let own_outputs = config.own_outputs_on(&target.builder, &target.repo);
-    let derives = target.builder.os == BuilderOs::Windows && own_outputs.as_ref().is_some_and(|globs| !globs.is_empty());
+/// command's words derive ([`derived_outputs`], [`switch_outputs`]) added after them, once. The digest is of the list alone,
+/// without those.
+fn run_outputs(config: &Config, target: &Target, sent: &[String], subfolder: &str, cargo: bool) -> ListedOutputs {
+    let own_outputs = config.own_outputs_on(&target.builder, &target.repo, target.declared_outputs.as_deref());
+    let derives = target.builder.os == BuilderOs::Windows && own_outputs.as_ref().is_some_and(|own| !own.globs.is_empty());
     let derived = derives.then(|| derived_outputs(sent, subfolder).into_iter().chain(switch_outputs(sent, subfolder)));
+    let defaults = |globs: &[&str]| ListedOutputs::unlisted(globs.iter().map(|glob| (*glob).to_owned()).collect());
     let mut outputs = match own_outputs {
-        Some(globs) => globs,
-        None if target.builder.os == BuilderOs::Macos => Vec::new(),
-        None if cargo => CARGO_OUTPUTS.iter().map(|glob| (*glob).to_owned()).collect(),
-        None => DEFAULT_OUTPUTS.iter().map(|glob| (*glob).to_owned()).collect(),
+        Some(own) => own,
+        None if target.builder.os == BuilderOs::Macos => defaults(&[]),
+        None if cargo => defaults(&CARGO_OUTPUTS),
+        None => defaults(&DEFAULT_OUTPUTS),
     };
     for glob in derived.into_iter().flatten() {
-        if !outputs.contains(&glob) {
-            outputs.push(glob);
+        if !outputs.globs.contains(&glob) {
+            outputs.globs.push(glob);
         }
     }
     outputs

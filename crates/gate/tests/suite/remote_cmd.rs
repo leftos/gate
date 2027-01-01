@@ -313,6 +313,49 @@ fn remote_cmd_an_inputs_edit_without_the_consent_says_nothing_of_the_file() {
     assert_eq!(outcome.stderr, "", "{outcome:?}");
 }
 
+/// The last stdout line of `gate remote` with `words`, which succeeds.
+fn last_line(case: &Case, words: &[&str]) -> String {
+    let outcome = case.run(&[&["remote"], words].concat());
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    let said = lines(&outcome.stdout);
+    (*said.last().expect("the edit says something")).to_owned()
+}
+
+#[test]
+fn remote_cmd_an_edit_of_a_list_the_routing_declaration_governs_says_so_and_no_other() {
+    let case = Case::new("remote_cmd_outputs_shadowed");
+    git_init(&case);
+    let repo = repo(&case);
+    let routing = json!({
+        "host": "builder@example",
+        "repos": { &repo: ["cargo test*"] },
+        "builders": [{ "host": "one@example", "os": "windows", "repos": { &repo: ["x*"] } }],
+        "repoRouting": { &repo: ["outputs", "failureOutputs"] },
+    });
+    write_remote_json(&case, &routing.to_string());
+    let shadowed = |section: &str| format!("remote: {section}.{repo}: no effect in this worktree, whose .gate/routing.toml declares its own list");
+    let dry = "remote: dry run; nothing written";
+
+    routing_file(&case, "inputs = ['own/**']\noutputs = []\n");
+    for (section, expected) in [
+        ("outputs", shadowed("outputs")),
+        ("failureOutputs", dry.to_owned()),
+        ("inputs", dry.to_owned()),
+        ("repos", dry.to_owned()),
+    ] {
+        assert_eq!(last_line(&case, &["add", section, &repo, "data/**", "--dry-run"]), expected, "{section}");
+    }
+
+    routing_file(&case, "outputs = ['own/**']\nfailureOutputs = ['own/*.dmp']\n");
+    for section in ["outputs", "failureOutputs"] {
+        let add = ["add", section, &repo, "data/**", "--dry-run"];
+        assert_eq!(last_line(&case, &add), shadowed(section));
+        let on_builder = [&add[..], &["--builder", "one@example"]].concat();
+        assert_eq!(last_line(&case, &on_builder), dry, "{section}: a builder's own list");
+    }
+}
+
 #[test]
 fn a_match_the_worktree_s_local_file_keeps_here_says_so() {
     let case = local_case("remote_match_kept", None, "patterns = ['cargo test*']\n");

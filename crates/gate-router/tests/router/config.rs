@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use gate_router::routing_file::Kinds;
 use gate_router::{Builder, BuilderOs, Config, InstalledLayout, Pattern, UserToolKind, builder_id, ignored_line};
 
 fn reason(text: &str) -> String {
@@ -522,17 +523,31 @@ fn routing_consent(value: &str) -> Config {
 }
 
 #[test]
-fn repo_routing_lets_the_repos_it_names_declare_their_inputs() {
+fn repo_routing_lets_the_repos_it_names_declare_the_kinds_it_lists() {
     let none = Config::parse(r#"{"host": "builder-1", "repos": {}}"#).expect("usable");
-    assert_eq!(none.repo_inputs_allowed("g"), Ok(false), "no repoRouting key");
+    assert_eq!(none.repo_kinds("g"), Ok(kinds(false, false, false)), "no repoRouting key");
     for (value, allowed) in [
-        (r#"{"g": ["inputs"]}"#, true),
-        (r#"{"G": ["inputs"]}"#, true),
-        (r#"{"other": ["inputs"]}"#, false),
-        (r#"{"g": []}"#, false),
-        (r#"{"other": 3, "g": ["inputs"]}"#, true),
+        (r#"{"g": ["inputs"]}"#, kinds(true, false, false)),
+        (r#"{"G": ["inputs"]}"#, kinds(true, false, false)),
+        (r#"{"g": ["outputs"]}"#, kinds(false, true, false)),
+        (r#"{"g": ["failureOutputs"]}"#, kinds(false, false, true)),
+        (r#"{"g": ["inputs", "outputs"]}"#, kinds(true, true, false)),
+        (r#"{"g": ["failureOutputs", "outputs", "inputs"]}"#, kinds(true, true, true)),
+        (r#"{"g": ["outputs", "outputs"]}"#, kinds(false, true, false)),
+        (r#"{"other": ["inputs", "outputs"]}"#, kinds(false, false, false)),
+        (r#"{"g": []}"#, kinds(false, false, false)),
+        (r#"{"other": 3, "g": ["inputs"]}"#, kinds(true, false, false)),
     ] {
-        assert_eq!(routing_consent(value).repo_inputs_allowed("g"), Ok(allowed), "{value}");
+        assert_eq!(routing_consent(value).repo_kinds("g"), Ok(allowed), "{value}");
+    }
+}
+
+/// The consent to each kind as given.
+fn kinds(inputs: bool, outputs: bool, failure_outputs: bool) -> Kinds {
+    Kinds {
+        inputs,
+        outputs,
+        failure_outputs,
     }
 }
 
@@ -542,12 +557,22 @@ fn a_bad_repo_routing_value_consents_to_nothing_and_leaves_routing_alone() {
         (r#"["g"]"#, "repoRouting must be a JSON object"),
         ("null", "repoRouting must be a JSON object"),
         (r#"{"g": "inputs"}"#, r#"repoRouting."g" is not an array of strings"#),
-        (r#"{"g": ["outputs"]}"#, r#"repoRouting."g"[0] is not a kind (inputs)"#),
-        (r#"{"g": ["inputs", "Inputs"]}"#, r#"repoRouting."g"[1] is not a kind (inputs)"#),
+        (
+            r#"{"g": ["patterns"]}"#,
+            r#"repoRouting."g"[0] is not a kind (inputs, outputs, failureOutputs)"#,
+        ),
+        (
+            r#"{"g": ["inputs", "Inputs"]}"#,
+            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs)"#,
+        ),
+        (
+            r#"{"g": ["outputs", "failureoutputs", "inputs"]}"#,
+            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs)"#,
+        ),
         (r#"{"g": ["inputs", 3]}"#, r#"repoRouting."g"[1] is not a non-empty string"#),
         (r#"{"g": [""]}"#, r#"repoRouting."g"[0] is not a non-empty string"#),
     ] {
-        assert_eq!(routing_consent(value).repo_inputs_allowed("g"), Err(problem), "{value}");
+        assert_eq!(routing_consent(value).repo_kinds("g"), Err(problem), "{value}");
     }
 }
 

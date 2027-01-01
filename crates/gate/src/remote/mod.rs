@@ -245,6 +245,9 @@ pub(crate) struct RemoteCall<'a> {
     pub given: &'a [String],
     /// The output globs the run brings back.
     pub outputs: &'a [String],
+    /// The digest of the worktree's own list that gave the run its output globs ([`gate_router::RemoteRun::outputs_list`]),
+    /// which the record of the worktree's outputs names; `None` when the PC's list did, and for a warm-up.
+    pub outputs_list: Option<&'a str>,
     /// Whether the route withheld the run's bins, its command a dotnet `--no-build` one whose word the builder dropped:
     /// the builder builds, so [`RemoteCall::outputs`] holds only the globs that name no `bin` folder, whose files come
     /// back while the run never counts as a whole outputs pull. Or whether the routing file declares that the command brings
@@ -709,6 +712,7 @@ mod snapshot_only {
                 subfolder: "",
                 words: &[],
                 outputs: &[],
+                outputs_list: None,
                 outputs_withheld: false,
                 bins_withheld: false,
                 given: &[],
@@ -1527,6 +1531,7 @@ mod scripted {
                 subfolder: "",
                 words: &[],
                 outputs: &[],
+                outputs_list: None,
                 outputs_withheld: false,
                 bins_withheld: false,
                 given: &[],

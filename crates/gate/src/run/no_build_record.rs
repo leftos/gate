@@ -80,7 +80,8 @@ impl Run<'_> {
     /// nothing back: it writes the record and never clears it. A dotnet build ([`dotnet_builds`])
     /// that passed with its outputs brought back ([`brought_everything_back`]) clears the record, as a passing build here
     /// of its words would ([`Run::clear_nothing_back`]); any other dotnet build writes it, an unknown counting as not
-    /// brought back. The record names the builder and the configuration, framework and runtime the words set
+    /// brought back, and so does one whose outputs, listed by the worktree's own file, name no `bin` folder
+    /// ([`no_build::nothing_back_step`]). The record names the builder and the configuration, framework and runtime the words set
     /// ([`RoutedCommand`]) as its last build, over the builds that stood and this one does not cover, so each
     /// stands until a build that covers it clears it. One that cannot be read or written
     /// is said. A run whose install left the PC short wrote the same record before it let the worktree go
@@ -91,7 +92,11 @@ impl Run<'_> {
         let Some(words) = words else {
             return;
         };
-        let step = no_build::nothing_back_step(outcome.dropped_no_build, brought_everything_back(outcome), words);
+        let outputs = no_build::UsedOutputs {
+            globs: &remote.outputs,
+            list: remote.outputs_list.as_deref(),
+        };
+        let step = no_build::nothing_back_step(outcome.dropped_no_build, brought_everything_back(outcome), words, outputs);
         if step == NothingBackStep::Clear {
             return self.clear_nothing_back(HereWords::routed(remote, words.to_vec()), console);
         }

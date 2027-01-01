@@ -7,11 +7,16 @@ use gate_router::build_settings;
 use gate_state::{StateRoot, v1};
 
 use super::{release_record, scratch};
-use crate::no_build::{Clearing, NothingBackStep, RoutedCommand, add_built, clear_for_routed_build, clearing, nothing_back_step, read_record};
+use crate::no_build::{
+    Clearing, NothingBackStep, RoutedCommand, UsedOutputs, add_built, clear_for_routed_build, clearing, nothing_back_step, read_record,
+};
 
 const RELEASE: &[&str] = &["dotnet", "test", "-c", "Release"];
 const DEBUG: &[&str] = &["dotnet", "test", "-c", "Debug"];
 const UNSET: &[&str] = &["dotnet", "test"];
+
+/// The PC's list, which never changes what a run does to the record.
+const PC_LIST: UsedOutputs<'static> = UsedOutputs { globs: &[], list: None };
 
 fn owned(words: &[&str]) -> Vec<String> {
     words.iter().map(|&word| word.to_owned()).collect()
@@ -121,8 +126,8 @@ fn a_routed_run_s_build_goes_over_the_builds_it_does_not_cover() {
     let mut wrong = Vec::new();
     for (name, standing, words, left) in rows {
         for (kind, step) in [
-            ("build", nothing_back_step(false, false, &owned(words))),
-            ("dropped", nothing_back_step(true, false, &owned(words))),
+            ("build", nothing_back_step(false, false, &owned(words), PC_LIST)),
+            ("dropped", nothing_back_step(true, false, &owned(words), PC_LIST)),
         ] {
             let name = format!("{name} {kind}");
             let found = taken_twice(&name, step, words, standing.as_deref());
@@ -132,6 +137,48 @@ fn a_routed_run_s_build_goes_over_the_builds_it_does_not_cover() {
         }
     }
     assert_eq!(wrong, Vec::new(), "the rows whose record is not as said");
+}
+
+/// A build under a list of the worktree's own file that names no `bin` folder did not bring its bins back, however whole what
+/// it lists came back; the PC's list is never judged so, and no list makes a command that built nothing write the record.
+#[test]
+fn a_build_that_brought_all_back_clears_the_record_unless_its_repo_s_list_leaves_the_bins() {
+    let (bins, data) = (&["tools/X/bin/**", "out/**"][..], &["out/**"][..]);
+    let (build, kept) = (RELEASE, &["dotnet", "test", "--no-build"][..]);
+    let (own, pc) = (Some("aa"), None);
+    for (name, words, (globs, list), steps) in [
+        (
+            "its own list of bins",
+            build,
+            (bins, own),
+            [NothingBackStep::Clear, NothingBackStep::Write],
+        ),
+        ("its own list of data", build, (data, own), [NothingBackStep::Write; 2]),
+        ("its own empty list", build, (&[], own), [NothingBackStep::Write; 2]),
+        (
+            "the PC's list of bins",
+            build,
+            (bins, pc),
+            [NothingBackStep::Clear, NothingBackStep::Write],
+        ),
+        (
+            "the PC's list of data",
+            build,
+            (data, pc),
+            [NothingBackStep::Clear, NothingBackStep::Write],
+        ),
+        ("a kept --no-build", kept, (data, own), [NothingBackStep::Leave; 2]),
+        ("no dotnet command", &["tool", "pack"], (data, own), [NothingBackStep::Leave; 2]),
+    ] {
+        let (words, globs) = (owned(words), owned(globs));
+        let outputs = UsedOutputs { globs: &globs, list };
+        let found = [true, false].map(|brought_back| nothing_back_step(false, brought_back, &words, outputs));
+        assert_eq!(found, steps, "{name}: brought back, then not");
+        for brought_back in [true, false] {
+            let dropped = nothing_back_step(true, brought_back, &words, outputs);
+            assert_eq!(dropped, NothingBackStep::Write, "{name}: its --no-build dropped");
+        }
+    }
 }
 
 /// A record that cannot be read or written answers no and says both, here for a folder at its name.

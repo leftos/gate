@@ -18,6 +18,7 @@ mod critical;
 mod critical_builder;
 mod csharp_format;
 mod cutover;
+mod declared_outputs;
 mod desktop_hold;
 mod diagnostics;
 mod drain;

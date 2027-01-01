@@ -2765,6 +2765,7 @@ mod tests {
                 subfolder: "",
                 words: &[],
                 outputs: &[],
+                outputs_list: None,
                 outputs_withheld: false,
                 bins_withheld: false,
                 given: &[],
@@ -2859,6 +2860,7 @@ mod tests {
                 whole: Some(v1::Whole {
                     builder: builder.to_owned(),
                     folder: folder.to_owned(),
+                    list: None,
                 }),
                 mixed,
             };

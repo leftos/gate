@@ -118,6 +118,7 @@ mod tests {
             fallback: Vec::new(),
             program_named: false,
             outputs: Vec::new(),
+            outputs_list: None,
             inputs: Vec::new(),
             inputs_file: None,
             dropped_no_build: false,

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gate_args::{GATE_SET_NAMES, RunRequest, Slot, TestSeams, env_refusal};
 use gate_router::balance::{Balanced, BalancedEntry, BuilderFigures, tenths};
 use gate_router::desktop::DesktopDeclaration;
-use gate_router::routing_file::{DeclaredInputs, ROUTING_NAME, RoutingProblem, inputs_line, read_inputs};
+use gate_router::routing_file::{DeclaredFile, ROUTING_NAME, RoutingProblem, read_lists};
 use gate_router::warm::FileRead;
 use gate_router::windows::{self, WindowsChange};
 use gate_router::{
@@ -1606,6 +1606,9 @@ pub(crate) struct Machine<'a> {
     /// Whether these facts judge a commit's stage ([`Facts::commit_stage`]); not for a decision asked again of a run
     /// whose stage was judged once already ([`route_as_heavy`]).
     judges_stage: bool,
+    /// Whether the decision's run brings outputs back; not a warm-up, whose log then says nothing of the lists the
+    /// worktree's own file declares for them ([`Facts::declared_lists`]).
+    brings_back: bool,
     folder: io::Result<PathBuf>,
     local_app_data: Option<&'a OsStr>,
     git_limit: Duration,
@@ -1811,7 +1814,13 @@ impl<'a> Machine<'a> {
             figures: Figures::Unread,
             stage_blocking: &[],
             judges_stage: true,
+            brings_back: true,
         }
+    }
+
+    /// These facts for a warm-up, which brings nothing back.
+    pub(crate) fn bringing_nothing_back(self) -> Machine<'a> {
+        Machine { brings_back: false, ..self }
     }
 
     /// These facts judging no commit's stage, for a decision asked again of a run whose stage was judged once.
@@ -2622,9 +2631,11 @@ impl Facts for Machine<'_> {
         read_patterns(self.declaration(place, "local.toml"), gate_router::local::read_local)
     }
 
-    /// A list taken from the file is noted for the log, as where the file was read from is.
-    fn declared_inputs(&self, root: &str, repo: &str) -> Result<Option<DeclaredInputs>, RoutingProblem> {
-        let (read, source) = read_declaration(Path::new(root), repo, self.config.borrow().as_ref(), ROUTING_NAME);
+    /// Each list the file declares is noted for the log, taken or not, as where the file was read from is; for a warm-up
+    /// the input globs' alone.
+    fn declared_lists(&self, root: &str, repo: &str) -> Result<DeclaredFile, RoutingProblem> {
+        let config = self.config.borrow();
+        let (read, source) = read_declaration(Path::new(root), repo, config.as_ref(), ROUTING_NAME);
         let own = self.found.borrow().place().is_none_or(|own| own.root == root);
         let file = match source.origin {
             Origin::Repo if !own => format!("{root}/.gate/{ROUTING_NAME}"),
@@ -2632,10 +2643,12 @@ impl Facts for Machine<'_> {
         };
         let mut notes = self.notes.borrow_mut();
         notes.extend(source.log_lines(repo, ROUTING_NAME));
-        match read_patterns(read, read_inputs) {
-            Ok(declared) => {
-                notes.extend(declared.is_some().then(|| inputs_line(&file)));
-                Ok(declared.map(|globs| DeclaredInputs { file, globs }))
+        match read_patterns(read, read_lists) {
+            Ok(lists) => {
+                let kinds = config.as_ref().and_then(|config| config.repo_kinds(repo).ok()).unwrap_or_default();
+                let declared = DeclaredFile { file, lists };
+                notes.extend(declared.lines(kinds, own && self.brings_back));
+                Ok(declared)
             }
             Err(problem) => Err(RoutingProblem { file, problem }),
         }
@@ -3533,6 +3546,8 @@ mod tests {
             key: "k".to_owned(),
             inputs: Vec::new(),
             inputs_file: None,
+            declared_outputs: None,
+            declared_failure_outputs: None,
         }
     }
 

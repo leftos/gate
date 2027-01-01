@@ -171,6 +171,7 @@ fn the_control_command_routes_from_the_root() {
             fallback: command.clone(),
             program_named: false,
             outputs: words(&["**/bin/**", "**/.godot/mono/temp/bin/**"]),
+            outputs_list: None,
             failure_outputs: Vec::new(),
             inputs: Vec::new(),
             inputs_file: None,
@@ -8177,6 +8178,8 @@ fn a_file_without_builders_gives_the_target_it_always_gave() {
             key: work_folder_key(ROOT),
             inputs: Vec::new(),
             inputs_file: None,
+            declared_outputs: None,
+            declared_failure_outputs: None,
         })
     );
 }

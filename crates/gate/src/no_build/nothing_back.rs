@@ -4,7 +4,9 @@
 use std::io;
 use std::path::Path;
 
-use gate_router::{BuildSettings, DEFAULT_CONFIGURATION, build_settings, builds_in_place, dotnet_builds, is_usable_host, without_no_build};
+use gate_router::{
+    BuildSettings, DEFAULT_CONFIGURATION, build_settings, builds_in_place, dotnet_builds, is_usable_host, names_bin_folder, without_no_build,
+};
 use gate_state::{StateRoot, v1};
 
 use super::capped_bytes;
@@ -205,21 +207,39 @@ pub(super) fn empty_built(path: &Path) -> Result<(), String> {
 pub(crate) enum NothingBackStep {
     /// Nothing: a command that is no dotnet build and whose `--no-build` was kept.
     Leave,
-    /// Clears it, as a passing build here of the words would: a dotnet build that brought its outputs back.
+    /// Clears it, as a passing build here of the words would: a dotnet build that brought its outputs back, its bins among
+    /// them unless the PC's list leaves those out.
     Clear,
     /// Writes it: any other dotnet build, and a dotnet command whose `--no-build` the builder dropped, which built there.
     Write,
 }
 
-/// What a routed run of the command `words` does to the nothing-back record, `dropped` when the builder dropped its
-/// `--no-build` and `brought_back` when it passed and brought everything back: judged as the run's install lets the
-/// worktree go and again at the run's end.
-pub(crate) fn nothing_back_step(dropped: bool, brought_back: bool, words: &[String]) -> NothingBackStep {
+/// The output globs a routed run uses, those its command derives among them, and the digest of the worktree's own list that
+/// gave them ([`gate_router::RemoteRun::outputs_list`]), `None` when the PC's list did.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UsedOutputs<'r> {
+    pub globs: &'r [String],
+    pub list: Option<&'r str>,
+}
+
+impl UsedOutputs<'_> {
+    /// Whether the run leaves the bins it builds on the builder by the worktree's own list: no glob names a `bin` folder
+    /// ([`names_bin_folder`]). The PC's list is never judged so.
+    fn leave_bins(self) -> bool {
+        self.list.is_some() && !self.globs.iter().any(|glob| names_bin_folder(glob))
+    }
+}
+
+/// What a routed run of the command `words` under `outputs` does to the nothing-back record, `dropped` when the builder
+/// dropped its `--no-build` and `brought_back` when it passed and brought everything back, which are not its bins when the
+/// outputs leave them ([`UsedOutputs::leave_bins`]): judged as the run's install lets the worktree go and again at the
+/// run's end.
+pub(crate) fn nothing_back_step(dropped: bool, brought_back: bool, words: &[String], outputs: UsedOutputs<'_>) -> NothingBackStep {
     if dropped {
         NothingBackStep::Write
     } else if !dotnet_builds(words) {
         NothingBackStep::Leave
-    } else if brought_back {
+    } else if brought_back && !outputs.leave_bins() {
         NothingBackStep::Clear
     } else {
         NothingBackStep::Write

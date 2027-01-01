@@ -59,13 +59,15 @@ Gate a command as usual and let gate decide where it runs. A command that a repo
 
 **Never add `--local` unless that command was tried routed and failed**, or gate refused it as too long to run here and only this PC can run it. Then rerun locally only what failed, with the narrowest command that reproduces it, and report the routed failure as a GitHub issue on gate's repo: the command, gate's lines, the log and what the local rerun showed. A command that must stay local is declared in the repo's `.gate/local.toml`, so callers never carry the flag.
 
-A routed run brings back what the command left in the worktree: tracked edits and untracked files git does not ignore come back after the run, passed or failed. Ignored files (build output) come back only through the repo's `outputs` globs in `remote.json`. A formatter or a code generator therefore routes like any other command, and its rewrites land in the worktree. A command that commits on the builder gets its changes back as uncommitted files, without the commits, and one that leaves `HEAD` on another commit gets none back; a `gate: remote ...` line says which.
+A routed run brings back what the command left in the worktree: tracked edits and untracked files git does not ignore come back after the run, passed or failed. Ignored files (build output) come back only through the repo's `outputs` globs, which are `remote.json`'s or, once it consents, those of the repo's `.gate/routing.toml` (`gate check` says which).
+
+A formatter or a code generator therefore routes like any other command, and its rewrites land in the worktree. A command that commits on the builder gets its changes back as uncommitted files, without the commits, and one that leaves `HEAD` on another commit gets none back; a `gate: remote ...` line says which.
 
 Those rewrites come with the sync-back (`gate: syncing back from <builder>`), never as outputs, so `gate-remote-outputs: 0` is normal for a formatter. CSharpier's `Formatted N files` counts the files it visited, not the files it changed.
 
 A file a command writes under an ignored folder, such as `--out .tmp/report.txt`, comes back only once a glob names it: `gate remote add outputs <repo> '.tmp/report.txt'` for a passing run, `gate remote add failureOutputs <repo> '<glob>'` for a failed one.
 
-A repo with no `outputs` list brings back `**/bin/**` and `**/.godot/mono/temp/bin/**` (a cargo command its built exes, dlls and pdbs) and loses those defaults once it has a list, so its first `add` names the ones it needs too. `jq '.outputs["<repo>"]' "$LOCALAPPDATA/gate/remote.json"` shows the list, `null` meaning the defaults.
+A repo with no `outputs` list brings back `**/bin/**` and `**/.godot/mono/temp/bin/**` (a cargo command its built exes, dlls and pdbs) and loses those defaults once it has a list, so its first `add` names the ones it needs too. `jq '.outputs["<repo>"]' "$LOCALAPPDATA/gate/remote.json"` shows the list, `null` meaning the defaults. Where the repo's own `.gate/routing.toml` gives the list, edit that file instead.
 
 A `--local` run, a `--slot critical` run and an `--alone` run each need `--reason "<why>"`, a free-text reason that gate records; `--reason` is accepted on any run. Every `--local` run is journalled with its reason. A missing or blank reason exits 2 with nothing queued: `gate: --local needs --reason "<why>"`, `gate: --slot critical needs --reason "<why>"`, `gate: --local and --slot critical need --reason "<why>"` or `gate: --reason must not be empty`.
 

@@ -416,6 +416,7 @@ fn plant_outputs_from(case: &Case, builder: &str) {
         whole: Some(Whole {
             builder: builder.to_owned(),
             folder: key.clone(),
+            list: None,
         }),
         mixed: Vec::new(),
     };

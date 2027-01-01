@@ -133,6 +133,7 @@ fn an_outputs_pending_marker_a_macos_run_leaves_makes_the_next_host_run_send_ful
             whole: Some(v1::Whole {
                 builder: builder.to_owned(),
                 folder: "app-1a2b3c4d".to_owned(),
+                list: None,
             }),
             mixed: Vec::new(),
         };

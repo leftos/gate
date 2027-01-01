@@ -137,6 +137,7 @@ fn call_in<'a>(root: &'a str, log: &'a Path, state: &'a StateRoot) -> RemoteCall
         subfolder: "",
         words: &[],
         outputs: &[],
+        outputs_list: None,
         outputs_withheld: false,
         bins_withheld: false,
         given: &[],

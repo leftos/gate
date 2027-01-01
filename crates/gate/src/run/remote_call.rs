@@ -174,6 +174,7 @@ pub(super) fn call_of<'r>(parts: CallParts<'r>, remote: &'r RemoteRun) -> Result
         words: &remote.words,
         given,
         outputs: &remote.outputs,
+        outputs_list: remote.outputs_list.as_deref(),
         outputs_withheld: remote.outputs_withheld,
         bins_withheld: remote.bins_withheld,
         declared_no_outputs: remote.declared != gate_router::Declared::No,

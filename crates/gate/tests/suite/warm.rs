@@ -1044,7 +1044,7 @@ fn a_stale_warming_record_with_a_free_lock_is_overwritten() {
 /// A real-client case: a checkout of its own holding fake-tool as `tool.exe`, a `builder` folder for the `local:`
 /// transport, an `ssh` folder for the stand-in, a `.gitignore` that leaves the gate's own folders out of the
 /// snapshot, its repo consented in the routing file and [`ONE_COMMAND`] as its `.gate/warmup.toml`.
-fn warm_client_case(name: &str) -> Case {
+pub(crate) fn warm_client_case(name: &str) -> Case {
     let case = client_case(name);
     routing_with(&case, &json!([repo(&case)]));
     warmup_file(&case, ONE_COMMAND.as_bytes());
@@ -1079,7 +1079,7 @@ fn warm_client_at(worktree: &Case, state: &Path, steps: &Path, extra: &[&str]) -
 }
 
 /// [`warm_client_at`] with the case's own state root.
-fn warm_client(case: &Case, steps: &Path, extra: &[&str]) -> Command {
+pub(crate) fn warm_client(case: &Case, steps: &Path, extra: &[&str]) -> Command {
     warm_client_at(case, &case.root(), steps, extra)
 }
 
@@ -1988,7 +1988,7 @@ fn pinned_csproj(case: &Case, path: &str, version: &str) {
 }
 
 /// The warm-up's log of the case, as the text after each line's stamp and tag, without process lines.
-fn warm_log(case: &Case) -> String {
+pub(crate) fn warm_log(case: &Case) -> String {
     log_texts(&warm_entry(case, "log").expect("the warm-up wrote its log"))
 }
 

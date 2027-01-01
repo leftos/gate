@@ -274,7 +274,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use gate_state::StateRoot;
-    use gate_state::v1::{self, OutputsFrom, OutputsFromRead, Unfinished, Whole};
+    use gate_state::v1::{self, OutputsFrom, OutputsFromRead, Unfinished};
     use gate_win32::{Interrupt, NamedMutex};
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -284,7 +284,7 @@ mod tests {
     use crate::remote::client::{Attempt, End};
     use crate::remote::git::TEST_HANG_GUARD;
     use crate::remote::hold_records;
-    use crate::remote::install::tests::seams::{call_in, landed_send, nowhere, packed_archive};
+    use crate::remote::install::tests::seams::{call_in, landed_send, nowhere, packed_archive, whole_set};
     use crate::remote::install::tests::{BOX_WORK, an_hour_ago, entry, files_below, manifest_hashed, put, scratch, this_run};
     use crate::remote::install::{Fetched, INSTALL, installing};
     use crate::remote::outputs::{Archive, Cause, Narrowed, from};
@@ -316,10 +316,7 @@ mod tests {
     fn whole_in(folder: &str) -> OutputsFrom {
         OutputsFrom {
             id: ID.to_owned(),
-            whole: Some(Whole {
-                builder: "builder".to_owned(),
-                folder: folder.to_owned(),
-            }),
+            whole: Some(whole_set("builder", folder)),
             mixed: Vec::new(),
         }
     }

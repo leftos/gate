@@ -217,7 +217,11 @@ impl Attempt<'_, '_> {
             host: &call.builder.alias,
             words,
         };
-        command.leave_nothing_back_held(no_build::nothing_back_step(self.dropped_no_build, brought_back, words))
+        let outputs = no_build::UsedOutputs {
+            globs: call.outputs,
+            list: call.outputs_list,
+        };
+        command.leave_nothing_back_held(no_build::nothing_back_step(self.dropped_no_build, brought_back, words, outputs))
     }
 
     /// Whether the run's send of the PC's build landed, so the builder ran words that keep `--no-build` and built nothing.

@@ -19,7 +19,7 @@ pub const OUTPUTS_FROM_LIMIT: u64 = 64 * 1024;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// What the record holds, as the JSON object
-/// `{"v":1,"id":…,"whole":{"builder":…,"folder":…},"mixed":[{"id":…,"host":…,"build":…,…}]}`.
+/// `{"v":1,"id":…,"whole":{"builder":…,"folder":…,"list":…},"mixed":[{"id":…,"host":…,"build":…,…}]}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputsFrom {
     /// 32 hex digits that name the state of the outputs: a claim of the whole set keeps them, anything else that changes
@@ -40,6 +40,10 @@ pub struct Whole {
     pub builder: String,
     /// The key of the work folder the run ran in: the worktree's own or a later one.
     pub folder: String,
+    /// The digest of the output list of the worktree's own `.gate/routing.toml` that its outputs came back under, lower-case
+    /// hex; left out when the list was the PC's, and by a gate that knows no such list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
 }
 
 /// An install of outputs that moved bins and did not finish, or may not have.
@@ -157,9 +161,17 @@ mod tests {
             whole: Some(Whole {
                 builder: "mac-1".to_owned(),
                 folder: "app-1a2b3c4d-2".to_owned(),
+                list: None,
             }),
             mixed: Vec::new(),
         }
+    }
+
+    /// [`whole`] under a list of the worktree's own file.
+    fn whole_under_a_list() -> OutputsFrom {
+        let mut record = whole();
+        record.whole.as_mut().expect("the set is whole").list = Some("ab12".to_owned());
+        record
     }
 
     #[test]
@@ -224,6 +236,10 @@ mod tests {
             (
                 whole(),
                 format!(r#"{{"v":1,"id":"{ID}","whole":{{"builder":"mac-1","folder":"app-1a2b3c4d-2"}}}}"#),
+            ),
+            (
+                whole_under_a_list(),
+                format!(r#"{{"v":1,"id":"{ID}","whole":{{"builder":"mac-1","folder":"app-1a2b3c4d-2","list":"ab12"}}}}"#),
             ),
             (
                 unfinished,

@@ -45,11 +45,11 @@ const APP_SLN: &str = "Microsoft Visual Studio Solution File, Format Version 12.
 const BUILD_A: [&str; 5] = [r".\dotnet.cmd", "build", r"A\A.csproj", "-c", "Release"];
 const BUILD_B: [&str; 5] = [r".\dotnet.cmd", "build", r"B\B.csproj", "-c", "Release"];
 /// The build of the whole worktree.
-const BUILD_ALL: [&str; 5] = [r".\dotnet.cmd", "build", "App.sln", "-c", "Release"];
+pub(crate) const BUILD_ALL: [&str; 5] = [r".\dotnet.cmd", "build", "App.sln", "-c", "Release"];
 /// The words of a build that runs here.
 const HERE: [&str; 3] = ["--local", "--reason", "built here"];
 /// The words of a routed run that waits as long as any holder runs, and reads this PC's SDKs however long that takes.
-const ROUTED: [&str; 6] = [
+pub(crate) const ROUTED: [&str; 6] = [
     "--test-key-wait-ms",
     "600000",
     "--test-remote-wait-ms",
@@ -62,7 +62,7 @@ const PLANTED: &str = "00000000000000000000000000000000";
 
 /// A worktree with the restored projects A and B, their solution and the folder `src` with no project, whose routed builds
 /// bring every `bin` folder back and whose stand-in dotnet is [`DOTNET`].
-fn build_case(name: &str) -> Case {
+pub(crate) fn build_case(name: &str) -> Case {
     let case = client_case(name);
     write(&case, ".gitignore", &format!("{CLIENT_IGNORED}bin/\nobj/\n"));
     let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
@@ -129,6 +129,7 @@ fn plant(case: &Case, mixed: Vec<Unfinished>) {
     let whole = Whole {
         builder: HOST.to_owned(),
         folder: base_key(case),
+        list: None,
     };
     let record = OutputsFrom {
         id: PLANTED.to_owned(),
@@ -153,7 +154,7 @@ fn here(case: &Case, name: &str, extra: &[&str], command: &[&str]) -> Command {
 }
 
 /// The passing build here [`here`] starts.
-fn passes_here(case: &Case, name: &str, extra: &[&str], command: &[&str]) -> Outcome {
+pub(crate) fn passes_here(case: &Case, name: &str, extra: &[&str], command: &[&str]) -> Outcome {
     let outcome = finish(here(case, name, extra, command));
     assert_eq!(outcome.code, Some(0), "{name}: {outcome:?}");
     outcome

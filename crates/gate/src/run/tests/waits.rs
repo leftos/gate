@@ -108,6 +108,7 @@ fn waiting_call<'a>(scratch: &'a Scratch, log: &'a Path, interrupt: Interrupt) -
         subfolder: "",
         words: &[],
         outputs: &[],
+        outputs_list: None,
         outputs_withheld: false,
         bins_withheld: false,
         given: &[],

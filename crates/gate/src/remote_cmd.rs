@@ -2,8 +2,8 @@
 //! [`gate_router::edit_remote_json`], which refuses a result the gate would not read or that changes anything else. Before
 //! the write the file is read again and a change since the first read refuses the edit; then the original bytes are
 //! copied to a backup made new beside it, and the new text replaces the file in one move, so a reader sees the old
-//! file or the new one. No line names a `host` the file holds. An edit of `inputs` run inside a worktree of the repo whose
-//! own routing declaration governs says that it has no effect there ([`shadowing_file`]).
+//! file or the new one. No line names a `host` the file holds. An edit of a top-level list run inside a worktree of the
+//! repo whose own routing declaration governs that list says that it has no effect there ([`shadowing_file`]).
 //!
 //! `gate remote match` reads the file as routing does and prints the pattern a command would match and the list that
 //! holds it ([`gate_router::pattern_and_list_for`]), so nothing outside the gate needs a matcher of its own. Asked inside a
@@ -15,7 +15,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use gate_args::{RemoteMatchRequest, RemoteRequest, RemoteVerb, TestSeams};
-use gate_router::routing_file::shadowing_file;
+use gate_router::routing_file::{ListKind, shadowing_file};
 use gate_router::{Config, Edit, EditRefusal, EditVerb, Edited, Facts, LocalReason, edit_remote_json, escaped, kept_here, pattern_and_list_for};
 use jiff::Timestamp;
 
@@ -106,13 +106,13 @@ fn say_kept_here(request: &RemoteMatchRequest, config: &Config, environment: &En
     }
 }
 
-/// Says on stdout that the edit `request` of `inputs` in the routing file at `path` has no effect in the worktree the gate
-/// is run in, whose own routing declaration gives the list ([`shadowing_file`]); nothing for another section, or when the
-/// file or git's answer cannot tell.
+/// Says on stdout that the edit `request` of a top-level list in the routing file at `path` has no effect in the worktree
+/// the gate is run in, whose own routing declaration gives that list ([`shadowing_file`]); nothing for a section no
+/// declaration replaces, for a `builders` entry's own list, or when the file or git's answer cannot tell.
 fn say_shadowed(request: &RemoteRequest, path: &Path, environment: &Environment, console: &mut Console) {
-    if request.section != "inputs" {
+    let Some(kind) = ListKind::named(&request.section).filter(|_| request.builder.is_none()) else {
         return;
-    }
+    };
     let Ok(Some(config)) = route::read_remote_json(path) else {
         return;
     };
@@ -121,9 +121,10 @@ fn say_shadowed(request: &RemoteRequest, path: &Path, environment: &Environment,
     let Ok(Some(place)) = machine.place() else {
         return;
     };
-    if let Some(file) = shadowing_file(&request.repo, &config, &place, &machine) {
+    if let Some(file) = shadowing_file(kind, &request.repo, &config, &place, &machine) {
         console.out(&format!(
-            "remote: inputs.{}: no effect in this worktree, whose {} declares its own list",
+            "remote: {}.{}: no effect in this worktree, whose {} declares its own list",
+            kind.name(),
             escaped(&request.repo),
             escaped(&file)
         ));

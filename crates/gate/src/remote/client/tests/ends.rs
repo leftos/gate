@@ -537,3 +537,32 @@ fn a_git_call_s_progress_updates_count_against_the_cap_one_at_a_time() {
         assert_eq!(lines, ["Receiving objects: 100%, done."], "the last update is kept");
     }
 }
+
+/// The install judges its run's build by the list its outputs came back under, as the run's end does
+/// ([`crate::no_build::nothing_back_step`]).
+#[test]
+fn an_install_writes_the_nothing_back_record_of_a_build_whose_own_list_leaves_the_bins() {
+    let state = fresh_state("bins-left");
+    let record = v1::nothing_back_path(&state, "app-1a2b3c4d");
+    let words = ["dotnet", "build", "-c", "Release"].map(str::to_owned);
+    let (bins, data) = (["**/bin/**".to_owned()], ["out/**".to_owned()]);
+    let log = unwritten_log();
+    let transport = nowhere();
+    for (name, outputs, outputs_list, written) in [
+        ("the PC's list of data", &data, None, false),
+        ("its own list of bins", &bins, Some("aa"), false),
+        ("its own list of data", &data, Some("aa"), true),
+    ] {
+        let call = RemoteCall {
+            words: &words,
+            outputs,
+            outputs_list,
+            state_dir: &state,
+            ..call(&log)
+        };
+
+        let left = attempt(&call, &transport).leave_nothing_back_held(true);
+
+        assert_eq!((left, record.exists()), ((written, Vec::new()), written), "{name}");
+    }
+}

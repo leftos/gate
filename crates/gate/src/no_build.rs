@@ -24,7 +24,7 @@ use crate::worktree_record::read_regular_within;
 mod nothing_back;
 
 pub(crate) use nothing_back::{
-    Clearing, LeftBuild, NothingBack, NothingBackStep, RoutedCommand, add_built, clearing, nothing_back_step, read_record, would_add,
+    Clearing, LeftBuild, NothingBack, NothingBackStep, RoutedCommand, UsedOutputs, add_built, clearing, nothing_back_step, read_record, would_add,
 };
 
 /// The builder a drop line names when the nothing-back record names none that can be read and used.

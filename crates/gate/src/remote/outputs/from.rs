@@ -34,7 +34,7 @@ pub(crate) const COMMAND: &str = "command ";
 pub(in crate::remote) struct Read {
     /// The record's id: while it stands, nothing else changed the worktree's outputs since.
     id: String,
-    /// Whether the record's whole set was the run's own: of its builder and its work folder.
+    /// Whether the record's whole set was the run's own: of its builder, its work folder and its list.
     was_mine: bool,
     /// Whether the pending marker stood, so that one there at the run's end may say what an earlier run left.
     marked: bool,
@@ -86,9 +86,9 @@ pub(in crate::remote) fn written(path: &Path, record: &OutputsFrom) -> Result<()
     v1::write_outputs_from(path, record).map_err(|error| format!("gate: cannot write {}: {error}", path.display()))
 }
 
-/// Whether `record` names a whole set of `call`'s own builder and work folder.
+/// Whether `record` names a whole set of `call`'s own builder and work folder, under the list `call` has ([`whole_of`]).
 pub(in crate::remote) fn is_own(call: &RemoteCall<'_>, record: &OutputsFrom) -> bool {
-    is_whole_of(record, &call.builder.alias, call.key)
+    is_whole_of(record, &whole_of(call))
 }
 
 /// Whether `id` is the id `attempt`'s run read before its manifest: nothing else changed the outputs since. Never for a run
@@ -102,13 +102,14 @@ pub(in crate::remote) fn was_whole(attempt: &Attempt<'_, '_>) -> bool {
     attempt.outputs_read.as_ref().is_some_and(|read| read.was_mine)
 }
 
-/// Whether `record` names a whole set of the builder `alias`, compared without regard to ASCII case, in the work folder
-/// `folder`.
-fn is_whole_of(record: &OutputsFrom, alias: &str, folder: &str) -> bool {
+/// Whether `record` names the whole set `own`: of its builder, compared without regard to ASCII case, in its work folder and
+/// under the same list of the worktree's own file, or under none in both. A set brought back under another list lacks what
+/// the two lists differ in.
+fn is_whole_of(record: &OutputsFrom, own: &Whole) -> bool {
     record
         .whole
         .as_ref()
-        .is_some_and(|whole| whole.builder.trim().eq_ignore_ascii_case(alias.trim()) && whole.folder == folder)
+        .is_some_and(|whole| whole.builder.trim().eq_ignore_ascii_case(own.builder.trim()) && whole.folder == own.folder && whole.list == own.list)
 }
 
 /// Whether a run that read `read`, with the installs `mixed` unfinished, asks for every output that differs from the
@@ -194,11 +195,12 @@ pub(in crate::remote) fn cleared(marker: Option<&Path>) -> Result<(), String> {
     marker.map_or(Ok(()), clear_pending).map_err(|why| format!("gate: {why}"))
 }
 
-/// The whole set of `call`'s builder and work folder.
+/// The whole set of `call`'s builder and work folder, under its list.
 pub(in crate::remote) fn whole_of(call: &RemoteCall<'_>) -> Whole {
     Whole {
         builder: call.builder.alias.clone(),
         folder: call.key.to_owned(),
+        list: call.outputs_list.map(str::to_owned),
     }
 }
 
@@ -390,13 +392,19 @@ mod tests {
         }
     }
 
+    /// The whole set of `builder` in the work folder `folder`, under the list of the digest `list`.
+    fn whole(builder: &str, folder: &str, list: Option<&str>) -> Whole {
+        Whole {
+            builder: builder.to_owned(),
+            folder: folder.to_owned(),
+            list: list.map(str::to_owned),
+        }
+    }
+
     fn record(mixed: Vec<Unfinished>) -> OutputsFrom {
         OutputsFrom {
             id: "0".repeat(32),
-            whole: Some(Whole {
-                builder: "Mac-1".to_owned(),
-                folder: "app-1a2b3c4d".to_owned(),
-            }),
+            whole: Some(whole("Mac-1", "app-1a2b3c4d", None)),
             mixed,
         }
     }
@@ -404,10 +412,7 @@ mod tests {
     /// The claim of a run on `builder` of `build` under `-c <configuration>`, its files under `globs`.
     fn claim<'c>(build: &str, configuration: &str, globs: &'c [String]) -> Claim<'c> {
         Claim {
-            whole: Whole {
-                builder: "builder".to_owned(),
-                folder: "app-1a2b3c4d-2".to_owned(),
-            },
+            whole: whole("builder", "app-1a2b3c4d-2", Some("aa")),
             build: build.to_owned(),
             settings: BuildSettings {
                 configuration: Some(configuration.to_owned()),
@@ -425,13 +430,31 @@ mod tests {
             ("builder", "app-1a2b3c4d", false),
             ("mac-1", "app-1a2b3c4d-2", false),
         ] {
-            assert_eq!(is_whole_of(&record(Vec::new()), alias, folder), own, "{alias} in {folder}");
+            assert_eq!(is_whole_of(&record(Vec::new()), &whole(alias, folder, None)), own, "{alias} in {folder}");
         }
         let none = OutputsFrom {
             whole: None,
             ..record(Vec::new())
         };
-        assert!(!is_whole_of(&none, "mac-1", "app-1a2b3c4d"), "no whole set");
+        assert!(!is_whole_of(&none, &whole("mac-1", "app-1a2b3c4d", None)), "no whole set");
+    }
+
+    #[test]
+    fn a_whole_set_is_a_run_s_own_only_under_the_same_list_or_under_none_in_both() {
+        for (recorded, run, own) in [
+            (None, None, true),
+            (None, Some("aa"), false),
+            (Some("aa"), None, false),
+            (Some("aa"), Some("aa"), true),
+            (Some("aa"), Some("bb"), false),
+        ] {
+            let under = |list| whole("mac-1", "app-1a2b3c4d", list);
+            let record = OutputsFrom {
+                whole: Some(under(recorded)),
+                ..record(Vec::new())
+            };
+            assert_eq!(is_whole_of(&record, &under(run)), own, "{recorded:?} for a run under {run:?}");
+        }
     }
 
     #[test]
@@ -511,8 +534,9 @@ mod tests {
 
         assert_eq!(after.id, "0".repeat(32), "a claim keeps the id");
         assert_eq!(
-            after.whole.map(|whole| (whole.builder, whole.folder)),
-            Some(("builder".to_owned(), "app-1a2b3c4d-2".to_owned()))
+            after.whole,
+            Some(whole("builder", "app-1a2b3c4d-2", Some("aa"))),
+            "the run's list named in place of the one that stood"
         );
         assert_eq!(after.mixed, [other]);
     }

@@ -2842,6 +2842,7 @@ mod tests {
                 subfolder: "",
                 words: &[],
                 outputs: &[],
+                outputs_list: None,
                 outputs_withheld: false,
                 bins_withheld: false,
                 given: &[],
@@ -2872,14 +2873,20 @@ mod tests {
             }
         }
 
+        /// The whole set of `builder` in the work folder `folder`, under the PC's list.
+        pub(in crate::remote::install) fn whole_set(builder: &str, folder: &str) -> Whole {
+            Whole {
+                builder: builder.to_owned(),
+                folder: folder.to_owned(),
+                list: None,
+            }
+        }
+
         /// Plants at `path` the record of a worktree whose outputs came back whole from `builder` in the work folder `folder`.
         fn plant_whole(path: &Path, builder: &str, folder: &str) {
             let record = OutputsFrom {
                 id: "0".repeat(32),
-                whole: Some(Whole {
-                    builder: builder.to_owned(),
-                    folder: folder.to_owned(),
-                }),
+                whole: Some(whole_set(builder, folder)),
                 mixed: Vec::new(),
             };
             write_outputs_from(path, &record).expect("the record can be written");
@@ -2919,7 +2926,10 @@ mod tests {
             let globs = ["**/bin/**".to_owned()];
             let root = root.to_string_lossy().into_owned();
             let log = folder.join("out.log");
-            let call = call_in(&root, &state, &log);
+            let call = RemoteCall {
+                outputs_list: Some("aa"),
+                ..call_in(&root, &state, &log)
+            };
             let transport = nowhere();
             let mut attempt = Attempt::for_tests(&call, &transport);
             let held = Archive::new(Path::new(&root), archive);
@@ -2952,6 +2962,10 @@ mod tests {
                 Some(("builder".to_owned(), key.to_owned())),
                 "the run's builder and work folder are recorded"
             );
+            let OutputsFromRead::Record(record) = outputs_from_read(&gate_state::v1::outputs_from_path(&state, key)) else {
+                unreachable!("the record was read just now");
+            };
+            assert_eq!(record.whole.and_then(|whole| whole.list).as_deref(), Some("aa"), "and the run's own list");
         }
 
         /// An install that cannot have the worktree's lock in time brings nothing back and says so; the command's status

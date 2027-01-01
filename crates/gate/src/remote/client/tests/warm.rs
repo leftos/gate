@@ -450,6 +450,7 @@ fn key_call<'a>(log: &'a Path, state: &'a StateRoot, interrupt: Option<Interrupt
         subfolder: "",
         words: &[],
         outputs: &[],
+        outputs_list: None,
         outputs_withheld: false,
         bins_withheld: false,
         given: &[],

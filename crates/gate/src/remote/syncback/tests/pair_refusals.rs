@@ -255,6 +255,7 @@ fn a_pair_missing_a_sibling_snapshot_applies_nothing() {
         inputs_file: None,
         dropped_no_build: false,
         send: None,
+        outputs_list: None,
         outputs_withheld: false,
         failure_outputs: Vec::new(),
         desktop: None,

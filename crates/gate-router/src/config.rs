@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::key::{is_layout_char, is_layout_name};
 use crate::like::{Pattern, eq_ignoring_case};
-use crate::routing_file::{RepoRouting, judge_kind, read_consent};
+use crate::routing_file::{Kinds, ListedOutputs, RepoRouting, judge_kind, read_consent};
 
 /// The output globs of a repo the `outputs` key does not name.
 pub const DEFAULT_OUTPUTS: [&str; 2] = ["**/bin/**", "**/.godot/mono/temp/bin/**"];
@@ -200,7 +200,7 @@ impl Config {
     /// [`Config::no_outputs`] gives its reason, and a bad `onlyReports`, declaring no command either, and
     /// [`Config::only_reports`] gives its reason, and a bad `declarations`, naming no folder, and
     /// [`Config::declarations_folder`] gives its reason, and a bad `repoRouting`, consenting to no repo's own routing
-    /// file, and [`Config::repo_inputs_allowed`] gives its reason. A `builders` entry's bad `crossBuild` (no object, on an entry
+    /// file, and [`Config::repo_kinds`] gives its reason. A `builders` entry's bad `crossBuild` (no object, on an entry
     /// whose `os` is not `macos`, a value that is no string or no runtime identifier, or a repo without a non-empty
     /// list in the entry's `outputs`) leaves the file usable too, cross-building none of that entry's repos, and
     /// [`Config::cross_build_rid`] gives its reason.
@@ -264,18 +264,18 @@ impl Config {
         })
     }
 
-    /// Whether `repoRouting` lets `repo`'s own `.gate/routing.toml` declare its input globs, its repo name matched in any
-    /// letter case: `false` when it does not name the repo or there is no such key.
+    /// The kinds of list `repoRouting` lets `repo`'s own `.gate/routing.toml` declare, its repo name matched in any
+    /// letter case: none when it does not name the repo or there is no such key.
     ///
     /// # Errors
     ///
-    /// Why the consent cannot be used: `repoRouting` is not an object, or the repo's entry is not an array holding only the
-    /// kind `inputs`. Such a table consents to no repo, such an entry to nothing for its own, and the rest of the file is
+    /// Why the consent cannot be used: `repoRouting` is not an object, or the repo's entry is not an array holding only
+    /// kinds ([`crate::routing_file::ListKind`]). Such a table consents to no repo, such an entry to nothing for its own, and the rest of the file is
     /// read whatever they hold.
-    pub fn repo_inputs_allowed(&self, repo: &str) -> Result<bool, &str> {
+    pub fn repo_kinds(&self, repo: &str) -> Result<Kinds, &str> {
         let table = self.repo_routing.as_ref().map_err(String::as_str)?;
         let entry = table.iter().find(|(name, _)| eq_ignoring_case(name, repo));
-        entry.map_or(Ok(false), |(_, allowed)| allowed.as_ref().copied().map_err(String::as_str))
+        entry.map_or(Ok(Kinds::default()), |(_, kinds)| kinds.as_ref().copied().map_err(String::as_str))
     }
 
     /// The folder `declarations` names for `repo`, as written, its repo name matched in any letter case: `None` when it
@@ -685,21 +685,25 @@ impl Config {
         self.patterns(repo).is_some() || self.entries.iter().any(|entry| find(&entry.repos, repo).is_some())
     }
 
-    /// The output globs listed for `repo` on `builder`: the entry's own `outputs` for a `builders` entry, the top-level
-    /// `outputs` for `host` and a `hosts` entry; `None` when that list does not name the repo.
-    pub(crate) fn own_outputs_on(&self, builder: &Builder, repo: &str) -> Option<Vec<String>> {
+    /// The output globs listed for `repo` on `builder`: the entry's own `outputs` for a `builders` entry; for `host` and a
+    /// `hosts` entry those the repo's own file declares, `declared`, else the top-level `outputs`. `None` when that list
+    /// does not name the repo.
+    pub(crate) fn own_outputs_on(&self, builder: &Builder, repo: &str, declared: Option<&[String]>) -> Option<ListedOutputs> {
         match self.entries.iter().find(|entry| entry.builder == *builder) {
-            Some(entry) => find(&entry.outputs, repo).map(globs_text),
-            None => self.own_outputs(repo),
+            Some(entry) => find(&entry.outputs, repo).map(globs_text).map(ListedOutputs::unlisted),
+            None => declared
+                .map(ListedOutputs::declared)
+                .or_else(|| self.own_outputs(repo).map(ListedOutputs::unlisted)),
         }
     }
 
-    /// The failure output globs listed for `repo` on `builder`: the entry's own `failureOutputs` for a `builders` entry,
-    /// the top-level `failureOutputs` for `host` and a `hosts` entry; none when that list does not name the repo.
-    pub(crate) fn failure_outputs_on(&self, builder: &Builder, repo: &str) -> Vec<String> {
+    /// The failure output globs listed for `repo` on `builder`: the entry's own `failureOutputs` for a `builders` entry; for
+    /// `host` and a `hosts` entry those the repo's own file declares, `declared`, else the top-level `failureOutputs`. None
+    /// when that list does not name the repo.
+    pub(crate) fn failure_outputs_on(&self, builder: &Builder, repo: &str, declared: Option<&[String]>) -> Vec<String> {
         match self.entries.iter().find(|entry| entry.builder == *builder) {
             Some(entry) => find(&entry.failure_outputs, repo).map_or_default(globs_text),
-            None => self.failure_outputs(repo),
+            None => declared.map_or_else(|| self.failure_outputs(repo), <[String]>::to_vec),
         }
     }
 

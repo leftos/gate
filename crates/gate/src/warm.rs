@@ -169,14 +169,14 @@ fn prepare<'e>(request: &WarmRequest, environment: &'e Environment) -> Result<Pr
 /// The facts of the worktree root and its place, the gate's working folder made the root when it was started below it:
 /// a warm-up is worded and targeted from the root, whose key alone names the work folder.
 fn at_root<'e>(environment: &'e Environment, seams: &TestSeams) -> Result<(Machine<'e>, Place), End> {
-    let machine = Machine::new(environment, seams);
+    let machine = Machine::new(environment, seams).bringing_nothing_back();
     let place = placed(&machine)?;
     if place.prefix.is_empty() {
         return Ok((machine, place));
     }
     std::env::set_current_dir(&place.root)
         .map_err(|error| End::Usage(format!("gate: warm: cannot enter the worktree root {}: {error}", escaped(&place.root))))?;
-    let machine = Machine::new(environment, seams);
+    let machine = Machine::new(environment, seams).bringing_nothing_back();
     let place = placed(&machine)?;
     Ok((machine, place))
 }
@@ -790,6 +790,7 @@ fn call_of<'a>(
         subfolder: "",
         words: &[],
         outputs: &[],
+        outputs_list: None,
         outputs_withheld: false,
         bins_withheld: false,
         given: &[],

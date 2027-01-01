@@ -1652,12 +1652,17 @@ pub(crate) fn name_declarations(case: &Case, folder: &Path) {
 
 /// Has the case's routing file let its repo declare its own input globs, and writes `text` as its `.gate/routing.toml`.
 pub(crate) fn consent_to_routing_file(case: &Case, text: &str) {
+    consent_to_kinds(case, &["inputs"]);
+    routing_file(case, text);
+}
+
+/// Has the case's routing file let its repo's own file declare the lists `kinds`.
+pub(crate) fn consent_to_kinds(case: &Case, kinds: &[&str]) {
     let path = case.local_app_data().join("gate").join("remote.json");
     let mut routing: Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("the case has a routing file")).expect("the routing file is JSON");
-    routing["repoRouting"] = json!({ repo(case): ["inputs"] });
+    routing["repoRouting"] = json!({ repo(case): kinds });
     write_remote_json(case, &routing.to_string());
-    routing_file(case, text);
 }
 
 /// Writes `text` as the case worktree's `.gate/routing.toml`.
@@ -1670,13 +1675,13 @@ pub(crate) fn routing_file(case: &Case, text: &str) {
 #[test]
 fn a_bad_routing_file_keeps_the_run_here() {
     let case = routed_case("routing-file-bad");
-    consent_to_routing_file(&case, "outputs = []\n");
+    consent_to_routing_file(&case, "patterns = []\n");
     let call = case.folder().join("call.json");
     let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
     let outcome = finish(case.gate(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "ran here"])));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    let line = "gate: not routed: .gate/routing.toml: outputs is not a key (inputs)\n";
+    let line = "gate: not routed: .gate/routing.toml: patterns is not a key (inputs, outputs, failureOutputs)\n";
     assert!(outcome.stderr.contains(line), "{outcome:?}");
     assert!(outcome.stdout.contains("ran here"), "the command ran here: {outcome:?}");
     assert_local(&events(&case), Some("routing declaration"));
