@@ -563,6 +563,7 @@ mod tests {
         let found = git_bin(
             &Git {
                 program: Ok(root.join(r"cmd\git.exe")),
+                real: None,
             },
             &[],
         );
@@ -575,6 +576,7 @@ mod tests {
         let root = tree("refused-bin", &git_files_with_bin(r"cmd\git.exe"));
         let git = Git {
             program: Ok(root.join(r"cmd\git.exe")),
+            real: None,
         };
 
         assert_eq!(
@@ -709,6 +711,7 @@ mod tests {
 
         let why = usr_bin(&Git {
             program: Ok(root.join(r"cmd\git.exe")),
+            real: None,
         })
         .expect_err("a folder this user owns is not used for the keeper");
 

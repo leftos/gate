@@ -186,7 +186,7 @@ A hold rig on a box LFS case roots on `box run`: the box's LFS checkout starts t
 
 To count a routed case's git processes, pass a nextest target runner by `--config target.x86_64-pc-windows-msvc.runner=['pwsh','-NoProfile','-NonInteractive','-CommandWithArgs','<decode-and-run>','<base64 script>']` (pwsh 7.4+; `-EncodedCommand` refuses trailing arguments) with `--success-output immediate`; the script passes a `--list` call straight through, sets `GIT_TRACE2_EVENT`, and rewrites any `gate: FAILED` it echoes from a case's logs. The decode word passes the rest on through a variable splat, `$a = @($args | Select-Object -Skip 1); & ([scriptblock]::Create(...)) @a`: an inline `@(...)` hands the whole list over as one argument, and the `--list` call then returns no tests. Builder load swings a routed case's seconds several-fold, so a before-and-after compares git counts and fixed waits, and reads seconds only within one run (GATE-940).
 
-In such a count `windows/ancestry` names Git's launcher `git.exe` first: count calls with a one-part session id, and take the first ancestor that is not `git.exe` as the starter.
+The gate starts the real git itself, so `windows/ancestry` names `gate.exe` first for a call of its own, and Git's launcher `git.exe` first for a call that went through the launcher: count calls with a one-part session id, and take the first ancestor that is not `git.exe` as the starter.
 
 One routed run can hold a whole interleaved comparison: the target runner starts nested `cargo nextest run` calls, one per arm, after clearing the `NEXTEST` and `CARGO` variables. It takes one builder slot, where separate runs each wait for theirs; keep it under nextest's 15 minutes.
 

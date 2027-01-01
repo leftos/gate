@@ -25,6 +25,7 @@ use gate_win32::{Interrupt, Job, PipedConsole, PipedLaunch, Running};
 
 use super::launch::{DRAIN, KILL_WAIT, KILLED, call_job, launched, piped_launch};
 use crate::environment::Variables;
+use crate::git_direct;
 use crate::run::{CONTROL_C_EXIT, ERROR_FILE_NOT_FOUND, Written, find_program, is_within, resolved, written};
 
 /// How long one git call may take before git is killed.
@@ -170,13 +171,18 @@ impl From<GitError> for String {
 /// found rather than searching for git again.
 pub(crate) struct Git {
     program: PathBuf,
+    /// The git started in place of `program` ([`git_direct::real_git`]).
+    real: Option<PathBuf>,
 }
 
 impl Git {
     /// git found along the gate's own `PATH`, read against `folder`; else why it cannot be found.
     pub(crate) fn find(folder: &Path) -> Result<Git, String> {
         find_program("git", &Variables::from_process(), folder)
-            .map(|program| Git { program })
+            .map(|program| {
+                let real = git_direct::real_git(&program);
+                Git { program, real }
+            })
             .map_err(|why| format!("cannot run git: {why}"))
     }
 
@@ -259,7 +265,7 @@ impl Git {
     /// <folder>`, no file-system monitor, and its hooks read from a folder that cannot exist, inside the git program's
     /// own file, so no hook a repository's config names runs. Its arguments, streams and start are the caller's.
     pub(crate) fn command(&self, folder: &Path) -> Command {
-        let mut command = Command::new(&self.program);
+        let mut command = git_direct::command(&self.program, self.real.as_deref());
         command.env(NO_CURRENT_FOLDER, "1");
         for name in GIT_LOCATION {
             command.env_remove(name);
@@ -1505,7 +1511,10 @@ mod tests {
     #[test]
     fn a_batch_file_git_says_why_it_cannot_run() {
         let program = crate::test_support::temp_dir().join("gate-git-batch").join("git.cmd");
-        let git = Git { program: program.clone() };
+        let git = Git {
+            program: program.clone(),
+            real: None,
+        };
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let Err(GitError::Failed(line)) = git.run(&Call::plain(here, &["version"], GIT_LIMIT)) else {
             panic!("a batch file is never run as git");
@@ -1699,6 +1708,7 @@ mod tests {
     fn git_is_given_none_of_the_config_variables() {
         let git = Git {
             program: PathBuf::from("git.exe"),
+            real: None,
         };
         let command = git.command(Path::new(r"C:\work\app"));
         let removed: Vec<&OsStr> = command.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name).collect();
@@ -1749,6 +1759,7 @@ mod tests {
     fn git_and_the_ssh_it_starts_find_no_program_in_the_working_folder() {
         let git = Git {
             program: PathBuf::from("git.exe"),
+            real: None,
         };
 
         let command = git.command(Path::new(r"C:\work\app"));

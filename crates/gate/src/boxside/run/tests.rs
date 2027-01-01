@@ -657,6 +657,7 @@ fn every_work_and_back_git_call_reads_the_tree_s_own_attributes_alone() {
     let request = Request::read(&payload).expect("a run is read");
     let back = BackGit {
         program: Path::new("git.exe"),
+        real: None,
         request: &request,
         repo: &request.main,
         work: &work,

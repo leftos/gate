@@ -25,6 +25,7 @@ mod durations;
 mod environment;
 mod escaped;
 mod expect;
+mod git_direct;
 mod godot_built_here;
 mod heartbeat;
 mod installed;

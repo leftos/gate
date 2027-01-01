@@ -56,6 +56,7 @@ use crate::boxside::stop::end_for_kill;
 use crate::boxside::volume::stuck_event_name;
 use crate::console::Console;
 use crate::environment::Variables;
+use crate::git_direct;
 use crate::remote::{INSTALL_STATUS, git, install_untrusted_line, launch};
 use crate::run::{ERROR_FILE_NOT_FOUND, Written, find_program};
 use crate::user_tool;
@@ -1863,12 +1864,15 @@ pub(crate) struct GitOutput {
 /// git, found once along the gate's own `PATH` and `PATHEXT`.
 pub(crate) struct Git {
     pub(crate) program: Result<PathBuf, String>,
+    /// The git started in place of `program` ([`git_direct::real_git`]).
+    pub(crate) real: Option<PathBuf>,
 }
 
 impl Git {
     pub(crate) fn find() -> Git {
         let program = locate("git").and_then(|found| found.ok_or_else(|| gate_win32::win32_message(ERROR_FILE_NOT_FOUND)));
-        Git { program }
+        let real = program.as_deref().ok().and_then(git_direct::real_git);
+        Git { program, real }
     }
 
     /// Runs git with `args` as `step` of `class` ([`Git::alone`]), its output forwarded to the box's own streams; a
@@ -1909,7 +1913,7 @@ impl Git {
     /// so the box never passes `MSYSTEM` on to its git.
     pub(crate) fn command(&self, args: &[&str]) -> Result<Command, String> {
         let program = self.program.as_ref().map_err(Clone::clone)?;
-        let mut command = Command::new(program);
+        let mut command = git_direct::command(program, self.real.as_deref());
         for name in GIT_REDIRECTS {
             command.env_remove(name);
         }
@@ -2508,6 +2512,7 @@ mod tests {
     fn a_box_git_call_reads_no_system_wide_attributes_file() {
         let git = Git {
             program: Ok(PathBuf::from("git.exe")),
+            real: None,
         };
 
         let command = git.command(&["status"]).expect("the command is built");

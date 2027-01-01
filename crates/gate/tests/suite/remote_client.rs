@@ -29,16 +29,17 @@ use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 use crate::durations::{seed, seed_warm};
-use crate::git_repo::{first_git_folder, git_program, launcher_folder};
+use crate::git_repo::git_program;
 use crate::remote_inputs::inputs_case;
 use crate::routing::routed_words;
 use crate::support::{
     ANSWERING, Case, FAKE_GATE, FAKE_SSH, FAKE_TOOL, GATE, GATE_VARIABLE, GIT_REDIRECTS, Go, HANG_GUARD, Junction, LOCAL_REASON, NetfxKey, Outcome,
     PREFLIGHT_SEAMS_VARIABLE, Running, STEPS_VARIABLE, allow_breakaway, assert_in_order, beside, build_version, calls, copy_tool, events, finish,
-    free_channel_port, git, git_init, heavy_words, hold_folder_mutex, latest_run_of, launcher_path, log_texts, nothing_back, refuse_breakaway,
-    release, run_words, shown, ssh_steps, start, wait_until, wait_until_closed, write_remote_json,
+    free_channel_port, git, git_init, heavy_words, hold_folder_mutex, latest_run_of, log_texts, nothing_back, refuse_breakaway, release, run_words,
+    shown, ssh_steps, start, wait_until, wait_until_closed, write_remote_json,
 };
 
+mod git_launcher;
 mod installs;
 mod only_reports;
 mod refused_requests;
@@ -729,29 +730,6 @@ fn a_routed_run_runs_on_the_box_and_passes_its_output_and_status() {
     assert!(is_sha(&snapshot), "the builder holds the snapshot: {snapshot:?}");
     assert_eq!(git_out(&case, &[], &["rev-parse", &format!("refs/gate-remote/{key}")]), snapshot);
     assert!(log.contains(&format!("gate: pushed snapshot {} in ", &snapshot[..8])), "{log}");
-}
-
-/// A gate outside the suite finds git through Git for Windows' launcher, which every other case's `PATH` keeps behind the
-/// real git: here both the client's git and the box's are the launcher.
-#[test]
-#[expect(clippy::print_stderr, reason = "a case this machine cannot run says why it skipped")]
-fn a_routed_run_goes_through_the_git_launcher_on_path() {
-    let case = client_case("client-git-launcher");
-    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
-    let Some(path) = launcher_path() else {
-        eprintln!("skipped: this machine has no launcher of Git for Windows");
-        return;
-    };
-    assert_eq!(first_git_folder(&path), launcher_folder(), "the launcher is the git the gate finds");
-    let mut gate = client_gate(&case, "out.log", &steps, &[r".\tool.exe", "out", "ran there"]);
-    gate.env("PATH", path);
-
-    let outcome = finish(gate);
-
-    assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert!(outcome.stdout.contains("ran there"), "{outcome:?}");
-    assert_eq!(calls(&steps), ["preflight", "run"]);
-    assert_eq!(fallbacks(&events(&case)), Vec::<&str>::new(), "{outcome:?}");
 }
 
 #[test]

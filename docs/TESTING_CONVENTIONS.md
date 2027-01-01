@@ -167,7 +167,7 @@ Counting a full run's processes by parent showed it: 51,163 of 167,774 processes
 
 One test still goes through the launcher, as users do, and a launcher whose real program is not found fails the tests rather than falling back to it in silence: a first version looked in two folders, found nothing and stayed green.
 
-Here `real_git_folder` and `git_program` in `crates/gate/tests/suite/git_repo.rs` find the real git, and `guard_path` in `crates/gate/tests/suite/support.rs` puts its folder on a case's PATH; `a_routed_run_goes_through_the_git_launcher_on_path` in `remote_client.rs` is the case that goes through the launcher.
+Here `real_git_folder` and `git_program` in `crates/gate/tests/suite/git_repo.rs` find the real git, and `guard_path` in `crates/gate/tests/suite/support.rs` puts its folder on a case's PATH; `a_routed_run_goes_through_the_git_launcher_on_path` in `remote_client/git_launcher.rs` is the case whose gate finds the launcher.
 
 Source: measured in a suite pass. Seen: 1 here.
 

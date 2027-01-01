@@ -30,6 +30,7 @@ use crate::boxside::stamping;
 use crate::boxside::stop::terminate_and_wait;
 use crate::boxside::tools;
 use crate::console::Console;
+use crate::git_direct;
 
 #[cfg(doc)]
 use crate::boxside::run::StopSignal;
@@ -859,6 +860,7 @@ impl WorkGit {
             .map_err(|message| BackFailed::Step(format!("git cannot be started: {message}")))?;
         let back = BackGit {
             program,
+            real: self.git.real.as_deref(),
             request,
             repo,
             work: self,
@@ -891,6 +893,7 @@ impl WorkGit {
             .map_err(|message| BackFailed::Step(format!("git cannot be started: {message}")))?;
         let back = BackGit {
             program,
+            real: self.git.real.as_deref(),
             request,
             repo,
             work: self,
@@ -968,6 +971,7 @@ impl WorkGit {
             .map_err(|message| BackFailed::Step(format!("git cannot be started: {message}")))?;
         BackGit {
             program,
+            real: self.git.real.as_deref(),
             request,
             repo: &request.main,
             work: self,
@@ -980,6 +984,8 @@ impl WorkGit {
 /// steps named with the repo's name on a pair run.
 pub(super) struct BackGit<'a> {
     pub(super) program: &'a Path,
+    /// The git started in place of `program` ([`git_direct::real_git`]).
+    pub(super) real: Option<&'a Path>,
     pub(super) request: &'a Request<'a>,
     pub(super) repo: &'a Repo<'a>,
     pub(super) work: &'a WorkGit,
@@ -988,7 +994,7 @@ pub(super) struct BackGit<'a> {
 impl BackGit<'_> {
     /// git with `args`, using the copied index when `copied_index` is set.
     pub(super) fn command(&self, args: &[&str], copied_index: bool) -> Command {
-        let mut command = Command::new(self.program);
+        let mut command = git_direct::command(self.program, self.real);
         command.envs(self.request.identity.iter().map(|(name, value)| (name, value)));
         // After the identity, so no identity name can point git elsewhere even if the payload check missed one.
         for name in GIT_REDIRECTS {
