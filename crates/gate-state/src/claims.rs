@@ -74,6 +74,9 @@ pub(crate) struct Ticket {
     pub remote: bool,
     /// The id of the `builders` entry's pool the gate queues for; `None` for `host`'s pool and a local ticket.
     pub pool: Option<String>,
+    /// For a `gate.exe` ticket, the other remote pools the gate waits on at once ([`crate::v1::Ticket::also_pools`]); empty
+    /// for a PowerShell ticket, which never carries them.
+    pub also_pools: Vec<String>,
     /// True for a run pinned to one builder with `--builder`; a ticket without the key is not pinned.
     pub pinned: bool,
     /// For a `gate.exe` ticket, the gate's start in Unix epoch milliseconds, which its process's start must match to the
@@ -201,6 +204,7 @@ pub(crate) fn read_ticket(path: &Path) -> Option<Ticket> {
         arrived_ticks: object.get("arrived")?.as_i64()?,
         remote: object.get("remote").and_then(Value::as_bool).unwrap_or(false),
         pool: object.get("pool").and_then(Value::as_str).map(str::to_owned),
+        also_pools: Vec::new(),
         pinned: object.get("pinned").and_then(Value::as_bool).unwrap_or(false),
         exact_start_ms: None,
         expected: None,

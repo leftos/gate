@@ -164,6 +164,23 @@ pub struct HistoryRun {
     /// `criticalPid`, absent for `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub critical_pid: Option<u32>,
+    /// Why the run was kept on this PC rather than routed to a builder: the first `queue` line's that names it, else its
+    /// release's. `None` while the run is [`HistoryRun::remote`], as one sent to a builder after it was kept here is, until a
+    /// fallback brings it back. Serialized as `notRouted`, absent for `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_routed: Option<String>,
+    /// The reason of each attempt on a builder that sent the run back, in journal order, in the words of
+    /// [`HistoryRun::fallback`], whatever the run did after; its release's list when that is longer, as it is
+    /// once a roll dropped some of the run's `fallback` lines. Serialized as `fellBack`, absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fell_back: Vec<String>,
+    /// How the routing decision scored the builders, the release line's `balanced` as it has it; absent for `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balanced: Option<Value>,
+    /// How long each part of a routed run took, in seconds by name, the release line's `phases` as it has it; absent for
+    /// `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phases: Option<Map<String, Value>>,
 }
 
 /// The remote slot a routed run held before it fell back to run here: the `take` of its remote attempt, and when the
@@ -298,6 +315,15 @@ struct Run {
     cold: Option<bool>,
     /// The gate of the critical request whose barrier sent the run to a builder, from its latest remote line.
     critical_pid: Option<u32>,
+    /// Why the run was kept on this PC: the first `queue` line's that names it, else the release's. Kept while the run is
+    /// remote, when its row leaves it out.
+    not_routed: Option<String>,
+    /// The reason of each `fallback` line read, or the release's list when that is longer.
+    fell_back: Vec<String>,
+    /// The release line's scored builders.
+    balanced: Option<Value>,
+    /// The release line's phase times.
+    phases: Option<Map<String, Value>>,
     /// The free text the run's `queue` line carries from `--reason`; the first such line's when more than one names one.
     reason: Option<String>,
     /// The path of the run's log from its `queue` line; the first such line's when more than one names one.
@@ -371,6 +397,16 @@ struct Line {
     /// The gate of the critical request whose barrier sent the run to a builder: read from any line that names it.
     #[serde(default)]
     critical_pid: Option<u32>,
+    /// The routing facts, `notRouted`, `fellBack`, `balanced` and `phases`: read whatever their type, so one of another
+    /// type leaves the run without it rather than dropping the line.
+    #[serde(default)]
+    not_routed: Value,
+    #[serde(default)]
+    fell_back: Value,
+    #[serde(default)]
+    balanced: Option<Value>,
+    #[serde(default)]
+    phases: Value,
     #[serde(default)]
     parent_pid: Option<u32>,
     #[serde(default)]
@@ -690,6 +726,10 @@ impl Run {
             fallback: None,
             cold: None,
             critical_pid: None,
+            not_routed: None,
+            fell_back: Vec::new(),
+            balanced: None,
+            phases: None,
             reason: None,
             log: None,
             remote_take: None,
@@ -716,6 +756,25 @@ impl Run {
         }
     }
 
+    /// Keeps why the run was not routed, from the first line that names it.
+    fn note_not_routed(&mut self, line: &Line) {
+        if self.not_routed.is_none() {
+            self.not_routed = line.not_routed.as_str().map(str::to_owned);
+        }
+    }
+
+    /// Keeps the routing facts of the run's release: why it was not routed when no `queue` line named it, and its list of
+    /// fallbacks when that is longer than the one read from the run's `fallback` lines.
+    fn note_released_routing(&mut self, line: &Line) {
+        self.note_not_routed(line);
+        let listed: Vec<String> = names(&line.fell_back).collect();
+        if listed.len() > self.fell_back.len() {
+            self.fell_back = listed;
+        }
+        self.balanced.clone_from(&line.balanced);
+        self.phases = line.phases.as_object().cloned();
+    }
+
     /// Folds one event's line into the run.
     fn note(&mut self, line: &Line, stamp: Stamp) {
         match line.event.as_str() {
@@ -727,6 +786,7 @@ impl Run {
                 if self.log.is_none() {
                     self.log.clone_from(&line.log);
                 }
+                self.note_not_routed(line);
                 self.route(line.remote, line.host.clone(), line.critical_pid);
             }
             "take" => {
@@ -744,6 +804,7 @@ impl Run {
                 self.wall_seconds = line.wall_seconds;
                 self.adjusted_seconds = line.adjusted_seconds;
                 self.cold = line.cold;
+                self.note_released_routing(line);
                 self.end = Some(End::Released);
                 self.ended = Some(stamp.at);
                 // A release line that says `remote` marks a run whose queue and take rolled out of the journal; one that
@@ -772,6 +833,7 @@ impl Run {
                 self.waited_seconds = None;
                 self.remote_take = kept;
                 self.fallback = Some(line.reason.clone().unwrap_or_else(|| "unknown".to_owned()));
+                self.fell_back.extend(self.fallback.clone());
             }
             _ => {
                 self.waited_seconds = line.waited_seconds;
@@ -892,6 +954,10 @@ impl Run {
             remote_take: self.remote_take.clone(),
             cold: self.cold,
             critical_pid: self.critical_pid,
+            not_routed: self.not_routed.clone().filter(|_| !self.remote),
+            fell_back: self.fell_back.clone(),
+            balanced: self.balanced.clone(),
+            phases: self.phases.clone(),
         }
     }
 
@@ -979,7 +1045,7 @@ pub(crate) fn nearest_rank(sorted: &[f64], percent: usize) -> Option<f64> {
     sorted.get(rank.checked_sub(1)?).copied()
 }
 
-/// The names a line lists in `abandoned` or `slots`: the strings of its array. A field that is not an array, or an
+/// The names a line lists in `abandoned`, `slots` or `fellBack`: the strings of its array. A field that is not an array, or an
 /// element that is not a string, adds nothing.
 fn names(value: &Value) -> impl Iterator<Item = String> + '_ {
     value.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned)

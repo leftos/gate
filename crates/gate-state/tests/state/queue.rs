@@ -149,6 +149,53 @@ fn a_v1_remote_ticket_shows_its_pool_and_pinned_in_the_queue() {
 }
 
 #[test]
+fn a_ticket_of_several_pools_names_them_all() {
+    let mut machine = Machine::v1("a_ticket_of_several_pools_names_them_all");
+    for (pid, also_pools) in [(400, vec!["a1b2c3d4".to_owned(), v1::HOST_POOL.to_owned()]), (401, Vec::new())] {
+        machine.add_process(pid, 1, "gate.exe", Some(HEAVY_GATE), Some(START));
+        let ticket = v1::Ticket {
+            kind: v1::TicketKind::Heavy,
+            arrived: ms(NOW),
+            pid,
+            start_ms: ms(START),
+            holds: false,
+            lends_closed: false,
+            heavies_held: false,
+            alone: false,
+            remote: Some(true),
+            pool: Some("1f0efc62".to_owned()),
+            also_pools,
+            pinned: None,
+            reason: None,
+            expected: None,
+        };
+        v1::write_ticket(&v1::ticket_path(&machine.v1_root(), pid, ms(START)), &ticket).expect("the ticket can be written");
+    }
+
+    let queue = serde_json::to_value(machine.state().queue).expect("the queue serialises");
+
+    assert_eq!(queue[0]["alsoPools"], json!(["a1b2c3d4", "host"]));
+    assert_eq!(
+        crate::support::keys(&queue[0]),
+        [
+            "kind",
+            "holds",
+            "remote",
+            "pool",
+            "alsoPools",
+            "pid",
+            "arrived",
+            "ageSeconds",
+            "cwd",
+            "commandLine"
+        ],
+        "alsoPools follows pool"
+    );
+    assert_eq!(queue[1]["pid"], json!(401));
+    assert_eq!(queue[1].get("alsoPools"), None, "a ticket of one pool has no such key");
+}
+
+#[test]
 fn queue_row_reads_a_remote_that_is_not_a_boolean_as_local() {
     let mut machine = Machine::new("queue_row_reads_a_remote_that_is_not_a_boolean_as_local");
     machine.add_process(301, 1, "pwsh.exe", Some(HEAVY_GATE), Some(START));

@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::counts::{format_count_value, powershell_text};
-use crate::v1::Ticket;
+use crate::v1::{BoxSlotsRecord, Ticket};
 
 /// The most light gates that run beside a critical request, whichever light slots they hold.
 pub const CRITICAL_BESIDE_LIGHT: u32 = 2;
@@ -362,6 +362,7 @@ pub struct CoveredRun {
 /// The remote pool: heavy gates the gate routes to a build box over ssh. Its size is the gate's `remote.json`, which
 /// only the gate writes.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemotePool {
     /// The slots gates may take: `remote.json`'s `slots` (1 when the key is missing), or 0 when the file is absent or
     /// ignored.
@@ -371,11 +372,20 @@ pub struct RemotePool {
     /// The slots `0..count`, plus any slot past the count that has a claim file. A gate waiting for one shows only as its
     /// ticket in the queue.
     pub slots: Vec<SlotRow>,
+    /// The measuring run that has reserved the builder, from the marker it holds; serialised as null when there is none,
+    /// as for [`Generation::PowerShell`] and under a test prefix, where no marker is read.
+    pub hold: Option<BuilderHold>,
+    /// The live runs of this PC waiting behind a hold or a drain of the builder, oldest first, then by pid. A run behind a
+    /// drain may hold a remote slot as well, so it can stand in `slots` and here.
+    pub held_back: Vec<HeldBackRun>,
+    /// The builder's own slots as its last preflight on this PC said them; `None` without a cache that reads.
+    pub box_slots: Option<BoxSlotsRecord>,
 }
 
 /// A `builders` entry's own remote pool: heavy gates the gate routes to one build box over ssh, its size the entry's
 /// `slots` in the gate's `remote.json`. `host`'s pool is [`RemotePool`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BuilderPool {
     /// The pool id: the first 8 lower-case hex digits of its alias's SHA-256, which the pool's slot mutex names carry.
     pub id: String,
@@ -395,6 +405,58 @@ pub struct BuilderPool {
     pub routed: bool,
     /// The slots `0..count`, plus any slot past the count that has a claim file.
     pub slots: Vec<SlotRow>,
+    /// The measuring run that has reserved the builder, from the marker it holds; serialised as null when there is none,
+    /// as for [`Generation::PowerShell`] and under a test prefix, where no marker is read.
+    pub hold: Option<BuilderHold>,
+    /// The live runs of this PC waiting behind a hold or a drain of the builder, oldest first, then by pid. A run behind a
+    /// drain may hold a remote slot as well, so it can stand in `slots` and here.
+    pub held_back: Vec<HeldBackRun>,
+    /// The builder's own slots as its last preflight on this PC said them; `None` without a cache that reads.
+    pub box_slots: Option<BoxSlotsRecord>,
+}
+
+/// A measuring run that has reserved a builder, from the marker it holds from before its first call to that builder to
+/// the end of its attempt there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuilderHold {
+    /// The pid of the run's gate.
+    pub pid: u32,
+    /// When the run wrote its marker, ISO 8601 UTC with seven fractional digits; `None` when it could not be read.
+    pub since: Option<String>,
+    /// The run's repository; `None` when the marker does not say it.
+    pub repo: Option<String>,
+    /// The run's command; `None` when the marker does not say it.
+    pub command: Option<String>,
+    /// When the builder became the run's own, the builder's own text from the box slots cache; `None` while the run waits
+    /// for the work still going there, or when the cache does not hold the run.
+    pub admitted: Option<String>,
+}
+
+/// A live run waiting behind a builder's hold or drain, from the marker it holds for the whole wait.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldBackRun {
+    /// The pid of the run's gate.
+    pub pid: u32,
+    /// What the run waits behind.
+    pub behind: Behind,
+    /// When the run began to wait, ISO 8601 UTC with seven fractional digits; `None` when it could not be read.
+    pub since: Option<String>,
+    /// The gate's working directory, when it could be read.
+    pub cwd: Option<String>,
+    /// The gate's command line, when it could be read.
+    pub command_line: Option<String>,
+}
+
+/// What a held back run waits behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Behind {
+    /// A measuring run that has reserved the builder.
+    Hold,
+    /// The builder's drain.
+    Drain,
 }
 
 /// The critical request: who holds the machine and who waits to.
@@ -421,6 +483,10 @@ pub struct QueueTicket {
     /// The id of the `builders` entry's pool the gate queues for; serialised only when the ticket carries one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// The other remote pools the gate waits on at once, in score order after [`QueueTicket::pool`]: each a pool id, or
+    /// `host` for `host`'s pool; serialised only when there are any.
+    #[serde(rename = "alsoPools", skip_serializing_if = "Vec::is_empty")]
+    pub also_pools: Vec<String>,
     /// True for a run pinned to one builder with `--builder`; serialised only when true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,

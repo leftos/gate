@@ -653,6 +653,12 @@ pub enum BoxSlotHolder {
         command: String,
         /// When the slot was taken, the box's text.
         taken: String,
+        /// True for a critical run's session, which holds or waits for the whole builder; written only when true.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        critical: bool,
+        /// When a critical run's session got the builder, the box's text; written only when it has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admitted: Option<String>,
     },
     /// A slot a `gate box hold` holds.
     Hold {
@@ -681,6 +687,8 @@ impl BoxSlotHolder {
                 repo: claim.repo.clone(),
                 command: claim.command.clone(),
                 taken: claim.taken.clone(),
+                critical: claim.is_critical(),
+                admitted: claim.admitted().map(str::to_owned),
             },
             BoxClaim::Hold(claim) => BoxSlotHolder::Hold {
                 slot: holder.slot,

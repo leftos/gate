@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use gate_state::v1::{self, Claim, ClaimKind, Counts, CoveredMarker, FormatError, PoolSetting, Ticket, TicketKind};
 use gate_state::{KernelObject, SlotKind, beside_allowance};
+use gate_wire::slots::{BoxSlots, Holder, SessionClaim, SessionKind};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
@@ -547,6 +548,8 @@ fn box_slots_record() -> v1::BoxSlotsRecord {
                 repo: "app".to_owned(),
                 command: "cargo test".to_owned(),
                 taken: "2026-10-28T11:58:00Z".to_owned(),
+                critical: false,
+                admitted: None,
             },
             v1::BoxSlotHolder::Hold {
                 slot: 1,
@@ -604,6 +607,71 @@ fn a_box_slots_record_is_written_whole_with_v_first_and_read_back() {
         .map(|entry| entry.expect("an entry can be read").file_name())
         .collect();
     assert_eq!(names, ["host.box-slots"], "no temp file is left beside it");
+}
+
+/// The box's look with one session holder of `kind`, as the PC reads it.
+fn one_session_look(kind: SessionKind) -> BoxSlots {
+    BoxSlots {
+        now: "2026-10-28T12:00:04Z".to_owned(),
+        count: Some(2),
+        count_problem: None,
+        unreadable: 0,
+        more: 0,
+        holders: vec![Holder {
+            slot: 0,
+            claim: gate_wire::slots::Claim::Session(SessionClaim {
+                kind,
+                ..SessionClaim::capped("0123456789abcdef", "PC-1", "app", "cargo bench", "2026-10-28T11:58:00Z")
+            }),
+        }],
+    }
+}
+
+#[test]
+fn a_critical_session_holder_round_trips() {
+    let root = scratch("box-slots-critical");
+    let path = v1::box_slots_path(&root, None);
+    let admitted = "2026-10-28T11:59:00Z";
+    let rows = [
+        (SessionKind::Ordinary, (false, None), ""),
+        (SessionKind::Critical { admitted: None }, (true, None), r#","critical":true"#),
+        (
+            SessionKind::Critical {
+                admitted: Some(admitted.to_owned()),
+            },
+            (true, Some(admitted)),
+            r#","critical":true,"admitted":"2026-10-28T11:59:00Z""#,
+        ),
+    ];
+    for (kind, expected, written) in rows {
+        let record = v1::BoxSlotsRecord::read_at(ts("2026-10-28T12:00:05Z"), &one_session_look(kind));
+        let [v1::BoxSlotHolder::Session { critical, admitted, .. }] = record.holders.as_slice() else {
+            unreachable!("the look has one session holder: {record:?}");
+        };
+        assert_eq!((*critical, admitted.as_deref()), expected);
+        v1::write_box_slots(&path, &record).expect("the record can be written");
+        let text = fs::read_to_string(&path).expect("the record can be read");
+        assert!(text.ends_with(&format!(r#""taken":"2026-10-28T11:58:00Z"{written}}}]}}"#)), "{text}");
+        assert_eq!(v1::box_slots(text.as_bytes()).expect("the record reads"), record);
+    }
+}
+
+#[test]
+fn a_box_slots_cache_without_critical_or_admitted_still_reads() {
+    assert!(!BOX_SLOTS_TEXT.contains("critical") && !BOX_SLOTS_TEXT.contains("admitted"));
+    let record = v1::box_slots(BOX_SLOTS_TEXT.trim_end().as_bytes()).expect("the cache reads");
+
+    assert!(
+        matches!(
+            record.holders.first(),
+            Some(v1::BoxSlotHolder::Session {
+                critical: false,
+                admitted: None,
+                ..
+            })
+        ),
+        "{record:?}"
+    );
 }
 
 #[test]

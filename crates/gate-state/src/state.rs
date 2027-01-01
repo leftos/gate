@@ -14,6 +14,7 @@ use crate::claims::{
     ticket_started_by, ticks_in_range, ticks_of,
 };
 use crate::counts::{PoolCount, pool_count, read_counts_file, state_counts_path};
+use crate::holds::{Holds, PoolHolds};
 use crate::model::{
     BuilderPool, CoveredRun, CriticalState, CwdReader, DashboardState, Generation, MutexProbe, PoolState, QueueTicket, RemotePool, SlotKind, SlotRow,
     SlotState, StateInputs, Waiting,
@@ -53,11 +54,13 @@ pub fn dashboard_state(inputs: &StateInputs, processes: &dyn ProcessTable, mutex
             &inputs.slot_prefix,
         ),
     };
+    let holds = Holds::new(inputs, &state_dir, &table.tree, cwds);
     let machine = Machine {
         table: &table,
         claims: &claims,
         powershell_claims: &powershell_claims,
         mutexes,
+        holds: &holds,
     };
     let tickets = read_queue(inputs.generation, &state_dir.join(format!("{}waiting", inputs.slot_prefix)));
     let queue = table.queue(&tickets, inputs.now, cwds);
@@ -162,6 +165,7 @@ fn ticket_from_v1(ticket: &v1::Ticket) -> Option<Ticket> {
         arrived_ticks: ticks_of_ms(ticket.arrived)?,
         remote: ticket.remote == Some(true),
         pool: ticket.pool.clone(),
+        also_pools: ticket.also_pools.clone(),
         pinned: ticket.pinned.unwrap_or(false),
         exact_start_ms: Some(ticket.start_ms),
         expected: ticket.expected.clone(),
@@ -403,6 +407,7 @@ impl Table {
             holds: ticket.holds,
             remote: ticket.remote,
             pool: ticket.pool.clone(),
+            also_pools: ticket.also_pools.clone(),
             pinned: ticket.pinned,
             pid: ticket.pid,
             expected: ticket.expected.clone(),
@@ -426,6 +431,8 @@ struct Machine<'a> {
     /// stale launcher writes there while holding one of this generation's mutexes.
     powershell_claims: &'a HashMap<String, Claim>,
     mutexes: &'a dyn MutexProbe,
+    /// What the gates' markers and the box slots caches say of each builder.
+    holds: &'a Holds<'a>,
 }
 
 impl Machine<'_> {
@@ -456,10 +463,14 @@ impl Machine<'_> {
             count: 0,
             problem: Some(format!("no remote.json at {}", path.display())),
         });
+        let PoolHolds { hold, held_back, box_slots } = self.holds.of(None);
         Some(RemotePool {
             count,
             problem,
             slots: self.slot_rows(&prefix, count, claimed),
+            hold,
+            held_back,
+            box_slots,
         })
     }
 
@@ -489,6 +500,7 @@ impl Machine<'_> {
                 .problem
                 .clone()
                 .unwrap_or_else(|| format!("no builders or hosts entry has pool id {id}"));
+            let PoolHolds { hold, held_back, box_slots } = self.holds.of(Some(&id));
             pools.push(BuilderPool {
                 problem: Some(problem),
                 slots: self.slot_rows(&prefix, 0, indexes),
@@ -498,6 +510,9 @@ impl Machine<'_> {
                 os: None,
                 count: 0,
                 routed: false,
+                hold,
+                held_back,
+                box_slots,
             });
         }
         pools
@@ -507,6 +522,7 @@ impl Machine<'_> {
     fn builder_pool(&self, inputs: &StateInputs, setting: &BuilderSetting, claimed: BTreeSet<u32>) -> BuilderPool {
         let id = builder_id(&setting.alias);
         let prefix = format!("{}gate-remote-{id}-slot-", inputs.slot_prefix);
+        let PoolHolds { hold, held_back, box_slots } = self.holds.of(Some(&id));
         BuilderPool {
             slots: self.slot_rows(&prefix, setting.count, claimed),
             id,
@@ -516,6 +532,9 @@ impl Machine<'_> {
             count: setting.count,
             problem: setting.problem.clone(),
             routed: setting.routed,
+            hold,
+            held_back,
+            box_slots,
         }
     }
 

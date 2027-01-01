@@ -16,6 +16,7 @@ mod duration_family;
 mod duration_rebuild;
 mod duration_shards;
 mod durations;
+mod holds;
 mod journal;
 mod journal_writer;
 mod model;
@@ -59,9 +60,9 @@ pub use journal_writer::{
     RoutingFacts, RunFacts, RunTrace, StageFacts, StageOutcome, TracedChild, append_line, append_line_then, journal_line,
 };
 pub use model::{
-    BuilderPool, CRITICAL_BESIDE_LIGHT, CoveredRun, CriticalState, CwdReader, DashboardState, Generation, MutexProbe, ParseError, PoolState,
-    QueueTicket, RemotePool, SHORT_RUN_P90_SECONDS, SHORT_RUN_SLOT, SlotCount, SlotCounts, SlotKind, SlotRow, SlotState, StateInputs, Waiting,
-    beside_allowance, has_short_run_slot, known_short,
+    Behind, BuilderHold, BuilderPool, CRITICAL_BESIDE_LIGHT, CoveredRun, CriticalState, CwdReader, DashboardState, Generation, HeldBackRun,
+    MutexProbe, ParseError, PoolState, QueueTicket, RemotePool, SHORT_RUN_P90_SECONDS, SHORT_RUN_SLOT, SlotCount, SlotCounts, SlotKind, SlotRow,
+    SlotState, StateInputs, Waiting, beside_allowance, has_short_run_slot, known_short,
 };
 pub use root::{KernelObject, PoolId, StateRoot, default_root, key_hash, log_hash, normalize_root, root_hash};
 pub use state::dashboard_state;

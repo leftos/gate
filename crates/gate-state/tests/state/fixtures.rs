@@ -527,6 +527,10 @@ fn captured_exit_0_row() -> HistoryRun {
         remote_take: None,
         cold: None,
         critical_pid: None,
+        not_routed: None,
+        fell_back: Vec::new(),
+        balanced: None,
+        phases: None,
     }
 }
 
@@ -562,6 +566,10 @@ fn captured_exit_3_row() -> HistoryRun {
         remote_take: None,
         cold: None,
         critical_pid: None,
+        not_routed: None,
+        fell_back: Vec::new(),
+        balanced: None,
+        phases: None,
     }
 }
 
@@ -597,6 +605,10 @@ fn powershell_exit_0_row() -> HistoryRun {
         remote_take: None,
         cold: None,
         critical_pid: None,
+        not_routed: None,
+        fell_back: Vec::new(),
+        balanced: None,
+        phases: None,
     }
 }
 

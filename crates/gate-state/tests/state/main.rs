@@ -11,6 +11,8 @@ mod duration_family;
 mod duration_shards;
 mod durations;
 mod fixtures;
+#[cfg(windows)]
+mod holds;
 mod journal;
 mod journal_write;
 mod prefix;

@@ -1,7 +1,7 @@
 //! The serialised state's shape: the keys `GET /api/gate/slots` serves, in their order, at every level.
 
-use gate_state::{SlotKind, v1};
-use serde_json::Value;
+use gate_state::{Behind, BuilderHold, HeldBackRun, SlotKind, v1};
+use serde_json::{Value, json};
 
 use crate::support::{CRITICAL_GATE, HEAVY_GATE, LIGHT_GATE, Machine, NOW, START, claim, keys, ms, remote_claim, remote_ticket, ticket, ticks};
 
@@ -21,9 +21,12 @@ const TOP: [&str; 9] = [
 ];
 const COVERED: [&str; 6] = ["pid", "start", "parentPid", "command", "cwd", "since"];
 const POOL: [&str; 7] = ["kind", "count", "default", "set", "problem", "slots", "waiting"];
-const REMOTE: [&str; 3] = ["count", "problem", "slots"];
-/// A `builders` entry's pool: its id, alias, ssh destination, os, size, problem, routed flag and slots.
-const BUILDER: [&str; 8] = ["id", "name", "host", "os", "count", "problem", "routed", "slots"];
+const REMOTE: [&str; 6] = ["count", "problem", "slots", "hold", "heldBack", "boxSlots"];
+/// A `builders` entry's pool: its id, alias, ssh destination, os, size, problem, routed flag and slots, then its hold,
+/// the runs held back and the builder's own slots.
+const BUILDER: [&str; 11] = [
+    "id", "name", "host", "os", "count", "problem", "routed", "slots", "hold", "heldBack", "boxSlots",
+];
 /// A remote ticket's keys: a ticket's, with `remote` after `holds`.
 const QUEUE_REMOTE: [&str; 8] = ["kind", "holds", "remote", "pid", "arrived", "ageSeconds", "cwd", "commandLine"];
 const SLOT: [&str; 9] = ["index", "name", "state", "claim", "stale", "processes", "lastLine", "critical", "extra"];
@@ -201,4 +204,44 @@ fn critical_and_queue_keys_follow_dashboard_order() {
     let critical = state.get("critical").expect("the state has a critical row");
     assert_eq!(array(critical, "waiting").len(), 1);
     assert_eq!(array(&state, "queue").len(), 1);
+}
+
+#[test]
+fn a_pool_without_a_hold_still_has_its_three_keys() {
+    let machine = Machine::v1("a_pool_without_a_hold_still_has_its_three_keys");
+    machine.write_remote(BUILDERS_REMOTE);
+    let state = serde_json::to_value(machine.state()).expect("the state serialises");
+
+    assert_shape(&state);
+    let mut pools = array(&state, "builders");
+    pools.push(state.get("remote").expect("the state has a remote key").clone());
+    for pool in pools {
+        let said = ["hold", "heldBack", "boxSlots"].map(|key| pool.get(key).cloned());
+        assert_eq!(said, [Some(Value::Null), Some(json!([])), Some(Value::Null)]);
+    }
+}
+
+#[test]
+fn hold_and_held_back_keys_follow_their_order() {
+    let hold = BuilderHold {
+        pid: 500,
+        since: None,
+        repo: None,
+        command: None,
+        admitted: None,
+    };
+    let hold = serde_json::to_value(hold).expect("a hold serialises");
+    assert_eq!(keys(&hold), ["pid", "since", "repo", "command", "admitted"]);
+    for (behind, text) in [(Behind::Hold, "hold"), (Behind::Drain, "drain")] {
+        let run = HeldBackRun {
+            pid: 501,
+            behind,
+            since: None,
+            cwd: None,
+            command_line: None,
+        };
+        let run = serde_json::to_value(run).expect("a held back run serialises");
+        assert_eq!(keys(&run), ["pid", "behind", "since", "cwd", "commandLine"]);
+        assert_eq!(run.get("behind").and_then(Value::as_str), Some(text));
+    }
 }

@@ -246,7 +246,7 @@ fn reserved_release_fields_are_accepted() {
 }
 
 #[test]
-fn a_release_with_every_trace_field_reads_as_one_without() {
+fn a_release_with_every_trace_field_reads_as_one_without_plus_its_phases() {
     let gate = Gate::new(1, START, COMMAND);
     let facts = json!({"wallSeconds": 3.5, "adjustedSeconds": 2.0, "verdict": "passed"});
     let mut traced = facts.clone();
@@ -272,10 +272,11 @@ fn a_release_with_every_trace_field_reads_as_one_without() {
     };
 
     let with_trace = run("a_release_with_every_trace_field_reads", &traced);
-    let without = run("a_release_without_trace_fields_reads", &facts);
+    let mut expected = run("a_release_without_trace_fields_reads", &facts);
+    expected[0]["phases"] = json!({"command": 12.0, "push": 1.5});
 
     assert_eq!(with_trace.as_array().map(Vec::len), Some(1), "{with_trace}");
-    assert_eq!(with_trace, without, "the history reads the traced release as the same run");
+    assert_eq!(with_trace, expected, "of the trace fields the history reads the phases alone");
 }
 
 #[test]
@@ -663,6 +664,10 @@ fn runs_pair_queue_take_release_by_pid_and_process_start() {
                 remote_take: None,
                 cold: None,
                 critical_pid: None,
+                not_routed: None,
+                fell_back: Vec::new(),
+                balanced: None,
+                phases: None,
             },
             HistoryRun {
                 command: "cargo build".to_owned(),
@@ -694,6 +699,10 @@ fn runs_pair_queue_take_release_by_pid_and_process_start() {
                 remote_take: None,
                 cold: None,
                 critical_pid: None,
+                not_routed: None,
+                fell_back: Vec::new(),
+                balanced: None,
+                phases: None,
             },
         ]
     );
@@ -2710,4 +2719,174 @@ fn a_covered_line_alone_takes_its_time_and_kind_from_itself() {
         (RunState::Covered, "light", &None, &None, None),
         "the covered gate neither queued nor took a slot"
     );
+}
+
+/// The queue line of a run kept on this PC, for the reason `why`.
+fn kept_here(gate: &Gate<'_>, time: &str, why: &str) -> String {
+    gate.line("queue", time, json!({"log": "run.log", "notRouted": why}))
+}
+
+#[test]
+fn a_run_kept_here_says_why() {
+    let gate = Gate::new(1, START, COMMAND);
+    let release = with_fields(&gate.release(&ago(27), 30.0, json!(0)), &json!({"notRouted": "no pattern"}));
+    let rows = [
+        (
+            "both",
+            vec![kept_here(&gate, &ago(30), "--local"), gate.take(&ago(29), 0.5), release.clone()],
+            Some("--local"),
+        ),
+        (
+            "two queue lines",
+            vec![
+                gate.queue(&ago(31)),
+                kept_here(&gate, &ago(30), "--local"),
+                kept_here(&gate, &ago(29), "critical"),
+            ],
+            Some("--local"),
+        ),
+        (
+            "release",
+            vec![gate.queue(&ago(30)), gate.take(&ago(29), 0.5), release],
+            Some("no pattern"),
+        ),
+        ("neither", gate.run(30, 30.0, json!(0)), None),
+    ];
+    for (label, lines, expected) in rows {
+        let history = history_of("a_run_kept_here_says_why", &lines);
+        let run = &history.runs[0];
+        assert_eq!(run.not_routed.as_deref(), expected, "{label}");
+        let row = serde_json::to_value(run).expect("a run serialises");
+        assert_eq!(row.get("notRouted").and_then(Value::as_str), expected, "{label}");
+    }
+}
+
+#[test]
+fn a_run_two_builders_refused_lists_both_reasons() {
+    let gate = Gate::new(1, START, COMMAND);
+    let mut lines = vec![
+        gate.remote_queue(&ago(30)),
+        gate.fallback(&ago(29), Some("full")),
+        gate.remote_queue(&ago(29)),
+        gate.remote_take(&ago(28), 0),
+        gate.fallback(&ago(27), None),
+        gate.remote_queue(&ago(27)),
+        gate.remote_take(&ago(26), 0),
+    ];
+    let running = history_with("a_run_two_builders_refused_running", &lines, |_, _| true);
+    let run = &running.runs[0];
+    assert_eq!((run.state, run.fallback.as_deref()), (RunState::Running, None));
+    assert_eq!(run.fell_back, ["full", "unknown"], "a later remote line clears neither");
+
+    let release = with_fields(&gate.release(&ago(20), 30.0, json!(0)), &json!({"fellBack": ["full", "busy"]}));
+    lines.push(release.clone());
+    let released = history_of("a_run_two_builders_refused_released", &lines);
+    assert_eq!(released.runs[0].fell_back, ["full", "unknown"], "the run's own lines stand");
+    let row = serde_json::to_value(&released.runs[0]).expect("a run serialises");
+    assert_eq!(row.get("fellBack"), Some(&json!(["full", "unknown"])));
+
+    let rolled = history_of("a_run_two_builders_refused_rolled", &[release]);
+    assert_eq!(
+        rolled.runs[0].fell_back,
+        ["full", "busy"],
+        "the release line's list when the fallback lines are gone"
+    );
+
+    let never = history_of("a_run_two_builders_refused_never", &gate.run(30, 30.0, json!(0)));
+    let row = serde_json::to_value(&never.runs[0]).expect("a run serialises");
+    assert_eq!(row.get("fellBack"), None);
+}
+
+#[test]
+fn a_released_run_carries_its_scores_and_phases() {
+    let gate = Gate::new(1, START, COMMAND);
+    let balanced = json!([{"builder": "mac-1", "expectedSeconds": 40.4, "free": 1, "cold": false, "later": {"z": 1, "a": 2}}]);
+    let phases = json!({"push": 1.5, "command": 12.0});
+    let mut lines = gate.run(30, 30.0, json!(0));
+    lines[2] = with_fields(&lines[2], &json!({"balanced": balanced, "phases": phases}));
+    let history = history_of("a_released_run_carries_its_scores_and_phases", &lines);
+    let run = &history.runs[0];
+    assert_eq!(run.balanced.as_ref(), Some(&balanced));
+    assert_eq!(run.phases.as_ref(), phases.as_object());
+    let row = serde_json::to_value(run).expect("a run serialises");
+    assert_eq!(
+        row["balanced"].to_string(),
+        balanced.to_string(),
+        "as the line has it, its key order kept"
+    );
+    assert_eq!(row["phases"].to_string(), phases.to_string());
+
+    let running = history_of("a_released_run_carries_its_scores_and_phases_open", &lines[..2]);
+    let row = serde_json::to_value(&running.runs[0]).expect("a run serialises");
+    assert_eq!((row.get("balanced"), row.get("phases")), (None, None));
+}
+
+#[test]
+fn a_routing_fact_of_another_type_keeps_the_run() {
+    let gate = Gate::new(1, START, COMMAND);
+    for odd in [json!(7), json!("text"), json!({"a": 1}), json!([1, "busy"]), Value::Null] {
+        let mut lines = gate.run(30, 30.0, json!(0));
+        lines[0] = with_fields(&lines[0], &json!({"notRouted": odd}));
+        let facts = json!({"notRouted": odd, "fellBack": odd, "balanced": odd, "phases": odd});
+        lines[2] = with_fields(&lines[2], &facts);
+        let history = history_of("a_routing_fact_of_another_type_keeps_the_run", &lines);
+
+        assert_eq!(states(&history), [RunState::Ok], "{odd}");
+        let run = &history.runs[0];
+        assert_eq!(run.held_seconds, Some(30.0), "{odd}");
+        assert_eq!(run.not_routed.as_deref(), odd.as_str(), "{odd}");
+        let fell_back: &[&str] = if odd.is_array() { &["busy"] } else { &[] };
+        assert_eq!(run.fell_back, fell_back, "{odd}");
+        assert_eq!(run.balanced.as_ref(), Some(&odd).filter(|odd| !odd.is_null()), "{odd}");
+        assert_eq!(run.phases.as_ref(), odd.as_object(), "{odd}");
+    }
+}
+
+#[test]
+fn a_run_sent_to_a_builder_after_it_was_kept_here_says_no_not_routed() {
+    let gate = Gate::new(1, START, COMMAND);
+    let why = json!({"notRouted": "faster here"});
+    let sent = vec![
+        kept_here(&gate, &ago(30), "faster here"),
+        gate.remote_queue(&ago(29)),
+        gate.remote_take(&ago(28), 0),
+    ];
+
+    let mut on_builder = sent.clone();
+    on_builder.push(with_fields(&gate.release(&ago(20), 30.0, json!(0)), &why));
+    let history = history_of("a_run_sent_to_a_builder_released_there", &on_builder);
+    let run = &history.runs[0];
+    assert_eq!((run.state, run.remote, run.not_routed.as_deref()), (RunState::Ok, true, None));
+
+    let mut came_back = sent;
+    came_back.extend([
+        gate.fallback(&ago(27), Some("busy")),
+        gate.take(&ago(26), 0.5),
+        with_fields(&gate.release(&ago(20), 30.0, json!(0)), &why),
+    ]);
+    let history = history_of("a_run_sent_to_a_builder_released_here", &came_back);
+    let run = &history.runs[0];
+    assert_eq!(
+        (run.state, run.remote, run.not_routed.as_deref()),
+        (RunState::Ok, false, Some("faster here"))
+    );
+    assert_eq!(run.fell_back, ["busy"]);
+}
+
+#[test]
+fn a_release_that_names_more_fallbacks_than_the_journal_holds_gives_the_list() {
+    let gate = Gate::new(1, START, COMMAND);
+    let rows = [
+        ("partly rolled", json!(["full", "busy"]), vec!["full", "busy"]),
+        ("not an array", json!("full, busy"), vec!["busy"]),
+    ];
+    for (label, listed, expected) in rows {
+        let lines = [
+            gate.fallback(&ago(29), Some("busy")),
+            gate.take(&ago(28), 0.5),
+            with_fields(&gate.release(&ago(20), 30.0, json!(0)), &json!({"fellBack": listed})),
+        ];
+        let history = history_of("a_release_that_names_more_fallbacks", &lines);
+        assert_eq!(history.runs[0].fell_back, expected, "{label}");
+    }
 }
