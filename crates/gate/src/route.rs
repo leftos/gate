@@ -3556,6 +3556,7 @@ mod tests {
             inputs_file: None,
             declared_outputs: None,
             declared_failure_outputs: None,
+            declared_rules: gate_router::routing_file::DeclaredRules::default(),
         }
     }
 

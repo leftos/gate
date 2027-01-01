@@ -42,7 +42,7 @@ A gitignored `.targets` or `.props` file a word names also carries each file its
 
 A property value (`-p:`, `/p:`, `-property:`, `/property:`, `--property:`, or the switch, with or without its `:`, and its value as two words) that names a carried file reaches the builder as `{gate-folder}/<path>`, and the box replaces the mark with the folder the command runs in, since MSBuild reads such a value from the project's folder.
 
-A gitignored folder that a command names only by one file inside it (a page's `index.html` and its assets, say) is carried whole when the PC's `remote.json` lists a matching glob in `carriedFolders`: `"carriedFolders": {"<repo>": [".tmp/mocks/*-src"]}`, each entry a `/`-separated folder below the worktree root where `*` is any run of characters within one name and `?` one character, matched ignoring letter case as PowerShell `-like` does.
+A gitignored folder that a command names only by one file inside it (a page's `index.html` and its assets, say) is carried whole when the PC's `remote.json` (or the repo's own `.gate/routing.toml`, under consent) lists a matching glob in `carriedFolders`: `"carriedFolders": {"<repo>": [".tmp/mocks/*-src"]}`, each entry a `/`-separated folder below the worktree root where `*` is any run of characters within one name and `?` one character, matched ignoring letter case as PowerShell `-like` does.
 
 A mock capture such as `pwsh -NoProfile -File tools/mock-shoot.ps1 -Page .tmp/mocks/<name>-src/index.html -Out .tmp/mock-out/<name>.png`, with that glob and an `outputs` entry `.tmp/mock-out/**`, sends only the named page's folder, where an `inputs` glob would send every mock folder on every routed run.
 
@@ -94,19 +94,19 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 
    `warmup`, `hooks`, `commits` and `sendBuild` consent are flat lists none of which it edits; add those by hand, after a backup of your own. `gate remote match <repo> "<text>"` prints the first pattern of the repo that matches a text (a journal line's `sentWords`) and exits 0, or prints nothing and exits 1.
 
-   A repo can declare its `inputs`, `outputs` and `failureOutputs` itself in a tracked `.gate/routing.toml`, such as `inputs = ["game/Content/Imported/**"]`, once this PC's `remote.json` consents to each kind, as in `"repoRouting": {"<repo>": ["inputs", "outputs"]}`.
+   A repo can declare its `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders` and `sendBuild` itself in a tracked `.gate/routing.toml`, such as `inputs = ["game/Content/Imported/**"]`, once this PC's `remote.json` consents to each kind, as in `"repoRouting": {"<repo>": ["inputs", "outputs"]}`.
 
    Give the consent with `gate remote add repoRouting <repo> <kind>...`, commit the file, and run `gate check` in the repo, whose `check: here:` line for each kind says whose list is used ([design.md, gate check](design.md#the-routing-declaration-items)).
 
-   A declared list replaces `remote.json`'s for that repo: `inputs` on every builder, `outputs` and `failureOutputs` except on a builder with an entry of its own, which keeps its lists. An empty list names nothing of its kind to send or bring back.
+   A declared value replaces `remote.json`'s for that repo on every builder, except that a builder with an entry of its own keeps its `outputs` and `failureOutputs`. An empty list names nothing of its kind, and `sendBuild = false` stops the send `remote.json`'s `sendBuild` would allow.
 
-   Each tree of a sibling pair takes its `inputs` from its own file under its own repo's consent, and a sibling's output lists are not read. A consented repo's file with a problem keeps the run here ([design.md, remote.json](design.md#remotejson), the `.gate` readers, which give the globs' rules).
+   Each tree of a sibling pair takes its `inputs` from its own file under its own repo's consent, and a sibling's other keys are not read. A consented repo's file with a problem keeps the run here ([design.md, remote.json](design.md#remotejson), the `.gate` readers, which give the globs' rules).
 
    Routing is opt-out: a repo routes each test, lint, check and format verb whole (`cargo nextest run *`, `dotnet test *`), and what must stay here goes in its `.gate/local.toml` ([A repo with a command that stays on this PC](#a-repo-with-a-command-that-stays-on-this-pc)). A build routes whole when `outputs` (`remote.json`'s, or the repo's own file's) bring back everything this PC uses from it; otherwise its pattern names the builds that qualify.
 
    A repo with a web project that this PC starts from a routed build also lists in `outputs` the `obj` folders its `*.staticwebassets.runtime.json` names as content roots, and restores its packages here: the install rewrites the file's paths but brings neither ([design.md, Routing](design.md#routing)).
 
-   `sendBuild` is an array of repo names: a routed `dotnet test <project> -c <configuration> --no-build` of a listed repo sends the PC's build of that project to the builder and keeps `--no-build` there, whether or not it was built here. An unlisted repo has the word dropped and the builder builds, unless the command is a `dotnet test` or `run --no-build` of a project whose last build ran on this PC (the built-here record): that run sends the PC's build too, or runs here keeping its word when it cannot be sent. A listed repo's other `test` and `run --no-build` runs follow the same record ([design.md, Routing](design.md#routing)).
+   `sendBuild` is an array of repo names (a consented repo's file declares `true` or `false` for itself instead): a routed `dotnet test <project> -c <configuration> --no-build` of a listed repo sends the PC's build of that project to the builder and keeps `--no-build` there, whether or not it was built here. An unlisted repo has the word dropped and the builder builds, unless the command is a `dotnet test` or `run --no-build` of a project whose last build ran on this PC (the built-here record): that run sends the PC's build too, or runs here keeping its word when it cannot be sent. A listed repo's other `test` and `run --no-build` runs follow the same record ([design.md, Routing](design.md#routing)).
 
    A test report under a `TestResults` folder (an MTP TRX) comes back only through a glob that names the `TestResults` folder, such as `tests/*/bin/*/*/TestResults/*.trx`. `**` and `*TestResults*` bring back nothing under it.
 

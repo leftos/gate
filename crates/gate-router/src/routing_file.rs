@@ -1,38 +1,42 @@
 //! The repo's own routing declaration, `.gate/routing.toml`, read from its bytes ([`read_lists`]): the input globs a
-//! routed run of the repo sends and the output and failure output globs it brings back, each list in place of the one
-//! `remote.json` has for the repo. A list acts only once `remote.json`'s `repoRouting` names the repo and the list's
-//! kind ([`Config::repo_kinds`]). Nothing here reads a file; the caller hands over its bytes.
+//! routed run of the repo sends, the output and failure output globs it brings back, and its rules for a command
+//! ([`DeclaredRules`]), each in place of what `remote.json` has for the repo. A key acts only once `remote.json`'s
+//! `repoRouting` names the repo and the key's kind ([`Config::repo_kinds`]). Nothing here reads a file; the caller hands
+//! over its bytes.
 //!
-//! The file holds the keys `inputs`, `outputs` and `failureOutputs` ([`ListKind`]), each an array of at most
-//! [`MOST_GLOBS`] globs; an empty array declares none, and a file without a key leaves `remote.json`'s list of that kind
-//! in place. Any other key is a problem. A glob is first judged as an entry of the same list in `remote.json` is, then
+//! The file holds the keys [`ListKind`] names: `sendBuild` a boolean, every other an array of at most [`MOST_GLOBS`]
+//! entries; an empty array declares none, and a file without a key leaves `remote.json`'s value of that kind in place.
+//! Any other key is a problem. An entry of `noOutputs` is judged as one of the same section in `remote.json` is.
+//! A glob of the other lists is first judged so too, then
 //! refused when it could reach outside the worktree, when it names a `.gate` or `.claude` folder, or when it is too wide:
-//! an input glob that could reach every folder of the root, an output glob with no name of its own ([`refusal`]). Only a
+//! an input or carried folder glob that could reach every folder of the root, an output glob with no name of its own ([`refusal`]). Only a
 //! glob that names `.gate` or `.claude` is refused for it: a wildcard may still reach one nested below the root's first
 //! folder. The reader stops at the first problem it finds: the count of entries is checked against the cap before any
 //! entry, then the entries in file order.
 //!
 //! Of a carried sibling's file the input globs alone are read for ([`sibling_inputs`]): a run brings back nothing of a
-//! sibling by its globs. A commit's stage reads the worktree's own file the same way ([`stage_inputs`]).
+//! sibling by its globs, and its command is the worktree's. A commit's stage reads the worktree's own file the same way ([`stage_inputs`]).
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::{Config, judge_glob};
+use crate::config::{Config, FolderGlob, judge_folder, judge_glob};
 use crate::decide::{Facts, LocalReason, Place, fold_lines};
 use crate::escape::escaped;
 use crate::key::repo_name;
-use crate::like::eq_ignoring_case;
-use crate::list::{not_a_key, read_entries, table_of};
+use crate::like::{Pattern, eq_ignoring_case};
+use crate::list::{not_a_key, pattern_of, read_entries, table_of};
 
 /// The file's name in `.gate`.
 pub const ROUTING_NAME: &str = "routing.toml";
-/// The most globs the file may declare under one key.
+/// The most entries the file may declare under one key.
 pub const MOST_GLOBS: usize = 64;
 /// The file's keys, as a problem names them.
-const KEYS: &str = "inputs, outputs, failureOutputs";
+const KEYS: &str = "inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild";
+/// Why an item of a `repoRouting` entry names no kind.
+const NOT_A_KIND: &str = "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)";
 
-/// A kind of list the file may declare: a key of it, and an item of a `repoRouting` entry that lets it.
+/// A kind of setting the file may declare: a key of it, and an item of a `repoRouting` entry that lets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
     /// The globs of the ignored files a run sends.
@@ -41,11 +45,24 @@ pub enum ListKind {
     Outputs,
     /// The globs of the files a failed run brings back.
     FailureOutputs,
+    /// The patterns of the commands that bring nothing back.
+    NoOutputs,
+    /// The globs of the folders a run carries whole when a word names a path in one.
+    CarriedFolders,
+    /// Whether a run may send the PC's build.
+    SendBuild,
 }
 
 impl ListKind {
     /// Every kind, in the order the lines name them.
-    pub const ALL: [ListKind; 3] = [ListKind::Inputs, ListKind::Outputs, ListKind::FailureOutputs];
+    pub const ALL: [ListKind; 6] = [
+        ListKind::Inputs,
+        ListKind::Outputs,
+        ListKind::FailureOutputs,
+        ListKind::NoOutputs,
+        ListKind::CarriedFolders,
+        ListKind::SendBuild,
+    ];
 
     /// The kind's key in the file, which is its name in `repoRouting` and the section of `remote.json` it replaces.
     #[must_use]
@@ -54,6 +71,9 @@ impl ListKind {
             ListKind::Inputs => "inputs",
             ListKind::Outputs => "outputs",
             ListKind::FailureOutputs => "failureOutputs",
+            ListKind::NoOutputs => "noOutputs",
+            ListKind::CarriedFolders => "carriedFolders",
+            ListKind::SendBuild => "sendBuild",
         }
     }
 
@@ -73,6 +93,12 @@ pub struct PerKind<T> {
     pub outputs: T,
     /// The value of [`ListKind::FailureOutputs`].
     pub failure_outputs: T,
+    /// The value of [`ListKind::NoOutputs`].
+    pub no_outputs: T,
+    /// The value of [`ListKind::CarriedFolders`].
+    pub carried_folders: T,
+    /// The value of [`ListKind::SendBuild`].
+    pub send_build: T,
 }
 
 impl<T> PerKind<T> {
@@ -82,6 +108,9 @@ impl<T> PerKind<T> {
             ListKind::Inputs => &self.inputs,
             ListKind::Outputs => &self.outputs,
             ListKind::FailureOutputs => &self.failure_outputs,
+            ListKind::NoOutputs => &self.no_outputs,
+            ListKind::CarriedFolders => &self.carried_folders,
+            ListKind::SendBuild => &self.send_build,
         }
     }
 
@@ -91,23 +120,89 @@ impl<T> PerKind<T> {
             ListKind::Inputs => &mut self.inputs,
             ListKind::Outputs => &mut self.outputs,
             ListKind::FailureOutputs => &mut self.failure_outputs,
+            ListKind::NoOutputs => &mut self.no_outputs,
+            ListKind::CarriedFolders => &mut self.carried_folders,
+            ListKind::SendBuild => &mut self.send_build,
         }
     }
 }
 
-/// Which kinds of list `remote.json` lets a repo's own file declare.
+/// Which kinds `remote.json` lets a repo's own file declare.
 pub type Kinds = PerKind<bool>;
 
 impl Kinds {
     /// Whether any kind is let.
     #[must_use]
     pub fn any(self) -> bool {
-        self.inputs || self.outputs || self.failure_outputs
+        ListKind::ALL.into_iter().any(|kind| *self.get(kind))
     }
 }
 
-/// The lists a file declares, each in file order, as written; `None` for a key it does not have.
-pub type DeclaredLists = PerKind<Option<Vec<String>>>;
+/// What a file declares, each list in file order; `None` for a key it does not have.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredLists {
+    /// The input globs, as written.
+    pub inputs: Option<Vec<String>>,
+    /// The output globs, as written.
+    pub outputs: Option<Vec<String>>,
+    /// The failure output globs, as written.
+    pub failure_outputs: Option<Vec<String>>,
+    /// The keys beside the lists of files.
+    pub rules: DeclaredRules,
+}
+
+impl DeclaredLists {
+    /// Whether the file has the key of `kind`.
+    #[must_use]
+    pub fn has(&self, kind: ListKind) -> bool {
+        match kind {
+            ListKind::Inputs => self.inputs.is_some(),
+            ListKind::Outputs => self.outputs.is_some(),
+            ListKind::FailureOutputs => self.failure_outputs.is_some(),
+            ListKind::NoOutputs => self.rules.no_outputs.is_some(),
+            ListKind::CarriedFolders => self.rules.carried_folders.is_some(),
+            ListKind::SendBuild => self.rules.send_build.is_some(),
+        }
+    }
+}
+
+/// What a file says of a run's command beside the globs of its files; `None` for a key it does not have.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredRules {
+    /// The patterns of the commands that bring nothing back.
+    pub no_outputs: Option<Vec<Pattern>>,
+    /// The globs of the folders a run carries whole when a word names a path in one.
+    pub carried_folders: Option<Vec<FolderGlob>>,
+    /// Whether a run may send the PC's build.
+    pub send_build: Option<bool>,
+}
+
+impl DeclaredRules {
+    /// These rules without those of a kind `kinds` does not let.
+    fn let_by(self, kinds: Kinds) -> DeclaredRules {
+        DeclaredRules {
+            no_outputs: self.no_outputs.filter(|_| kinds.no_outputs),
+            carried_folders: self.carried_folders.filter(|_| kinds.carried_folders),
+            send_build: self.send_build.filter(|_| kinds.send_build),
+        }
+    }
+
+    /// The patterns of the commands of `repo` that bring nothing back: these rules', else [`Config::no_outputs`]'s.
+    pub(crate) fn no_outputs<'a>(&'a self, config: &'a Config, repo: &str) -> Result<&'a [Pattern], &'a str> {
+        self.no_outputs.as_deref().map_or_else(|| config.no_outputs(repo), Ok)
+    }
+
+    /// The globs of the folders a run of `repo` carries whole: these rules', else [`Config::carried_folders`]'s.
+    pub(crate) fn carried_folders<'a>(&'a self, config: &'a Config, repo: &str) -> Result<&'a [FolderGlob], &'a str> {
+        self.carried_folders.as_deref().map_or_else(|| config.carried_folders(repo), Ok)
+    }
+
+    /// Whether a run of `repo` may send the PC's build: these rules' answer, else [`Config::send_build_allowed`]'s, where
+    /// a `sendBuild` that cannot be used lets none.
+    pub(crate) fn send_build_allowed(&self, config: &Config, repo: &str) -> bool {
+        self.send_build.unwrap_or_else(|| config.send_build_allowed(repo) == Ok(true))
+    }
+}
 
 /// `remote.json`'s `repoRouting` table: each repo name with the kinds of list its own file may declare, or why its entry
 /// cannot be used; or why the whole table cannot be.
@@ -124,21 +219,23 @@ pub struct DeclaredFile {
 
 impl DeclaredFile {
     /// The lines the log gets for the file of a tree whose repo may declare `kinds`, in the order of [`ListKind::ALL`]:
-    /// one for each list it declares, saying that the run takes it or that `remote.json` does not let it. A tree the run
+    /// one for each key it declares, saying that the run takes it or that `remote.json` does not let it. A tree the run
     /// brings nothing back of by its globs, `brings_back` false, has its input globs' line alone: a sibling's, and a
     /// warm-up's own.
     #[must_use]
     pub fn lines(&self, kinds: Kinds, brings_back: bool) -> Vec<String> {
         let file = escaped(&self.file);
-        let declared = |kind: &ListKind| self.lists.get(*kind).is_some() && (brings_back || *kind == ListKind::Inputs);
+        let declared = |kind: &ListKind| self.lists.has(*kind) && (brings_back || *kind == ListKind::Inputs);
         let line = |kind: ListKind| {
             let name = kind.name();
             match (kinds.get(kind), kind) {
                 (false, _) => {
                     format!("gate: {file} declares {name}, which remote.json's repoRouting does not let it set; remote.json's list is used")
                 }
-                (true, ListKind::Inputs) => format!("gate: {name} from {file}"),
-                (true, _) => format!("gate: {name} from {file} (a builder with an entry of its own keeps its list)"),
+                (true, ListKind::Outputs | ListKind::FailureOutputs) => {
+                    format!("gate: {name} from {file} (a builder with an entry of its own keeps its list)")
+                }
+                (true, _) => format!("gate: {name} from {file}"),
             }
         };
         ListKind::ALL.into_iter().filter(declared).map(line).collect()
@@ -154,7 +251,7 @@ pub(crate) struct TreeInputs {
     pub(crate) file: Option<String>,
 }
 
-/// The lists of a run's own worktree: its input globs, and what its own file says a run brings back.
+/// What governs a run of a worktree: its input globs, and what its own file says a run brings back and does.
 pub(crate) struct OwnLists {
     /// The input globs.
     pub(crate) inputs: TreeInputs,
@@ -162,6 +259,8 @@ pub(crate) struct OwnLists {
     pub(crate) outputs: Option<Vec<String>>,
     /// The failure output globs, as [`OwnLists::outputs`].
     pub(crate) failure_outputs: Option<Vec<String>>,
+    /// The rules the file declares, each only when `remote.json` lets it.
+    pub(crate) rules: DeclaredRules,
 }
 
 /// The output globs of a run and, when the worktree's own file gave them, the digest of its list.
@@ -219,7 +318,7 @@ pub(crate) fn read_consent(value: Option<&Value>) -> RepoRouting {
     Ok(table.iter().map(|(repo, kinds)| (repo.clone(), judge_kinds(repo, kinds))).collect())
 }
 
-/// The kinds of list the `repoRouting` entry `kinds` of `repo` names; else why it cannot be used: no array, or an item
+/// The kinds the `repoRouting` entry `kinds` of `repo` names; else why it cannot be used: no array, or an item
 /// that is no kind.
 fn judge_kinds(repo: &str, kinds: &Value) -> Result<Kinds, String> {
     let Value::Array(items) = kinds else {
@@ -236,26 +335,58 @@ fn judge_kinds(repo: &str, kinds: &Value) -> Result<Kinds, String> {
 /// The kind the item `kind` of a `repoRouting` entry names; else why it names none.
 pub(crate) fn judge_kind(kind: &Value) -> Result<ListKind, &'static str> {
     match kind.as_str() {
-        Some(text) if !text.is_empty() => ListKind::named(text).ok_or("is not a kind (inputs, outputs, failureOutputs)"),
+        Some(text) if !text.is_empty() => ListKind::named(text).ok_or(NOT_A_KIND),
         _ => Err("is not a non-empty string"),
     }
 }
 
-/// The lists the routing declaration whose bytes are `bytes` declares, a leading byte order mark skipped.
+/// What the routing declaration whose bytes are `bytes` declares, a leading byte order mark skipped.
 ///
 /// # Errors
 ///
 /// The file's first problem, such as `inputs[1] starts with /: "/data/**"`: bytes that are not UTF-8 or not TOML, a key
-/// that is no [`ListKind`], a list that is not an array, more than [`MOST_GLOBS`] entries in one, or an entry that is not
-/// a string, is empty or is no glob the file may declare there.
+/// that is no [`ListKind`], a `sendBuild` that is not a boolean, a list that is not an array, more than [`MOST_GLOBS`]
+/// entries in one, or an entry that is not a string, is empty or is none the file may declare there.
 pub fn read_lists(bytes: &[u8]) -> Result<DeclaredLists, String> {
     let mut lists = DeclaredLists::default();
     for (name, value) in table_of(bytes)? {
         let kind = ListKind::named(&name).ok_or_else(|| not_a_key(&name, KEYS))?;
-        let globs = read_entries(value, kind.name(), MOST_GLOBS, &|index, text| glob_of(kind, index, text))?;
-        *lists.get_mut(kind) = Some(globs);
+        let globs = |value| read_entries(value, kind.name(), MOST_GLOBS, &|index, text| glob_of(kind, index, text)).map(Some);
+        match kind {
+            ListKind::Inputs => lists.inputs = globs(value)?,
+            ListKind::Outputs => lists.outputs = globs(value)?,
+            ListKind::FailureOutputs => lists.failure_outputs = globs(value)?,
+            ListKind::NoOutputs => lists.rules.no_outputs = Some(read_command_patterns(value)?),
+            ListKind::CarriedFolders => lists.rules.carried_folders = Some(read_folders(value)?),
+            ListKind::SendBuild => lists.rules.send_build = Some(read_send_build(&value)?),
+        }
     }
     Ok(lists)
+}
+
+/// The command patterns the `noOutputs` value `value` declares, each judged as one of `remote.json`'s is, or its first
+/// problem.
+fn read_command_patterns(value: toml::Value) -> Result<Vec<Pattern>, String> {
+    let key = ListKind::NoOutputs.name();
+    read_entries(value, key, MOST_GLOBS, &|index, text| pattern_of(key, index, text))
+}
+
+/// The folder globs the `carriedFolders` value `value` declares, each judged as one of `remote.json`'s is and then
+/// refused as an input glob is ([`refusal`]), or its first problem.
+fn read_folders(value: toml::Value) -> Result<Vec<FolderGlob>, String> {
+    let key = ListKind::CarriedFolders.name();
+    let judged = |text: &str| {
+        let folder = judge_folder(text)?;
+        refusal(ListKind::CarriedFolders, text).map_or(Ok(folder), Err)
+    };
+    let folder = |index, text: &str| judged(text).map_err(|why| format!("{key}[{index}] {why}: {text:?}"));
+    read_entries(value, key, MOST_GLOBS, &folder)
+}
+
+/// The answer the `sendBuild` value `value` declares, or its problem.
+fn read_send_build(value: &toml::Value) -> Result<bool, String> {
+    let not_boolean = || format!("{} is not a boolean (TOML {})", ListKind::SendBuild.name(), value.type_str());
+    value.as_bool().ok_or_else(not_boolean)
 }
 
 /// Whether the routing declaration whose bytes are `bytes` can be read whole: UTF-8 text that is TOML, whatever problem
@@ -291,17 +422,17 @@ fn refusal(kind: ListKind, text: &str) -> Option<&'static str> {
 }
 
 /// Whether a glob of the list `kind` whose names are `names` is too wide for the file to declare, and how that is said:
-/// an input glob with a wildcard in its first name, an output glob none of whose names is written out.
+/// an input or carried folder glob with a wildcard in its first name, an output glob none of whose names is written out.
 fn too_wide(kind: ListKind, names: &[&str]) -> (bool, &'static str) {
     let wild = |name: &str| name.contains(['*', '?']);
     match kind {
-        ListKind::Inputs => (wild(names[0]), "holds a wildcard in its first name"),
-        ListKind::Outputs | ListKind::FailureOutputs => (names.iter().all(|name| name.is_empty() || wild(name)), "holds a wildcard in every name"),
+        ListKind::Inputs | ListKind::CarriedFolders => (wild(names[0]), "holds a wildcard in its first name"),
+        _ => (names.iter().all(|name| name.is_empty() || wild(name)), "holds a wildcard in every name"),
     }
 }
 
 /// The lists of a run's own worktree at `root`, a worktree of `repo`: its input globs ([`tree_inputs`]), and the output
-/// and failure output globs its own file declares, each kind only once `config` lets that repo's file declare it. The file
+/// and failure output globs and the rules its own file declares, each kind only once `config` lets that repo's file declare it. The file
 /// is not asked for when `config` lets it declare no kind.
 ///
 /// # Errors
@@ -320,6 +451,7 @@ pub(crate) fn own_lists(config: &Config, facts: &dyn Facts, root: &str, repo: &s
         inputs: tree_inputs(config, repo, file, lists.inputs.filter(|_| kinds.inputs)),
         outputs: lists.outputs.filter(|_| kinds.outputs),
         failure_outputs: lists.failure_outputs.filter(|_| kinds.failure_outputs),
+        rules: lists.rules.let_by(kinds),
     })
 }
 
@@ -382,5 +514,5 @@ pub fn shadowing_file(kind: ListKind, repo: &str, config: &Config, place: &Place
         return None;
     }
     let DeclaredFile { file, lists } = facts.declared_lists(&place.root, &own).ok()?;
-    lists.get(kind).is_some().then_some(file)
+    lists.has(kind).then_some(file)
 }

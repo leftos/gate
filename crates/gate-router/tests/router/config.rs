@@ -548,6 +548,7 @@ fn kinds(inputs: bool, outputs: bool, failure_outputs: bool) -> Kinds {
         inputs,
         outputs,
         failure_outputs,
+        ..Kinds::default()
     }
 }
 
@@ -559,15 +560,15 @@ fn a_bad_repo_routing_value_consents_to_nothing_and_leaves_routing_alone() {
         (r#"{"g": "inputs"}"#, r#"repoRouting."g" is not an array of strings"#),
         (
             r#"{"g": ["patterns"]}"#,
-            r#"repoRouting."g"[0] is not a kind (inputs, outputs, failureOutputs)"#,
+            r#"repoRouting."g"[0] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"#,
         ),
         (
             r#"{"g": ["inputs", "Inputs"]}"#,
-            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs)"#,
+            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"#,
         ),
         (
             r#"{"g": ["outputs", "failureoutputs", "inputs"]}"#,
-            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs)"#,
+            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"#,
         ),
         (r#"{"g": ["inputs", 3]}"#, r#"repoRouting."g"[1] is not a non-empty string"#),
         (r#"{"g": [""]}"#, r#"repoRouting."g"[0] is not a non-empty string"#),

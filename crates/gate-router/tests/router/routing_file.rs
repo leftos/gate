@@ -2,7 +2,10 @@
 //! what the decision makes of it under `remote.json`'s consent.
 
 use gate_router::routing_file::{DeclaredFile, DeclaredLists, Kinds, ListKind, read_lists, reads_whole, shadowing_file};
-use gate_router::{BuilderOs, CARGO_OUTPUTS, Config, Facts, Inputs, LocalReason, PinRefusal, RemoteRun, Route, decide, later_run};
+use gate_router::{
+    BuilderOs, CARGO_OUTPUTS, CARRIED_INPUT, Config, DECLARED_NO_OUTPUTS_LINE, Declared, Facts, Inputs, LocalReason, PinRefusal, RemoteRun, Route,
+    decide, later_run,
+};
 
 use crate::support::{FakeFacts, ROOT, heavy, sibling_root, words};
 
@@ -31,16 +34,23 @@ fn one(entry: &str) -> Vec<u8> {
 /// The two kinds a run brings back.
 const BROUGHT_BACK: [ListKind; 2] = [ListKind::Outputs, ListKind::FailureOutputs];
 
-/// Lists of the one `kind`, holding `globs`.
+/// The kinds that are lists of file globs.
+const GLOB_KINDS: [ListKind; 3] = [ListKind::Inputs, ListKind::Outputs, ListKind::FailureOutputs];
+
+/// Lists of the one `kind` of [`GLOB_KINDS`], holding `globs`.
 fn only(kind: ListKind, globs: &[&str]) -> DeclaredLists {
-    let mut lists = DeclaredLists::default();
-    *lists.get_mut(kind) = Some(words(globs));
-    lists
+    let given = |of: ListKind| (kind == of).then(|| words(globs));
+    DeclaredLists {
+        inputs: given(ListKind::Inputs),
+        outputs: given(ListKind::Outputs),
+        failure_outputs: given(ListKind::FailureOutputs),
+        ..DeclaredLists::default()
+    }
 }
 
 #[test]
 fn each_key_of_a_routing_file_is_read_as_its_own_list() {
-    for kind in ListKind::ALL {
+    for kind in GLOB_KINDS {
         let name = kind.name();
         assert_eq!(lists(&one_of(kind, "a/**")), only(kind, &["a/**"]), "{name}");
         assert_eq!(lists(format!("{name} = []\n").as_bytes()), only(kind, &[]), "{name}: an empty list");
@@ -51,6 +61,7 @@ fn each_key_of_a_routing_file_is_read_as_its_own_list() {
         inputs: Some(Vec::new()),
         outputs: Some(words(&["o/**", "p/**"])),
         failure_outputs: Some(words(&["f/*.dmp"])),
+        ..DeclaredLists::default()
     };
     assert_eq!(all, expected);
 }
@@ -124,10 +135,12 @@ fn a_routing_file_without_the_key_is_told_from_an_empty_list() {
 #[test]
 fn a_routing_file_past_64_entries_is_a_problem() {
     let list = |count: usize| (0..count).map(|index| format!("'f{index}'")).collect::<Vec<_>>().join(", ");
-    for kind in ListKind::ALL {
+    for kind in GLOB_KINDS {
         let name = kind.name();
         let full = lists(format!("{name} = [{}]\n", list(64)).as_bytes());
-        assert_eq!(full.get(kind).as_ref().map(Vec::len), Some(64), "{name}");
+        let [inputs, outputs, failure_outputs] = [full.inputs, full.outputs, full.failure_outputs];
+        let read = inputs.or(outputs).or(failure_outputs);
+        assert_eq!(read.map(|globs| globs.len()), Some(64), "{name}");
         let past = problem(format!("{name} = [{}]\n", list(65)).as_bytes());
         assert_eq!(past, format!("declares more than 64 {name}"));
     }
@@ -169,7 +182,7 @@ fn a_glob_the_routing_file_may_not_declare_is_a_problem_naming_it() {
 fn a_routing_file_that_does_not_read_is_a_problem() {
     assert_eq!(
         problem(b"inputs = []\npatterns = []\n"),
-        "patterns is not a key (inputs, outputs, failureOutputs)"
+        "patterns is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"
     );
     assert_eq!(problem(b"outputs = 'data/**'\n"), "outputs is not an array (TOML string)");
     assert_eq!(problem(b"inputs = 'data/**'\n"), "inputs is not an array (TOML string)");
@@ -495,12 +508,13 @@ fn listing(extra: &str, file: Option<&DeclaredLists>) -> FakeFacts {
     }
 }
 
-/// A file declaring one glob of its own of every kind.
+/// A file declaring one glob of its own in every list of files.
 fn every_kind() -> DeclaredLists {
     DeclaredLists {
         inputs: Some(words(&["own.json"])),
         outputs: Some(words(&["own/**"])),
         failure_outputs: Some(words(&["own/*.dmp"])),
+        ..DeclaredLists::default()
     }
 }
 
@@ -732,4 +746,253 @@ fn a_bad_file_keeps_the_run_here_or_refuses_it_whichever_kind_is_consented() {
             assert!(matches!(decide(&inputs, &facts), Route::Refused(_)), "{kinds}");
         }
     }
+}
+
+/// Each key a file may set beside its lists of files, with a value of it and its empty or `false` one.
+const RULES: [(&str, &str, &str); 3] = [
+    ("noOutputs", "['cargo clippy*', 'x [ab]']", "[]"),
+    ("carriedFolders", "['.tmp/scenarios', '.tmp/mocks/*-src', 'src/App/Coast']", "[]"),
+    ("sendBuild", "true", "false"),
+];
+
+#[test]
+fn each_rule_a_routing_file_sets_reads_alone_and_empty_and_shadows_the_pc_s_under_its_own_consent() {
+    for (name, value, empty) in RULES {
+        let kind = ListKind::named(name).expect("the key is a kind");
+        for value in [value, empty] {
+            let text = format!("{name} = {value}\n");
+            for (consented, expected) in [(name, Some(".gate/routing.toml")), ("outputs", None)] {
+                let extra = consent(&format!(r#"["{consented}"]"#));
+                let facts = ruled(&extra, &text);
+                let place = facts.place().expect("the place reads").expect("there is a worktree");
+                let shadow = |kind| shadowing_file(kind, "yaat", &config(&extra), &place, &facts);
+                assert_eq!(shadow(kind).as_deref(), expected, "{text}: {consented}");
+                assert_eq!(shadow(ListKind::Outputs), None, "{text}: no other key");
+            }
+        }
+    }
+}
+
+/// A gate at the root whose routing file holds `extra`, the worktree's own declaration holding `text`.
+fn ruled(extra: &str, text: &str) -> FakeFacts {
+    FakeFacts {
+        routing_files: vec![(ROOT.to_owned(), read_lists(text.as_bytes()))],
+        ..facts(extra, &[])
+    }
+}
+
+#[test]
+fn a_rule_the_routing_file_may_not_set_is_a_problem_naming_its_key() {
+    let folder = "is not a folder glob below the worktree root: names separated by /, * and ? within a name, no . or .. name and no **";
+    for (text, expected) in [
+        ("noOutputs = 'x'", "noOutputs is not an array (TOML string)".to_owned()),
+        ("noOutputs = ['x', '']", "noOutputs[1] is empty".to_owned()),
+        ("noOutputs = [3]", "noOutputs[0] is not a string (TOML integer)".to_owned()),
+        (
+            "noOutputs = ['x', '[a']",
+            r#"noOutputs[1] is not a valid wildcard pattern: "[a""#.to_owned(),
+        ),
+        ("carriedFolders = true", "carriedFolders is not an array (TOML boolean)".to_owned()),
+        ("carriedFolders = ['']", "carriedFolders[0] is empty".to_owned()),
+        ("carriedFolders = ['a', 'a/**']", format!(r#"carriedFolders[1] {folder}: "a/**""#)),
+        ("carriedFolders = ['../a']", format!(r#"carriedFolders[0] {folder}: "../a""#)),
+        ("carriedFolders = ['/a']", format!(r#"carriedFolders[0] {folder}: "/a""#)),
+        ("carriedFolders = ['**/data']", format!(r#"carriedFolders[0] {folder}: "**/data""#)),
+        (
+            "carriedFolders = ['.claude']",
+            r#"carriedFolders[0] holds a .gate or .claude name: ".claude""#.to_owned(),
+        ),
+        (
+            "carriedFolders = ['a', 'b/.GATE/x']",
+            r#"carriedFolders[1] holds a .gate or .claude name: "b/.GATE/x""#.to_owned(),
+        ),
+        (
+            "carriedFolders = ['.gate/x']",
+            r#"carriedFolders[0] holds a .gate or .claude name: ".gate/x""#.to_owned(),
+        ),
+        (
+            "carriedFolders = ['*']",
+            r#"carriedFolders[0] holds a wildcard in its first name: "*""#.to_owned(),
+        ),
+        ("sendBuild = 'true'", "sendBuild is not a boolean (TOML string)".to_owned()),
+        ("sendBuild = []", "sendBuild is not a boolean (TOML array)".to_owned()),
+    ] {
+        assert_eq!(problem(text.as_bytes()), expected, "{text}");
+    }
+    let list = |count: usize| (0..count).map(|index| format!("'f{index}'")).collect::<Vec<_>>().join(", ");
+    for name in ["noOutputs", "carriedFolders"] {
+        lists(format!("{name} = [{}]\n", list(64)).as_bytes());
+        let past = problem(format!("{name} = [{}]\n", list(65)).as_bytes());
+        assert_eq!(past, format!("declares more than 64 {name}"));
+    }
+}
+
+#[test]
+fn each_rule_a_file_sets_has_one_line_by_its_consent_and_none_in_a_tree_that_runs_no_command() {
+    for (name, value, empty) in RULES {
+        for value in [value, empty] {
+            let declared = DeclaredFile {
+                file: ".gate/routing.toml".to_owned(),
+                lists: lists(format!("{name} = {value}\n").as_bytes()),
+            };
+            let kinds = |extra: &str| config(extra).repo_kinds("yaat").expect("the consent is usable");
+            let own = kinds(&consent(&format!(r#"["{name}"]"#)));
+            assert_eq!(declared.lines(own, true), [format!("gate: {name} from .gate/routing.toml")]);
+            assert_eq!(declared.lines(own, false), Vec::<String>::new(), "{name}");
+            assert_eq!(
+                declared.lines(kinds(YAAT), true),
+                [format!(
+                    "gate: .gate/routing.toml declares {name}, which remote.json's repoRouting does not let it set; remote.json's list is used"
+                )]
+            );
+        }
+    }
+}
+
+/// The run of `command` under [`ruled`] facts, which must route, its own declaration read once at most.
+fn ruled_run(command: &[&str], extra: &str, text: &str) -> RemoteRun {
+    let facts = ruled(extra, text);
+    let run = sent(decide(&heavy(&words(command)), &facts)).expect("the command routes");
+    assert!(facts.routing_read.borrow().len() <= 1, "{text}: read once");
+    run
+}
+
+/// The line of a command the repo's own file says brings nothing back.
+const OWN_NO_OUTPUTS: &str = "gate: the repo's own routing.toml declares that this command brings nothing back (noOutputs)";
+
+#[test]
+fn the_file_s_no_outputs_replaces_the_pc_s_on_every_builder_once_consented() {
+    let extra = |kinds: &str| {
+        format!(
+            r#"{PC_LISTS}, "noOutputs": {{"yaat": ["cargo test*"]}}{}, "builders": [{{"host": "mac-1", "os": "macos", "root": "/m",
+                "repos": {{"yaat": ["*"]}}, "outputs": {{"yaat": ["pc/**"]}}, "failureOutputs": {{"yaat": ["pc/*.dmp"]}}}}]"#,
+            consent(kinds)
+        )
+    };
+    let listed = "noOutputs = ['cargo clippy*']";
+    let (pc, own) = (Some(DECLARED_NO_OUTPUTS_LINE), Some(OWN_NO_OUTPUTS));
+    // Each case: the consent, the file, then the line of a clippy run and of a test run, none for one that brings its files back.
+    for (kinds, text, clippy, test) in [
+        (r#"["noOutputs"]"#, listed, own, None),
+        (r#"["noOutputs"]"#, "noOutputs = []", None, None),
+        (r#"["noOutputs"]"#, "", None, pc),
+        (r#"["outputs"]"#, listed, None, pc),
+        ("[]", listed, None, pc),
+    ] {
+        for (verb, line) in [("clippy", clippy), ("test", test)] {
+            for builder in ["builder-1", "mac-1"] {
+                let command = words(&["cargo", verb]);
+                let pinned = Inputs {
+                    pin: Some(builder),
+                    ..heavy(&command)
+                };
+                let run = sent(decide(&pinned, &ruled(&extra(kinds), text))).expect("the pinned run routes");
+                let case = format!("{kinds} {text}: {verb} on {builder}");
+                assert_eq!(run.lines(), Vec::from_iter(line), "{case}");
+                assert_eq!(run.outputs.is_empty() && run.failure_outputs.is_empty(), line.is_some(), "{case}");
+                assert_eq!(run.declared == Declared::No, line.is_none(), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_file_s_carried_folders_replace_the_pc_s_once_consented() {
+    let command = ["tool", ".tmp/pc/a/x.html", ".tmp/own/b/y.html"];
+    let listed = "carriedFolders = ['.tmp/own/*']";
+    let carried = |folder: &str| vec!["pc.json".to_owned(), format!("{CARRIED_INPUT}{folder}/**")];
+    let (pc, own, none) = (carried(".tmp/pc/a"), carried(".tmp/own/b"), vec!["pc.json".to_owned()]);
+    for (kinds, text, expected) in [
+        (r#"["carriedFolders"]"#, listed, &own),
+        (r#"["carriedFolders"]"#, "carriedFolders = []", &none),
+        (r#"["carriedFolders"]"#, "", &pc),
+        (r#"["inputs"]"#, listed, &pc),
+        ("[]", listed, &pc),
+    ] {
+        let extra = format!(r#", "carriedFolders": {{"yaat": [".tmp/pc/*"]}}{}"#, consent(kinds));
+        assert_eq!(&ruled_run(&command, &extra, text).inputs, expected, "{kinds} {text}");
+    }
+}
+
+#[test]
+fn a_bad_carried_folders_of_the_pc_is_said_only_where_the_file_declares_none() {
+    let extra = format!(r#", "carriedFolders": 3{}"#, consent(r#"["carriedFolders"]"#));
+    let command = ["tool", ".tmp/own/b/y.html"];
+    let own = ruled_run(&command, &extra, "carriedFolders = ['.tmp/own/*']");
+    assert_eq!(own.lines(), Vec::<String>::new());
+    assert_eq!(own.inputs, ["pc.json".to_owned(), format!("{CARRIED_INPUT}.tmp/own/b/**")]);
+    assert_eq!(
+        ruled_run(&command, &extra, "").lines(),
+        ["gate: remote.json carriedFolders cannot be used: carriedFolders must be a JSON object; no folder carried"]
+    );
+}
+
+#[test]
+fn the_file_s_send_build_replaces_the_pc_s_answer_once_consented() {
+    let command = ["dotnet", "test", "App.csproj", "-c", "Release", "--no-build"];
+    for (listed, kinds, text, sends) in [
+        ("[]", r#"["sendBuild"]"#, "sendBuild = true", true),
+        (r#"["yaat"]"#, r#"["sendBuild"]"#, "sendBuild = false", false),
+        ("3", r#"["sendBuild"]"#, "sendBuild = true", true),
+        ("[]", r#"["sendBuild"]"#, "", false),
+        (r#"["yaat"]"#, r#"["sendBuild"]"#, "", true),
+        ("[]", r#"["inputs"]"#, "sendBuild = true", false),
+        (r#"["yaat"]"#, "[]", "sendBuild = false", true),
+    ] {
+        let extra = format!(r#", "sendBuild": {listed}{}"#, consent(kinds));
+        let run = ruled_run(&command, &extra, text);
+        assert_eq!(
+            run.send.map(|send| send.bin),
+            sends.then(|| "bin/Release".to_owned()),
+            "{listed} {kinds} {text}"
+        );
+    }
+}
+
+#[test]
+fn a_later_candidate_takes_the_rules_the_file_sets_at_the_fallback_and_a_bad_one_stops_it() {
+    let extra = format!(
+        r#"{}, "builders": [{{"host": "win-2", "os": "windows", "repos": {{"yaat": ["*"]}}}}]"#,
+        consent(r#"["noOutputs"]"#)
+    );
+    let command = words(&["cargo", "build"]);
+    let first = ruled_run(&["cargo", "build"], &extra, "noOutputs = ['cargo test*']");
+    assert_eq!(first.lines(), Vec::<String>::new());
+    let later = |text: &str| later_run(&heavy(&command), &ruled(&extra, text), &first.later[0]).map(|run| run.lines());
+    assert_eq!(later("noOutputs = ['cargo build*']"), Ok(words(&[OWN_NO_OUTPUTS])));
+    let bad = ".gate/routing.toml: noOutputs[0] is empty".to_owned();
+    assert_eq!(later("noOutputs = ['']"), Err(Some(bad)));
+}
+
+#[test]
+fn a_bad_rule_keeps_the_run_here_and_refuses_a_pinned_one_whichever_kind_is_consented() {
+    let command = words(&["cargo", "build"]);
+    for (consented, _, _) in RULES {
+        let facts = ruled(&consent(&format!(r#"["{consented}"]"#)), "sendBuild = 3");
+        let line = "gate: not routed: .gate/routing.toml: sendBuild is not a boolean (TOML integer)";
+        assert_eq!(kept(&facts), line, "{consented}");
+        let pinned = Inputs {
+            pin: Some("builder-1"),
+            ..heavy(&command)
+        };
+        assert!(matches!(decide(&pinned, &facts), Route::Refused(_)), "{consented}");
+    }
+}
+
+#[test]
+fn a_commit_s_stage_and_a_sibling_read_no_file_for_a_rule() {
+    let sibling = sibling_root("b");
+    let rules = r#"["noOutputs", "carriedFolders", "sendBuild"]"#;
+    let extra = format!(r#", "repoRouting": {{"yaat": {rules}, "b": {rules}}}"#);
+    let bad = |commit_stage: bool| FakeFacts {
+        commit_stage,
+        ..pair_facts(&extra, &[(&sibling, Err("bad"))])
+    };
+    let run = run(&bad(false));
+    assert_eq!(run.siblings[0].inputs, ["pc-b.json"]);
+
+    let stage = bad(true);
+    let run = sent(decide(&heavy(&words(&["git", "commit", "-m", "x"])), &stage)).expect("the commit's stage routes");
+    assert_eq!(run.inputs, ["pc.json"]);
+    assert_eq!(*stage.routing_read.borrow(), Vec::<String>::new());
 }

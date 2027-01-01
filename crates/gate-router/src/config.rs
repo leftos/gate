@@ -1323,12 +1323,17 @@ fn read_carried_folders(data: &Map<String, Value>) -> Result<Vec<(String, Vec<Fo
 /// The folder glob `item` gives as a [`FolderGlob`], or why it cannot be used: not a folder glob ([`is_folder_glob`])
 /// or not a non-empty string.
 fn judge_carried_folder(item: &Value) -> Result<FolderGlob, &'static str> {
-    const NOT_A_GLOB: &str = "is not a folder glob below the worktree root: names separated by /, * and ? within a name, no . or .. name and \
-                              no **";
     match item {
-        Value::String(glob) if !glob.is_empty() => FolderGlob::parse(glob).ok_or(NOT_A_GLOB),
+        Value::String(glob) if !glob.is_empty() => judge_folder(glob),
         _ => Err("is not a non-empty string"),
     }
+}
+
+/// The folder glob of the non-empty text `text`, or what is wrong with it, as [`judge_carried_folder`] says it.
+pub(crate) fn judge_folder(text: &str) -> Result<FolderGlob, &'static str> {
+    const NOT_A_GLOB: &str = "is not a folder glob below the worktree root: names separated by /, * and ? within a name, no . or .. name and \
+                              no **";
+    FolderGlob::parse(text).ok_or(NOT_A_GLOB)
 }
 
 /// Whether `glob` is a `carriedFolders` entry: a folder below the worktree root written as `/`-separated names, none

@@ -1,6 +1,7 @@
 //! A routed run's outputs when the repo's own `.gate/routing.toml` declares them: what comes back is what the file lists
 //! once `remote.json` lets it, and what `remote.json` lists before that; a set brought back under another list is never
-//! trusted, nor are bins a build left on the builder by its repo's own list.
+//! trusted, nor are bins a build left on the builder by its repo's own list. And a run under the rules the file sets for a
+//! command.
 
 use std::fs;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use gate_router::repo_name;
 use serde_json::{Value, json};
 
 use crate::local_build_record::{BUILD_ALL, ROUTED, build_case, passes_here};
-use crate::remote_client::{CLIENT_IGNORED, HOST, Tuned, client_case, client_gate, client_gate_tuned, write};
+use crate::remote_client::{CLIENT_IGNORED, HOST, Tuned, client_case, client_gate, client_gate_tuned, work_folder, write};
 use crate::routing::{consent_to_kinds, declarations_holding, has_line, name_declarations, routing_file};
 use crate::support::{Case, Go, Outcome, beside, calls, finish, log_texts, shown, ssh_steps, start, write_remote_json};
 use crate::warm::{warm_client, warm_client_case, warm_log};
@@ -258,11 +259,69 @@ fn a_no_build_run_keeps_its_word_after_a_routed_build_whose_pc_list_left_its_bin
     assert!(!tested.stderr.contains("dropped --no-build"), "{tested:?}");
 }
 
+/// How often `line` is a whole line of `log`.
+fn times(log: &str, line: &str) -> usize {
+    log.lines().filter(|said| *said == line).count()
+}
+
+#[test]
+fn a_command_the_routing_file_s_no_outputs_lists_brings_nothing_back_and_says_so_once() {
+    let case = listing_case("declared-no-outputs", &["noOutputs"]);
+    routing_file(&case, "noOutputs = ['*tool* write*']\n");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+
+    let outcome = finish(client_gate(
+        &case,
+        "out.log",
+        &steps,
+        &[r".\tool.exe", "write", r"bin\listed.txt", "listed"],
+    ));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(calls(&steps), ["preflight", "run"], "no outputs call: {outcome:?}");
+    assert_eq!(text_of(&case, r"bin\listed.txt"), None, "{outcome:?}");
+    let line = "gate: the repo's own routing.toml declares that this command brings nothing back (noOutputs)";
+    assert_eq!(times(&outcome.stderr, line), 1, "{outcome:?}");
+    let log = log_texts(&case.folder().join("out.log"));
+    assert_eq!(times(&log, "gate: noOutputs from .gate/routing.toml"), 1, "{log}");
+}
+
+#[test]
+fn a_routing_file_s_no_outputs_without_its_kind_consented_is_said_not_used_once() {
+    let case = listing_case("declared-no-outputs-unconsented", &["inputs"]);
+    routing_file(&case, "noOutputs = ['*tool* write*']\n");
+
+    let ran = writes_both(case);
+
+    let said = "gate: .gate/routing.toml declares noOutputs, which remote.json's repoRouting does not let it set; remote.json's list is used";
+    assert_eq!(times(&ran.log, said), 1, "{}", ran.log);
+    assert!(ran.listed.exists(), "remote.json lists the command nowhere, so its outputs come back");
+}
+
+#[test]
+fn a_folder_the_routing_file_carries_is_sent_whole_when_a_word_names_a_file_in_it() {
+    let case = listing_case("declared-carried-folders", &["carriedFolders"]);
+    routing_file(&case, "carriedFolders = ['data/*-src']\n");
+    for name in ["index.html", "m.glb"] {
+        write(&case, &format!("data/a-src/{name}"), name);
+    }
+    let steps = ssh_steps(&case, "ssh", &["ok"; 5]);
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "out", "data/a-src/index.html"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let sent = work_folder(&case).join("data").join("a-src").join("m.glb");
+    assert!(sent.exists(), "the folder's other file is sent: {outcome:?}");
+}
+
 #[test]
 fn a_warm_up_s_log_says_no_list_of_what_a_run_brings_back() {
     let case = warm_client_case("declared-outputs-warm");
     consent_to_kinds(&case, &["inputs", "outputs"]);
-    routing_file(&case, "inputs = ['data/**']\noutputs = ['out/**']\nfailureOutputs = ['out/*.dmp']\n");
+    routing_file(
+        &case,
+        "inputs = ['data/**']\noutputs = ['out/**']\nfailureOutputs = ['out/*.dmp']\nsendBuild = true\n",
+    );
     // The input globs make the warm-up ask for the inputs the builder lacks before its run call.
     let steps = ssh_steps(&case, "ssh", &["ok"; 4]);
 

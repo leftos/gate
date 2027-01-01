@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use gate_router::balance::{Balanced, BalancedEntry, BuilderFigures, PassFigures, Standing, Standings};
 use gate_router::desktop::{DesktopDeclaration, DesktopMode};
+use gate_router::routing_file::DeclaredRules;
 use gate_router::windows::WindowsChange;
 use gate_router::{
     BuildSettings, BuildTarget, Builder, BuilderOs, CARRIED_INPUT, Config, ConfigProblem, CrossBlocked, CrossTarget, DECLARED_NO_OUTPUTS_LINE,
@@ -8250,6 +8251,7 @@ fn a_file_without_builders_gives_the_target_it_always_gave() {
             inputs_file: None,
             declared_outputs: None,
             declared_failure_outputs: None,
+            declared_rules: DeclaredRules::default(),
         })
     );
 }

@@ -538,13 +538,13 @@ This PC's check alone says them, never `--builder`'s. Each is one line prefixed 
 
 - `remote.json: <problem>`, counted missing, when `repoRouting` cannot be used for the repo ([remote.json](#remotejson) gives the reasons). The file's line below then reads as without the consent.
 - With no `.gate/routing.toml` (nor a copy in the declarations folder), none of the lines below.
-- `inputs: <file> is not used: remote.json's repoRouting does not name <repo>`, when `repoRouting` lets the file declare no kind, whatever it holds; `outputs:` and `failureOutputs:` say the same of a list the file declares. It only informs.
+- `inputs: <file> is not used: remote.json's repoRouting does not name <repo>`, when `repoRouting` lets the file declare no kind, whatever it holds; every other kind says the same, under its own name, of a key the file declares. It only informs.
 - `<kind>: <file> has a problem, so every run of <repo> stays here`, one line, under the first kind consented, counted missing.
 - `<kind>: <file> declares none, so remote.json's list is used`, for a consented kind the file has no key for; it only informs.
-- `<kind>: <file> declares <n>`, ok, when `remote.json` lists no glob of that kind for the repo, else `<kind>: <file> declares <n>, so remote.json's <m> are not used`, ok.
+- `<kind>: <file> declares <n>`, ok, when `remote.json` lists no entry of that kind for the repo, else `<kind>: <file> declares <n>, so remote.json's <m> are not used`, ok. For `sendBuild`, `<n>` is `true` or `false`, and the second form ends `so remote.json's list is not used`, said when `remote.json`'s `sendBuild` names the repo.
 - `<kind>: <file> declares <n>, not used: remote.json's repoRouting does not name <kind> for <repo>`, when the consent names other kinds alone; it only informs.
 
-`<kind>` is `inputs`, `outputs` or `failureOutputs`, said in that order; `<file>` is `.gate/routing.toml`, or the full path of the declarations-folder copy; `<n>` and `<m>` count globs, `<m>` of the top-level list.
+`<kind>` is `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders` or `sendBuild`, said in that order; `<file>` is `.gate/routing.toml`, or the full path of the declarations-folder copy; `<n>` and `<m>` count entries, `<m>` of the top-level list.
 
 #### The warm-up items
 
@@ -978,7 +978,7 @@ Before it writes, the command checks that the result passes the router's parse, 
 
 A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `critical`, `noOutputs`, `onlyReports`, `repoRouting` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
 
-`gate remote add repoRouting <repo> <kind>...` gives the consent for the repo's `.gate/routing.toml` ([remote.json](#remotejson)), a kind being `inputs`, `outputs` or `failureOutputs`. A value that is no kind is refused with `the result has a problem the file did not have: repoRouting."<repo>"[<i>] is not a kind (inputs, outputs, failureOutputs)`.
+`gate remote add repoRouting <repo> <kind>...` gives the consent for the repo's `.gate/routing.toml` ([remote.json](#remotejson)), a kind being `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders` or `sendBuild`. A value that is no kind is refused with `the result has a problem the file did not have: repoRouting."<repo>"[<i>] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)`.
 
 A write that changes the file first makes a backup beside it, `remote.json.bak-[<tag>-]<yyyyMMddTHHmmssZ>` (UTC; `-2` to `-99` is appended when the name is taken), created new before the replace. `--tag` names the backup (1 to 40 of `A-Za-z0-9_-`) and is for `add` only. A no-op or a `--dry-run` makes no backup and writes nothing.
 
@@ -986,7 +986,7 @@ Output on stdout, one line per pattern: `remote: <section>.<repo>: + <pattern>`,
 
 Then `remote: backup <path>` and `remote: wrote <path>`, or `remote: dry run; nothing written`. Adding a present pattern or removing an absent one is not an error (exit 0).
 
-An `add` or `remove` of a top-level `inputs`, `outputs` or `failureOutputs` list run inside a worktree of `<repo>` whose routing declaration gives that list there ([remote.json](#remotejson), the `.gate` readers) prints one more stdout line, last: `remote: <kind>.<repo>: no effect in this worktree, whose <file> declares its own list`. It is said for a dry run and an unchanged list too, and leaves the exit status alone.
+An `add` or `remove` of a top-level `inputs`, `outputs`, `failureOutputs`, `noOutputs` or `carriedFolders` list run inside a worktree of `<repo>` whose routing declaration gives that list there ([remote.json](#remotejson), the `.gate` readers) prints one more stdout line, last: `remote: <kind>.<repo>: no effect in this worktree, whose <file> declares its own list`. It is said for a dry run and an unchanged list too, and leaves the exit status alone.
 
 It is not said outside a worktree, in another repo's, with `--builder`, without the consent for that kind, for a file with a problem or with no key of that kind, or when git cannot give the worktree.
 
@@ -1222,13 +1222,13 @@ The lines of a run that starts its command:
 
   After that line and any `gate: dropped --no-build: the last build may have run on the other machine` (the routed dropped line, which a run with a send leaves to its client, as [Routing](#routing) says; the local one is the line above) and `gate: outputs: bins not brought back for a --no-build command` (said when a dotnet `--no-build` command's word was dropped) lines, it says `gate: routed with siblings: <name> (<path>), ...` when the run carries siblings.
 
-  For a command `noOutputs` lists, `gate: remote.json declares that this command brings nothing back (noOutputs)` stands where the bins line would.
+  For a command `noOutputs` lists, `gate: remote.json declares that this command brings nothing back (noOutputs)` stands where the bins line would, or `gate: the repo's own routing.toml declares that this command brings nothing back (noOutputs)` when the worktree's own file gave the list.
 
   For a command `onlyReports` lists and `noOutputs` does not, `gate: remote.json declares that this command brings back only its test reports and, on a failure, its failure outputs (onlyReports)` stands there instead.
 
   The line names each carried sibling in declared order with its root as routing spells it. When declared siblings are absent (nothing at the name beside the worktree root) it then says `gate: routed without sibling <name>: not beside the worktree`, or `gate: routed without siblings <a>, <b>: not beside the worktree` for more, the names in declared order, right after the `routed with siblings` line when there is one.
 
-  A routed run whose `remote.json` has a `carriedFolders` table that cannot be used says, once per routed run, `gate: remote.json carriedFolders cannot be used: <problem>; no folder carried` (the problems are listed under [remote.json](#remotejson)). The run still routes, carrying no folder.
+  A routed run whose `remote.json` has a `carriedFolders` table that cannot be used says, once per routed run, `gate: remote.json carriedFolders cannot be used: <problem>; no folder carried` (the problems are listed under [remote.json](#remotejson)). The run still routes, carrying no folder. It is not said when the worktree's own file declares `carriedFolders` under consent.
 
   A routed run whose repo's `userTools` table cannot be used says, once per routed run, `gate: remote.json userTools cannot be used: <problem>; no user tool checked` ([remote.json](#remotejson)). The run still routes, checking no user tool.
 
@@ -1295,7 +1295,7 @@ The lines of a run that starts its command:
 
   Four lines go to the log only: `gate: inputs: <n> file(s) unchanged` (the manifest's entries, said when the builder needed none), `gate: inputs: <glob> matched nothing`, `gate: inputs: <path> is in the snapshot; not sent as an input` and `gate: inputs: <folder> is another repository; not sent as an input`.
 
-  Each list a tree's `.gate/routing.toml` declares adds one line to the log when the file is read: `gate: inputs from <file>`, or `gate: <kind> from <file> (a builder with an entry of its own keeps its list)` for `outputs` and `failureOutputs`.
+  Each key a tree's `.gate/routing.toml` declares adds one line to the log when the file is read: `gate: <kind> from <file>`, which for `outputs` and `failureOutputs` goes on `(a builder with an entry of its own keeps its list)`.
   For a kind `repoRouting` does not name the line is `gate: <file> declares <kind>, which remote.json's repoRouting does not let it set; remote.json's list is used`. `<file>` is `.gate/routing.toml` for the worktree's own, else the full path of a sibling's file or a declarations-folder copy, escaped.
   A sibling's file and a warm-up say the `inputs` line alone, and a file whose repo consents to no kind is not read.
 
@@ -2236,7 +2236,7 @@ A bad value makes the file unusable, with the refusals of `outputs`: `failureOut
 
 `critical` is an optional object of repo name (matched in any letter case) to an array of patterns, read and judged as `repos` patterns are: the commands a critical run given `--builder` or `--os` may hold a builder for. It is top-level only. A bad value is a soft problem that lists no command for any repo, and `gate check` says why.
 
-`noOutputs` is an optional object of repo name (matched in any letter case) to an array of `-like` patterns for the commands that bring nothing back. It is top-level only, a `builders` entry has none, and it applies on every builder.
+`noOutputs` is an optional object of repo name (matched in any letter case) to an array of `-like` patterns for the commands that bring nothing back. It is top-level only, a `builders` entry has none, and it applies on every builder. A consented repo's own `.gate/routing.toml` may declare the list in its place (below).
 
 Its patterns are read as `repos` patterns are and matched on the same words. A listed command carries no output glob and no failure output glob, so neither its outputs, its test reports nor its failure output files come back ([Routing](#routing), Commands that bring nothing back).
 
@@ -2254,11 +2254,13 @@ A `hosts` entry is a Windows builder with the default root and the top-level `sl
 
 A value that is not an array of non-empty strings consents to none and leaves the rest of the file usable, and `warmup_consented` gives its reason. `gate check` asks the consent only of a repo `repos` lists. A routed run reads the consent from the same `remote.json` read its routing decision used, one read per run.
 
-`repoRouting` is an object of repo name (matched in any letter case) to an array of kinds, the consent that lets the repo's own `.gate/routing.toml` declare those lists (`Config::repo_kinds`): `{"repoRouting": {"<repo>": ["inputs", "outputs"]}}`. The kinds are `inputs`, `outputs` and `failureOutputs`, matched exactly; `[]` consents to nothing.
+`repoRouting` is an object of repo name (matched in any letter case) to an array of kinds, the consent that lets the repo's own `.gate/routing.toml` declare those keys (`Config::repo_kinds`): `{"repoRouting": {"<repo>": ["inputs", "outputs"]}}`.
 
-A bad value is a soft problem, never an unusable file: a `repoRouting` that is no object consents for no repo, and an entry that is not an array, or holds anything but those kinds, consents to nothing for its repo alone. A repo without the consent keeps this file's lists, its `.gate/routing.toml` is not read, and the run says nothing of it.
+The kinds are `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders` and `sendBuild`, matched exactly; `[]` consents to nothing.
 
-The reasons are `repoRouting must be a JSON object`, `repoRouting."<repo>" is not an array of strings`, `repoRouting."<repo>"[<n>] is not a kind (inputs, outputs, failureOutputs)` and `repoRouting."<repo>"[<n>] is not a non-empty string`.
+A bad value is a soft problem, never an unusable file: a `repoRouting` that is no object consents for no repo, and an entry that is not an array, or holds anything but those kinds, consents to nothing for its repo alone. A repo without the consent keeps this file's values, its `.gate/routing.toml` is not read, and the run says nothing of it.
+
+The reasons are `repoRouting must be a JSON object`, `repoRouting."<repo>" is not an array of strings`, `repoRouting."<repo>"[<n>] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)` and `repoRouting."<repo>"[<n>] is not a non-empty string`.
 
 `hooks` is an array of repo names, matched in any letter case, whose heavy gates started inside a git hook (`GIT_INDEX_FILE` set and non-empty) may route (`Config::hooks_allowed`, `Config::hooks_name_a_repo`). A hook gate of a repo it names routes like any heavy gate, with the remote-tagged `queue`, `take` and `release` and the usual routed lines. One of a repo it does not name stays local silently, as does every hook gate when the key is absent, empty or unusable.
 
@@ -2351,17 +2353,21 @@ Any problem counts the change as unknown ([Routing](#routing), Windows paths). `
 
 Each `env.toml` entry must be ASCII letters, digits and `_` (`prefixes[<i>] is not ASCII letters, digits and _: "<text>"`) and not start `GATE_` in any letter case (`prefixes[<i>] starts with GATE_, whose names are the gate's: "<text>"`).
 
-A repo's `.gate/routing.toml`, which declares the input globs a routed run of the repo sends and the output and failure output globs it brings back, is read by `gate_router::routing_file::read_lists`: the keys `inputs`, `outputs` and `failureOutputs`, each an array of at most 64 non-empty globs. A leading byte order mark is skipped and any other key is a problem.
+A repo's `.gate/routing.toml`, which declares the input globs a routed run of the repo sends, the output and failure output globs it brings back and its rules for a command, is read by `gate_router::routing_file::read_lists`.
 
-Each list acts only once `remote.json`'s `repoRouting` names the repo and the list's kind, and then replaces `remote.json`'s list of that kind, never adding to it: `inputs` on every builder, `outputs` and `failureOutputs` the top-level ones, so a builder with an entry of its own keeps its lists.
+Its keys are `inputs`, `outputs`, `failureOutputs`, `noOutputs` and `carriedFolders`, each an array of at most 64 non-empty strings, and `sendBuild`, a boolean. A leading byte order mark is skipped and any other key is a problem.
 
-An empty list sends or brings back none (the built-in output globs and those a command derives do not come back either), and no file or no key keeps `remote.json`'s list. Of a carried sibling's file the `inputs` alone are read for.
+Each key acts only once `remote.json`'s `repoRouting` names the repo and the key's kind, and then replaces what `remote.json` has of that kind for the repo, never adding to it: `outputs` and `failureOutputs` the top-level lists, so a builder with an entry of its own keeps its lists, and every other key on every builder.
 
-Each glob is judged as an entry of the same list in `remote.json` is, then refused when it holds a `\`, starts with `/` or a drive letter, holds a `.` or `..` name or a `.gate` or `.claude` name (letter case ignored), or is too wide: an `inputs` glob with a wildcard in its first name, an output or failure output glob with a wildcard in every name. Only a glob that names a `.gate` or `.claude` folder is refused for it: a wildcard may still reach one nested below the root's first folder.
+An empty list declares none of its kind (an empty `outputs` brings back neither the built-in output globs nor those a command derives), `sendBuild = false` stops the send `remote.json`'s `sendBuild` would allow, and no file or no key keeps `remote.json`'s value. Of a carried sibling's file the `inputs` alone are read for.
 
-The first problem wins, the count checked before the entries: `<key> is not a key (inputs)`, `inputs is not an array (TOML <type>)`, `declares more than 64 inputs`, `inputs[<i>] is empty`, `inputs[<i>] is not a string (TOML <type>)`, `inputs[<i>] <why>: "<glob>"`, plus the UTF-8 and parse failures.
+A `noOutputs` entry is judged as one of the same section in `remote.json` is. A glob of the other four lists is judged so too, then refused when it holds a `\`, starts with `/` or a drive letter, holds a `.` or `..` name or a `.gate` or `.claude` name (letter case ignored), or is too wide: an `inputs` or `carriedFolders` glob with a wildcard in its first name, an output or failure output glob with a wildcard in every name. Only a glob that names a `.gate` or `.claude` folder is refused for it: a wildcard may still reach one nested below the root's first folder.
 
-`<why>` is one of `is not a valid wildcard pattern`, `is not a valid input glob: '[' and ']' are not allowed`, `holds a \, where names are separated by /`, `starts with /`, `starts with a drive letter`, `holds a . or .. name`, `holds a .gate or .claude name` and `holds a wildcard in its first name`.
+The first problem wins, the count checked before the entries: `<key> is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)`, `sendBuild is not a boolean (TOML <type>)`, `inputs is not an array (TOML <type>)`, `declares more than 64 inputs`, `inputs[<i>] is empty`, `inputs[<i>] is not a string (TOML <type>)`, `inputs[<i>] <why>: "<glob>"`, plus the UTF-8 and parse failures.
+
+`<why>` is one of `is not a valid wildcard pattern`, `is not a valid input glob: '[' and ']' are not allowed`, `holds a \, where names are separated by /`, `starts with /`, `starts with a drive letter`, `holds a . or .. name`, `holds a .gate or .claude name` and `holds a wildcard in its first name`, or, for an output or failure output glob, `holds a wildcard in every name`.
+
+A bad `noOutputs` entry says `noOutputs[<i>] is not a valid wildcard pattern: "<text>"`, and a bad `carriedFolders` one `carriedFolders[<i>]` followed by the folder glob reason of [remote.json](#remotejson), or by ` holds a .gate or .claude name` or ` holds a wildcard in its first name`, as an `inputs` entry does, and `: "<text>"`.
 
 The file is read from the tree's own `.gate` on disk, or else the repo's declarations folder, through the guarded read of the other `.gate` files. A problem keeps the run here ([Routing](#routing), the decision).
 
@@ -3368,7 +3374,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   A step that really did build here pays a second local build on a refusal, a cost accepted. A fallback that drops no word reuses the first plan.
 
-  A routed `dotnet test` of a repo `remote.json`'s `sendBuild` lists keeps its `--no-build` on the builder by sending the PC's build first, when its own words name one project inside the worktree (a project file, or `--project`), set `-c` or `--configuration` to one plain name, and name no output option (`-o`, `--output`, `--artifacts-path`).
+  A routed `dotnet test` of a repo `sendBuild` lists ([remote.json](#remotejson)) keeps its `--no-build` on the builder by sending the PC's build first, when its own words name one project inside the worktree (a project file, or `--project`), set `-c` or `--configuration` to one plain name, and name no output option (`-o`, `--output`, `--artifacts-path`).
 
   Nor may they set an output property (`OutputPath`, `BaseOutputPath`, `UseArtifactsOutput`, `OutDir`, `Platform`, as `-p:`, `/p:`, `-property:` or `/property:` in any letter case). A run the listed rule sends nothing of keeps the drop, unless the built-here record sends it (below).
 
@@ -3688,7 +3694,7 @@ A command that names none of those, whose first positional word is a folder that
 
   The command stays local, journalling `notRouted: "gitignored input"`, when the files cannot go. The caps on the files a command's words name, checked in the router before any push, are 64 MiB of raw bytes and 2,000 files across all carried candidates (a carried folder's files do not count here, see below), saying `gate: not routed: <path> is gitignored and a command's inputs carry at most 64 MiB in 2000 files; its files hold <n> MiB in <k> files`.
 
-  A repo's `carriedFolders` globs ([remote.json](#remotejson)) carry a whole folder, gitignored files included, when a routed run's word names a path inside a matching folder or the folder itself (`carried_folder_inputs` in `decide.rs`, over the paths `named_tree_paths` reads). The outermost (shortest) matching folder wins and each folder is carried once, with no existence check.
+  A repo's `carriedFolders` globs (`remote.json`'s, or those its consented `.gate/routing.toml` declares, [remote.json](#remotejson)) carry a whole folder, gitignored files included, when a routed run's word names a path inside a matching folder or the folder itself (`carried_folder_inputs` in `decide.rs`, over the paths `named_tree_paths` reads). The outermost (shortest) matching folder wins and each folder is carried once, with no existence check.
 
   A gitignored file a dotnet word names inside a carried folder travels only as part of its folder: it gets no exact carried entry and counts toward neither the 64 MiB nor the 2,000-file cap.
 
@@ -3748,11 +3754,11 @@ A command that names none of those, whose first positional word is a folder that
 
   The first pattern the words match keeps the run here with `gate: not routed: .gate/local.toml keeps it here (<pattern>)` (escaped). A file that cannot be used keeps every routed command of the repo here with `gate: not routed: .gate/local.toml: <problem>`, the first problem, on one line and escaped. Both journal `notRouted: "declared local"`, a copy from the declarations folder is named by its full path, and `gate check` does not report the file.
 
-  A repo `remote.json`'s `repoRouting` consents for declares its lists in its `.gate/routing.toml` ([remote.json](#remotejson), the `.gate` readers). The router asks it through `Facts::declared_lists` once the siblings pass their checks: of each carried sibling that may declare `inputs`, in declared order, from its own tree under its own repo's consent, then of the worktree when it may declare any kind.
+  A repo `remote.json`'s `repoRouting` consents for declares its lists and command rules in its `.gate/routing.toml` ([remote.json](#remotejson), the `.gate` readers). The router asks it through `Facts::declared_lists` once the siblings pass their checks: of each carried sibling that may declare `inputs`, in declared order, from its own tree under its own repo's consent, then of the worktree when it may declare any kind.
 
   A file that cannot be read or has a problem keeps the run here with `gate: not routed: .gate/routing.toml: <problem>`, on one line and escaped, journalled `notRouted: "routing declaration"`; a run pinned by `--builder` or `--os`, a `--lock` run and a desktop run are refused with that reason. A sibling's file is named `<sibling root>/.gate/routing.toml`, and a declarations-folder copy by its full path.
 
-  A [commit stage](GLOSSARY.md) reads its worktree's own file for the input globs alone, when consented to `inputs`, and a bad one gives `remote.json`'s list rather than keeping the hooks here; a sibling's bad file keeps the hooks here. A later builder's decision and `gate warm`'s recheck read the files again.
+  A [commit stage](GLOSSARY.md) reads its worktree's own file for the input globs alone, when consented to `inputs`, using no `noOutputs`, `carriedFolders` or `sendBuild` of it, and a bad one gives `remote.json`'s list rather than keeping the hooks here; a sibling's bad file keeps the hooks here. A later builder's decision and `gate warm`'s recheck read the files again.
 
   A command that needs the builder's desktop is declared in the repo's `.gate/desktop.toml` and consented to in `remote.json`'s `desktop` ([remote.json](#remotejson)); the check runs right after the `.gate/local.toml` check and before the siblings, outside-path and nothing-sent checks, on a command the `repos` patterns matched, and the file is read from disk as it stands, through the same guarded read as `siblings.toml` (`.gate` and the file not followed as links, at most 64 KiB), or, when the worktree has no such file, from the repo's declarations folder ([remote.json](#remotejson), Declarations folder).
 
@@ -3854,9 +3860,9 @@ A command that names none of those, whose first positional word is a folder that
 
   `failureOutputs` is an optional object of the same shape with the same `[`/`]` ban, read by the same table reader; the route puts the repo's list (the builder entry's own for a `builders` entry, else the one its own `.gate/routing.toml` declares) in `RemoteRun.failure_outputs`, none when the repo is not named, with no default.
 
-  **Commands that bring nothing back.** `noOutputs` (`Config::no_outputs`) is matched against the text the `repos` pattern matched. A match drops every output and failure output glob the run would have had (`run_globs`), so the route plans no cross build, withholds nothing and sets `RemoteRun.declared` to `Declared::Nothing`.
+  **Commands that bring nothing back.** `noOutputs` (`Config::no_outputs`) is matched against the text the `repos` pattern matched. A match drops every output and failure output glob the run would have had (`run_globs`), so the route plans no cross build, withholds nothing and sets `RemoteRun.declared` to `Declared::Nothing`, or to `Declared::NothingByRepo` when the list is the one the worktree's own `.gate/routing.toml` declares, which replaces `remote.json`'s (an empty one included).
 
-  Such a run says `gate: remote.json declares that this command brings nothing back (noOutputs)`, in place of the bins-not-brought-back line for a dropped `--no-build`. It may take a later work folder (Work folder lanes, below), and in the worktree's own work folder it leaves the outputs pending marker (Outputs, below).
+  Such a run says `gate: remote.json declares that this command brings nothing back (noOutputs)`, in place of the bins-not-brought-back line for a dropped `--no-build`; one whose list the repo's file gave says `gate: the repo's own routing.toml declares that this command brings nothing back (noOutputs)` instead. It may take a later work folder (Work folder lanes, below), and in the worktree's own work folder it leaves the outputs pending marker (Outputs, below).
 
   It has no outputs step, so it counts as not having brought its outputs back: a dotnet build among these writes the nothing-back record. A listed command of a repo with no globs that apply had nothing to drop: it says no line and leaves no marker. A `noOutputs` value that cannot be used lists no command, and the run says nothing of it.
 
@@ -3873,6 +3879,8 @@ A command that names none of those, whose first positional word is a folder that
   `inputs` is an optional object of the same shape with the same `[`/`]` ban (`is not a valid input glob: '[' and ']' are not allowed`), read by the same table reader; a repo with no `inputs` entry sends nothing, and there is no default list. The route carries the repo's list as `RemoteRun.inputs` and `RemoteCall.inputs`, kept for a dotnet `--no-build` command, whose bin globs alone are withheld.
 
   `sendBuild` is an optional array of repo names, matched in any letter case, whose routed `dotnet test <project> -c <configuration> --no-build` may send the PC's build so the builder keeps the word, whether or not the project was built here (`Config::send_build_allowed`); a repo it does not name, or a file without the key, sends no build by this rule.
+
+  A consented repo's `.gate/routing.toml` that declares `sendBuild` answers in place of this list, `false` included (`DeclaredRules::send_build_allowed`). A repo `sendBuild` lists, here and in [Routing](#routing), is one whose answer is yes by either. `false` stops that send alone: a run whose last build ran on this PC still sends.
 
   A listed repo's run the listed rule sends nothing of (a `run`, a `test` with no project or configuration) reads the built-here record as an unlisted repo's does, and a macOS pick is steered off it the same way ([Routing](#routing)).
 
@@ -3895,9 +3903,9 @@ A command that names none of those, whose first positional word is a folder that
 
   `carriedFolders` is an optional object of the same shape as `outputs`, each value an array of folder globs: `/`-separated folders below the worktree root, `*` any run of characters within one name, `?` one character, matched ignoring letter case as PowerShell `-like` does (simple Unicode case folding), the repo key in any case.
 
-  Example: `{"carriedFolders": {"world-of-intrigue": [".tmp/mocks/*-src"]}}` with `outputs` `.tmp/mock-out/**` lets `pwsh -NoProfile -File tools/mock-shoot.ps1 -Page .tmp/mocks/<name>-src/index.html -Out .tmp/mock-out/<name>.png` send only that page's folder, where a repo-wide `inputs` glob would send every mock folder on every routed run. Only the main tree uses it ([Routing](#routing), the carried folders paragraph).
+  Example: `{"carriedFolders": {"world-of-intrigue": [".tmp/mocks/*-src"]}}` with `outputs` `.tmp/mock-out/**` lets `pwsh -NoProfile -File tools/mock-shoot.ps1 -Page .tmp/mocks/<name>-src/index.html -Out .tmp/mock-out/<name>.png` send only that page's folder, where a repo-wide `inputs` glob would send every mock folder on every routed run. Only the main tree uses it ([Routing](#routing), the carried folders paragraph). A consented repo's `.gate/routing.toml` that declares `carriedFolders` replaces the repo's globs here, an empty array included.
 
-  A `carriedFolders` that cannot be used refuses nothing else: the feature is off for every repo and routing uses the rest of the file. A routed run says so with `gate: remote.json carriedFolders cannot be used: <problem>; no folder carried` ([Routing](#routing), the route-time lines).
+  A `carriedFolders` that cannot be used refuses nothing else: the feature is off for every repo and routing uses the rest of the file. A routed run says so with `gate: remote.json carriedFolders cannot be used: <problem>; no folder carried` ([Routing](#routing), the route-time lines), unless the worktree's own file declares the list.
 
   The reasons are `carriedFolders must be a JSON object`, `carriedFolders."<repo>" is not an array of strings`, `carriedFolders."<repo>"[<i>] is not a non-empty string` and `carriedFolders."<repo>"[<i>] is not a folder glob below the worktree root: names separated by /, * and ? within a name, no . or .. name and no **` (an entry that is empty, absolute, holds `\`, `:`, `[`, `]`, `"`, `<`, `>`, `|` or a backtick, has an empty name, or has a `.`, `..` or `**` name).
 

@@ -1435,6 +1435,40 @@ fn check_says_whose_outputs_and_failure_outputs_a_run_uses() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
 }
 
+/// Each rule the declaration sets beside its lists of files has an item too: two `remote.json` lets it set, and one it does
+/// not.
+#[test]
+fn check_says_whose_rules_for_a_command_a_run_uses() {
+    let case = repo_case("check_routing_declaration_rules");
+    let routing = r#"{"host": "builder-1", "repos": {"app": ["*"]}, "noOutputs": {"app": ["x"]}, "sendBuild": ["app"],
+        "repoRouting": {"app": ["noOutputs", "sendBuild"]}}"#;
+    write_remote_json(&case, routing);
+    write(
+        &case,
+        ".gate/routing.toml",
+        "noOutputs = ['a*', 'b*']\ncarriedFolders = ['c']\nsendBuild = false\n",
+    );
+
+    let outcome = check(&case, &[], &[]);
+
+    let said: Vec<&str> = lines(&outcome.stdout)
+        .into_iter()
+        .filter(|line| line.contains(".gate/routing.toml"))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "check: here: noOutputs: .gate/routing.toml declares 2, so remote.json's 1 are not used",
+            "check: here: carriedFolders: .gate/routing.toml declares 1, not used: \
+             remote.json's repoRouting does not name carriedFolders for app",
+            "check: here: sendBuild: .gate/routing.toml declares false, so remote.json's list is not used",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+}
+
 /// A consented routing declaration with a problem keeps every run here, so it fails the check.
 #[test]
 fn check_a_consented_routing_declaration_with_a_problem_exits_1() {
@@ -1455,7 +1489,7 @@ fn check_a_consented_routing_declaration_with_a_problem_exits_1() {
     );
     assert_eq!(
         lines(&outcome.stderr),
-        ["check: .gate/routing.toml: patterns is not a key (inputs, outputs, failureOutputs)"],
+        ["check: .gate/routing.toml: patterns is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"],
         "{outcome:?}"
     );
     assert_eq!(outcome.code, Some(1), "{outcome:?}");

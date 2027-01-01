@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::routing::{consent_to_routing_file, declarations_holding, declare_local, name_declarations, repo, routing_file};
+use crate::routing::{consent_to_kinds, consent_to_routing_file, declarations_holding, declare_local, name_declarations, repo, routing_file};
 use crate::support::{Case, Outcome, git_init, write_remote_json};
 
 /// A routing file as the rewrite lays it out.
@@ -353,6 +353,22 @@ fn remote_cmd_an_edit_of_a_list_the_routing_declaration_governs_says_so_and_no_o
         assert_eq!(last_line(&case, &add), shadowed(section));
         let on_builder = [&add[..], &["--builder", "one@example"]].concat();
         assert_eq!(last_line(&case, &on_builder), dry, "{section}: a builder's own list");
+    }
+}
+
+#[test]
+fn remote_cmd_an_edit_of_a_rule_the_routing_declaration_governs_says_so() {
+    let case = inputs_edit_case("remote_cmd_rules_shadowed");
+    routing_file(&case, "noOutputs = ['own*']\ncarriedFolders = []\n");
+    let repo = repo(&case);
+    let dry = "remote: dry run; nothing written";
+    for section in ["noOutputs", "carriedFolders"] {
+        let add = ["add", section, &repo, "data", "--dry-run"];
+        consent_to_kinds(&case, &["inputs"]);
+        assert_eq!(last_line(&case, &add), dry, "{section}: no consent");
+        consent_to_kinds(&case, &[section]);
+        let shadowed = format!("remote: {section}.{repo}: no effect in this worktree, whose .gate/routing.toml declares its own list");
+        assert_eq!(last_line(&case, &add), shadowed);
     }
 }
 

@@ -17,7 +17,7 @@ use crate::godot::{self, GodotAhead};
 use crate::key::{is_layout_name, lane_key, repo_name, work_folder_key};
 use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
-use crate::routing_file::{DeclaredFile, ListedOutputs, RoutingProblem, TreeInputs, own_lists, sibling_inputs, stage_inputs};
+use crate::routing_file::{DeclaredFile, DeclaredRules, ListedOutputs, RoutingProblem, TreeInputs, own_lists, sibling_inputs, stage_inputs};
 use crate::windows::{WINDOWS_NAME, WindowsChange};
 
 mod pre_restore;
@@ -37,6 +37,8 @@ pub const NO_OUTPUTS_LINE: &str = "gate: outputs: bins not brought back for a --
 /// The line said for a run whose command the routing file's `noOutputs` lists, in place of [`NO_OUTPUTS_LINE`]: neither its
 /// outputs nor its failure outputs are brought back.
 pub const DECLARED_NO_OUTPUTS_LINE: &str = "gate: remote.json declares that this command brings nothing back (noOutputs)";
+/// The line said in place of [`DECLARED_NO_OUTPUTS_LINE`] for a run declared [`Declared::NothingByRepo`].
+const REPO_NO_OUTPUTS_LINE: &str = "gate: the repo's own routing.toml declares that this command brings nothing back (noOutputs)";
 /// The line said for a run declared [`Declared::OnlyReports`], in place of [`NO_OUTPUTS_LINE`]: of its outputs only those
 /// under globs that name a `TestResults` folder are brought back, and its failure outputs when it fails.
 pub const DECLARED_ONLY_REPORTS_LINE: &str = "gate: remote.json declares that this command brings back only its test reports and, \
@@ -1087,7 +1089,7 @@ pub struct UsedTool {
     pub kind: UserToolKind,
 }
 
-/// What the routing file declares that a routed run's command brings back.
+/// What the routing file, or the repo's own file in its place, declares that a routed run's command brings back.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Declared {
     /// No declaration holds: the file lists the command in neither section, or the run has no output glob, nor for
@@ -1096,6 +1098,9 @@ pub enum Declared {
     No,
     /// Nothing, every output and failure output glob dropped: `noOutputs` lists the command ([`Config::no_outputs`]).
     Nothing,
+    /// Nothing, as [`Declared::Nothing`]: the `noOutputs` of the worktree's own file lists the command
+    /// ([`Target::declared_rules`]).
+    NothingByRepo,
     /// The test reports the command itself writes, and its failure outputs when it fails: `onlyReports` lists the command
     /// ([`Config::only_reports`]), and every output glob that names no `TestResults` folder is dropped, if it has any.
     OnlyReports,
@@ -1127,7 +1132,7 @@ pub struct RemoteRun {
     /// in declared order.
     pub absent_siblings: Vec<String>,
     /// Why the routing file's `carriedFolders` cannot be used, which carries no folder ([`carried_folders_line`]);
-    /// `None` when it can.
+    /// `None` when it can or the worktree's own file declares its own ([`Target::declared_rules`]).
     pub carried_folders_problem: Option<String>,
     /// The home-relative folders of the routing file's `userTools` entries for the repo one of whose `commands` patterns
     /// matches the command, each once with its kind, in file order ([`Config::user_tools`]); none when `userTools`
@@ -1182,7 +1187,7 @@ pub struct RemoteRun {
     /// Whether `--no-build` was dropped from the builder's words.
     pub dropped_no_build: bool,
     /// The send that lets a Windows builder keep a routed dotnet `test` or `run`'s `--no-build` ([`send_bin`]), for a
-    /// repo the routing file's `sendBuild` lists ([`Config::send_build_allowed`]) or a run whose last build ran here
+    /// repo its own file's `sendBuild` or the routing file's lets ([`DeclaredRules::send_build_allowed`]) or a run whose last build ran here
     /// ([`Facts::built_here`]): the PC's build of its one project sent first, then the kept words run. `None` for every
     /// other run; a send that does not land runs [`RemoteRun::words`], `--no-build` dropped.
     pub send: Option<SendPlan>,
@@ -1413,11 +1418,13 @@ impl RemoteRun {
     }
 
     /// The line saying the route dropped the run's globs: [`DECLARED_NO_OUTPUTS_LINE`] for a command `noOutputs` lists,
+    /// [`REPO_NO_OUTPUTS_LINE`] for one the repo's own `noOutputs` does,
     /// [`DECLARED_ONLY_REPORTS_LINE`] for one `onlyReports` lists, else [`NO_OUTPUTS_LINE`] for a withheld one; `None`
     /// for a run that keeps its globs.
     fn outputs_line(&self) -> Option<&'static str> {
         match self.declared {
             Declared::Nothing => Some(DECLARED_NO_OUTPUTS_LINE),
+            Declared::NothingByRepo => Some(REPO_NO_OUTPUTS_LINE),
             Declared::OnlyReports => Some(DECLARED_ONLY_REPORTS_LINE),
             Declared::No => self.outputs_withheld.then_some(NO_OUTPUTS_LINE),
         }
@@ -1698,6 +1705,9 @@ pub struct Target {
     pub declared_outputs: Option<Vec<String>>,
     /// The failure output globs, as [`Target::declared_outputs`].
     pub declared_failure_outputs: Option<Vec<String>>,
+    /// The rules the worktree's routing declaration gives on every builder, in place of the routing file's
+    /// `noOutputs`, `carriedFolders` and `sendBuild` ([`own_lists`]); none for a commit's stage.
+    pub declared_rules: DeclaredRules,
 }
 
 /// A command's words for the builder of a [`Target`] ([`builder_words`]).
@@ -2582,7 +2592,7 @@ fn ended(config: &Config, matched: Matched, given: &[String], facts: &dyn Facts)
             }
         }
     }
-    let (globs, carried_folders_problem) = match config.carried_folders(&matched.target.repo) {
+    let (globs, carried_folders_problem) = match matched.target.declared_rules.carried_folders(config, &matched.target.repo) {
         Ok(globs) => (globs, None),
         Err(problem) => (&[][..], Some(problem.to_owned())),
     };
@@ -4636,6 +4646,7 @@ fn settle(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) 
     target.inputs_file = own.inputs.file;
     target.declared_outputs = own.outputs;
     target.declared_failure_outputs = own.failure_outputs;
+    target.declared_rules = own.rules;
     Ok(target)
 }
 
@@ -4672,6 +4683,7 @@ fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, fact
         inputs_file: None,
         declared_outputs: None,
         declared_failure_outputs: None,
+        declared_rules: DeclaredRules::default(),
         place,
         repo,
         leaf,
@@ -5201,19 +5213,23 @@ fn withheld(outputs: &mut Vec<String>, declared: Declared, dropped: bool) -> boo
 /// The globs of the routed run from the gate's folder `subfolder` on `target`, of a command whose rewritten words are
 /// `sent` and whose routing pattern matched `matched_text` ([`Matched::sent`]): its output globs ([`run_outputs`]) and
 /// the repo's failure output globs on that builder, or none of either when a `noOutputs` pattern matches that text too
-/// ([`Config::no_outputs`]). Else, when an `onlyReports` pattern matches it ([`Config::only_reports`]) and it has an output
+/// ([`DeclaredRules::no_outputs`]). Else, when an `onlyReports` pattern matches it ([`Config::only_reports`]) and it has an output
 /// glob, only the output globs that name a `TestResults` folder ([`names_test_results_folder`]), all of them or none, with
 /// the failure output globs as they are. A section that cannot be used lists no command: `gate check` says why.
 fn run_globs(config: &Config, target: &Target, (sent, matched_text): (&[String], &str), subfolder: &str) -> Globs {
     let ListedOutputs { globs: mut outputs, list } = run_outputs(config, target, sent, subfolder, is_cargo(sent));
     let failure_outputs = config.failure_outputs_on(&target.builder, &target.repo, target.declared_failure_outputs.as_deref());
     let lists = |section: Result<&[Pattern], &str>| section.is_ok_and(|patterns| first_match_text(patterns, matched_text).is_some());
-    if lists(config.no_outputs(&target.repo)) && !(outputs.is_empty() && failure_outputs.is_empty()) {
+    if lists(target.declared_rules.no_outputs(config, &target.repo)) && !(outputs.is_empty() && failure_outputs.is_empty()) {
         return Globs {
             outputs: Vec::new(),
             list,
             failure_outputs: Vec::new(),
-            declared: Declared::Nothing,
+            declared: if target.declared_rules.no_outputs.is_some() {
+                Declared::NothingByRepo
+            } else {
+                Declared::Nothing
+            },
         };
     }
     let mut declared = Declared::No;
@@ -5256,8 +5272,8 @@ fn run_outputs(config: &Config, target: &Target, sent: &[String], subfolder: &st
 
 /// The bin folder whose files the run of the command as `given` on `target` sends ([`send_bin`]), and whether the send
 /// was planned because its last build ran here, then the key of the entry it matched: only on a Windows builder, as a
-/// macOS one builds the project itself and the PC's Windows build is no use to it, and only for a repo the routing
-/// file's `sendBuild` lists ([`Config::send_build_allowed`]), whose record is not asked when the listed rule sends, or
+/// macOS one builds the project itself and the PC's Windows build is no use to it, and only for a repo whose
+/// `sendBuild` lets it ([`DeclaredRules::send_build_allowed`]), whose record is not asked when the listed rule sends, or
 /// for a command whose last build ran here ([`BuiltHere::entry`]), listed or not. `None` for every other run, whose
 /// `--no-build` is dropped as before.
 ///
@@ -5284,7 +5300,7 @@ fn planned_send(
             |folder, file, default_configuration| facts.moves_build_output(place, folder, file, default_configuration),
         )
     };
-    if config.send_build_allowed(&target.repo) == Ok(true)
+    if target.declared_rules.send_build_allowed(config, &target.repo)
         && let Some(bin) = bin_of(false)
     {
         return Ok(Some((bin, None)));

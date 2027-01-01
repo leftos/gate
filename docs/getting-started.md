@@ -130,7 +130,7 @@ A repo describes itself to gate in a tracked `.gate` folder. Every file is optio
 | `env.toml` | The prefixes of the repo's own environment variables (`prefixes`), so a routed run names the ones it does not send. |
 | `spare.toml` | The folders below the worktree root (`folders`) whose files the Windows builder's clear after an interrupted command keeps. |
 | `windows.toml` | The paths whose change keeps a run off a macOS builder (`paths`). |
-| `routing.toml` | The ignored files a routed run sends to the builder (`inputs`) and those it brings back (`outputs`, `failureOutputs`), each once `remote.json` consents to it under `repoRouting`. |
+| `routing.toml` | The ignored files a routed run sends to the builder (`inputs`) and those it brings back (`outputs`, `failureOutputs`), and the repo's `noOutputs`, `carriedFolders` and `sendBuild` rules, each once `remote.json` consents to it under `repoRouting`. |
 
 A repo that builds with Rust and tests with cargo-nextest might declare:
 

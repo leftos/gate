@@ -1681,7 +1681,8 @@ fn a_bad_routing_file_keeps_the_run_here() {
     let outcome = finish(case.gate(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "ran here"])));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    let line = "gate: not routed: .gate/routing.toml: patterns is not a key (inputs, outputs, failureOutputs)\n";
+    let line =
+        "gate: not routed: .gate/routing.toml: patterns is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)\n";
     assert!(outcome.stderr.contains(line), "{outcome:?}");
     assert!(outcome.stdout.contains("ran here"), "the command ran here: {outcome:?}");
     assert_local(&events(&case), Some("routing declaration"));

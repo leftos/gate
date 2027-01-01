@@ -431,6 +431,11 @@ fn a_repo_s_consent_to_its_routing_declaration_is_added_and_removed_and_a_builde
         serde_json::json!({ "gate": ["inputs", "outputs", "failureOutputs"] })
     );
 
+    let rules = add(&edited.text, "repoRouting", "gate", &["noOutputs", "carriedFolders", "sendBuild"]).expect("the edit is made");
+    assert_eq!(
+        value(&rules.text)["repoRouting"],
+        serde_json::json!({ "gate": ["inputs", "noOutputs", "carriedFolders", "sendBuild"] })
+    );
     let beside = add(&with_table("repoRouting", r#"{"other": ["inputs"]}"#), "repoRouting", "gate", &["inputs"]).expect("the edit is made");
     assert_eq!(
         value(&beside.text)["repoRouting"],
@@ -453,7 +458,10 @@ fn a_repo_s_consent_to_its_routing_declaration_is_added_and_removed_and_a_builde
 #[test]
 fn a_consent_to_no_kind_the_router_reads_is_refused() {
     for (bad, why) in [
-        ("patterns", "is not a kind (inputs, outputs, failureOutputs)"),
+        (
+            "patterns",
+            "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)",
+        ),
         ("", "is not a non-empty string"),
     ] {
         let refusal = add(BASE, "repoRouting", "gate", &[bad]).expect_err(bad).to_string();
@@ -616,7 +624,7 @@ const SOFT_TABLES: [SoftTable; 8] = [
         other_bad_json: r#""desktop""#,
         planted_bad_json: r#""patterns""#,
         added_bad: "desktop",
-        reason: "is not a kind (inputs, outputs, failureOutputs)",
+        reason: "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)",
     },
 ];
 
