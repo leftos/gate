@@ -427,6 +427,9 @@ pub(crate) struct RemoteOutcome {
     /// Whether the run call's connection to the builder was lost after the box's start marker and the client fell back
     /// after it, `rebooted` or `unreachable`: the command may have run there.
     pub lost_mid_run: bool,
+    /// Whether the refusal is that of a preflight or push this PC cut, for a stall or at the transfer ceiling
+    /// ([`client`] `not_started_if_killed`): the builder may have taken as long as the cut again.
+    pub setup_cut: bool,
     /// Whether a call of the attempt said the box's start marker, however the call ended: the box started the command.
     /// A commit's stage counts as started only then.
     pub command_started: bool,

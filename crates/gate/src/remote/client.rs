@@ -572,6 +572,8 @@ pub(super) struct Attempt<'c, 'a> {
     /// Whether the run call's connection was lost after the start marker and the attempt fell back after it
     /// ([`Attempt::falls_back_after_loss`]): the command may have run on the builder.
     lost_mid_run: bool,
+    /// Whether the attempt ended on a preflight or push the client cut ([`Attempt::not_started_if_killed`]).
+    setup_cut: bool,
     /// How a commit stage's sync-back ended, once it has; `None` before, and for a call that is no stage.
     pub(super) staged: Option<syncback::Staged>,
     /// What a commit stage whose hooks passed checked, its fixes applied: the `HEAD` it sent and the checked tree, or why
@@ -726,6 +728,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             marker_seen: false,
             run_call_started: false,
             lost_mid_run: false,
+            setup_cut: false,
             staged: None,
             checked: None,
             raised: None,

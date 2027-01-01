@@ -198,6 +198,7 @@ fn attempt<'c, 'a>(call: &'c RemoteCall<'a>, transport: &'c Local) -> Attempt<'c
         marker_seen: false,
         run_call_started: false,
         lost_mid_run: false,
+        setup_cut: false,
         staged: None,
         checked: None,
         raised: None,
@@ -507,4 +508,19 @@ fn snapshot() -> Snapshot {
         head: None,
         base: None,
     }
+}
+
+#[test]
+fn a_setup_call_the_client_cut_says_so_and_a_lost_connection_does_not() {
+    let log = fresh_state("setup-cut").join("out.log");
+    let (call, transport) = (call(&log), nowhere());
+    let mut called = ended_with(1, "gone");
+    called.cut = Some(Cut::Watchdog(Kill::Backstop));
+    let mut cut = attempt(&call, &transport);
+    let end = cut.not_started_if_killed("the push", &called).expect_err("the cut ends the attempt");
+    assert!(cut.outcome(end).setup_cut);
+
+    let mut lost = attempt(&call, &transport);
+    assert!(lost.not_started_if_killed("the push", &ended_with(255, "gone")).is_ok());
+    assert!(!lost.outcome(End::Refused(FallbackReason::Unreachable)).setup_cut);
 }

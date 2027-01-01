@@ -28,6 +28,8 @@ use crate::wait::{self, Host, PoolNow};
 use crate::warm;
 use crate::worktree_record;
 
+use super::ask_again::AskAgain;
+
 use super::builder_wait::{
     Behind, Emptying, HoldEnd, HoldSite, HoldTimes, Holds, SlotWait, Starts, after_waits, box_line, kept_off, may_wait_for_push, never_called,
 };
@@ -240,7 +242,8 @@ pub(super) struct Walk {
     /// The drain session of every attempt and poll of the run.
     session: String,
     /// The aliases of the builders the run has tried, each at most once: one whose slot it took, one whose pool stayed
-    /// full, one skipped as it was built, and every builder a several-pool wait that ran out listed.
+    /// full, one skipped as it was built, and every builder a several-pool wait that ran out listed. A builder asked again
+    /// ([`Walk::again`]) stays counted as tried.
     tried: HashSet<String>,
     /// The runs of builders built for a several-pool wait or passed over for a free slot and not tried yet.
     built: Vec<RemoteRun>,
@@ -259,11 +262,13 @@ pub(super) struct Walk {
     /// The runs of the builders a critical run's hold kept the run off, which it goes back to in turn once no other is left.
     held: Vec<RemoteRun>,
     /// Whether the run went back to one of them: it then waits at each in place, looking for no other builder.
-    returned: bool,
+    pub(super) returned: bool,
     /// The budget the run goes back to each held builder with, or has given back once it meets a hold ([`Run::give_back`]).
     kept: Kept,
     /// The time the run waited behind holds so far ([`Holds`]), which no remote budget counts.
     pub(super) behind: Duration,
+    /// The builders that refused the run unreachable and those asked again since ([`Run::ask_again`]).
+    pub(super) again: AskAgain,
 }
 
 /// The remote budget a refused run keeps for a hold it may meet later, as the time its remote waits had taken
@@ -337,6 +342,7 @@ impl Walk {
             returned: false,
             kept: Kept::default(),
             behind: Duration::ZERO,
+            again: AskAgain::default(),
         }
     }
 
@@ -345,6 +351,29 @@ impl Walk {
     pub(super) fn count_take(&mut self, took: Duration, bounds: &TakeBounds) {
         self.waited += took.saturating_sub(bounds.uncounted);
         self.behind += bounds.uncounted;
+    }
+
+    /// Whether the run gives the budget it kept back for a hold at the builder `alias`: not once it went back to a held
+    /// builder, which it did with that budget, nor at a builder it asks again.
+    pub(super) fn may_give_back(&self, alias: &str) -> bool {
+        !self.returned && !self.again.asked(alias)
+    }
+
+    /// What is left of `limit`, the most the run waits behind holds, for its queue at the builder `alias`; none at a
+    /// builder asked again, whose queue the remote budget alone bounds.
+    pub(super) fn queue_hold_left(&self, alias: &str, limit: Option<Duration>) -> Option<Duration> {
+        limit.filter(|_| !self.again.asked(alias)).map(|limit| limit.saturating_sub(self.behind))
+    }
+
+    /// Whether the builder the walk is on is one it asked again, which it never waits behind a hold of.
+    fn asked_back(&self) -> bool {
+        self.current.as_ref().is_some_and(|run| self.again.asked(&run.builder.alias))
+    }
+
+    /// The reason the walk's local take is counted by after its last fallback for `reason`: a walk that asked a builder
+    /// again ended on the full pool, as only a full pool starts that step, whatever that builder said since.
+    fn counted(&self, reason: FallbackReason) -> FallbackReason {
+        if self.again.any_asked() { FallbackReason::Full } else { reason }
     }
 
     /// Keeps the run of the builder `current`, which a hold kept this run off, to go back to, unless it did go back.
@@ -365,6 +394,7 @@ impl Walk {
 
     /// The call of the builder the walk is on under `figures`, another builder left when `elsewhere`.
     fn calling(&mut self, figures: Figures, elsewhere: bool) -> Calling<'_> {
+        let keeps = !self.returned && !self.asked_back();
         Calling {
             figures,
             session: &self.session,
@@ -372,7 +402,7 @@ impl Walk {
             elsewhere,
             stays: &mut self.stays,
             behind: &mut self.behind,
-            kept: (!self.returned).then_some(&mut self.kept),
+            kept: keeps.then_some(&mut self.kept),
             starts: Starts::Calls,
         }
     }
@@ -388,7 +418,7 @@ impl Walk {
 }
 
 /// Where a routed run goes after a builder's attempt fell back ([`Run::next_candidate`]).
-enum Next {
+pub(super) enum Next {
     /// To this later builder.
     Builder(Box<RemoteRun>),
     /// Here.
@@ -441,12 +471,13 @@ impl<'r> Run<'r> {
     /// desktop, `--lock` or `--godot` run ends instead ([`Run::pin_ended`]). Each later candidate is built when it is tried
     /// ([`Run::next_candidate`]) and says its route lines once the fallback line naming it is said; the run's remote tag
     /// names it from its take on. A run whose last attempt fell back runs here, its local take counting from the run's
-    /// queue line only when that fallback was the full remote pool; one a Ctrl+C or the client ended ends as it did,
+    /// queue line only when that fallback was the full remote pool, a builder another run holds alone, or the run asked a
+    /// builder again; one a Ctrl+C or the client ended ends as it did,
     /// and an `--os`, desktop, `--lock` or `--godot` run whose walk found no builder left ends failed.
     pub(super) fn routed(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> Remotely {
         let (remotely, last) = self.try_builders_logged(remote, hold, console);
         // Only a run whose last fallback is the full remote pool, or a builder another run holds alone, counts its
-        // local take from its own queue line; the
+        // local take from its own queue line, as does one that asked a builder again ([`Walk::counted`]); the
         // local take of every other fallback counts from the take itself, as a run that never fell back does.
         if !matches!(last, Some(FallbackReason::Full | FallbackReason::Critical)) {
             self.queued_at = None;
@@ -491,7 +522,8 @@ impl<'r> Run<'r> {
     /// a walk over the later builders a Ctrl+C ended after it included, and `inputs` for a built-here record that
     /// cannot be removed, or a nothing-back record's `built` list that cannot be emptied, before an attempt
     /// ([`Run::clear_built_here`]); `None` when the run fell back before any attempt for
-    /// another reason, its locks not taken ([`Run::take_locks`]), or an attempt ended it.
+    /// another reason, its locks not taken ([`Run::take_locks`]), or an attempt ended it. A walk that asked a builder again
+    /// gives `full` for that reason, as only a full pool starts that step ([`Walk::counted`]).
     fn try_builders(&mut self, remote: &RemoteRun, hold: &mut Hold, console: &mut Console) -> (Remotely, Option<FallbackReason>) {
         // Nothing is held until an attempt takes a remote slot: a pinned run that ends before then counts no time held,
         // and a run that falls back here sets it again at its local take.
@@ -517,7 +549,10 @@ impl<'r> Run<'r> {
             if let Err(line) = self.clear_built_here(goes) {
                 console.err(&line);
                 let reason = FallbackReason::Inputs;
-                return (self.fell_back(goes, reason, &RemoteOutcome::refused(reason, line), console), Some(reason));
+                return (
+                    self.fell_back(goes, reason, &RemoteOutcome::refused(reason, line), console),
+                    Some(walk.counted(reason)),
+                );
             }
             let begun = Instant::now();
             let refusal = match self.attempt_once_more(remote, &mut walk, hold, console) {
@@ -553,7 +588,7 @@ impl<'r> Run<'r> {
             let reason = refusal.reason;
             match self.after_refusal(remote, current, refusal, (&mut walk, hold), console) {
                 Ok(next) => walk.current = Some(next),
-                Err(remotely) => return (remotely, Some(reason)),
+                Err(remotely) => return (remotely, Some(walk.counted(reason))),
             }
         }
     }
@@ -561,8 +596,10 @@ impl<'r> Run<'r> {
     /// Ends the attempt on `current` that the builder refused ([`Refusal`]): drops the warm-up record a `layout` refusal
     /// leaves stale ([`Run::drop_warm_record`]), gives the attempt up ([`Run::give_up`]), its slot let go and its lines
     /// noted before anything of the next builder is built, then looks for the next builder of the routed run `first`
-    /// ([`Run::next_candidate`]). The next builder's run, once the fallback line naming it and its route lines are said
-    /// and the run's remote tag names it; else how the run ends: here, saying so, or, when a Ctrl+C ended the walk, as
+    /// ([`Run::next_candidate`], [`Run::next_or_held`]), recording an unreachable one to be asked again
+    /// ([`Run::keep_unreachable`]). The next builder's run, once the fallback line naming it and its route lines are said
+    /// and the run's remote tag names it (a builder asked again says no route lines);
+    /// else how the run ends: here, saying so, or, when a Ctrl+C ended the walk, as
     /// an interrupt before the command started, saying only why the builder did not run it. An `--os`, desktop, `--lock` or
     /// `--godot` run never runs here ([`Run::never_here`]): its next builder is looked for before the attempt is given up, and a walk
     /// with none left ends the run on `current` ([`Run::pin_ended`]), its slot kept in `hold` for the release to let go.
@@ -580,6 +617,7 @@ impl<'r> Run<'r> {
         let said = self.drop_warm_record(current, reason);
         self.forget_builder(current, reason, console);
         self.keep_held(reason, current, walk);
+        self.keep_unreachable((reason, &outcome), current, walk);
         // A run that never runs here ends its walk when the connection was lost once the command started, as the command
         // may have run once already, or when its builder holds its claim; any other run goes on to its next builder,
         // as a fallback here would run it again.
@@ -611,13 +649,14 @@ impl<'r> Run<'r> {
             Next::Builder(next) => Some(next),
         };
         let keeps_time = self.keeps_time_here(walk.took);
-        let goes = Goes::after(next.as_deref(), keeps_time);
+        let again = next.as_ref().is_some_and(|next| walk.again.asked(&next.builder.alias));
+        let goes = Goes::after(next.as_deref(), keeps_time, again);
         console.err(&fallback_line(&host, reason, outcome.detail.as_deref(), goes));
         if let Some(line) = &said {
             console.err(line);
         }
         let next = next.filter(|_| !keeps_time).ok_or(Remotely::Here)?;
-        next.lines().iter().for_each(|line| console.err(line));
+        next.lines().iter().filter(|_| !again).for_each(|line| console.err(line));
         self.tag = Some(RemoteTag {
             host: next.builder.alias.clone(),
             key: next.key.clone(),
@@ -659,21 +698,23 @@ impl<'r> Run<'r> {
     }
 
     /// Keeps the builder of `current`, which the run was refused for `reason`, to go back to when a hold kept the run off it
-    /// ([`Walk::held_back`]); never for a run that holds a builder, which waits on its last one in place. After every refusal
+    /// ([`Walk::held_back`]); never for a run that holds a builder, which waits on its last one in place, nor a builder
+    /// asked again, which the run never waits behind a hold of. After every refusal
     /// the run keeps the budget the attempt began with ([`Kept`]): a builder the walk comes to later may be held, and the run
     /// would else wait that hold out with a budget it spent meanwhile.
     fn keep_held(&self, reason: FallbackReason, current: &RemoteRun, walk: &mut Walk) {
         walk.kept.keep();
-        if reason == FallbackReason::Critical && !self.request.holds_builder() {
+        let goes_back = !self.request.holds_builder() && !walk.again.asked(&current.builder.alias);
+        if reason == FallbackReason::Critical && goes_back {
             walk.held_back(current);
         }
     }
 
     /// Gives the run, which meets a hold at its builder `current`, back the budget it kept ([`Kept`]), once a value: not a run
-    /// that went back to a held builder, which did so with it, nor one whose remote budget counts the time behind holds
-    /// ([`Run::hold_limit`]).
+    /// that went back to a held builder, which did so with it, nor at a builder asked again ([`Walk::may_give_back`]), nor
+    /// one whose remote budget counts the time behind holds ([`Run::hold_limit`]).
     fn give_back(&self, current: &RemoteRun, walk: &mut Walk) {
-        if !walk.returned && self.hold_limit(self.is_desktop(current)).is_some() {
+        if walk.may_give_back(&current.builder.alias) && self.hold_limit(self.is_desktop(current)).is_some() {
             walk.waited = walk.kept.give_back().unwrap_or(walk.waited);
         }
     }
@@ -690,8 +731,12 @@ impl<'r> Run<'r> {
     /// Whether the routed run `first` goes elsewhere once its builder refused it `critical`: while a builder of its route is
     /// untried, or, for a run that holds none itself, an earlier one held it back, which it waits on rather than on this
     /// one. Never a pinned run, one that went back to a held builder ([`Walk::returned`]), nor a commit's stage with too
-    /// little of its ceiling left ([`Run::keeps_time_here`]).
+    /// little of its ceiling left ([`Run::keeps_time_here`]). Always at a builder asked again ([`Walk::asked_back`]), which
+    /// the run never waits behind a hold of, whether or not another builder is left.
     fn elsewhere(&self, first: &RemoteRun, walk: &Walk) -> bool {
+        if walk.asked_back() {
+            return true;
+        }
         if self.request.builder.is_some() || walk.returned || self.keeps_time_here(Duration::ZERO) {
             return false;
         }
@@ -707,10 +752,13 @@ impl<'r> Run<'r> {
 
     /// Whether the routed run `first`, kept off its builder by a hold, does go elsewhere ([`Run::elsewhere`]): only when an
     /// untried builder's run can be built ([`Run::untried_runs`]), or an earlier builder held it back. The runs built stay
-    /// built for the walk. `None` when a Ctrl+C ended the walk as they were built.
+    /// built for the walk. Always at a builder asked again. `None` when a Ctrl+C ended the walk as they were built.
     fn goes_elsewhere(&self, first: &RemoteRun, walk: &mut Walk, console: &mut Console) -> Option<bool> {
         if !self.elsewhere(first, walk) {
             return Some(false);
+        }
+        if walk.asked_back() {
+            return Some(true);
         }
         let mut runs = self.untried_runs(first, walk, console)?;
         let goes = !runs.is_empty() || self.returns_to_held(walk);
@@ -736,14 +784,18 @@ impl<'r> Run<'r> {
     }
 
     /// The next builder of the routed run `first` ([`Run::next_candidate`]) after a fallback for the reason and outcome of
-    /// `refused`, or, with none left, the first in score order that a hold kept the run off, with the remote budget the run
-    /// had before the hold; then the next of them, until none is left. Whether such a run waited behind holds for as long as it
+    /// `refused`, or, with none left, a builder that was unreachable, asked once more ([`Run::ask_again`]), and then the first
+    /// in score order that a hold kept the run off, with the remote budget the run had before the hold; then the next of
+    /// them, until none is left. Whether such a run waited behind holds for as long as it
     /// may is judged there, as the builder may be free by now. One that counts those waits into its remote budget goes back
     /// only with some of it left.
     fn next_or_held(&self, first: &RemoteRun, (reason, outcome): (FallbackReason, &RemoteOutcome), walk: &mut Walk, console: &mut Console) -> Next {
         let next = self.next_candidate(first, reason, outcome, walk, console);
         if !matches!(next, Next::Here) || !worth_another_builder(reason, outcome) {
             return next;
+        }
+        if let Some(asked) = self.ask_again(first, reason, walk, console) {
+            return asked;
         }
         let Some(held) = walk.next_held(first) else {
             return next;
@@ -925,7 +977,7 @@ impl<'r> Run<'r> {
 
     /// The run of the later builder `candidate` ([`route::later_run`]) under the routing `decision`; `None` when it is
     /// skipped, noting in the log why, naming it, when the skip says why.
-    fn build_candidate(&self, decision: &route::Decision, candidate: &LaterCandidate, console: &mut Console) -> Option<RemoteRun> {
+    pub(super) fn build_candidate(&self, decision: &route::Decision, candidate: &LaterCandidate, console: &mut Console) -> Option<RemoteRun> {
         let asked = if self.rerouted_for.is_some() { Slot::Heavy } else { self.request.slot };
         let built = if self.staging.is_some() {
             route::later_stage_run(self.request, decision, candidate, console)
@@ -1047,7 +1099,7 @@ impl<'r> Run<'r> {
             // The budget counts the wait alone, not the builds of the listed builders' runs.
             let mut bounds = TakeBounds {
                 left: Some(self.remote_left(desktop, walk.waited)),
-                hold_left: self.hold_limit(desktop).map(|limit| limit.saturating_sub(walk.behind)),
+                hold_left: walk.queue_hold_left(&walk.current.as_deref().unwrap_or(first).builder.alias, self.hold_limit(desktop)),
                 ..TakeBounds::default()
             };
             let begun = Instant::now();
@@ -1579,11 +1631,13 @@ impl<'r> Run<'r> {
     }
 }
 
-/// Where a routed run's fallback line says it goes.
+/// Where a routed run's fallback line says it goes: to a builder, to one it asks again, or here.
 #[derive(Clone, Copy)]
 enum Goes<'a> {
     /// To this builder.
     To(&'a str),
+    /// To this builder, which was unreachable earlier in the run.
+    Again(&'a str),
     Here,
     /// Here, a commit's stage whose ceiling has too little left to try this builder.
     HereNotTo(&'a str),
@@ -1591,25 +1645,27 @@ enum Goes<'a> {
 
 impl<'a> Goes<'a> {
     /// Where a run whose `next` builder was found goes: to it, unless the run `keeps_time` for the hooks here; here with
-    /// none.
-    fn after(next: Option<&'a RemoteRun>, keeps_time: bool) -> Goes<'a> {
+    /// none. `again` says the `next` builder is asked again.
+    fn after(next: Option<&'a RemoteRun>, keeps_time: bool, again: bool) -> Goes<'a> {
         match next.map(|next| next.builder.alias.as_str()) {
             None => Goes::Here,
             Some(next) if keeps_time => Goes::HereNotTo(next),
+            Some(next) if again => Goes::Again(next),
             Some(next) => Goes::To(next),
         }
     }
 }
 
 /// The line a routed run says as it falls back for `reason` from the builder `host`, saying where it `goes`: `trying
-/// <next>`, `running here`, or, for a commit's stage that keeps the time left for the hooks here, that and the builder it
-/// did not try; a client that could not start says why, `detail`. A run a marker of this PC kept off the builder
-/// ([`never_called`]) that goes to another says the head alone.
+/// <next>`, `trying <next> again` for a builder asked again, `running here`, or, for a commit's stage that keeps the
+/// time left for the hooks here, that and the builder it did not try; a client that could not start says why,
+/// `detail`. A run a marker of this PC kept off the builder ([`never_called`]) that goes to another says the head alone.
 fn fallback_line(host: &str, reason: FallbackReason, detail: Option<&str>, goes: Goes<'_>) -> String {
     let goes = match goes {
         // The next builder's own lines say where the run goes.
         Goes::To(_) if never_called(reason, detail) => return fallback_head(host, reason, detail),
         Goes::To(next) => format!("trying {next}"),
+        Goes::Again(next) => format!("trying {next} again"),
         Goes::Here => "running here".to_owned(),
         Goes::HereNotTo(next) => format!("running here, {next} not tried: the hooks here need the time left"),
     };

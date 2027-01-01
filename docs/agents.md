@@ -218,7 +218,7 @@ The hint lines, said before the verdict, each ask for an action:
 - **The hang hint**, `gate: still running after <time>, <k>x its usual p90 of <p90>; <phase> for <time>`: the run is far past its usual time. It kills nothing.
 - `gate: refused: this command ... no pattern of remote.json sends it to a builder ...` means nothing ran ([A long command that no pattern routes](#a-long-command-that-no-pattern-routes)).
 - `gate: not routed: <why>` says why a matched command ran here, such as `faster here: about <time> here, <builder> about <time>` for a light run proven faster on this PC.
-- `gate: remote <builder> <reason>; running here` (or `; trying <next builder>`) says a routed run fell back; `version` means the builder needs a `gate push`.
+- `gate: remote <builder> <reason>; running here` (or `; trying <next builder>`, with `again` for one that was unreachable earlier) says a routed run fell back; `version` means the builder needs a `gate push`.
 
 ## Never sleep or poll a run
 

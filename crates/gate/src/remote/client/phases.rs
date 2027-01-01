@@ -127,6 +127,7 @@ impl RustClient {
             marker_seen: false,
             run_call_started: false,
             lost_mid_run: false,
+            setup_cut: false,
             staged: None,
             checked: None,
             raised: None,

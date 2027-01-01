@@ -28,6 +28,7 @@ use crate::support::{
     powershell_folder, record_path, release, run_words, shown, ssh_steps, start, wait_until, write_counts, write_remote_json,
 };
 
+mod ask_again;
 mod nothing_back;
 
 pub(crate) const HOST: &str = "builder";
@@ -5755,7 +5756,7 @@ pub(crate) const MAC: &str = "mac-1";
 
 /// A [`routed_case`] whose routing file sends its `*tool*` commands to the `builders` entry `mac-1`, a macOS builder,
 /// then to `host`, which alone runs its `*host.exe*` commands; the case holds fake-tool as `host.exe` too.
-fn two_builder_case(name: &str) -> Case {
+pub(crate) fn two_builder_case(name: &str) -> Case {
     let case = routed_case(name);
     copy_tool(&case, "host.exe");
     let routing = json!({
@@ -6369,7 +6370,7 @@ const OS_NOT_HERE: &str = "; --os given, so not running here";
 
 /// A [`routed_case`] whose routing file sends its `*tool*` commands to the macOS builders `mac-1`, then `mac-2`, then to
 /// `host`, a Windows one, and lets a commit's hooks run on a builder.
-fn os_case(name: &str) -> Case {
+pub(crate) fn os_case(name: &str) -> Case {
     let case = routed_case(name);
     let routing = json!({
         "host": HOST,
@@ -7768,7 +7769,7 @@ const BUILDER_SLOT_WAITING: &str = "gate: waiting for a slot on the builder buil
 /// The start of the line a routed run says every heartbeat of its wait for a slot on [`HOST`].
 const BUILDER_SLOT_STILL_WAITING: &str = "gate: still waiting for a slot on the builder builder (";
 /// The `builders` entry a two-builder slot case lists before [`HOST`].
-const SLOT_FIRST: &str = "builder-a";
+pub(crate) const SLOT_FIRST: &str = "builder-a";
 
 /// Gives the builder whose root is `root` a slot count of 1 and holds its one slot with a `gate box hold` the case
 /// `case` starts, returned once the hold's claim is there; the hold's command sleeps until the case ends it.
@@ -9106,7 +9107,7 @@ fn a_local_run_logging_into_another_worktree_of_its_repo_runs_here_as_before() {
 
 /// Starts a routed run logging to `log` of `program`, `extra` before `--`, whose client holds its remote slot until `go`
 /// exists, and returns once it has taken it.
-fn several_pool_holder(case: &Case, log: &str, program: &str, extra: &[&str], go: &Path) -> Running {
+pub(crate) fn several_pool_holder(case: &Case, log: &str, program: &str, extra: &[&str], go: &Path) -> Running {
     let steps = shown(&stub(case, &[&format!("wait {}", shown(go))]));
     let running = case.start(&routed_words(log, &steps, extra, &[program, "out", "hi"]));
     running.wait_for_journal_event("take");

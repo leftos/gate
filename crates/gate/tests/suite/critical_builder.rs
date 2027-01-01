@@ -629,7 +629,7 @@ fn run_calls(case: &Case) -> Vec<String> {
 }
 
 /// Holds `host` for a measuring run of [`MEASURED`], as a critical run of this PC does, until the file is dropped.
-fn measuring(case: &Case, host: &str) -> fs::File {
+pub(crate) fn measuring(case: &Case, host: &str) -> fs::File {
     let folder = markers_of(case, "critical", host);
     fs::create_dir_all(&folder).expect("the marker folder can be made");
     let next = fs::read_dir(&folder).expect("the marker folder can be listed").count();

@@ -1195,7 +1195,7 @@ The lines of a run that starts its command:
 
   When the fallback is worth another builder and a later builder is left to try ([Routing](#routing), The next builder), the line ends `; trying <next alias>` in place of `; running here`: `gate: remote mac-1 version; trying host`. The last builder says `; running here`. A commit's stage whose ceiling leaves too little for that builder ([Commit run](#critical-drain-and-nesting)) says `gate: remote <host> <reason>; running here, <next> not tried: the hooks here need the time left`.
 
-  The next builder is built before the line is said, so the log holds the refusing attempt's lines, then the next builder's own read notes, then this line, then the next builder's route lines.
+  The next builder is built before the line is said, so the log holds the refusing attempt's lines, then the next builder's own read notes, then this line, then the next builder's route lines. An unreachable builder asked again ([Routing](#routing), The next builder) reads `; trying <alias> again`, with no route lines after it.
 
   A desktop run (a command matching a consented `.gate/desktop.toml` pattern) never runs here, so its last end says `gate: remote <alias> <reason>; a desktop run never runs here` in place of `; running here` and the gate ends with exit 1, as a pinned run does: no `fallback` line is journaled for that end (hops to earlier builders keep theirs), `fellBack` is not set for it and no duration is filed.
 
@@ -1476,7 +1476,7 @@ A processor count the system will not give is taken as 1, with `gate: cannot rea
 
    The take follows the builder whose slot came: the run's remote tag, its duration estimate, the claim's `expected`, the ceiling, the claim, the journal's `queue` and `take` lines and the expected-time line are that builder's, and the took line is `gate: took a remote slot on <alias> after <s> s`.
 
-   The ticket is deleted before any step of the builder taken. A builder taken from the wait says its own route lines before its took line, as a later builder does. If it then refuses the run, the walk goes on to the builders not yet tried, and never back to it.
+   The ticket is deleted before any step of the builder taken. A builder taken from the wait says its own route lines before its took line, as a later builder does. If it then refuses the run, the walk goes on to the builders not yet tried, and back to it only when it was unreachable and the others are spent ([Routing](#routing), The next builder).
 
    A rerouted light gate does not use this budget: its remote wait is zero, and its `take` counts its `waitedSeconds` from its first `queue` line.
 
@@ -3115,7 +3115,15 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   The candidates are, held by alias, each `builders` entry listing the repo whose own patterns match the command, and `host` when its patterns match, minus the pick, walked in the order the pick ranked them (a free first builder ahead, then the best expected finish; file order, first builders ahead, when nothing is known). A first builder that is down, full or lacks a pinned tool hands the run to the next in that order. The order is scored once, at the decision: a later candidate is rebuilt at the failover without reading figures again.
 
-  Each is tried at most once, and a `sent` rerun stays inside its builder's attempt; a `replaced` refusal is the one exception, trying the same builder once more, once per builder per run, unless the connection was lost after the command started, and a second one ends a desktop run as `desktop` does. A builder whose slot a several-pool wait took is tried, and every builder such a wait listed that ran out counts as tried ([Slots](#slots), Taking a slot).
+  Each is tried at most once, and a `sent` rerun stays inside its builder's attempt. Two refusals bring a run back to a builder: `unreachable`, asked again once the others are spent (below), and a `replaced` refusal, trying the same builder once more, once per builder per run, unless the connection was lost after the command started, and a second one ends a desktop run as `desktop` does. A builder whose slot a several-pool wait took is tried, and every builder such a wait listed that ran out counts as tried ([Slots](#slots), Taking a slot).
+
+  **Asked again.** When the last builder left falls back `full`, each builder that was `unreachable` earlier in the run is asked once more, in the walk's order, before the run goes back to a builder a hold kept it off or runs here: a builder that lost its connection for a moment is usually back by the time a full pool's wait is spent. The line is `gate: remote <host> full; trying <alias> again`, and that builder's route lines are not said a second time.
+
+  Once one was asked again, any refusal worth another builder goes on to the next of them, and none is asked a third time. The remote budget is not refilled, so the second ask takes a free slot or finds the pool full at once. The builder still counts as tried for every wait.
+
+  A builder asked again that a critical run holds by then is not waited for, and is not gone back to: the walk goes on as after any other refusal. Time in its queue beside a hold counts into the remote budget. The local take of a run that ends here after a second ask counts its wait from its queue line, as after a `full`.
+
+  Not asked again: a builder whose connection was lost after the command started, as the command may have run there; one whose preflight or push this PC cut for a stall or at its ceiling, which is no brief loss; one the run went back to after a hold; and any builder of a commit's stage, of a light run a critical request sent to a builder, or of a run that holds a builder itself. When every builder was unreachable and none was full, the command runs here at once.
 
   Every other fallback runs here at once: `client`, `desktop`, a `replaced` past its one retry, an `inputs` or `lfs` from before the run call and a `push` with the partial-clone hint. A cause of this PC (a call it cannot make, a file or LFS object it cannot send, objects its clone lacks) fails the same way on every builder, at the cost of a slot wait, a preflight, a push and a transfer each.
 

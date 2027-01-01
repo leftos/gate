@@ -252,7 +252,7 @@ impl Attempt<'_, '_> {
     /// when the kill came from a stall and a check of the builder's work volume finds its write stuck: the command
     /// never started, so nothing is stopped. Its line names the builder unreachable, not the kill: the run goes on here
     /// with the same log, whose verdict would read a kill line as its own. The check says so when the volume answers,
-    /// and no evidence keeps the line as it was.
+    /// and no evidence keeps the line as it was. The outcome says the cut ([`RemoteOutcome::setup_cut`]).
     pub(super) fn not_started_if_killed(&mut self, what: &str, called: &Called) -> Result<(), End> {
         let Some(cut) = called.cut else {
             return Ok(());
@@ -270,6 +270,7 @@ impl Attempt<'_, '_> {
         } else {
             FallbackReason::Unreachable
         };
+        self.setup_cut = true;
         Err(End::Refused(reason))
     }
 

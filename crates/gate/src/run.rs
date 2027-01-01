@@ -36,6 +36,7 @@ use crate::slots::{self, LendMarker, Survey, Taken, ThisGate, epoch_ms};
 use crate::tailscale;
 use crate::wait::{self, Host};
 
+mod ask_again;
 mod builder_wait;
 mod commit_stage;
 mod ending;

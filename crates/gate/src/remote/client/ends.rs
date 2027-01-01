@@ -406,6 +406,7 @@ impl Attempt<'_, '_> {
             draining,
             run_called: self.run_call_started,
             lost_mid_run: self.lost_mid_run,
+            setup_cut: self.setup_cut,
             command_started: self.marker_seen,
             staged: self.staged,
             checked: self.checked,
