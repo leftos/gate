@@ -107,7 +107,7 @@ Whether a run routes, to which builder, and what it runs there. Back to the [ind
 
   `dotnet_projects.rs` is the reader behind `Facts::windows_only_tests`, which `route.rs` implements: it judges the project or solution a `dotnet test` names, else the first on-disk word, else the gate's folder, as Windows-only, and reads a solution's members inside the worktree; what it cannot read counts as Windows-only, with the `kept off the macOS builder` log note.
 
-  Its `folder_target` resolves a folder to its one project or solution file for `restore.rs` and `run/no_build_record.rs`.
+  Its `folder_target` resolves a folder to its one project or solution file for `restore.rs` and `run/no_build_record.rs`. `csharp_format/workspace.rs` reads a solution's projects through its `members` and `read_text`.
 
   It is also the reader behind `Facts::tested_closure_clear`, for a command whose first word is the dotnet program and whose `dotnet test` names one project. It reads the `ProjectReference` closure in full and, when no project folder in it overlaps a `.gate/windows.toml` entry (`gate_router::windows::overlaps_folder`), the macOS pick skips the change read.
 

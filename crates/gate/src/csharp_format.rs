@@ -1,13 +1,12 @@
-//! `gate csharp format`: one C# repo's pre-commit format hook as a subcommand. A project formatted without its restored
-//! `obj` loads no source generators, so `dotnet format` adds `readonly` to an `[ObservableProperty]` field and the next
-//! build breaks with CS0191; each touched project is therefore restored first unless its `project.assets.json` is
-//! already there. A silent clean check right after the restore leaves a clean set alone at once; otherwise the files
-//! are formatted, checking clean again after each pass that changes a file, a changed file is staged only when every
-//! one of the hook's files was staged before it ran and nothing changed outside the passes, and a set that does not
-//! end clean is refused on a dead store.
+//! `gate csharp format`: one C# repo's pre-commit format hook as a subcommand. A project formatted without its restored `obj` loads no source
+//! generators, so `dotnet format` adds `readonly` to an `[ObservableProperty]` field and the next build breaks with CS0191; each touched project
+//! is therefore restored first unless its `project.assets.json` is already there. A silent clean check right after the restore leaves a clean set
+//! alone at once; otherwise the files are formatted, checking clean again after each pass that changes a file, a changed file is staged only when
+//! every one of the hook's files was staged before it ran and nothing changed outside the passes, and a set that does not end clean is refused on
+//! a dead store. The files are first split by the folder each is formatted in (the `workspace` module).
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,6 +20,8 @@ use crate::answer::FAILED_STATUS;
 use crate::console::Console;
 use crate::environment::Variables;
 use crate::run::find_program;
+
+mod workspace;
 
 /// The most format passes one run makes: IDE0008's fixer takes one of its sub-rules per pass (dotnet/roslyn#80349).
 const MOST_PASSES: u32 = 3;
@@ -41,17 +42,18 @@ trait Tools {
     fn silent(&mut self, program: &str, words: &[OsString]) -> io::Result<bool>;
 }
 
-/// The real programs: the format passes inherit their output, the clean check captures it in a temporary file, and
-/// the index checks discard theirs.
-struct Programs;
+/// The real programs: the format passes inherit their output, the clean check captures it, the index checks discard it.
+struct Programs {
+    other_checkout: bool,
+}
 
 impl Tools for Programs {
     fn run(&mut self, program: &str, words: &[OsString]) -> io::Result<u32> {
-        spawn_with(program, words, |_| {})
+        spawn_with(program, words, self.other_checkout, |_| {})
     }
 
     fn check(&mut self, program: &str, words: &[OsString]) -> io::Result<u32> {
-        spawn_with(program, words, |command| {
+        spawn_with(program, words, self.other_checkout, |command| {
             command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         })
     }
@@ -59,7 +61,7 @@ impl Tools for Programs {
     fn silent(&mut self, program: &str, words: &[OsString]) -> io::Result<bool> {
         let (captured, file) = capture_file()?;
         let errors = file.try_clone()?;
-        let status = spawn_child(program, words, |command| {
+        let status = spawn_child(program, words, self.other_checkout, |command| {
             command.stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::from(errors));
         })?
         .wait()?;
@@ -95,18 +97,21 @@ fn capture_file() -> io::Result<(Captured, fs::File)> {
 }
 
 /// Starts `program` with `words`, `set_up` setting up the command's standard streams.
-fn spawn_child(program: &str, words: &[OsString], set_up: impl FnOnce(&mut Command)) -> io::Result<Child> {
+fn spawn_child(program: &str, words: &[OsString], other_checkout: bool, set_up: impl FnOnce(&mut Command)) -> io::Result<Child> {
     let folder = std::env::current_dir()?;
     let found = find_program(program, &Variables::from_process(), &folder).map_err(io::Error::other)?;
     let mut command = Command::new(found);
     command.args(words);
+    if other_checkout {
+        workspace::leave_hooks_repository(&mut command);
+    }
     set_up(&mut command);
     gate_win32::spawn(&mut command)
 }
 
 /// Runs `program` with `words`, `set_up` setting up the command's standard streams, and returns its exit status.
-fn spawn_with(program: &str, words: &[OsString], set_up: impl FnOnce(&mut Command)) -> io::Result<u32> {
-    let status = spawn_child(program, words, set_up)?.wait()?;
+fn spawn_with(program: &str, words: &[OsString], other_checkout: bool, set_up: impl FnOnce(&mut Command)) -> io::Result<u32> {
+    let status = spawn_child(program, words, other_checkout, set_up)?.wait()?;
     Ok(status.code().map_or(u32::from(FAILED_STATUS), i32::cast_unsigned))
 }
 
@@ -117,11 +122,14 @@ fn blank(bytes: &[u8]) -> bool {
 
 /// Runs `gate csharp format`, and returns the exit status.
 pub(crate) fn format(request: &CsharpFormatRequest, console: &mut Console) -> u32 {
-    format_with(&request.files, &mut Programs, console)
+    workspace::each(&request.files, console, |files, project, other_checkout, console| {
+        format_with(files, project, &mut Programs { other_checkout }, console)
+    })
 }
 
 /// The command's steps, each child run through `tools`.
-fn format_with(files: &[OsString], tools: &mut impl Tools, console: &mut Console) -> u32 {
+fn format_with(files: &[OsString], project: Option<&OsStr>, tools: &mut impl Tools, console: &mut Console) -> u32 {
+    let tools = &mut workspace::Targeted { tools, project };
     if files.is_empty() {
         return 0;
     }
@@ -165,8 +173,7 @@ fn is_clean(files: &[OsString], tools: &mut impl Tools, console: &mut Console) -
     started(tools.silent("dotnet", &clean_words(files)), "dotnet", console)
 }
 
-/// The projects `files` belong to, sorted without repeats: each file's nearest project folder, with every project in
-/// it.
+/// The projects `files` belong to, sorted without repeats: each file's nearest project folder, with every project in it.
 fn projects(files: &[OsString], console: &mut Console) -> Result<BTreeSet<PathBuf>, u32> {
     let mut projects = BTreeSet::new();
     for file in files {
@@ -175,9 +182,8 @@ fn projects(files: &[OsString], console: &mut Console) -> Result<BTreeSet<PathBu
     Ok(projects)
 }
 
-/// Adds every project of `file`'s nearest project folder, walking up from its own folder to the drive root; a folder
-/// that is not there carries on upward, a folder that cannot be read fails, and a file with no project above it gets a
-/// notice and adds none.
+/// Adds every project of `file`'s nearest project folder, walking up from its own folder to the drive root; a folder that is not there carries on
+/// upward, a folder that cannot be read fails, and a file with no project above it gets a notice and adds none.
 fn add_projects(projects: &mut BTreeSet<PathBuf>, file: &OsString, console: &mut Console) -> Result<(), u32> {
     let full = std::path::absolute(file).map_err(|error| {
         console.err(&format!("gate: csharp format: cannot read {}: {error}", Path::new(file).display()));
@@ -200,7 +206,7 @@ fn add_projects(projects: &mut BTreeSet<PathBuf>, file: &OsString, console: &mut
         folder = current.parent();
     }
     console.err(&format!(
-        "gate: csharp format: no project above {}; it gets no restore",
+        "gate: csharp format: no project above {}; it gets no restore, and is formatted only if a project compiles it",
         Path::new(file).display()
     ));
     Ok(())
@@ -287,8 +293,7 @@ fn modified(path: &Path) -> io::Result<SystemTime> {
     path.metadata()?.modified()
 }
 
-/// What the format passes did: the files a pass changed, whether the files ended clean, and whether files changed
-/// outside the passes.
+/// What the format passes did: the files a pass changed, whether the files ended clean, and whether files changed outside the passes.
 struct Passes {
     changed: Vec<OsString>,
     clean: bool,
@@ -710,7 +715,7 @@ mod tests {
         let files: Vec<OsString> = files.iter().map(|path| path.as_os_str().to_os_string()).collect();
         let mut script = Script::with(answers);
         let mut console = Console::new();
-        let status = format_with(&files, &mut script, &mut console);
+        let status = format_with(&files, None, &mut script, &mut console);
         assert!(
             script.answers.is_empty(),
             "the command left {} scripted answer(s) unused: {:?}",
@@ -718,6 +723,12 @@ mod tests {
             script.spoken()
         );
         (status, script, console.take_notes())
+    }
+
+    /// The line a file with no project above it gets.
+    fn notice(file: &Path) -> String {
+        let shown = file.display();
+        format!("gate: csharp format: no project above {shown}; it gets no restore, and is formatted only if a project compiles it")
     }
 
     /// `path` written from `base`: `..` for each folder they do not share.
@@ -1128,11 +1139,7 @@ mod tests {
         assert_eq!(status, 0, "{:?}", script.spoken());
         assert!(script.verb("restore").is_empty(), "{:?}", script.spoken());
         assert_eq!(script.formats(), 1, "{:?}", script.spoken());
-        assert_eq!(
-            said,
-            [format!("gate: csharp format: no project above {}; it gets no restore", file.display())],
-            "{said:?}"
-        );
+        assert_eq!(said, [notice(&file)], "{said:?}");
     }
 
     #[test]
@@ -1147,14 +1154,7 @@ mod tests {
 
         assert_eq!(status, 0, "{:?}", script.spoken());
         assert!(script.verb("restore").is_empty(), "{:?}", script.spoken());
-        assert_eq!(
-            said,
-            [
-                format!("gate: csharp format: no project above {}; it gets no restore", one.display()),
-                format!("gate: csharp format: no project above {}; it gets no restore", two.display()),
-            ],
-            "{said:?}"
-        );
+        assert_eq!(said, [notice(&one), notice(&two)], "{said:?}");
     }
 
     #[test]

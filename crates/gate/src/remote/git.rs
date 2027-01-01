@@ -47,7 +47,7 @@ const CHUNK: usize = 8 * 1024;
 /// is asked about (a graft file, a replace ref base, no-replace, a shallow file), the quarantine a receive hook sets,
 /// which makes ref updates fail, and how git reaches the builder or what patch the sync-back applies (the ssh command
 /// and proxy and their variant, and the external diff).
-const GIT_LOCATION: [&str; 26] = [
+pub(crate) const GIT_LOCATION: [&str; 26] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",

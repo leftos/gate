@@ -521,11 +521,11 @@ fn solution_windows_only(root: &Path, solution: &Path) -> Result<bool, String> {
 /// # Errors
 ///
 /// A solution that is not of its format, or a path that leads outside the worktree.
-fn members(root: &Path, solution: &Path, text: &str) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn members(root: &Path, solution: &Path, text: &str) -> Result<Vec<PathBuf>, String> {
     let folder = solution.parent().unwrap_or_else(|| Path::new(""));
     let extension = solution.extension().map(|extension| extension.to_string_lossy().to_lowercase());
     let (base, entries) = match extension.as_deref() {
-        Some("slnx") if text.to_lowercase().contains(SLNX_ROOT) => (folder.to_owned(), slnx_entries(text)),
+        Some("slnx") if text.to_lowercase().contains(SLNX_ROOT) => (folder.to_owned(), slnx_entries(&without_comments(text))),
         Some("slnf") => filter_entries(root, folder, text)?,
         Some("sln") if text.trim_start_matches(['\u{feff}', '\r', '\n', ' ', '\t']).starts_with(SLN_HEADER) => (folder.to_owned(), sln_entries(text)),
         _ => return Err("it is not a solution of its format".to_owned()),
@@ -709,7 +709,7 @@ fn without_comments(text: &str) -> String {
 }
 
 /// The text of the file at `path` ([`read_regular`]).
-fn read_text(path: &Path) -> Result<String, String> {
+pub(crate) fn read_text(path: &Path) -> Result<String, String> {
     read_regular(path)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .map_err(|error| cannot(path, &error.to_string()))

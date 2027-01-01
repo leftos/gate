@@ -242,6 +242,241 @@ fn the_index_checks_print_nothing_of_their_own() {
     assert!(log.contains("git diff --quiet -- a.cs"), "the index check ran: {log:?}");
 }
 
+/// A checkout at `root`, its `.git` a folder as in a main checkout or a file as in a linked worktree, holding each of
+/// `files`.
+fn checkout(root: &Path, linked: bool, files: &[&str]) {
+    let git = root.join(".git");
+    fs::create_dir_all(root.join("app")).expect("the checkout's folders can be made");
+    if linked {
+        fs::write(git, "gitdir: elsewhere").expect("the linked worktree's .git file can be written");
+    } else {
+        fs::create_dir_all(git).expect("the checkout's .git folder can be made");
+    }
+    for file in files {
+        fs::write(root.join(file), "").expect("the checkout's file can be written");
+    }
+}
+
+/// A stand-in line that appends the folder the stand-in runs in to the case's `cwd.log`.
+fn logs_its_folder(case: &Case) -> String {
+    format!("@echo %CD%>>\"{}\"", shown(&case.folder().join("cwd.log")))
+}
+
+/// The lines of the case's `name` log.
+fn logged(case: &Case, name: &str) -> Vec<String> {
+    let log = fs::read_to_string(case.folder().join(name)).expect("the stand-ins wrote their log");
+    log.lines().map(|line| line.trim_end().to_owned()).collect()
+}
+
+/// Asserts that every one of `folders` names the folder `expected`, letter case aside.
+fn assert_ran_in(folders: &[String], expected: &Path) {
+    let expected = shown(expected);
+    assert!(
+        folders.iter().all(|folder| folder.eq_ignore_ascii_case(&expected)),
+        "{folders:?} are not all {expected}"
+    );
+}
+
+const CLEAN_CHECK: &str = "dotnet format style --verify-no-changes --severity info --no-restore --exclude-diagnostics IDE0130 --include";
+
+#[test]
+fn an_absolute_word_of_the_checkout_is_handed_on_relative() {
+    let case = Case::new("an_absolute_word_of_the_checkout_is_handed_on_relative");
+    let main = case.folder().join("main");
+    checkout(&main, false, &["app/a.cs"]);
+    let path = stand_ins(&case, &[("dotnet", &[]), ("git", &[])]);
+
+    let mut command = case.gate(&["csharp", "format", &shown(&main.join("app").join("a.cs"))]);
+    command.env("PATH", path).current_dir(&main);
+    let outcome = finish(command);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(logged(&case, "calls.log"), [format!("{CLEAN_CHECK} app/a.cs")]);
+    assert!(
+        outcome
+            .stderr
+            .ends_with("gate: csharp format: 1 file(s) went through dotnet format style, which does not run CSharpier\n"),
+        "{outcome:?}"
+    );
+    assert!(!outcome.stderr.contains("gate: csharp format: in "), "{outcome:?}");
+}
+
+#[test]
+fn a_file_of_another_worktree_is_formatted_and_staged_in_that_worktree() {
+    let case = Case::new("a_file_of_another_worktree_is_formatted_and_staged_in_that_worktree");
+    let main = case.folder().join("main");
+    let worktree = case.folder().join("wt");
+    checkout(&main, false, &[]);
+    checkout(&worktree, true, &["app/a.cs"]);
+    let folder = logs_its_folder(&case);
+    let clean_fails = "@if \"%3\"==\"--verify-no-changes\" if \"%7\"==\"--exclude-diagnostics\" if not exist \"%~dp0formatted\" exit /b 2";
+    let changes =
+        "@if \"%2\"==\"style\" if \"%3\"==\"--severity\" if not exist \"%~dp0formatted\" (echo changed>app\\a.cs& echo.>\"%~dp0formatted\")";
+    let path = stand_ins(&case, &[("dotnet", &[&folder, clean_fails, changes]), ("git", &[&folder])]);
+
+    let mut command = case.gate(&["csharp", "format", &shown(&worktree.join("app").join("a.cs"))]);
+    command.env("PATH", path).current_dir(&main);
+    let outcome = finish(command);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let calls = logged(&case, "calls.log");
+    assert!(calls.iter().any(|call| call == "git add -- app/a.cs"), "{calls:?}");
+    assert_ran_in(&logged(&case, "cwd.log"), &worktree);
+    let written = fs::read_to_string(worktree.join("app").join("a.cs")).expect("the file can be read");
+    assert_eq!(written.trim(), "changed", "{written:?}");
+    assert!(
+        outcome.stderr.contains(&format!("gate: csharp format: in {}\n", shown(&worktree))),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_missing_file_stops_the_run_before_any_program_starts() {
+    let case = Case::new("a_missing_file_stops_the_run_before_any_program_starts");
+    let main = case.folder().join("main");
+    checkout(&main, false, &["app/a.cs"]);
+    let path = stand_ins(&case, &[("dotnet", &[]), ("git", &[])]);
+
+    let mut command = case.gate(&["csharp", "format", "app/a.cs", "app/gone.cs", "app/lost.cs"]);
+    command.env("PATH", path).current_dir(&main);
+    let outcome = finish(command);
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_eq!(
+        outcome.stderr,
+        "gate: csharp format: no such file: app/gone.cs\ngate: csharp format: no such file: app/lost.cs\n"
+    );
+    assert!(!case.folder().join("calls.log").exists(), "no program started");
+}
+
+#[test]
+fn each_checkouts_files_run_in_that_checkout_in_the_order_first_given() {
+    let case = Case::new("each_checkouts_files_run_in_that_checkout_in_the_order_first_given");
+    let main = case.folder().join("main");
+    let worktree = case.folder().join("wt");
+    checkout(&main, false, &["app/a.cs", "app/c.cs"]);
+    checkout(&worktree, true, &["app/b.cs", "app/d.cs"]);
+    let folder = logs_its_folder(&case);
+    let path = stand_ins(&case, &[("dotnet", &[&folder]), ("git", &[])]);
+    let (second, fourth) = (shown(&worktree.join("app").join("b.cs")), shown(&worktree.join("app").join("d.cs")));
+
+    let mut command = case.gate(&["csharp", "format", "app/a.cs", &second, "app/c.cs", &fourth]);
+    command.env("PATH", path).current_dir(&main);
+    let outcome = finish(command);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(
+        logged(&case, "calls.log"),
+        [format!("{CLEAN_CHECK} app/a.cs app/c.cs"), format!("{CLEAN_CHECK} app/b.cs app/d.cs")]
+    );
+    let folders = logged(&case, "cwd.log");
+    assert_eq!(folders.len(), 2, "{folders:?}");
+    assert_ran_in(&folders[..1], &main);
+    assert_ran_in(&folders[1..], &worktree);
+    assert!(
+        outcome
+            .stderr
+            .ends_with("gate: csharp format: 4 file(s) went through dotnet format style, which does not run CSharpier\n"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_workspace_that_fails_stops_the_next_one() {
+    let case = Case::new("a_workspace_that_fails_stops_the_next_one");
+    let main = case.folder().join("main");
+    let worktree = case.folder().join("wt");
+    checkout(&main, false, &["app/a.cs"]);
+    checkout(&worktree, true, &["app/b.cs"]);
+    let path = stand_ins(&case, &[("dotnet", &["@exit /b 4"]), ("git", &[])]);
+
+    let mut command = case.gate(&["csharp", "format", "app/a.cs", &shown(&worktree.join("app").join("b.cs"))]);
+    command.env("PATH", path).current_dir(&main);
+    let outcome = finish(command);
+
+    assert_eq!(outcome.code, Some(4), "{outcome:?}");
+    let calls = logged(&case, "calls.log");
+    assert!(calls.iter().all(|call| call.ends_with("app/a.cs")), "{calls:?}");
+    assert!(!outcome.stderr.contains("went through"), "{outcome:?}");
+}
+
+#[test]
+fn a_worktree_with_no_solution_is_formatted_from_its_root_with_the_project_named() {
+    let case = Case::new("a_worktree_with_no_solution_is_formatted_from_its_root_with_the_project_named");
+    let main = case.folder().join("main");
+    let worktree = case.folder().join("wt");
+    checkout(&main, false, &[]);
+    checkout(&worktree, true, &["app/a.cs", "app/App.csproj"]);
+    fs::create_dir_all(worktree.join("lib")).expect("the second project's folder can be made");
+    fs::write(worktree.join("lib").join("Lib.csproj"), "").expect("the second project can be written");
+    fs::write(worktree.join("lib").join("b.cs"), "").expect("the second file can be written");
+    let folder = logs_its_folder(&case);
+    let clean_fails = "@if \"%4\"==\"--verify-no-changes\" if \"%8\"==\"--exclude-diagnostics\" exit /b 2";
+    let path = stand_ins(&case, &[("dotnet", &[clean_fails]), ("git", &[&folder])]);
+    let (first, second) = (shown(&worktree.join("app").join("a.cs")), shown(&worktree.join("lib").join("b.cs")));
+
+    let mut command = case.gate(&["csharp", "format", &first, &second]);
+    command.env("PATH", path).current_dir(&main);
+    let outcome = finish(command);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let calls = logged(&case, "calls.log");
+    for (project, file) in [("app/App.csproj", "app/a.cs"), ("lib/Lib.csproj", "lib/b.cs")] {
+        let clean =
+            format!("dotnet format style {project} --verify-no-changes --severity info --no-restore --exclude-diagnostics IDE0130 --include {file}");
+        assert!(calls.contains(&clean), "{calls:?}");
+    }
+    assert_ran_in(&logged(&case, "cwd.log"), &worktree);
+    assert_eq!(outcome.stderr.matches("gate: csharp format: in ").count(), 1, "{outcome:?}");
+    assert!(outcome.stderr.contains("gate: csharp format: 2 file(s) went through"), "{outcome:?}");
+}
+
+#[test]
+fn folder_words_and_an_empty_word_stop_the_run_before_any_program_starts() {
+    let case = Case::new("folder_words_and_an_empty_word_stop_the_run_before_any_program_starts");
+    let main = case.folder().join("main");
+    checkout(&main, false, &["app/a.cs"]);
+    let path = stand_ins(&case, &[("dotnet", &[]), ("git", &[])]);
+
+    let mut command = case.gate(&["csharp", "format", "app/a.cs", "app", "app/", ""]);
+    command.env("PATH", path).current_dir(&main);
+    let outcome = finish(command);
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_eq!(
+        outcome.stderr,
+        "gate: csharp format: app is a folder; name its files\ngate: csharp format: app/ is a folder; name its files\n\
+         gate: csharp format: an empty file name\n"
+    );
+    assert!(!case.folder().join("calls.log").exists(), "no program started");
+}
+
+#[test]
+fn a_hooks_git_variables_reach_only_the_current_checkouts_programs() {
+    let case = Case::new("a_hooks_git_variables_reach_only_the_current_checkouts_programs");
+    let main = case.folder().join("main");
+    let worktree = case.folder().join("wt");
+    checkout(&main, false, &["app/a.cs"]);
+    checkout(&worktree, true, &["app/b.cs"]);
+    let seen = format!("@echo [%GIT_DIR%] [%GIT_INDEX_FILE%]>>\"{}\"", shown(&case.folder().join("env.log")));
+    let clean_fails = "@if \"%3\"==\"--verify-no-changes\" if \"%7\"==\"--exclude-diagnostics\" exit /b 2";
+    let path = stand_ins(&case, &[("dotnet", &[clean_fails]), ("git", &[&seen])]);
+
+    let mut command = case.gate(&["csharp", "format", "app/a.cs", &shown(&worktree.join("app").join("b.cs"))]);
+    command
+        .env("PATH", path)
+        .env("GIT_DIR", "hook-dir")
+        .env("GIT_INDEX_FILE", "hook-index")
+        .current_dir(&main);
+    let outcome = finish(command);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(
+        logged(&case, "env.log"),
+        ["[hook-dir] [hook-index]", "[hook-dir] [hook-index]", "[] []", "[] []"]
+    );
+}
+
 /// The case's `stub` folder, holding a `{name}.cmd` for each of `programs` that appends its name and words to the case's
 /// `calls.log` and then runs its own lines; answers it as the `PATH` the gate's child programs are found through.
 fn stand_ins(case: &Case, programs: &[(&str, &[&str])]) -> OsString {
