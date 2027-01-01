@@ -16216,7 +16216,7 @@ fn prek_bin(case: &Case) -> PathBuf {
 /// A [`client_case`] whose `remote.json` consents its commits, whose HEAD holds `a.txt` as `a` and whose index stages
 /// it as `b`, with prek's shim as its pre-commit hook and a fake `prek` whose `prek run --hook-stage` runs `hook_steps`
 /// in the box's work folder.
-fn stage_case(name: &str, hook_steps: &[&str]) -> Case {
+pub(crate) fn stage_case(name: &str, hook_steps: &[&str]) -> Case {
     let case = client_case(name);
     let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
     let routing = json!({ "host": HOST, "slots": 2, "repos": { &repo: ["*tool*"] }, "outputs": { &repo: [] }, "commits": [&repo] });
@@ -16238,7 +16238,7 @@ fn stage_case(name: &str, hook_steps: &[&str]) -> Case {
 
 /// The gate of a stage case's commit through the stand-in of `steps`, with the prek folder first on its `PATH` and a
 /// committer of the suite's own for the commit itself.
-fn stage_gate(case: &Case, steps: &Path) -> Command {
+pub(crate) fn stage_gate(case: &Case, steps: &Path) -> Command {
     stage_gate_tuned(case, steps, &Tuned::default())
 }
 

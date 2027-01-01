@@ -13,7 +13,7 @@
 //! entry, then the entries in file order.
 //!
 //! Of a carried sibling's file the input globs alone are read for ([`sibling_inputs`]): a run brings back nothing of a
-//! sibling by its globs.
+//! sibling by its globs. A commit's stage reads the worktree's own file the same way ([`stage_inputs`]).
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -336,6 +336,13 @@ pub(crate) fn sibling_inputs(config: &Config, facts: &dyn Facts, root: &str, rep
         DeclaredFile::default()
     };
     Ok(tree_inputs(config, repo, declared.file, declared.lists.inputs))
+}
+
+/// The input globs a commit's stage sends of the worktree's own tree at `root`, a worktree of `repo`: those
+/// [`sibling_inputs`] gives, but the ones `config` lists for the repo when the tree's file is bad, so that a bad file
+/// never stops a commit.
+pub(crate) fn stage_inputs(config: &Config, facts: &dyn Facts, root: &str, repo: &str) -> TreeInputs {
+    sibling_inputs(config, facts, root, repo).unwrap_or_else(|_| tree_inputs(config, repo, String::new(), None))
 }
 
 /// The kinds of list `config` lets `repo`'s own file declare: none for a consent that cannot be used.

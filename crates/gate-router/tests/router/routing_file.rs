@@ -436,17 +436,23 @@ fn a_sibling_s_bad_routing_file_keeps_the_run_here_naming_its_full_path() {
 }
 
 #[test]
-fn a_commit_stage_reads_its_siblings_routing_files_and_never_its_own() {
+fn a_commit_stage_carries_each_tree_s_consented_list_and_a_bad_own_file_gives_the_pc_s() {
     let command = words(&["git", "commit", "-m", "x"]);
     let sibling = sibling_root("b");
-    let own_bad = FakeFacts {
-        commit_stage: true,
-        ..pair_facts(BOTH, &[(ROOT, Err("bad")), (&sibling, Ok(Some(&["beside/**"])))])
-    };
-    let run = sent(decide(&heavy(&command), &own_bad)).expect("the commit's stage routes");
-    assert_eq!(run.inputs, Vec::<String>::new());
-    assert_eq!(run.siblings[0].inputs, ["beside/**"]);
-    assert_eq!(*own_bad.routing_read.borrow(), [sibling.as_str()]);
+    let beside: (&str, Read<'_>) = (&sibling, Ok(Some(&["beside/**"])));
+    for (case, own, expected, file) in [
+        ("the own file declares", Ok(Some(&["own/**"][..])), "own/**", Some(".gate/routing.toml")),
+        ("the own file is bad", Err("bad"), "pc.json", None),
+    ] {
+        let stage = FakeFacts {
+            commit_stage: true,
+            ..pair_facts(BOTH, &[(ROOT, own), beside])
+        };
+        let run = sent(decide(&heavy(&command), &stage)).expect("the commit's stage routes");
+        assert_eq!((run.inputs, run.inputs_file.as_deref()), (words(&[expected]), file), "{case}");
+        assert_eq!(run.siblings[0].inputs, ["beside/**"], "{case}");
+        assert_eq!(*stage.routing_read.borrow(), [sibling.as_str(), ROOT], "{case}");
+    }
 
     let sibling_bad = FakeFacts {
         commit_stage: true,

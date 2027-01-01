@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
 use crate::remote_client::{
     CLIENT_IGNORED, HOST, SENT_TEST, Tuned, client_case, client_gate, client_gate_tuned, dotnet_gate, fallbacks, hold_box_lock, key_of, pair_case,
-    sent_build_case, sibling_repository, work_folder, write,
+    sent_build_case, sibling_repository, stage_case, stage_gate, work_folder, write,
 };
 use crate::routing::{consent_to_routing_file, routing_file};
 use crate::support::{
@@ -547,6 +547,79 @@ fn a_routed_run_carries_an_initialized_submodule_s_files() {
     );
     assert!(!on_box.exists(), "the deleted file is gone on the box: {emptied:?}");
     assert!(has_line(&log_of(&case, "second.log"), REMOVED), "{emptied:?}");
+}
+
+/// A [`stage_case`] whose repo declares the one ignored input [`INPUT`], its stage's hooks fixing `a.txt`.
+fn globbed_stage_case(name: &str) -> Case {
+    let case = stage_case(name, &["write", "a.txt", "fixed"]);
+    let repo = repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let routing = json!({
+        "host": HOST,
+        "slots": 2,
+        "repos": { &repo: ["*tool*"] },
+        "outputs": { &repo: [] },
+        "inputs": { &repo: ["secrets/**"] },
+        "commits": [&repo],
+    });
+    write_remote_json(&case, &routing.to_string());
+    with_input(&case);
+    git(&case, &["add", ".gitignore"]);
+    case
+}
+
+/// Commits what the case's index holds, its hooks not run, and stages a further change of `a.txt`.
+fn commit_base(case: &Case) {
+    git(case, &["commit", "--quiet", "--no-verify", "-m", "inputs"]);
+    write(case, "a.txt", "c\n");
+    git(case, &["add", "a.txt"]);
+}
+
+#[test]
+fn a_commit_stage_with_submodule_files_keeps_the_globbed_copies() {
+    let case = globbed_stage_case("client-inputs-stage-submodule");
+    with_pair_submodule(&case, &case.folder());
+    commit_base(&case);
+    let first = run_kept(&case, "first", &["ok"; 3]);
+    let ran = finish(client_gate(&case, "first.log", &first, &RAN));
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert_eq!(on_builder(&case).as_deref(), Some("one"), "{ran:?}");
+    let stage = run_kept(&case, "stage", &["ok"; 2]);
+
+    let committed = finish(stage_gate(&case, &stage));
+
+    assert_eq!(committed.code, Some(0), "{committed:?}");
+    let after_stage = on_builder(&case);
+    let second = ssh_steps(&case, "second", &["ok"; 4]);
+    let again = finish(client_gate(&case, "second.log", &second, &RAN));
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert_eq!(
+        (after_stage.as_deref(), calls(&second)),
+        (Some("one"), ["preflight", "inputs", "run"].map(str::to_owned).to_vec()),
+        "the globbed copy stays through the stage and nothing is put again: {committed:?} {again:?}"
+    );
+    assert_eq!(calls(&stage), ["preflight", "inputs", "run"], "the stage's diff alone: {committed:?}");
+    assert_eq!(
+        kept_inputs_digest(&stage),
+        kept_inputs_digest(&first),
+        "the stage's manifest names the globbed file and the submodule's: {committed:?}"
+    );
+    assert!(kept_inputs_digest(&stage).is_some(), "{committed:?}");
+    assert!(work_folder(&case).join(SHARED_ON_DISK).exists(), "{again:?}");
+}
+
+#[test]
+fn a_commit_stage_with_globs_and_no_submodule_sends_no_manifest() {
+    let case = globbed_stage_case("client-inputs-stage-globs");
+    commit_base(&case);
+    globbed_run(&case);
+    let stage = run_kept(&case, "stage", &["ok"]);
+
+    let committed = finish(stage_gate(&case, &stage));
+
+    assert_eq!(committed.code, Some(0), "{committed:?}");
+    assert_eq!(calls(&stage), ["preflight", "run"], "no inputs call: {committed:?}");
+    assert_eq!(kept_inputs_digest(&stage), None, "{committed:?}");
+    assert_eq!(on_builder(&case).as_deref(), Some("one"), "the copy stays: {committed:?}");
 }
 
 #[test]

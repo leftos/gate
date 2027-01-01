@@ -17,7 +17,7 @@ use crate::godot::{self, GodotAhead};
 use crate::key::{is_layout_name, lane_key, repo_name, work_folder_key};
 use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
-use crate::routing_file::{DeclaredFile, ListedOutputs, RoutingProblem, TreeInputs, own_lists, sibling_inputs};
+use crate::routing_file::{DeclaredFile, ListedOutputs, RoutingProblem, TreeInputs, own_lists, sibling_inputs, stage_inputs};
 use crate::windows::{WINDOWS_NAME, WindowsChange};
 
 mod pre_restore;
@@ -1173,7 +1173,8 @@ pub struct RemoteRun {
     pub failure_outputs: Vec<String>,
     /// The input globs the run sends: the worktree's own ([`own_lists`]), then the exact path of each
     /// gitignored file the command names, then `<folder>/**` for each `carriedFolders` folder a word names a path in,
-    /// each after [`CARRIED_INPUT`]; kept for a dotnet `--no-build` command, whose outputs alone are withheld.
+    /// each after [`CARRIED_INPUT`]; kept for a dotnet `--no-build` command, whose outputs alone are withheld. A commit's
+    /// stage has the globs of its tree alone ([`stage_inputs`]), which it sends only beside a submodule's files.
     pub inputs: Vec<String>,
     /// How the lines name the worktree's routing declaration when it gave the run's own input globs; `None` when
     /// `remote.json` did.
@@ -1550,10 +1551,10 @@ pub const STAGE_WORDS: [&str; 4] = ["prek", "run", "--hook-stage", "pre-commit"]
 /// The run of a commit's pre-commit hooks on a Windows builder, for a gate whose command's first word is `git` and that
 /// the facts judge a commit whose stage may route ([`Facts::commit_stage`]), in a worktree the routing file lists for a
 /// Windows builder: [`STAGE_WORDS`] at the worktree's root on the best of those builders by score, the others its later
-/// candidates, with no outputs, failure outputs, inputs, send or desktop, its siblings carried as any run's are. The
-/// repo's patterns, `.gate/local.toml`, a light run's local p50 and the backslash steer-off are never asked. A worktree
-/// that cannot be opened or settled for the builder is noted ([`Facts::stage_kept_here`]). `None` when the run is no
-/// stage, and the decision goes on as for any other.
+/// candidates, with no outputs, failure outputs, send or desktop, its input globs those of its own tree
+/// ([`stage_inputs`]), its siblings carried as any run's are. The repo's patterns, `.gate/local.toml`, a light run's local
+/// p50 and the backslash steer-off are never asked. A worktree that cannot be opened or settled for the builder is noted
+/// ([`Facts::stage_kept_here`]). `None` when the run is no stage, and the decision goes on as for any other.
 fn commit_stage(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Option<RemoteRun> {
     let is_git = first_word(inputs.words).is_some_and(|(_, word)| eq_ignoring_case(file_stem(word), "git"));
     if !is_git || !facts.commit_stage(config, inputs) {
@@ -1616,14 +1617,16 @@ fn windows_builders(config: &Config, repo: &str) -> Vec<(Builder, String)> {
         .collect()
 }
 
-/// A commit stage's run of the worktree at `place` on `builder`, its target settled as any run's but for the worktree's
-/// own input globs ([`settle_without_inputs`]), with no later candidates. A commit that stages the routing declaration
+/// A commit stage's run of the worktree at `place` on `builder`, its target settled as any run's
+/// ([`settle_without_inputs`]) and its own input globs read so that a bad file gives the configured ones
+/// ([`stage_inputs`]), with no later candidates. A commit that stages the routing declaration
 /// runs its hooks here (the commit stage judges the staged paths), and one that does not stage it routes even while the
 /// worktree's file is bad. Else why the worktree cannot be opened or settled, and the commit runs as it would with no
 /// stage.
 fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts) -> Result<RemoteRun, String> {
     let opened = open(config, place, facts, |repo| config.is_routed(repo)).map_err(why_skipped)?;
     let target = settle_without_inputs(config, opened, builder, facts).map_err(why_skipped)?;
+    let own = stage_inputs(config, facts, &target.place.root, &target.repo);
     Ok(RemoteRun {
         builder: target.builder,
         key: target.key,
@@ -1644,8 +1647,8 @@ fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts)
         outputs: Vec::new(),
         outputs_list: None,
         failure_outputs: Vec::new(),
-        inputs: Vec::new(),
-        inputs_file: None,
+        inputs: own.globs,
+        inputs_file: own.file,
         dropped_no_build: false,
         send: None,
         outputs_withheld: false,
@@ -4637,7 +4640,7 @@ fn settle(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) 
 }
 
 /// The target [`settle`] gives, with no input globs of the worktree's own, whose routing declaration is not read; each
-/// sibling carries its own.
+/// sibling carries its own. A commit's stage adds the worktree's own after it ([`stage_inputs`]).
 fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<Target, Here> {
     let Opened {
         place,

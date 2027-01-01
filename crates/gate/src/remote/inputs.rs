@@ -180,13 +180,14 @@ enum Single {
 }
 
 /// The inputs of a single repo's run `asked` names: its initialized submodules' files ([`submodules`]) beside its globs'
-/// files ([`built`]), git found once for both; none, with the lines said, when it has no globs and no submodule file is
-/// carried. [`Unbuilt::Interrupted`] once `go_on` says no or git was interrupted; else why the manifest is not sent,
+/// files ([`built`]), git found once for both; none, with the lines said, when no submodule file is carried and it has no
+/// globs or is a commit's stage (`commit_stage`), whose globbed files are walked only to be named beside a submodule's,
+/// so that the box keeps their copies. [`Unbuilt::Interrupted`] once `go_on` says no or git was interrupted; else why the manifest is not sent,
 /// a set with the submodule files past a cap among them.
-fn single(asked: &Asked<'_>, go_on: impl Fn() -> bool) -> Result<Single, Unbuilt> {
+fn single(asked: &Asked<'_>, commit_stage: bool, go_on: impl Fn() -> bool) -> Result<Single, Unbuilt> {
     let finder = Finder::new(asked.root);
     let carried = submodules(asked, &finder, &go_on)?;
-    if asked.globs.is_empty() && carried.sent.is_empty() {
+    if carried.sent.is_empty() && (asked.globs.is_empty() || commit_stage) {
         return Ok(Single::None(carried.said));
     }
     built(asked, &finder, &carried, &go_on).map(Single::Built)
@@ -1082,8 +1083,8 @@ pub(super) fn run_refused(attempt: &mut Attempt<'_, '_>) -> End {
 }
 
 /// The inputs manifest of `attempt`'s run, its lines logged: its globs' files and its initialized submodules' files
-/// ([`single`]). A run with no input globs and no submodule file carried sends the empty manifest when an earlier run's
-/// input copies are to be removed ([`emptied`]), else none. A sibling pair's run sends each repo's inputs and its
+/// ([`single`]). A run with no submodule file carried that has no input globs, or is a commit's stage, sends the empty
+/// manifest when an earlier run's input copies are to be removed ([`emptied`]), else none. A sibling pair's run sends each repo's inputs and its
 /// initialized submodules' files in its own tree ([`pair_sent`]), to a Windows or a macOS builder alike. A manifest
 /// that cannot be built or is past a cap refuses the route `inputs` before anything is sent.
 pub(super) fn sent(attempt: &mut Attempt<'_, '_>) -> Result<Option<Built>, End> {
@@ -1102,7 +1103,7 @@ pub(super) fn sent(attempt: &mut Attempt<'_, '_>) -> Result<Option<Built>, End> 
         bounds: attempt.git,
         interrupt: call.interrupt,
     };
-    match single(&asked, || attempt.go_on().is_ok()) {
+    match single(&asked, call.commit_stage, || attempt.go_on().is_ok()) {
         Ok(Single::Built(built)) => logged_built(attempt, Ok(built)),
         Ok(Single::None(said)) => {
             for line in &said {
@@ -1148,7 +1149,8 @@ fn empty_built(manifest: Manifest, marking: Marking, trees: Vec<Tree>) -> Result
 /// The inputs manifest of a sibling pair's run ([`built_pair`]): the main repo's tree, its paths prefixed with the leaf
 /// and cached in the work folder's own inputs hash cache, then each sibling's, prefixed with its folder name, its globs
 /// its own repo's, its gate files named for its own work folder key and its hashes in a cache of its own; each tree
-/// with its initialized submodules' files. Its lines are logged; one that cannot be built refuses the route `inputs`.
+/// with its initialized submodules' files. A commit's stage sends none of the main repo's globbed files. Its lines are
+/// logged; one that cannot be built refuses the route `inputs`.
 ///
 /// With no globs in any tree and no submodule file carried in any, its lines logged, it is none, unless the pair
 /// inputs marker ([`v1::pair_inputs_path`]) shows an earlier pair run sent inputs: then the pair's empty manifest is
@@ -1162,7 +1164,7 @@ fn pair_sent(attempt: &mut Attempt<'_, '_>) -> Result<Option<Built>, End> {
         prefix: call.leaf,
         repo: call.repo,
         root: Path::new(call.root),
-        globs: call.inputs,
+        globs: if call.commit_stage { &[] } else { call.inputs },
         key: call.key.to_owned(),
         cache: v1::inputs_hashes_path(call.state_dir, id, call.key),
     }];
@@ -1208,8 +1210,9 @@ fn pair_emptied(attempt: &mut Attempt<'_, '_>, layout: String, trees: &[PairTree
 
 /// The empty inputs manifest of a run with no inputs whose work folder holds input copies an earlier run put, its
 /// carried marker there ([`v1::inputs_carried_path`]): the box's diff, needing nothing, deletes those copies, and
-/// [`send`] removes the marker once it landed. `None` when there is no marker, and for a commit stage, which carries
-/// none of its repo's globs, when the marker stands for globbed copies alone ([`standing`]). A digest that cannot be
+/// [`send`] removes the marker once it landed. `None` when there is no marker, and for a commit stage, which here has no
+/// submodule file and so sends none of its globbed files, when the marker stands for globbed copies alone
+/// ([`standing`]). A digest that cannot be
 /// made refuses the route `inputs`.
 fn emptied(attempt: &mut Attempt<'_, '_>) -> Result<Option<Built>, End> {
     let call = attempt.call;
@@ -2376,7 +2379,7 @@ mod tests {
             bounds: GIT_BOUNDS,
             interrupt: None,
         };
-        single(&asked, go_on)
+        single(&asked, false, go_on)
     }
 
     /// The inputs of `globs` in `root`, its log at `log`, built under `caps`; a run that sends none is a failure.
