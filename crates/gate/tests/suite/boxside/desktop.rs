@@ -2,8 +2,11 @@
 //! builder's desktop lock waited for after it, each refusal's `desktop` tag and exit 75 with no back commits line, the
 //! payloads refused with exit 2, and the command handed to the seam's stand-in helper and run in the run's job.
 
+mod ended_but_listed;
+
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gate_win32::{OpenedJob, StoppableProcess};
 use gate_wire::stamp::unstamped;
@@ -593,6 +596,14 @@ fn recorded(case: &Case, call: &mut BoxCall, name: &str) -> PathBuf {
 /// The system's error for a handle value the helper's table does not hold, as the box says it.
 const INVALID_HANDLE: &str = "The handle is invalid. (os error 6)";
 
+/// Whether the process `pid` created at `created` still runs, judged by its handle with no wait: the process list names
+/// a process for a while after it has ended.
+fn still_runs(pid: u32, created: jiff::Timestamp) -> bool {
+    StoppableProcess::open(pid).expect("the process can be opened").is_some_and(|process| {
+        process.created().expect("its creation time is read") == created && !process.wait(Duration::ZERO).expect("the process can be looked at")
+    })
+}
+
 /// What a run whose stand-in helper recorded to a record left running.
 struct Left {
     /// The pids of the children the stand-in recorded.
@@ -603,14 +614,15 @@ struct Left {
     stand_in: u32,
     /// The stand-in's creation time, as the box recorded it.
     stand_in_created: jiff::Timestamp,
-    /// Whether the stand-in itself still runs: a process at its pid with its creation time.
+    /// Whether the stand-in itself still runs: the process at its pid with its creation time, its handle not signalled.
     stand_in_running: bool,
 }
 
 /// Reads what the run recorded at `record`, the stand-in's pid and creation time and each child's pid, and finds which
 /// of them still run: a child by its pid, the stand-in as its parent and a creation time no earlier than the stand-in's,
-/// the stand-in by its pid and creation time, none of it read from a command line, which a snapshot may not hold. Every
-/// one found is ended before this returns, so a case that fails leaves nothing behind.
+/// the stand-in by its pid and creation time, none of it read from a command line, which a snapshot may not hold. The
+/// process list only finds them: each one's handle is the verdict on whether it still runs ([`still_runs`]). Every one
+/// found running is ended before this returns, so a case that fails leaves nothing behind.
 fn left_by(record: &Path) -> Left {
     let lines = fs::read_to_string(record).expect("the box recorded the stand-in");
     let (stand_in, stand_in_created) = lines
@@ -633,12 +645,14 @@ fn left_by(record: &Path) -> Left {
         .iter()
         .filter(|process| recorded.contains(&process.pid))
         .filter(|process| process.parent_pid == stand_in && process.created.is_some_and(|created| created >= stand_in_created))
+        .filter(|process| process.created.is_some_and(|created| still_runs(process.pid, created)))
         .map(|process| process.pid)
         .collect();
     // The pid and the creation time together, so another case's stand-in at a reused pid is never taken for this one.
     let stand_in_left = snapshot
         .iter()
-        .any(|process| process.pid == stand_in && process.created == Some(stand_in_created));
+        .any(|process| process.pid == stand_in && process.created == Some(stand_in_created))
+        && still_runs(stand_in, stand_in_created);
     for pid in &children {
         if let Ok(Some(process)) = StoppableProcess::open(*pid) {
             let _ = process.terminate(1);

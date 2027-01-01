@@ -174,6 +174,8 @@ The rig needs the case's gate.exe on this PC, but the launcher routes nextest to
 
 A builder run over plain ssh has only a pseudo-console, so a fault that needs a real console (as the box gives a routed command) never shows there. Start such a repro with `CREATE_NEW_CONSOLE`, or route it.
 
+To hold a process that has ended, its handle signalled, in the process list with no load, pin it to one processor and let a `TIME_CRITICAL` thread there wait on its handle and then spin: the signal hands the processor over, so the process's last thread never finishes (`EndedButListed` in the suite's `boxside/desktop/ended_but_listed.rs`). So a process list never proves a process runs: its handle does. To hold a stand-in already started, pin its thread, not the process, whose children would inherit the pinning. GATE-1494 was found that way.
+
 Never suspend a thread during its start-up: it holds the loader lock, and the rig deadlocks itself.
 
 `cdb -pv` plus `llvm-symbolizer --relative-address` reads a hung test's stacks without disturbing it.
