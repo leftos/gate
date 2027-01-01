@@ -628,12 +628,12 @@ fn install(request: &Request<'_>, lockfile: &Lockfile<'_>, key: &str, beat: &Bea
         WaitEnd::Exited { stopped: true, .. } => Installed::Ended(stopped(watched, beat.lock, console)),
         WaitEnd::Exited { code, stopped: false } => {
             let took = started.elapsed();
-            let kept = watched.kept.take();
-            let drained = watched.drained(console);
+            let (kept, drained) = (watched.kept.take(), watched.drained(console));
             end_job(&job, console);
+            Watched::say_kept(drained.as_deref().unwrap_or_default(), console);
             Watched::say_kept(&kept, console);
             match drained {
-                Ok(()) => {
+                Ok(_) => {
                     let place = if key == "." { String::new() } else { format!(" in {}", escaped(key)) };
                     stamping::err(
                         console,

@@ -209,8 +209,9 @@ enum Restored {
 
 /// How the restore's `dotnet`, once started, ended ([`ran`]).
 enum Ran {
-    /// It exited with `code` after `took`, its output drained. `kept` are the lines its wait had to say
-    /// ([`Watched::kept`]), unsaid: its job is ended first, and an `emptied` restore's is [`restore`]'s to end.
+    /// It exited with `code` after `took`, its output drained. `kept` are the line of a leftover process that held its
+    /// output open ([`Watched::drained`]), then the lines its wait had to say ([`Watched::kept`]), all unsaid: its job is
+    /// ended first, and an `emptied` restore's is [`restore`]'s to end.
     Exited { code: u32, took: Duration, kept: Vec<String> },
     /// The box could not wait for it: the status to answer, its line already said.
     Unwatched(u32),
@@ -308,7 +309,7 @@ fn restore(request: &Request<'_>, place: &Path, one: &OneRestore<'_>, beat: &Bea
 }
 
 /// Starts `launch`, the `dotnet` of `one`, in `job` and sees it to its end; `Err` as [`restore`] says. A process it left
-/// in `job` when it exited is ended here, after the line saying it held the output, unless `one` is `emptied`, whose
+/// in `job` when it exited is ended here, before anything says it held the output, unless `one` is `emptied`, whose
 /// job [`restore`] ends and waits for.
 fn ran(launch: &PipedLaunch, one: &OneRestore<'_>, job: &Job, beat: &Beat<'_>, console: &mut Console) -> Result<Ran, String> {
     let started = Instant::now();
@@ -344,7 +345,10 @@ fn ran(launch: &PipedLaunch, one: &OneRestore<'_>, job: &Job, beat: &Beat<'_>, c
             let drained = watched.drained(console);
             end_unless_emptied(one, job, console);
             match drained {
-                Ok(()) => Ran::Exited { code, took, kept },
+                Ok(mut left) => {
+                    left.extend(kept);
+                    Ran::Exited { code, took, kept: left }
+                }
                 Err(status) => {
                     Watched::say_kept(&kept, console);
                     Ran::Ended(status)

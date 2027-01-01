@@ -106,9 +106,10 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
             beat.adjusted.set(ceiling.as_ref().and_then(Ceiling::adjusted_seconds));
             end_what_it_left(job, keep, console);
             // A write that found the client gone while the readers drained: its line said, the command still started.
-            if watched.drained(console).is_err() {
+            let Ok(left) = watched.drained(console) else {
                 return Ok(Ran::Gone);
-            }
+            };
+            Watched::say_kept(&left, console);
             if let Some(ceiling) = &ceiling {
                 ceiling.ended(for_the_run, console);
             }
@@ -414,24 +415,25 @@ impl Watched<'_> {
 
     /// Once the main process exited: drains the readers as [`Forwarders::drain`] does — up to [`DRAIN`], and past it
     /// up to its hang guard for a reader that is only behind. A write to the box's own output that failed meanwhile
-    /// stops the job and answers [`CLOSED_STATUS`]; a leftover process still holding the output open is said, and the
-    /// run goes on.
-    pub(in crate::boxside) fn drained(self, console: &mut Console) -> Result<(), u32> {
+    /// stops the job and answers [`CLOSED_STATUS`]. Else nothing is said, and the answer holds the line of a leftover
+    /// process still holding the output open, empty when none does: the caller says it once the job is ended.
+    pub(in crate::boxside) fn drained(self, console: &mut Console) -> Result<Vec<String>, u32> {
         let drained = self.forwarders.drain(DRAIN);
         if drained.client_gone {
             return Err(closed_connection(self.job, end_for_kill(self.job), console));
         }
-        if !drained.all_ended {
-            stamping::err(console, self.watching.leftover());
-        }
-        Ok(())
+        Ok(if drained.all_ended {
+            Vec::new()
+        } else {
+            vec![self.watching.leftover().to_owned()]
+        })
     }
 
     /// The box's ceiling found the process past a limit: its job is ended first, and once more at once when it still
     /// holds processes or could not be ended ([`end_for_kill`]). Then the readers drain as [`Forwarders::drain`] does — up
     /// to [`DRAIN`], and past it up to its hang guard for a reader that is only behind; how the last ending went, which the
     /// ceiling says. A write to the box's own output that failed meanwhile answers [`CLOSED_STATUS`], and a leftover
-    /// process still holding the output open is said, as [`Watched::drained`] does.
+    /// process still holding the output open is said, the job's endings being over by then.
     pub(in crate::boxside) fn killed(self, console: &mut Console) -> Result<io::Result<Ending>, u32> {
         let ending = end_for_kill(self.job);
         let drained = self.forwarders.drain(DRAIN);
@@ -508,10 +510,11 @@ fn closed_connection(job: &Job, ending: io::Result<Ending>, console: &mut Consol
 mod tests {
     use std::cell::RefCell;
     use std::fs::File;
+    use std::process::Command;
     use std::rc::Rc;
     use std::time::Duration;
 
-    use gate_win32::{Job, NamedEvent, PipedConsole, Running};
+    use gate_win32::{Job, NamedEvent, PipedConsole, Running, system_directory};
 
     use super::{WaitEnd, Watched, Watching};
     use crate::boxside::forward::{ClientGone, Forwarders, OutputLock, Sink};
@@ -589,6 +592,42 @@ mod tests {
         assert!(matches!(end, WaitEnd::Exited { stopped: false, .. }), "git ran to its end, unstopped");
         assert_eq!(notes, Vec::<String>::new());
         assert_eq!(kept.len(), 1, "{kept:?}");
+    }
+
+    /// Starts a `cmd.exe` in a job of its own that exits leaving a `ping` holding its output open: its job, whose close
+    /// ends the `ping`, its process and the readers of its output.
+    #[expect(clippy::expect_used, reason = "a test whose cmd cannot be started must fail loudly")]
+    fn started_leaving_a_ping() -> (Job, Running, Forwarders) {
+        let mut command = Command::new(system_directory().expect("the system folder is read").join("cmd.exe"));
+        command.args(["/c", "start", "/b", "ping", "-n", "600", "127.0.0.1"]);
+        let launch = launch::piped_launch(&command, PipedConsole::Hidden).expect("cmd's launch is built");
+        let job = launch::call_job(false).expect("cmd's job is made");
+        let (suspended, stdout, stderr, _) = launch::launched(&launch, &job, false).expect("cmd is created");
+        let running = suspended.assign_and_resume(&job).expect("cmd runs");
+        let (lock, gone) = (OutputLock::default(), ClientGone::default());
+        let sink = Sink::Own { lock: &lock, gone: &gone };
+        let forwarders = Forwarders::start(stdout, stderr, stamping::forwarded(), sink).expect("cmd's output is read");
+        (job, running, forwarders)
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test whose cmd cannot be waited for must fail loudly")]
+    fn a_drain_past_a_leftover_process_gives_its_line_back_unsaid() {
+        let (job, running, forwarders) = started_leaving_a_ping();
+        assert!(running.wait(Duration::from_secs(600)).expect("cmd is waited for").is_some(), "cmd exits");
+        let watched = Watched {
+            job: &job,
+            running: &running,
+            forwarders,
+            watching: Watching::Restore,
+            kept: RefCell::default(),
+        };
+        let mut console = Console::new();
+
+        let drained = watched.drained(&mut console);
+
+        assert_eq!(console.take_notes(), Vec::<String>::new());
+        assert_eq!(drained, Ok(vec![Watching::Restore.leftover().to_owned()]));
     }
 
     #[test]
