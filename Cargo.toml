@@ -44,9 +44,12 @@ module_name_repetitions = "allow"
 similar_names = "allow"
 
 # Tests build with `--profile test-release`: optimised like release, without the LTO and single
-# codegen unit that make every test rebuild take minutes.
+# codegen unit that make every test rebuild take minutes, and with the checks `release` leaves out, so a
+# test fails on a broken `debug_assert!` or an overflow.
 [profile.test-release]
 inherits = "release"
+debug-assertions = true
+overflow-checks = true
 lto = false
 codegen-units = 16
 incremental = true

@@ -7511,7 +7511,7 @@ The compatibility layer is deleted once no caller uses `-Log`, `-TimeoutSeconds`
 
 ## Crate layout
 
-A virtual Cargo workspace (`resolver = "3"`) with every crate under `crates/`, listed by path. The root copies ops-tower's `[workspace.lints.clippy]` table and its `rustfmt.toml`, so moved code lints and formats as it did.
+A virtual Cargo workspace (`resolver = "3"`) with every crate under `crates/`, listed by path. The root copies ops-tower's `[workspace.lints.clippy]` table and its `rustfmt.toml`, so moved code lints and formats as it did. Its `[profile.test-release]` inherits `release` without LTO and with debug assertions and overflow checks on, so a test fails on a broken `debug_assert!` or an integer overflow that the shipped build would pass over.
 | Crate | Owns | Builds on Linux |
 |---|---|---|
 | `gate-state` | Every file format in the state root (claim, ticket, counts, journal, archive, `remote.json`), their readers and writers, path and object-name rules, journal history and `normalize_command`, the dashboard state ops-tower shows. Moved from ops-tower with its history (GATE-4). | yes; a pure crate |
