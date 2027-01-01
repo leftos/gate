@@ -11,13 +11,19 @@
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
 - [!] GATE-439 Trial routing all of delve-the-dungeon's work, Godot imports and test-all.ps1 included — High · Remote
 - [!] GATE-449 Trial routed commit hooks in delve-the-dungeon and ship the slim pass-through launcher — High · Remote
+- [ ] GATE-1456 Read a repo's outputs and failure outputs from its .gate/routing.toml — High · Remote
+- [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml — High · Remote
+- [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml — High · Remote
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
+- [ ] GATE-1389 Make outputs-from name its folder and open it before an install moves a file — High · Remote
+- [ ] GATE-1439 End a local build without waiting for a routed run's work folder key — High · Remote
+- [ ] GATE-1390 Merge two runs' outputs by snapshot time — High · Remote
+- [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes — High · Remote
+- [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back — High · Remote
 - [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
-- [/] GATE-1363 Offer the Mac mini every test, format and check it can run — High · Remote
 - [!] GATE-1448 Route vs-chromium-mcp's dotnet test to the Windows builder — High · Remote
-- [ ] GATE-1473 Keep a routed Godot run from playing a build older than the tree's last one — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
@@ -182,9 +188,6 @@
 - [ ] GATE-625 Redact the journal's command field and the kill diagnostics' command lines
 - [ ] GATE-626 Journal the rest of where a run's time went: phase bytes, nested gates, ready time
 - [ ] GATE-627 Read a repo's routing settings from its tracked .gate/, not remote.json
-  - [ ] GATE-1456 Read a repo's outputs and failure outputs from its .gate/routing.toml
-  - [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml
-  - [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml
 - [ ] GATE-633 Give a commit hook gate's heavy fallback build its durations
 - [ ] GATE-639 Test the macOS snapshot from a subfolder and list the repo once per decision
 - [ ] GATE-640 Refuse a macOS builder root holding ':' when remote.json is read
@@ -330,11 +333,6 @@
 - [ ] GATE-1240 Check the drain barrier before each removal of the box age prune's passes
 - [ ] GATE-1242 Place a merged cargo build key after a multi-line value, and handle CRLF configs on macOS
 - [ ] GATE-1262 Give lanes to routed runs that bring outputs back
-  - [ ] GATE-1389 Make outputs-from name its folder and open it before an install moves a file
-    - [ ] GATE-1439 End a local build without waiting for a routed run's work folder key
-  - [ ] GATE-1390 Merge two runs' outputs by snapshot time
-  - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes
-  - [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back
 - [!] GATE-1334 Give the Test-capable Unreal 5.9 a place on the Windows builder that a routed run can choose
 - [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
@@ -351,6 +349,8 @@
   - [ ] GATE-1453 Start the Unix box's watch before it writes about the started command
 - [ ] GATE-1460 Keep a commit stage from removing globbed inputs in a repo with submodules
 - [ ] GATE-1462 Hold --no-build runs after builds whose configuration the nothing-back record cannot tell
+- [ ] GATE-1475 Make clippy pass on Rust 1.99 and bring the builders to it
+- [ ] GATE-1476 Start the real git.exe in place of Git's launcher
 
 ## Cutover sweep
 
@@ -370,8 +370,7 @@
 - [ ] GATE-1013 Close the install.ps1 toolchain check's leftover gaps: rustc beside rustup, toolchain overrides, test PATH shims
 - [ ] GATE-1014 Close the macOS builder prep's leftover gaps: root-side home reads, sshd -T re-read, tailscale ownership
 - [ ] GATE-1015 Close the Windows builder prep's leftover gaps: Public fallback at reboot, stock ssh rule after a late OpenSSH install
-- [ ] GATE-1471 Say a run's CPU time and process count, and each process's CPU time
-- [ ] GATE-1472 Name the refusing builder, an unreadable marker folder and a hold's remaining runs in the dashboard state
+- [ ] GATE-1474 Cover the Godot build mark's rare misses
 
 ## Backlog
 
@@ -519,7 +518,9 @@
 - [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
 - [ ] GATE-1446 Stop reading -s as a package source in the cross build of dotnet build
 - [ ] GATE-1463 Tell a refused critical run apart in the local-run watch's report
-- [ ] GATE-1468 Profile the test suite and apply the shared testing rules
+- [ ] GATE-1479 End a command whose gate was killed before it resumed it
+- [ ] GATE-1480 Follow the two testing conventions the suite does not meet yet
+- [ ] GATE-1481 Say when gate csharp format's file is compiled by no project it opens
 
 ## Design files
 
