@@ -31,9 +31,7 @@ use crate::worktree_record;
 
 use super::ask_again::AskAgain;
 
-use super::builder_wait::{
-    Behind, Emptying, HoldEnd, HoldSite, HoldTimes, Holds, SlotWait, Starts, after_waits, box_line, kept_off, may_wait_for_push, never_called,
-};
+use super::builder_wait::{Behind, Emptying, HoldSite, HoldTimes, Holds, SlotWait, Starts, after_waits, box_line, may_wait_for_push, never_called};
 use super::commit_stage::{HandOver, StageClock};
 use super::key_wait::{Figures, KeyTaken, Lane, Locks, desktop_run, locked_desktop_run, slot_wait_left};
 use super::no_build_record::HereWords;
@@ -41,6 +39,8 @@ use super::program::Plan;
 use super::restore_hints::{HintCheck, command_failed, restore_candidate, stale_lines};
 use super::take::{Attempt, LeftHeld, TakeBounds, Taking};
 use super::{BuilderCall, Ended, GATE_FAILED, Pass, Passing, Run, unicode_words};
+
+mod past_hold;
 
 impl Figures {
     /// The figures of a run that takes no slot of its own: its `ceiling`'s floor, and no p90.
@@ -263,6 +263,8 @@ pub(super) struct Walk {
     /// Whether the builder the walk is on holds the claim of a run that holds a builder while its other work ends: the run
     /// then never leaves it ([`Emptying`]).
     stays: bool,
+    /// The aliases of the held builders the log says the run lined up for others beside ([`Run::past_hold`]).
+    noted_held: HashSet<String>,
     /// The runs of the builders a critical run's hold kept the run off, which it goes back to in turn once no other is left.
     held: Vec<RemoteRun>,
     /// Whether the run went back to one of them: it then waits at each in place, looking for no other builder.
@@ -343,6 +345,7 @@ impl Walk {
             figures: None,
             took: Duration::ZERO,
             stays: false,
+            noted_held: HashSet::new(),
             held: Vec::new(),
             returned: false,
             kept: Kept::default(),
@@ -844,61 +847,6 @@ impl<'r> Run<'r> {
         self.call_builder(&current, hold, calling, console)
     }
 
-    /// Keeps the routed run `first` off the builder the `walk` goes to while a critical run of this PC holds it, before the
-    /// run queues for its pool, so with no remote slot: `None` once no marker stands there. Else how the attempt ends:
-    /// refused `critical`, never having called the builder, when the run goes elsewhere or may wait no longer; not run,
-    /// once it waited behind holds for as long as it may ([`Run::held_out`]); or a Ctrl+C.
-    fn past_hold(&mut self, first: &RemoteRun, walk: &mut Walk, console: &mut Console) -> Option<Attempt> {
-        let current = walk.current.as_deref().unwrap_or(first).clone();
-        let id = current.builder.id.as_deref();
-        let measuring = drain::measuring_now(&self.root.path, id, console, &mut drain::ProbeSaid::default())?;
-        walk.tried.insert(current.builder.alias.clone());
-        let Some(goes) = self.goes_elsewhere(first, walk, console) else {
-            return Some(Attempt::Done(Remotely::Ended(self.interrupted_before_start(console))));
-        };
-        if goes {
-            return Some(Attempt::refused(FallbackReason::Critical, kept_off(&measuring), None));
-        }
-        self.parked(&current, walk, kept_off(&measuring), console)
-    }
-
-    /// Waits with no remote slot for the critical run of this PC that keeps the run off its builder `current`, as `first` says,
-    /// for what the run has left of the time it may; how the attempt ends as [`Run::past_hold`] says, `None` once no marker
-    /// stands. The run has the budget it kept given back first ([`Run::give_back`]).
-    fn parked(&mut self, current: &RemoteRun, walk: &mut Walk, first: RemoteOutcome, console: &mut Console) -> Option<Attempt> {
-        self.give_back(current, walk);
-        let left = self.hold_left(current, walk);
-        if left.is_zero() {
-            return Some(self.hold_spent(current, walk.behind, first, console));
-        }
-        let site = HoldSite {
-            state: &self.root.path,
-            id: current.builder.id.as_deref(),
-            alias: &current.builder.alias,
-            session: &walk.session,
-            interrupt: self.host.interrupt,
-        };
-        let mut holds = self.holds(site, (self.is_desktop(current), false), &mut walk.behind);
-        let begun = Instant::now();
-        let ended = holds.wait(None, first, left, console);
-        walk.waited += holds.count(begun.elapsed());
-        match ended {
-            None => Some(Attempt::Done(Remotely::Ended(self.interrupted_before_start(console)))),
-            Some(HoldEnd::Spent(outcome)) => Some(self.hold_spent(current, walk.behind, outcome, console)),
-            Some(HoldEnd::Refused(outcome) | HoldEnd::Again(outcome)) => Some(Attempt::refused(FallbackReason::Critical, outcome, None)),
-            Some(HoldEnd::Gone | HoldEnd::Polled) => None,
-        }
-    }
-
-    /// How the attempt on `current` ends once the run, still kept off it as `outcome` says, may wait no longer: not run when it
-    /// waited `behind` holds for as long as it may ([`Run::held_out`]), else refused `critical`, its remote budget spent.
-    fn hold_spent(&mut self, current: &RemoteRun, behind: Duration, outcome: RemoteOutcome, console: &mut Console) -> Attempt {
-        if self.held_out(current, behind) {
-            return Attempt::Done(self.held_too_long(console));
-        }
-        Attempt::refused(FallbackReason::Critical, outcome, None)
-    }
-
     /// The waits of the run behind the holds of the builder at `site`, a `desktop` run or not, going `elsewhere` or not, the
     /// time waited so far `behind` them.
     fn holds<'w>(&self, site: HoldSite<'w>, (desktop, elsewhere): (bool, bool), behind: &'w mut Duration) -> Holds<'w> {
@@ -1038,8 +986,8 @@ impl<'r> Run<'r> {
     /// then calls the client ([`Run::call_builder`]). The wait
     /// lists every untried capable builder's pool beside that one's, whatever room either has
     /// ([`Run::listed_runs`]), building their runs before the budget's clock starts, and the run goes to whichever
-    /// builder's slot it takes first ([`Run::take_over`]). A builder a critical run of this PC holds is not queued for, and a
-    /// wait left once one holds every listed builder starts again ([`Run::past_hold`]). A full pool is a refusal; a
+    /// builder's slot it takes first ([`Run::take_over`]). A builder a critical run of this PC holds is queued for only beside
+    /// one none holds, and a wait left once one holds every listed builder starts again ([`Run::past_hold`]). A full pool is a refusal; a
     /// several-pool wait that ran out leaves
     /// every builder it listed tried. A Ctrl+C ends the run here, with the remote slot released: one raised before the
     /// call, or during it over a refusal.
@@ -1085,8 +1033,9 @@ impl<'r> Run<'r> {
         SlotTake::Took(figures)
     }
 
-    /// The queueing of [`Run::slot_taken`], started again whenever a critical run of this PC came to hold every builder it
-    /// listed: how the wait ended, the index of the pool it took a slot of, and the runs of the builders listed beside the
+    /// The queueing of [`Run::slot_taken`], in one line for the builder the `walk` is on, held or not, and every other one it
+    /// lists, started again whenever a critical run of this PC came to hold them all, which has it wait that hold out first
+    /// ([`Run::past_hold`]): how the wait ended, the index of the pool it took a slot of, and the runs of the builders listed beside the
     /// one the `walk` is on.
     ///
     /// # Errors
@@ -1171,13 +1120,13 @@ impl<'r> Run<'r> {
 
     /// The other capable builders the wait of this attempt lists after the builder the `walk` goes to, in rank order, each
     /// one's run built: every untried builder of the routed run `first` that builds ([`Run::untried_runs`]), whatever room
-    /// its pool or the pool of the builder it goes to has, as the run waits in one line for them all and each pass of the
-    /// wait chooses among the slots left then; none for a pinned run, a light run a critical request sent here and a run with
-    /// nothing left of its remote budget `left`. The pool of a builder a critical run of this PC holds is listed too: the
-    /// wait passes it over until the hold ends, and does not count the time. But a run that holds a builder itself lets a
-    /// turn pass once that marker is gone ([`wait::HOLD_TURN`]) and would take a slot before it, so it
-    /// lists no such pool. The runs built stay built for the walk, none counted tried. `None` when a Ctrl+C ended the walk as
-    /// they were built.
+    /// its pool or the pool of the builder it goes to has, and though a hold stands for that one, as the run waits in one
+    /// line for them all and each pass of the wait chooses among the slots left then; none for a pinned run, a light run a
+    /// critical request sent here and a run with nothing left of its remote budget `left`. The pool of a builder a critical
+    /// run of this PC holds is listed too: the wait passes it over until the hold ends, and does not count the time. But a
+    /// run that holds a builder itself lets a turn pass once that marker is gone ([`wait::HOLD_TURN`]) and would take a slot
+    /// before it, so it lists no such pool. The runs built stay built for the walk, none counted tried. `None` when a Ctrl+C
+    /// ended the walk as they were built.
     fn listed_runs(&self, first: &RemoteRun, walk: &mut Walk, left: Duration, console: &mut Console) -> Option<Vec<RemoteRun>> {
         if left.is_zero() || self.request.builder.is_some() || self.rerouted_for.is_some() {
             return Some(Vec::new());

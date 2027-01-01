@@ -1270,7 +1270,9 @@ The lines of a run that starts its command:
 
   The record is not dropped on `version`, `tools` or `inputs`: that would re-warm every worktree after each `gate push` for nothing, since the preflight's `.warm` check catches a folder that really went cold. A removal that fails says `gate: cannot remove the warm-up record <path>: <error>` before that hint.
 
-  A run kept off a builder by a measuring marker says `gate: not trying <host>: held for a measuring run of <repo>` when it goes to another, with no `; trying` ending; one the box refused says `gate: remote <host> critical; trying <next>`.
+  A run kept off a builder by a measuring marker says `gate: not trying <host>: held for a measuring run of <repo>`. One that queues for that builder and others in one line says it once a builder, in the log only.
+
+  One that goes to another without such a line (a run that holds a builder itself, a light run a critical request sent to a builder, one at a builder asked again) says it on stderr too, with no `; trying` ending, and one whose remote budget is spent says it with `; running here`. One the box refused says `gate: remote <host> critical; trying <next>`.
 
   A run that waits for a hold says `gate: waiting for <alias>: held for a measuring run of <repo>` once, then `gate: still waiting for <alias>: held for a measuring run of <repo> (<s> s)` each heartbeat, ` of <repo>` left out when nothing names it. One that waited 90 min behind holds says `gate: not run: the builder was held for measuring runs for 90 minutes` and exits 1.
 
@@ -1914,11 +1916,15 @@ While the builder answers `going` (or `full`) the run stays on that builder, pol
 
 **This PC's other runs.** A critical run holds a measuring marker for its builder ([Files](#files)) from before its first call to the end of its attempt there, but not while it waits behind another's. A run bound for a builder that another's marker stands for makes no call to it. A run the box refuses `critical` (a measurement of another PC) is held back the same way.
 
-A held-back run tries its other untried builders first, in score order, even when the held builder's pool has room. With none left it goes back to the held ones in that order and waits in place, keeping its work folder's key and, when it had one, its remote slot; a pinned run waits on its builder, an `--os` run on builders of that OS. It never runs here because of the hold.
+A run bound for a held builder, free to go elsewhere and with no remote slot yet, queues for that builder and its untried ones in one line ([Slots](#taking-a-slot)): the held pool is passed over while its hold stands, so the run takes the first slot that frees on any of them, the held builder's included once its hold ends, and journals no `fallback`.
+
+With every one of them held it waits out its current builder's hold in place, then queues. A run that holds a builder itself, a light run a critical request sent to a builder, one at a builder asked again and one with nothing left of its remote budget queue in no such line.
+
+Such a run, and one the box refused `critical`, tries its other untried builders first, in score order, even when the held builder's pool has room. With none left it goes back to the held ones in that order and waits in place, keeping its work folder's key and, when it had one, its remote slot; a pinned run waits on its builder, an `--os` run on builders of that OS. It never runs here because of the hold.
 
 While a marker of this PC stands the waiting run only watches it, every second; with none it polls the builder's preflight every 30 s. It holds a hold-wait marker and no drain marker. A critical run that waited behind another's marker lets 10 s pass after it goes, so the runs waiting there go first. A queued run whose listed builders are all held leaves the pool's queue and waits the same way.
 
-A run's wait lists the pools of held builders too, passes them over while their hold stands and takes the first slot it may on any listed pool; a run that holds a builder itself lists none of them. A run that comes to wait at a held builder has the remote budget back that it began its earlier attempts with, once for each time it was refused elsewhere, so it can still wait for a slot there when the hold ends.
+A run's wait lists the pools of held builders too, passes them over while their hold stands and takes the first slot it may on any listed pool; a run that holds a builder itself lists none of them. A run that comes to wait at a held builder, or queues for one beside others, has the remote budget back that it began its earlier attempts with, once for each time it was refused elsewhere, so it can still wait for a slot there when the hold ends.
 
 A run waits behind holds at most 90 min in all (`--test-hold-wait-ms`), then ends as not run, exit 1. Time a hold stands is left out of the bounds of other waits: the key wait and the desktop queue's (a hold of any builder) and the pool wait (a hold of a listed builder), which goes on from where it was when the hold ends.
 
@@ -3103,15 +3109,19 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
 
   Free slots, in these rules and in what the run says of them, are those left for this run: the slots of the builder's remote pool on this PC that no gate holds, probed as the wait probes them and never taken, less the live tickets queued ahead there, never below 0, with no box call before the pick. A builder has room when that is above 0 and is full otherwise, and a full one ranks after every builder with room, however much faster it is.
 
+  A builder a critical run of this PC holds ([A critical run's hold](#a-critical-runs-hold-of-a-builder)) has no free slot left, but for a run that holds a builder itself.
+
   **The line's wait.** Only the light-gate compare (below) counts a wait, one for all the builders the run may still go to, and only when each of them is full and a builder has a duration. It is `(ahead + 1 - free) / R`, never below 0: `ahead` the live tickets queued ahead in any of their pools, a ticket in several counted once, `free` the slots of all those pools that no gate holds, and `R` the slot releases a second the pools are expected to make together.
+
+  The pool of a builder a critical run of this PC holds adds no free slot and no release.
 
   `R` is the sum over the pools' busy slots of `1 / max(p50, elapsed, 0.5)`, from each holder's live claim, plus `free / d`, `d` the run's learned duration on the builder it is compared with (at least 0.5 s). A holder with no usual time, or whose claim is not there or cannot be read, counts as a `p50` of 60 s, and so does a run with no learned duration as `d`. So one holder past its usual never makes a full pool look free, and one without history never makes it look far away.
 
-  The wait is the 5 min (300 s) remote wait limit when a pool has a slot that cannot be probed, or a busy one while the claims folder cannot be listed, or when the pools release nothing, so an unknown pool never reads as free.
+  The wait is the 5 min (300 s) remote wait limit when a pool has a slot that cannot be probed, or a busy one while the claims folder cannot be listed, or when the pools release nothing (every builder held among them), so an unknown pool never reads as free.
 
   With nothing known (no free-slot difference, no duration, no record) file order decides. The figures are read once, at the decision, and the run says them in the `gate: balanced to` line and journals them as the release's `balanced` ([Journal](#journal)); no duration or record is read again. Each pass of the run's wait ranks the listed builders again from them with the slots left then ([Slots](#taking-a-slot)), and a builder that refuses the run is followed by the failover below.
 
-  A light run rerouted by a critical request and `gate warm` keep file order and read no figures; a later candidate rebuilt at the failover reads none either, and keeps its place in the scored order. Problem lines the figure read meets (a pool that cannot be probed or read) go to the run's log, once each.
+  A light run rerouted by a critical request and `gate warm` keep file order and read no figures; a later candidate rebuilt at the failover reads none either, and keeps its place in the scored order. Problem lines the figure read meets (a pool that cannot be probed or read, `gate: cannot read the measuring marker {path}: {error}`, `gate: cannot probe the measuring markers in {folder}: {error}`) go to the run's log, once each.
 
   A command matching a `.gate/desktop.toml` pattern is never picked by a `macos` entry unless the run is given `--desktop hidden` (with no other builder left it is refused, Output lines), nor is any command of a change that touches a `.gate/windows.toml` path or cannot be told to.
 

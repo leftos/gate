@@ -14,7 +14,8 @@
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BuilderFigures {
     /// How many of the builder's remote slots on this PC are left for this run: the free ones less the live tickets ahead
-    /// of it there, never below 0. The builder has room for the run when this is above 0, and is full otherwise.
+    /// of it there, never below 0; 0 for a builder a critical run of this PC holds, but for a run that holds a builder
+    /// itself. The builder has room for the run when this is above 0, and is full otherwise.
     pub free_slots: u32,
     /// The learned duration, in seconds, of this command on the builder; `None` when it has none.
     pub duration: Option<f64>,

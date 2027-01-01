@@ -24,7 +24,7 @@ Taking, waiting for and releasing a slot, the critical drain, nested gates and c
 
 ### `gate`
 
-  Among the binary's modules are `slots.rs` (`ThisGate`, the gate's identity built once and shared with the journal; the pool, liveness, take, claim, wake and deletes, the beside mutex and the lend marker `LendMarker`), `wait.rs` (the wait loop and its lines, the barrier of a critical request ahead, the light gates beside it counted against the beside allowance, the lend of a light parent's slot and the writing of the pause marker, over `Waiter`, the wake event, ticket, sleep and heartbeat that `Wait` and the critical `MachineWait` share).
+  Among the binary's modules are `slots.rs` (`ThisGate`, the gate's identity built once and shared with the journal; the pool, liveness, take, claim, wake and deletes, the beside mutex and the lend marker `LendMarker`), `wait.rs` (the wait loop and its lines, the barrier of a critical request ahead, the light gates beside it counted against the beside allowance, the lend of a light parent's slot and the writing of the pause marker, over `Waiter`, the wake event, ticket, sleep and heartbeat that `Wait` and the critical `MachineWait` share), `wait/held_pools.rs` (`decision_pools`, the remote pools as a routing decision reads them, where a builder a measuring run holds has no room).
 
   Beside them are also `acquire.rs` (`try_slot` and the abandoned-take line), `journal.rs` (`RunJournal`, the run's journal lines, and `write_then`, which runs a step in the hold of a line's journal mutex) and `durations.rs` (`RunDurations`: the run's durations key, the expected-time line, the filing of its release in the durations store and the store's rebuild, over the `gate-state` library).
 

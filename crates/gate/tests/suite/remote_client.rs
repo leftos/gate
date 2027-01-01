@@ -16643,20 +16643,25 @@ fn measured(case: &Case, host: &str) -> fs::File {
     held.expect("the marker can be held")
 }
 
-/// A commit's stage whose first builder a measuring run holds goes to the next; with both held it waits its short budget
-/// and runs its hooks here.
+/// A commit's stage whose first builder a measuring run holds goes to the other first, and to the held one once that
+/// refused it; with both held it waits at the first. Either way it waits its short budget and runs its hooks here.
 #[test]
 fn a_critical_hold_sends_a_commit_stage_to_the_next_builder_then_here() {
-    for (name, held) in [
-        ("client-stage-held-elsewhere", &[STAGE_FIRST][..]),
-        ("client-stage-held-here", &[STAGE_FIRST, HOST]),
+    let first = "gate: not trying win-2: held for a measuring run of measured";
+    let (first_here, second_here) = (
+        format!("{first}; running here"),
+        "gate: not trying builder: held for a measuring run of measured; running here",
+    );
+    for (name, held, not_tried) in [
+        ("client-stage-held-elsewhere", &[STAGE_FIRST][..], &[first_here.as_str()][..]),
+        ("client-stage-held-here", &[STAGE_FIRST, HOST], &[first, second_here]),
     ] {
         let mut markers = Vec::new();
         let (outcome, sent) = two_builder_stage_on(name, &[], ("200", |case| markers.extend(held.iter().map(|host| measured(case, host)))));
         drop(markers);
 
-        let passed = "gate: not trying win-2: held for a measuring run of measured";
-        assert!(outcome.stderr.lines().any(|line| line == passed), "{outcome:?}");
+        let said: Vec<&str> = outcome.stderr.lines().filter(|line| line.starts_with("gate: not trying ")).collect();
+        assert_eq!(said, not_tried, "said only once the stage's budget is spent: {outcome:?}");
         assert_eq!(sent.is_some(), held.len() == 1, "{outcome:?}");
         let waits = lines_holding(&outcome.stderr, "gate: waiting for win-2: held for a measuring run of measured");
         assert!(waits >= 1 && !outcome.stderr.contains("not run"), "{outcome:?}");

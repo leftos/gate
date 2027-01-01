@@ -180,7 +180,7 @@ pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/<name>.log --timeout <at mos
 - The repo opts in: the command matches a pattern of the top-level `critical` table of `remote.json` **and** an ordinary pattern of that builder. Add one with `gate remote add critical <repo> "<pattern>"`.
 - Build with an ordinary run on that builder first: the 10 minutes cover the checkout and any build.
 - The log says the builder's load just before and just after the command.
-- Meanwhile other runs use another builder or wait for the hold to end, at most 90 minutes in all; a commit's checks wait up to 60 s, then run on this PC.
+- Meanwhile other runs use another builder, or take a slot on the held one once the hold ends, at most 90 minutes behind holds in all; a commit's checks wait up to 60 s, then run on this PC.
 
 The full behaviour is [design.md, A critical run's hold of a builder](https://github.com/leftos/gate/blob/main/docs/design.md#a-critical-runs-hold-of-a-builder).
 

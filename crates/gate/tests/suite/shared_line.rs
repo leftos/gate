@@ -9,12 +9,13 @@ use gate_state::{KernelObject, PoolId, StateRoot};
 use gate_win32::{NamedMutex, OwnedMutexGuard};
 use serde_json::{Value, json};
 
+use crate::critical_builder::measuring;
 use crate::remote_client::{CLIENT_IGNORED, Tuned, client_gate_tuned, write};
 use crate::routing::{
     HOST, SLOT_FIRST, balance_case, counted_on, has_line_once, let_go, names, own, release_of, routed_words, several_pool_holder, stub, took_on,
     trial_case,
 };
-use crate::support::{Case, DenyEntry, Running, allow_breakaway, finish, git, hold_folder_mutex, shown, ssh_steps, start};
+use crate::support::{Case, DenyEntry, Running, allow_breakaway, finish, git, hold_folder_mutex, log_texts, shown, ssh_steps, start};
 
 /// The command of every run here.
 const COMMAND: [&str; 3] = [r".\tool.exe", "out", "ran there"];
@@ -91,24 +92,35 @@ fn a_run_whose_pick_filled_since_its_decision_takes_the_other_builder_at_once() 
     );
 }
 
-/// The ticket of a run of `case` given `extra` that took a slot at once. Nothing in the tickets folder can be deleted or
-/// renamed meanwhile, so the file the gate writes beside its ticket, before it moves it there, stays with the whole text.
-fn ticket_of_a_run(case: &Case, extra: &[&str]) -> Value {
+/// Keeps every file the gates of `case` write in the tickets folder there until it is dropped: none can be deleted or
+/// renamed, so the file a gate writes beside its ticket, before it moves it there, stays with the whole text.
+fn keep_tickets(case: &Case) -> DenyEntry {
     let waiting = case.root().join("waiting");
     fs::create_dir_all(&waiting).expect("the waiting folder can be made");
-    let denied = DenyEntry::new(&waiting, "(OI)(CI)(DE,DC)");
-    let steps = shown(&stub(case, &["status 0"]));
-    let outcome = finish(case.gate(&routed_words("out.log", &steps, extra, &COMMAND)));
-    assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert!(!outcome.stderr.contains("gate: waiting for a remote slot"), "{outcome:?}");
-    let written: Vec<Value> = fs::read_dir(&waiting)
+    DenyEntry::new(&waiting, "(OI)(CI)(DE,DC)")
+}
+
+/// The one ticket kept in the tickets folder of `case` ([`keep_tickets`]).
+fn kept_ticket(case: &Case) -> Value {
+    let written: Vec<Value> = fs::read_dir(case.root().join("waiting"))
         .expect("the waiting folder lists")
         .map(|entry| fs::read_to_string(entry.expect("an entry can be read").path()).expect("the ticket can be read"))
         .map(|text| serde_json::from_str(&text).expect("the ticket is JSON"))
         .collect();
-    drop(denied);
     assert_eq!(written.len(), 1, "one ticket for the whole wait: {written:#?}");
     written.into_iter().next().expect("there is one ticket")
+}
+
+/// The ticket of a run of `case` given `extra` that took a slot at once.
+fn ticket_of_a_run(case: &Case, extra: &[&str]) -> Value {
+    let denied = keep_tickets(case);
+    let steps = shown(&stub(case, &["status 0"]));
+    let outcome = finish(case.gate(&routed_words("out.log", &steps, extra, &COMMAND)));
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(!outcome.stderr.contains("gate: waiting for a remote slot"), "{outcome:?}");
+    let ticket = kept_ticket(case);
+    drop(denied);
+    ticket
 }
 
 #[test]
@@ -188,4 +200,66 @@ fn a_trial_the_run_missed_by_taking_another_builder_s_slot_counts_nowhere() {
         [(0, 5)],
         "nor on the one that ran it, whose cold run is no sample"
     );
+}
+
+#[test]
+fn a_run_whose_pick_came_to_be_held_since_its_decision_lines_up_for_both_builders() {
+    let case = balance_case("shared-line-held-since");
+    let (run, folder) = decided(&case);
+    let pid = run.id();
+    let denied = keep_tickets(&case);
+    let marker = measuring(&case, SLOT_FIRST);
+    drop(folder);
+    let outcome = run.finish();
+    drop(marker);
+    let ticket = kept_ticket(&case);
+    drop(denied);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(ticket["pool"], json!(gate_router::builder_id(SLOT_FIRST)), "{ticket}");
+    assert_eq!(ticket["alsoPools"], json!(["host"]), "{ticket}");
+    let own = own(&case, pid);
+    assert_eq!(names(&own), ["queue", "take", "release"], "no fallback: {own:#?}");
+    assert_eq!(took_on(&case, pid), [HOST], "{outcome:?}");
+    let passes = format!("gate: not trying {SLOT_FIRST}: held for a measuring run of measured");
+    assert!(!outcome.stderr.contains(&passes), "{outcome:?}");
+    assert!(has_line_once(&log_texts(&case.folder().join("out.log")), &passes), "{outcome:?}");
+}
+
+#[test]
+fn a_run_behind_a_hold_and_a_full_pool_takes_the_held_builder_once_its_hold_ends_first() {
+    let case = balance_case("shared-line-hold-ends");
+    let host_go = case.folder().join("host-go");
+    let host = several_pool_holder(&case, "host.log", r".\tool.exe", &["--builder", HOST], &host_go);
+    let marker = measuring(&case, SLOT_FIRST);
+    let steps = shown(&stub(&case, &["status 0"]));
+    let extra = ["--test-remote-wait-ms", "3600000", "--test-poll-ms", "20"];
+    let run = case.start(&routed_words("out.log", &steps, &extra, &COMMAND));
+    let pid = run.id();
+    run.wait_for_stderr(&format!("gate: waiting for a remote slot on {SLOT_FIRST} or {HOST} (1 busy"));
+    drop(marker);
+    let outcome = run.finish();
+    let_go(&host_go);
+    assert_eq!(host.finish().code, Some(0));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(names(&own(&case, pid)), ["queue", "take", "release"], "{outcome:?}");
+    assert_eq!(took_on(&case, pid), [SLOT_FIRST], "{outcome:?}");
+}
+
+#[test]
+fn a_run_that_starts_while_its_first_builder_is_held_is_balanced_to_the_other() {
+    let case = balance_case("shared-line-held-start");
+    let marker = measuring(&case, SLOT_FIRST);
+    let steps = shown(&stub(&case, &["status 0"]));
+    let run = case.start(&routed_words("out.log", &steps, &[], &COMMAND));
+    let pid = run.id();
+    let outcome = run.finish();
+    drop(marker);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(names(&own(&case, pid)), ["queue", "take", "release"], "{outcome:?}");
+    assert_eq!(took_on(&case, pid), [HOST], "{outcome:?}");
+    assert_eq!(release_of(&case, pid)["balanced"][0]["builder"], HOST, "{outcome:?}");
+    assert!(!outcome.stderr.contains("held for a measuring run"), "{outcome:?}");
 }

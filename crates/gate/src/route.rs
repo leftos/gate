@@ -1660,6 +1660,8 @@ pub(crate) struct FigureReader<'a> {
     command: Option<String>,
     /// Whether the run is a critical gate's, which its durations key.
     critical: bool,
+    /// Whether the run holds a builder itself, and so leaves one another run holds only as it comes to it.
+    holds_builder: bool,
     /// The histories of `command` here and on every builder, as this reader's first read of the durations store found them,
     /// kept for every later ask of the decision; `None` when the store is missing, not current or cannot be read.
     store: OnceCell<Option<DurationStore>>,
@@ -1700,6 +1702,7 @@ impl<'a> FigureReader<'a> {
             gate,
             command: gate.journal_identity().ok().map(|identity| identity.command),
             critical: matches!(request.slot, Slot::Critical),
+            holds_builder: request.holds_builder(),
             store: OnceCell::new(),
             pools: RefCell::new(Vec::new()),
         }
@@ -1727,7 +1730,8 @@ impl<'a> FigureReader<'a> {
     /// The figures of each of `builders`, in order, for the run of the worktree at `place`: the slots of
     /// each builder's remote pool on this PC left for it, the free ones less the live tickets ahead ([`PoolNow::room`]), read
     /// now ([`wait::pools_now`], every pool probed before the other gates' tickets and claims are read once for all of them)
-    /// and kept for the line's wait ([`FigureReader::line_wait`]), the run's learned duration, cold gap and run count
+    /// and kept for the line's wait ([`FigureReader::line_wait`]), none left of a builder a critical run of this PC holds
+    /// ([`wait::decision_pools`]) but for a run that holds a builder itself, the run's learned duration, cold gap and run count
     /// on it ([`durations::builder_durations`], from the decision's one read of the store), and whether the worktree
     /// record of the run's work-folder key lists it among the builders holding a work folder; none is listed when there
     /// is no record or it cannot be read. Each problem in reading the pools is kept once among `notes`, for the log.
@@ -1739,7 +1743,11 @@ impl<'a> FigureReader<'a> {
         let mut survey = Survey::new(self.gate);
         let mut problems = Vec::new();
         let pools: Vec<BuilderPool> = builders.iter().map(|builder| BuilderPool::of(builder)).collect();
-        let now = wait::pools_now(self.root, &pools, &mut survey, &mut problems);
+        let now = if self.holds_builder {
+            wait::pools_now(self.root, &pools, &mut survey, &mut problems)
+        } else {
+            wait::decision_pools(self.root, &pools, &mut survey, &mut problems)
+        };
         notes.borrow_mut().extend(problems);
         let figures = builders
             .iter()

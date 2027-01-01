@@ -682,11 +682,10 @@ fn a_run_whose_builder_a_measuring_run_holds_goes_to_an_untried_one_with_no_call
         drop(marker);
 
         assert_ran_there(&outcome);
-        assert!(has_line_once(&outcome.stderr, &passes_line(MAC)), "{kind:?}: {outcome:?}");
+        assert!(!outcome.stderr.contains(&passes_line(MAC)), "{kind:?}: {outcome:?}");
         assert_eq!(verbs(&counted(&case)), [("run", SECOND_MAC)], "{kind:?}");
         let own = own(&case, pid);
-        assert_eq!(names(&own), ["queue", "fallback", "take", "release"], "{kind:?}: {own:#?}");
-        assert_eq!(own[1]["reason"], "critical", "{own:#?}");
+        assert_eq!(names(&own), ["queue", "take", "release"], "{kind:?}: {own:#?}");
     }
 }
 
@@ -1336,11 +1335,14 @@ fn an_os_critical_run_whose_builder_a_marker_holds_goes_to_the_next() {
     let case = critical_case("critical-hold-critical-os");
     let marker = measuring(&case, MAC);
     let counting = counting(&case);
-    let outcome = holding(&case, &runs_there(&counting), &["--os", "macos"]).finish();
+    let running = holding(&case, &runs_there(&counting), &["--os", "macos"]);
+    let pid = running.id();
+    let outcome = running.finish();
     drop(marker);
 
     assert_ran_there(&outcome);
     assert!(has_line_once(&outcome.stderr, &passes_line(MAC)), "{outcome:?}");
+    assert_eq!(fallbacks(&own(&case, pid)), ["critical"], "{outcome:?}");
     assert_eq!(verbs(&counted(&case)), [("run", SECOND_MAC)]);
 }
 

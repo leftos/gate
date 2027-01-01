@@ -26,6 +26,9 @@ use crate::remote::drain;
 use crate::resolve::ResolvedRoot;
 use crate::slots::{self, BesideTry, BuilderPool, Pool, Survey, Taken, ThisGate};
 
+mod held_pools;
+pub(crate) use held_pools::decision_pools;
+
 /// The fallback poll: the longest a waiter sleeps before it reads the counts and the tickets again.
 const POLL: Duration = Duration::from_secs(2);
 /// How often a waiter says it still waits, a routed run's wait for its work folder's key among them.
