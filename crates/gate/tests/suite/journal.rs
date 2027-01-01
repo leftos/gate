@@ -119,12 +119,18 @@ fn seed_near_cap(case: &Case) -> Vec<String> {
     seed
 }
 
+/// Asserts status `code` and a stderr of nothing but the lines a run with history may say on a loaded machine: its
+/// expected-time line and its still-running line.
 fn assert_quiet(outcome: &Outcome, code: i32) {
     assert_eq!(outcome.code, Some(code), "{outcome:?}");
-    let unexpected: Vec<&str> = outcome.stderr.lines().filter(|line| !is_expected_line(line)).collect();
+    let unexpected: Vec<&str> = outcome
+        .stderr
+        .lines()
+        .filter(|line| !is_expected_line(line) && !is_still_running_line(line))
+        .collect();
     assert!(
         unexpected.is_empty(),
-        "stderr holds nothing but expected-time lines, yet it says {unexpected:?} in {outcome:?}"
+        "stderr holds nothing but expected-time and still-running lines, yet it says {unexpected:?} in {outcome:?}"
     );
 }
 
@@ -134,6 +140,18 @@ fn assert_quiet(outcome: &Outcome, code: i32) {
 fn is_expected_line(line: &str) -> bool {
     let pattern = Regex::new(r"^gate: expected about \d+ (?:s|min) \(usual \d+ (?:s|min), p90 \d+ (?:s|min), \d+ runs(?: of similar commands)?\)$")
         .expect("the expected-time pattern is valid");
+    pattern.is_match(line)
+}
+
+/// Whether `line` is the still-running line a run with history says once it has lasted 3x its usual p90: `gate: still
+/// running after {span}, {n}x its usual p90 of {span}; {phase} for {span}`, "similar commands'" for "its" with a family
+/// key's figures, and the phase that of a run here or on a builder.
+fn is_still_running_line(line: &str) -> bool {
+    let pattern = Regex::new(concat!(
+        r"^gate: still running after \d+ (?:s|min), \d+x (?:its|similar commands') usual p90 of \d+ (?:s|min); ",
+        r"(?:running here|running on \S+|pulling outputs from \S+) for \d+ (?:s|min)$"
+    ))
+    .expect("the still-running pattern is valid");
     pattern.is_match(line)
 }
 
@@ -755,7 +773,7 @@ fn a_quiet_run_may_say_its_expected_time() {
 
     // The sixth run's key holds five runs, so it says its expected time as it takes its slot; the five before it, with
     // four runs behind them at most, say nothing. A case that fills a key's history this way must not read the line as
-    // a problem.
+    // a problem. Nor the still-running line, which a run of theirs says when a loaded machine makes it last.
     for _ in 0..6 {
         let outcome = case.run(&command);
         said += outcome.stderr.matches("gate: expected about ").count();
@@ -763,4 +781,40 @@ fn a_quiet_run_may_say_its_expected_time() {
     }
 
     assert_eq!(said, 1, "only the run with five runs behind it says its expected time");
+}
+
+/// An outcome of status 0 whose stderr is `lines`, as no run made it.
+fn saying(lines: &[&str]) -> Outcome {
+    Outcome {
+        code: Some(0),
+        stdout: String::new(),
+        stderr: lines.join("\n"),
+        raw_stdout: Vec::new(),
+    }
+}
+
+#[test]
+fn a_quiet_run_may_say_it_is_still_running() {
+    let outcome = saying(&[
+        "gate: expected about 2 s (usual 2 s, p90 2 s, 5 runs)",
+        "gate: still running after 5 s, 3x its usual p90 of 2 s; running here for 5 s",
+        "gate: still running after 42 min, 3x its usual p90 of 14 min; running here for 42 min",
+        "gate: still running after 42 min, 3x similar commands' usual p90 of 14 min; running here for 42 min",
+        "gate: still running after 42 min, 3x its usual p90 of 14 min; pulling outputs from mac-1 for 2 min",
+        "gate: still running after 41 s, 4x its usual p90 of 10 s; running on builder for 41 s",
+    ]);
+
+    assert_quiet(&outcome, 0);
+}
+
+#[test]
+fn a_quiet_run_says_no_other_gate_line() {
+    for line in [
+        "gate: still running after 5 s, 3x its usual p90 of 2 s; running here for 5 s more",
+        "gate: STALLED: no output and no CPU for 5 min",
+        "gate: FAILED after 5 s",
+    ] {
+        let outcome = saying(&[line]);
+        assert!(std::panic::catch_unwind(|| assert_quiet(&outcome, 0)).is_err(), "{line:?} is refused");
+    }
 }
