@@ -2534,7 +2534,9 @@ fn check_builder_of_a_macos_entry_calls_its_gate_box_and_names_its_root() {
 
 /// A macOS `builders` entry whose box reports ffmpeg missing says the macOS install hint, `install-macos.sh --admin
 /// --only Homebrew,FFmpeg`, and exits 1. The PC's stand-in box reads Windows paths only and refuses a macOS entry's
-/// Unix payload at the preflight, so the box's answer is staged by a small script in place of the gate.
+/// Unix payload at the preflight, so the box's answer is staged by a small script in place of the gate. The stand-in
+/// reads the request whole before it answers, as a box does, since a call that exits 0 with its input unread fails its
+/// feed.
 #[test]
 fn check_builder_of_a_macos_entry_says_the_macos_install_hint_and_exits_1() {
     let case = builder_case("check_builder_macos_hint");
@@ -2546,7 +2548,8 @@ fn check_builder_of_a_macos_entry_says_the_macos_install_hint_and_exits_1() {
     write(&case, ".gate/toolchain.toml", "[tools]\nffmpeg = \"\"\n");
     let stand_in = case.folder().join("gate-box.cmd");
     let answer = format!(
-        "@echo off\r\necho gate: remote version {}\r\necho gate: remote tool ffmpeg missing\r\n",
+        "@echo off\r\n\"%SystemRoot%\\System32\\findstr.exe\" \"^\" >nul\r\n\
+         echo gate: remote version {}\r\necho gate: remote tool ffmpeg missing\r\n",
         build_version(&case)
     );
     fs::write(&stand_in, answer).expect("the stand-in box can be written");
