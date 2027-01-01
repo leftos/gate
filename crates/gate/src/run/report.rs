@@ -8,10 +8,11 @@ use gate_args::Slot;
 use gate_state::{RunFacts, Verdict};
 use gate_watchdog::{Cores, Hint, SlotKind, hint};
 use gate_win32::Interrupt;
+use gate_wire::stamp;
 
 use crate::console::Console;
 use crate::nesting::Parent;
-use crate::remote::{RemoteOutcome, Split};
+use crate::remote::{CpuUsed, RemoteOutcome, Split};
 
 use super::remote_call::Marker;
 use super::{Ended, HINT_MIN_WALL, LOG_FAILURE, Pass, Passing, Run, Said, Timing, say, takes_own_slot};
@@ -20,7 +21,8 @@ impl Run<'_> {
     /// Ends a run the client ran to its end: the verdict with the passed line on the run's host and, when the verdict
     /// passes, the lines naming the folders the run left stale ([`stale_lines`](super::restore_hints::stale_lines)); its markers not scanned when the
     /// client killed the run or the console was interrupted, and the facts its release carries, with the adjusted
-    /// seconds and the peak committed memory the box said. Its verdict is the PC's own cut of the run call first, a stall or the backstop
+    /// seconds, the peak committed memory and the CPU the box said, the CPU's line the log's last before the verdict
+    /// ([`Run::cpu_said`]). Its verdict is the PC's own cut of the run call first, a stall or the backstop
     /// ([`RemoteOutcome::pc_cut`]), which a later kill line of a fetch after the cut never replaces; then the kill the
     /// box's kill tag named; then a transfer that failed; else the client's kill, by the kill line in the log, or the
     /// status.
@@ -32,6 +34,9 @@ impl Run<'_> {
         if let Err(error) = OpenOptions::new().append(true).create(true).open(self.log.path()) {
             let problem = format!("cannot create the log {}: {error}", self.log.path().display());
             return self.gate_failed(&problem, None, console);
+        }
+        if let Some(used) = outcome.cpu {
+            self.cpu_said(used, console);
         }
         match self.verdict(outcome.status, Some(passing), outcome.killed || interrupted, &[], console) {
             Ok(status) => {
@@ -59,6 +64,17 @@ impl Run<'_> {
             }
             Err(problem) => self.gate_failed(&problem, None, console),
         }
+    }
+
+    /// Puts `used`, what the run's command used, here or on a builder, in the run's trace and writes its line
+    /// ([`stamp::cpu_text`]) to the log alone.
+    pub(super) fn cpu_said(&mut self, used: CpuUsed, console: &mut Console) {
+        let (user, system) = (used.user_time(), used.system_time());
+        self.trace.cpu_seconds = Some(user.saturating_add(system).as_secs_f64());
+        self.trace.cpu_user_seconds = Some(user.as_secs_f64());
+        self.trace.cpu_system_seconds = Some(system.as_secs_f64());
+        self.trace.processes = Some(used.processes);
+        console.note(&stamp::cpu_text(user, system, used.processes, used.at_least));
     }
 
     /// The log's last kill line, as the client's watchdog wrote it; `None` when it holds none, or, said, when it cannot

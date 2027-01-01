@@ -211,12 +211,14 @@ pub fn stopped_text(why: &str) -> String {
 
 /// `gate: cpu <total> s (user <user> s, system <system> s), <processes> processes`: the CPU the `processes` the
 /// command's job ever held used, `user` and `system` time and their sum, each rounded on its own to one decimal, so the
-/// shown parts may miss the shown total by a tenth.
+/// shown parts may miss the shown total by a tenth. A count that is only a floor, `at_least`, is written
+/// `at least <processes>`.
 #[must_use]
-pub fn cpu_text(user: SignedDuration, system: SignedDuration, processes: u32) -> String {
+pub fn cpu_text(user: SignedDuration, system: SignedDuration, processes: u32, at_least: bool) -> String {
     let noun = if processes == 1 { "process" } else { "processes" };
+    let floor = if at_least { "at least " } else { "" };
     format!(
-        "gate: cpu {} s (user {} s, system {} s), {processes} {noun}",
+        "gate: cpu {} s (user {} s, system {} s), {floor}{processes} {noun}",
         tenths(user.saturating_add(system)),
         tenths(user),
         tenths(system)
@@ -473,12 +475,16 @@ mod tests {
     #[test]
     fn the_cpu_line_says_the_total_its_parts_and_the_process_count() {
         assert_eq!(
-            cpu_text(SignedDuration::from_millis(38_020), SignedDuration::from_millis(3_260), 37),
+            cpu_text(SignedDuration::from_millis(38_020), SignedDuration::from_millis(3_260), 37, false),
             "gate: cpu 41.3 s (user 38.0 s, system 3.3 s), 37 processes"
+        );
+        assert_eq!(
+            cpu_text(SignedDuration::from_millis(38_020), SignedDuration::from_millis(3_260), 37, true),
+            "gate: cpu 41.3 s (user 38.0 s, system 3.3 s), at least 37 processes"
         );
         // Each part is rounded on its own, and the total from their exact sum.
         assert_eq!(
-            cpu_text(SignedDuration::from_millis(140), SignedDuration::from_millis(140), 1),
+            cpu_text(SignedDuration::from_millis(140), SignedDuration::from_millis(140), 1, false),
             "gate: cpu 0.3 s (user 0.1 s, system 0.1 s), 1 process"
         );
     }
@@ -527,7 +533,8 @@ mod tests {
             left_text(1),
             root_text(1, None),
             stopped_text("why"),
-            cpu_text(SignedDuration::ZERO, SignedDuration::ZERO, 1),
+            cpu_text(SignedDuration::ZERO, SignedDuration::ZERO, 1, false),
+            cpu_text(SignedDuration::ZERO, SignedDuration::ZERO, 1, true),
             programs_text(&[ProgramCpu {
                 name: "a.exe",
                 cpu: SignedDuration::ZERO,

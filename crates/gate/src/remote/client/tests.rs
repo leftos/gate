@@ -63,8 +63,8 @@ use crate::remote::transport::{Local, Profile, Transport};
 use crate::remote::watchdog::{self, Cut, Kill, LINE_CAP, LOG_CAP};
 use crate::remote::worktree_lock::tests::{held_elsewhere, lock_name};
 use crate::remote::{
-    BoxKill, INSTALL_UNTRUSTED, Refusal, RemoteCall, RemoteClient, Sibling, Split, WarmEnd, Warmth, adjusted_line, busy_line, carried,
-    install_untrusted_line, install_why, killed_line, peak_commit_line, refused_line, started_line, status_line,
+    BoxKill, CpuUsed, INSTALL_UNTRUSTED, Refusal, RemoteCall, RemoteClient, Sibling, Split, WarmEnd, Warmth, adjusted_line, busy_line, carried,
+    cpu_line, install_untrusted_line, install_why, killed_line, peak_commit_line, refused_line, started_line, status_line,
 };
 use crate::run::CONTROL_C_EXIT;
 
@@ -186,6 +186,7 @@ fn attempt<'c, 'a>(call: &'c RemoteCall<'a>, transport: &'c Local) -> Attempt<'c
         pulled_last: None,
         adjusted: None,
         peak_commit: None,
+        cpu: None,
         box_killed: None,
         box_kill_pulls: false,
         pc_cut: None,
@@ -261,6 +262,7 @@ fn ended_with(status: i32, first_error: &str) -> Called {
         box_killed: None,
         adjusted: None,
         peak_commit: None,
+        cpu: None,
         whole: None,
         written: None,
         received: None,

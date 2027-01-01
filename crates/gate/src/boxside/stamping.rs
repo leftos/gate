@@ -8,7 +8,7 @@
 //!
 //! The command's job tells the box of each process joining and leaving it ([`ProcessLines`]); a thread of its own
 //! writes each as a `gat` process line under the run's [`OutputLock`], until the run stops them, so no process line
-//! follows the box's final lines.
+//! follows the box's final lines. The last of them names the programs that used the most CPU ([`Programs`]).
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -25,6 +25,7 @@ use proc_table::Win32ProcessTable;
 
 use crate::boxside::forward::{ClientGone, OutputLock, Stamping};
 use crate::console::Console;
+use crate::programs::Programs;
 
 thread_local! {
     /// Whether this thread answers `box run`, whose box lines are stamped.
@@ -74,7 +75,7 @@ pub(crate) fn out(console: &mut Console, line: &str) {
 }
 
 /// Says the protocol `line` on stderr exactly as it is, never stamped: a start marker, a refusal or kill tag, the
-/// adjusted line, the peak commit line, the status line, the outputs line, the no-back-commit line.
+/// adjusted line, the CPU line, the peak commit line, the status line, the outputs line, the no-back-commit line.
 pub(crate) fn protocol(console: &mut Console, line: &str) {
     console.err(line);
 }
@@ -110,7 +111,8 @@ const EVENTS_WAIT: Duration = Duration::from_secs(2);
 pub(crate) struct ProcessLines {
     lock: OutputLock,
     stopped: Arc<AtomicBool>,
-    writer: Option<JoinHandle<()>>,
+    gone: ClientGone,
+    writer: Option<JoinHandle<Programs>>,
 }
 
 impl ProcessLines {
@@ -130,24 +132,40 @@ impl ProcessLines {
         Ok(ProcessLines {
             lock: Arc::clone(lock),
             stopped,
+            gone: Arc::clone(gone),
             writer: Some(writer),
         })
     }
 
     /// Ends `job`'s process lines once the command's watch is over: its members still running get [`EVENTS_WAIT`] to
     /// end, so their exit lines are written, the rest a `left` line, but for those a kill took off the job, which are
-    /// waited for until they end; the writer is joined, then stopped.
+    /// waited for until they end; the writer is joined, the CPU by program of the processes it was told of is said as the
+    /// last process line, and the lines are stopped.
     pub(crate) fn finish(&mut self, job: &Job) {
         job.finish_events(EVENTS_WAIT, |_| {});
-        if let Some(writer) = self.writer.take()
-            && writer.join().is_err()
-        {
-            let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let line = stamp::stamped(&stamp::now(), Tag::Gat, "gate: the thread writing the job's process lines failed");
-            // Nothing is left to say a failed write on.
-            let _ = writeln!(io::stderr().lock(), "{line}");
+        match self.writer.take().map(JoinHandle::join) {
+            Some(Ok(programs)) => self.say_programs(&programs),
+            Some(Err(_)) => {
+                let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let line = stamp::stamped(&stamp::now(), Tag::Gat, "gate: the thread writing the job's process lines failed");
+                // Nothing is left to say a failed write on.
+                let _ = writeln!(io::stderr().lock(), "{line}");
+            }
+            None => {}
         }
         self.stop();
+    }
+
+    /// Says the line of `programs` ([`Programs::text`]) under the lock, unless it has none, the lines were stopped or
+    /// the client is gone.
+    fn say_programs(&self, programs: &Programs) {
+        let Some(text) = programs.text() else {
+            return;
+        };
+        let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.stopped.load(Ordering::SeqCst) && !self.gone.load(Ordering::SeqCst) {
+            written(stamp::stamped(&stamp::now(), Tag::Gat, &text), &self.gone);
+        }
     }
 
     /// Stops the writer, under the lock, so a line it waits to write is dropped.
@@ -164,24 +182,34 @@ impl Drop for ProcessLines {
 }
 
 /// Starts the thread that writes each of `events` as a process line on stderr under `lock`, until the job drops its
-/// sender, dropping every line once `stopped` is set and every line after a write that failed, which sets `gone`.
-fn spawn_writer(lock: OutputLock, stopped: Arc<AtomicBool>, gone: ClientGone, events: Receiver<JobEvent>) -> io::Result<JoinHandle<()>> {
+/// sender, dropping every line once `stopped` is set and every line after a write that failed, which sets `gone`; then
+/// gives the events' tally by program, the dropped ones' included.
+fn spawn_writer(lock: OutputLock, stopped: Arc<AtomicBool>, gone: ClientGone, events: Receiver<JobEvent>) -> io::Result<JoinHandle<Programs>> {
     thread::Builder::new().name("box job events".to_owned()).spawn(move || {
         let mut failed = false;
+        let mut programs = Programs::default();
         for event in events {
+            programs.add(&event);
             let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
             if failed || stopped.load(Ordering::SeqCst) {
                 continue;
             }
-            let mut line = event_line(event);
-            line.push('\n');
-            let mut stderr = io::stderr().lock();
-            if stderr.write_all(line.as_bytes()).and_then(|()| stderr.flush()).is_err() {
-                failed = true;
-                crate::boxside::heartbeat::mark_gone(&gone);
-            }
+            failed = !written(event_line(event), &gone);
         }
+        programs
     })
+}
+
+/// Writes the process `line` on stderr, whose lock the caller holds as the run's; whether it was written, a write that
+/// failed setting `gone`.
+fn written(mut line: String, gone: &ClientGone) -> bool {
+    line.push('\n');
+    let mut stderr = io::stderr().lock();
+    let done = stderr.write_all(line.as_bytes()).and_then(|()| stderr.flush()).is_ok();
+    if !done {
+        crate::boxside::heartbeat::mark_gone(gone);
+    }
+    done
 }
 
 /// `event` as a process line: a spawn stamped at the process's kernel create time, an exit at its kernel exit time

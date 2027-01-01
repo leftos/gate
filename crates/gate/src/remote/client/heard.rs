@@ -17,7 +17,9 @@ use crate::remote::drain::{Drain, DrainLine};
 use crate::remote::outputs;
 use crate::remote::syncback;
 use crate::remote::watchdog::{self, Cut, Kept};
-use crate::remote::{BoxKill, Refusal, adjusted_prefix, killed_line, peak_commit_prefix, refused_line, started_line, status_prefix};
+use crate::remote::{
+    BoxKill, CpuUsed, Refusal, adjusted_prefix, cpu_prefix, cpu_used, killed_line, peak_commit_prefix, refused_line, started_line, status_prefix,
+};
 
 /// What one call's two streams said so far, kept for the call's end, each line cut to the cap: whether it wrote on
 /// standard output, its first and last standard error lines, its last standard error lines that are the box's outputs
@@ -47,6 +49,8 @@ pub(super) struct Heard {
     pub(super) adjusted: Option<f64>,
     /// The largest figure the box's peak commit lines said, in bytes.
     pub(super) peak_commit: Option<u64>,
+    /// The figure the box's last CPU line said.
+    pub(super) cpu: Option<CpuUsed>,
     /// The whole exit code the box's last status line said.
     pub(super) whole: Option<u32>,
     /// The port the box's data channel line for the call named, the first when it said more than one.
@@ -61,9 +65,9 @@ pub(super) struct Heard {
 
 impl Heard {
     /// Keeps one `line` of standard error when `error`, else of standard output, cut to the cap: a heartbeat, and the
-    /// box's start marker, refusal tag, kill tag, adjusted line, peak commit line, status line or no-back-commit line its
+    /// box's start marker, refusal tag, kill tag, adjusted line, peak commit line, CPU line, status line or no-back-commit line its
     /// reader read the line as, `protocol`, only mark the first error line, the latter marking the run started, refused,
-    /// killed by the box, its load-adjusted seconds, its peak committed memory, its whole exit code, or that its command
+    /// killed by the box, its load-adjusted seconds, its peak committed memory, its CPU, its whole exit code, or that its command
     /// left the tree as the snapshot had it ([`Heard::marked`]).
     pub(super) fn record(&mut self, line: &str, error: bool, protocol: Option<Protocol>) {
         let line = watchdog::truncated(line);
@@ -96,7 +100,8 @@ impl Heard {
     }
 
     /// Marks what the box's line read as `protocol` says: the run started, its first refusal, its last kill tag, its last
-    /// load-adjusted seconds, its largest peak committed memory, its last whole exit code. The first kill tag raises the interrupt [`Heard::raise_at_kill`] holds.
+    /// load-adjusted seconds, its largest peak committed memory, its last CPU figure, its last whole exit code. The first
+    /// kill tag raises the interrupt [`Heard::raise_at_kill`] holds.
     fn marked(&mut self, protocol: Protocol) {
         match protocol {
             Protocol::Started => self.started = true,
@@ -123,6 +128,7 @@ impl Heard {
             }
             Protocol::Adjusted(seconds) => self.adjusted = Some(seconds),
             Protocol::PeakCommit(bytes) => self.peak_commit = self.peak_commit.max(Some(bytes)),
+            Protocol::Cpu(used) => self.cpu = Some(used),
             Protocol::Status(code) => self.whole = Some(code),
             Protocol::BackNone => self.back_commit_none = true,
             Protocol::Channel(port) => {
@@ -352,7 +358,8 @@ impl Progress {
 /// A line the box says on a run call's standard error for the client alone, besides its heartbeat: the start marker
 /// said just before the command starts, a refusal tag and the fallback reason it names, the `sent` refusal tag, a kill
 /// tag and the kill it names, the adjusted line and the load-adjusted seconds it carries, the peak commit line and the
-/// bytes it carries, the status line and the command's whole exit code it carries, or the no-back-commit line.
+/// bytes it carries, the CPU line and the figure it carries, the status line and the command's whole exit code it
+/// carries, or the no-back-commit line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Protocol {
     Started,
@@ -371,6 +378,9 @@ pub(super) enum Protocol {
     /// The box's peak commit line, said as its watch of a command ended, and the most memory the command's job had
     /// committed at once, in bytes, it carries ([`gate_wire::peak_commit_line`]).
     PeakCommit(u64),
+    /// The box's CPU line, said as its watch of a run's command ended, and the CPU and process count it carries
+    /// ([`gate_wire::cpu_line`]).
+    Cpu(CpuUsed),
     /// The box's status line, said once a command that exited by itself had its readers drained, and the command's
     /// whole exit code it carries ([`gate_wire::status_line`]).
     Status(u32),
@@ -417,7 +427,7 @@ impl CheckoutSaid {
 const CHANNEL_SENT: &str = "gate: data channel sent ";
 
 /// The start marker, the refusal tags, the two kill tags, the prefixes of the adjusted line, the peak commit
-/// line and the status line, and the no-back-commit line of one call, made once for its readers, and the run call's checkout lines.
+/// line, the CPU line and the status line, and the no-back-commit line of one call, made once for its readers, and the run call's checkout lines.
 pub(super) struct ProtocolLines {
     drain: String,
     started: String,
@@ -441,6 +451,8 @@ pub(super) struct ProtocolLines {
     adjusted: String,
     /// The prefix of the box's peak commit line, its bytes after it ([`gate_wire::peak_commit_prefix`]).
     peak_commit: String,
+    /// The prefix of the box's CPU line, its figure after it ([`gate_wire::cpu_prefix`]).
+    cpu: String,
     /// The prefix of the box's status line, the command's whole exit code after it ([`gate_wire::status_prefix`]).
     status: String,
     /// The box's no-back-commit line for this run ([`gate_wire::back_none_line`]).
@@ -487,6 +499,7 @@ impl ProtocolLines {
             backstop: killed_line(nonce, BoxKill::Backstop),
             adjusted: adjusted_prefix(nonce),
             peak_commit: peak_commit_prefix(nonce),
+            cpu: cpu_prefix(nonce),
             status: status_prefix(nonce),
             back_none: back_none_line(nonce),
             channel: channel_prefix(nonce),
@@ -512,9 +525,9 @@ impl ProtocolLines {
 
     /// What `line`, compared as a whole line, is of the run: its start marker, one of its refusal tags, one of its kill
     /// tags, its adjusted line with seconds the line may carry ([`adjusted_seconds`]), its peak commit line with bytes the
-    /// line may carry ([`peak_commit_bytes`]), its status line with a code the line may carry ([`whole_code`]) or its
-    /// no-back-commit line; `None` for any other line, another run's marker, tag, adjusted, peak commit, status or
-    /// no-back-commit line included, as for a command's own line.
+    /// line may carry ([`peak_commit_bytes`]), its CPU line with a figure the line may carry ([`cpu_used`]), its status
+    /// line with a code the line may carry ([`whole_code`]) or its no-back-commit line; `None` for any other line, another
+    /// run's marker, tag, adjusted, peak commit, CPU, status or no-back-commit line included, as for a command's own line.
     pub(super) fn of(&self, line: &str) -> Option<Protocol> {
         [
             (&self.started, Protocol::Started),
@@ -552,6 +565,7 @@ impl ProtocolLines {
                 .and_then(peak_commit_bytes)
                 .map(Protocol::PeakCommit)
         })
+        .or_else(|| line.strip_prefix(self.cpu.as_str()).and_then(cpu_used).map(Protocol::Cpu))
         .or_else(|| line.strip_prefix(self.status.as_str()).and_then(whole_code).map(Protocol::Status))
     }
 }

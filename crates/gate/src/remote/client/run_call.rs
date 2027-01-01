@@ -83,6 +83,7 @@ impl Attempt<'_, '_> {
         let mut cross_not_brought_back = false;
         let mut adjusted = None;
         let mut peak_commit = None;
+        let mut cpu = None;
         let mut started = false;
         let mut last_error = None;
         // The command's time counts from the start of the call that counts, as its backstop does.
@@ -106,6 +107,7 @@ impl Attempt<'_, '_> {
             cross_not_brought_back = called.cross_not_brought_back;
             adjusted = called.adjusted;
             peak_commit = called.peak_commit;
+            cpu = called.cpu;
             started = called.started;
             last_error.clone_from(&called.last_error);
             Ok(called)
@@ -113,6 +115,7 @@ impl Attempt<'_, '_> {
         self.split.command = begun.map_or(Duration::ZERO, |begun| begun.elapsed());
         self.adjusted = adjusted;
         self.peak_commit = peak_commit;
+        self.cpu = cpu;
         let end = made?;
         // `--test-remote-interrupt-at after-run`: the console interrupt raised once the run call has returned.
         if let Some(interrupt) = self.call.interrupt.filter(|_| self.raises_at("after-run")) {

@@ -417,8 +417,8 @@ pub(super) fn after_checkout<'s>(payload: &Value, stderr: &'s str) -> &'s str {
     lines.map_or("", |(_, rest)| rest)
 }
 
-/// `said`, lines of the run of `payload`, without the one line giving its command's peak committed memory, whose figure
-/// varies, which comes right before the command's status line.
+/// `said`, lines of the run of `payload`, without the one line giving its command's peak committed memory, which comes
+/// right before the command's status line, and the one giving its CPU right before that, whose figures vary.
 pub(super) fn peak_left_out(payload: &Value, said: &str) -> String {
     let peak = peak_commit_pattern(payload);
     let at: Vec<usize> = (0..)
@@ -432,7 +432,16 @@ pub(super) fn peak_left_out(payload: &Value, said: &str) -> String {
         next.is_some_and(|line| line.starts_with("gate-remote-status:")),
         "right before the status line: {said:?}"
     );
-    said.split_inclusive('\n').filter(|line| !peak.is_match(line.trim_end())).collect()
+    let cpu = gate_wire::cpu_prefix(field(payload, "Nonce"));
+    let cpu_at: Vec<usize> = (0..)
+        .zip(said.lines())
+        .filter(|(_, line)| line.starts_with(&cpu))
+        .map(|(at, _)| at + 1)
+        .collect();
+    assert_eq!(cpu_at, at, "one CPU line, right before the peak commit line: {said:?}");
+    said.split_inclusive('\n')
+        .filter(|line| !peak.is_match(line.trim_end()) && !line.starts_with(&cpu))
+        .collect()
 }
 
 /// `stderr` of the run of `payload` past the box's checkout start line it starts with, as a checkout that failed says

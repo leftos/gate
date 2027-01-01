@@ -36,6 +36,8 @@ mod unix {
     use gate_wire::{
         BoxKill, Refusal, adjusted_prefix, back_none_line, busy_line, escaped, killed_line, refused_line, started_line, work_folder_waiting_line,
     };
+    #[cfg(target_os = "macos")]
+    use gate_wire::{CpuUsed, cpu_prefix, cpu_used};
     use serde_json::{Value, json};
 
     const KEY: &str = "repo-0123abcd";
@@ -959,7 +961,8 @@ mod unix {
     /// one `seams` gives when they give one, writes `request` on
     /// its stdin, and reads it as `reading` says until it ends ([`Reading::CloseAfterStart`] closes once the leader's
     /// spawn line follows the start marker). Once the start marker and then a heartbeat were read, `beaten` is made,
-    /// which a command can wait on.
+    /// and once the spawn line of a process other than the leader was, `beaten` with the extension `joined`: a command can
+    /// wait on either.
     fn ran(seams: &[&str], request: &str, reading: Reading, beaten: &Path) -> Ended {
         ran_in(seams, request, reading, beaten, None)
     }
@@ -1017,9 +1020,13 @@ mod unix {
                 started |= text == marker;
                 let beat = text.starts_with("gate-remote-heartbeat:") && started;
                 let spawned = started && leader_spawned(&text, box_pid);
+                let joined = started && !spawned && unstamped(&text).text.starts_with("spawn pid=") && word(&text, "ppid").is_some();
                 said.push(text);
                 if beat && !beaten.exists() {
                     fs::write(&beaten, "").expect("the beaten marker is made");
+                }
+                if joined {
+                    fs::write(beaten.with_extension("joined"), "").expect("the joined marker is made");
                 }
                 // No beat is waited for: once the heartbeat watches the command, an idle one earns none.
                 if spawned && reading == Reading::CloseAfterStart {
@@ -3310,6 +3317,88 @@ mod unix {
         assert!(leader_exit.0 > sleep_exit.0, "the sleep's exit before the leader's: {lines:?}");
         exits_follow_spawns(&lines);
         case.ended_clean();
+    }
+
+    /// The index and the figure of the one CPU line of `ended`.
+    #[cfg(target_os = "macos")]
+    fn cpu_said(ended: &Ended) -> (usize, CpuUsed) {
+        let prefix = cpu_prefix(NONCE);
+        let said: Vec<(usize, &str)> = (0..)
+            .zip(&ended.err)
+            .filter_map(|(at, line)| Some((at, line.strip_prefix(&prefix)?)))
+            .collect();
+        assert_eq!(said.len(), 1, "one CPU line: {:?}", ended.err);
+        (said[0].0, cpu_used(said[0].1).expect("the line carries a figure"))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_s_cpu_counts_the_child_it_waited_for_and_its_own_exit_line_does_not() {
+        let case = Case::new("cpu-child");
+        let commit = case.snapshot();
+        let beaten = case.base.join("beaten");
+        // The child ends by the CPU it has used itself, and not before its spawn line was read, however long either takes
+        // on a loaded machine.
+        let burn = format!(
+            "perl -e 'my ($u, $s) = (0, 0); while ($u + $s < 0.5 || !-e $ARGV[0]) {{ ($u, $s) = times }}' '{}'; exit 3",
+            beaten.with_extension("joined").display()
+        );
+        let ended = ran(
+            &[],
+            &case.request(&commit, &json!({"Command": ["/bin/sh", "-c", burn], "Timeout": 3600})),
+            Reading::All,
+            &beaten,
+        );
+        assert_eq!(ended.status, Some(3), "{:?}", ended.err);
+        let (at, used) = cpu_said(&ended);
+        let total = used.user + used.system;
+        assert!(total >= 490_000, "the child's half second counts: {used:?}");
+        assert!(used.at_least && used.processes >= 2, "the shell and its child, a floor: {used:?}");
+        let adjusted = ended.err.iter().position(|line| line.starts_with(&adjusted_prefix(NONCE)));
+        assert!(adjusted.is_some_and(|adjusted| adjusted < at), "after the adjusted line: {:?}", ended.err);
+
+        let lines = ended.process_lines();
+        let (_, leader) = *lines.iter().find(|(_, text)| text.starts_with("spawn pid=")).expect("the leader's spawn");
+        let shell = word(leader, "pid").expect("the spawn names its pid");
+        let exits: Vec<&str> = lines.iter().map(|(_, text)| *text).filter(|text| text.starts_with("exit pid=")).collect();
+        let (own, others): (Vec<&str>, Vec<&str>) = exits.iter().partition(|text| word(text, "pid") == Some(shell));
+        assert_eq!(own.len(), 1, "the leader's one exit line: {lines:?}");
+        let own: f64 = word(own[0], "cpu")
+            .and_then(|cpu| cpu.strip_suffix('s')?.parse().ok())
+            .expect("the leader's exit line has its CPU");
+        assert!(
+            Duration::from_secs_f64(own) < Duration::from_micros(total),
+            "the leader's own alone, {own} s of {used:?}"
+        );
+        assert!(
+            others.iter().all(|text| word(text, "cpu").is_none()),
+            "no other exit line has one: {lines:?}"
+        );
+        ended.protocol_bare();
+        case.ended_clean();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_killed_command_that_burned_cpu_in_a_child_says_no_cpu_line() {
+        let case = Case::new("cpu-killed");
+        let commit = case.snapshot();
+        // The shell waits for its child, and the kill ends both at once, so the shell never reaps the child's CPU.
+        let burn = "perl -e '1 while 1'; exit 3";
+        let request = case.request(&commit, &json!({"Command": ["/bin/sh", "-c", burn], "Timeout": 1}));
+        // The whole machine free, so the ceiling's clock runs with wall time however loaded the machine is.
+        let ended = ran(&["--test-box-free-percent", "100"], &request, Reading::All, &case.base.join("beaten"));
+        assert_eq!(ended.status, Some(124), "{:?}", ended.err);
+        let prefix = cpu_prefix(NONCE);
+        assert!(!ended.err.iter().any(|line| line.starts_with(&prefix)), "no CPU line: {:?}", ended.err);
+        let lines = ended.process_lines();
+        let (_, leader) = *lines.iter().find(|(_, text)| text.starts_with("spawn pid=")).expect("the leader's spawn");
+        let shell = word(leader, "pid").expect("the spawn names its pid");
+        let exit = format!("exit pid={shell} signal=");
+        assert!(
+            lines.iter().any(|(_, text)| text.starts_with(&exit) && word(text, "cpu").is_some()),
+            "the leader's own CPU is still on its exit line: {lines:?}"
+        );
     }
 
     #[test]

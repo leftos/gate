@@ -22,9 +22,9 @@ use crate::late::{Late, LateOf};
 use crate::load::When;
 use crate::log_writer::LogWriter;
 use crate::programs::Programs;
+use crate::remote::CpuUsed;
 use crate::slots::Takes;
 use crate::stall_capture;
-use crate::trace;
 use crate::watch::{self, CeilingReading, Start, Watched, Watcher, Watching};
 
 use super::ending::{Ender, Started, Stopper, end_leftovers, interrupted, kill, records_after};
@@ -441,7 +441,7 @@ impl Run<'_> {
     }
 
     /// Writes to the log alone, as its last lines before the verdict, the CPU by program and the CPU and processes of
-    /// `job`, the ended command's, and puts the latter in the run's trace. The accounting is read once, so the log and the
+    /// `job`, the ended command's, and puts the latter in the run's trace ([`Run::cpu_said`]). The accounting is read once, so the log and the
     /// journal say the same; one that cannot be read leaves out the total line and the trace's figures.
     fn say_cpu(&mut self, job: &Job, console: &mut Console) {
         if let Some(line) = self.programs.text() {
@@ -450,15 +450,8 @@ impl Run<'_> {
         let Ok(accounting) = job.accounting() else {
             return;
         };
-        self.trace.cpu_seconds = Some(trace::ticks_as_seconds(accounting.cpu()));
-        self.trace.cpu_user_seconds = Some(trace::ticks_as_seconds(accounting.user));
-        self.trace.cpu_system_seconds = Some(trace::ticks_as_seconds(accounting.system));
-        self.trace.processes = Some(accounting.total_processes);
-        console.note(&stamp::cpu_text(
-            accounting.user_time(),
-            accounting.system_time(),
-            accounting.total_processes,
-        ));
+        let used = CpuUsed::of_ticks(accounting.user, accounting.system, accounting.total_processes, false);
+        self.cpu_said(used, console);
     }
 
     /// `timing` with its cores dropped when a gate under this run took a slot of its own during it, whose CPU the job

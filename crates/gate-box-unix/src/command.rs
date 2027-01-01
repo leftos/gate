@@ -23,7 +23,7 @@ use gate_args::is_godot_console;
 use gate_watchdog::{Config, CpuSource, Kill, Machine, Pump, Sample, SystemTimes, Ticks};
 use gate_wire::slots::{Wall, critical_left, limit_ended_line, limit_passed_line};
 use gate_wire::stamp::Tag;
-use gate_wire::{BoxKill, GATE_FOLDER_MARK, adjusted_line, escaped, killed_line, started_line};
+use gate_wire::{BoxKill, CpuUsed, GATE_FOLDER_MARK, adjusted_line, cpu_line, escaped, killed_line, started_line};
 
 use crate::console::{Forwarding, GAT, LineSink, Output, Stamp, Stream};
 use crate::cpu::{GroupCpu, LoadTotals, host_cpu_load};
@@ -235,9 +235,9 @@ impl Synthetic {
     }
 }
 
-/// What the ceiling leaves for the run's end lines: the kill it decided, a critical run's wall-time end, the lines of its
-/// sampler's failure and of the first failed rewrite of its reading, in that order, and the load-adjusted seconds of its closed watch, `None` for no
-/// ceiling or once the sampler failed.
+/// What the run's end lines say of its command. The ceiling leaves the kill it decided, a critical run's wall-time end,
+/// the lines of its sampler's failure and of the first failed rewrite of its reading, in that order, and the load-adjusted
+/// seconds of its closed watch, `None` for no ceiling or once the sampler failed.
 #[derive(Default)]
 struct Verdict {
     kill: Option<Kill>,
@@ -245,6 +245,9 @@ struct Verdict {
     wall: Option<Wall>,
     failed: Vec<String>,
     adjusted: Option<f64>,
+    /// What the run's command used, which its process lines know ([`ProcessLines::cpu`]), not the ceiling, said only of a
+    /// command that exited by itself; `None` for a cross build.
+    cpu: Option<CpuUsed>,
 }
 
 impl Ceiling {
@@ -411,6 +414,7 @@ impl Ceiling {
             adjusted: watching
                 .filter(|watching| !watching.watch.sampler_has_failed())
                 .map(|watching| watching.watch.adjusted_seconds()),
+            cpu: None,
         }
     }
 }
@@ -662,7 +666,11 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
         Err(error) => Err(NotRan::Start(error)),
     };
     ceiling.reading_removed(output);
-    let end = ended(launch, &record, ran, &ceiling.verdict(), output);
+    let verdict = Verdict {
+        cpu: processes.cpu(),
+        ..ceiling.verdict()
+    };
+    let end = ended(launch, &record, ran, &verdict, output);
     load::ended(measured, launch, end, output);
     end
 }
@@ -880,7 +888,9 @@ fn not_ran_end<S: LineSink>(verdict: &Verdict, not: NotRan, output: &Output<S>) 
 
 /// Says the ceiling's end lines after a command that ran and ended as `end`, nothing once the client is gone: the line
 /// of its sampler's failure when `verdict` holds one, then the line of a leftover still holding its output open when
-/// `leftover`, then, after an exit or a signal, its load-adjusted seconds when `verdict` has them.
+/// `leftover`, then, after an exit or a signal, its load-adjusted seconds when `verdict` has them, then, after an exit
+/// alone, the CPU it used ([`cpu_line`]) when `verdict` has it: a signal may end the whole group at once, the leader
+/// before it reaped its children, whose CPU its figure then misses.
 fn said_end_lines<S: LineSink>(launch: &Launch<'_>, verdict: &Verdict, end: CommandEnd, leftover: bool, output: &Output<S>) {
     if matches!(end, CommandEnd::Gone | CommandEnd::Cut) {
         return;
@@ -889,12 +899,17 @@ fn said_end_lines<S: LineSink>(launch: &Launch<'_>, verdict: &Verdict, end: Comm
         .adjusted
         .filter(|_| matches!(end, CommandEnd::Exited(_) | CommandEnd::Signalled(_)))
         .map(|seconds| (Stamp::Bare, adjusted_line(launch.nonce, seconds)));
+    let cpu = verdict
+        .cpu
+        .filter(|_| matches!(end, CommandEnd::Exited(_)))
+        .map(|used| (Stamp::Bare, cpu_line(launch.nonce, &used)));
     let lines: Vec<(Stamp, String)> = verdict
         .failed
         .iter()
         .map(|line| (GAT, line.clone()))
         .chain(leftover_line(leftover))
         .chain(adjusted)
+        .chain(cpu)
         .collect();
     said_together(output, &lines);
 }
@@ -920,8 +935,9 @@ fn said_together<S: LineSink>(output: &Output<S>, lines: &[(Stamp, String)]) {
 /// ceiling's sampler's failure when `verdict` holds one, the line of a leftover still holding the output open when one
 /// did, a note when the ending failed (that the group could not be ended when it was still there after `SIGKILL`, else
 /// what failed after the kill), for a critical run whose hold of the builder ended it the line saying so, the kill line,
-/// a critical run's naming no load-adjusted time ([`Wall::kill_line`]), the kill tag and the load-adjusted seconds when `verdict` has them, then
-/// [`CommandEnd::Killed`], as the run is a kill whatever its ending left.
+/// a critical run's naming no load-adjusted time ([`Wall::kill_line`]), the kill tag and the load-adjusted seconds when
+/// `verdict` has them, then [`CommandEnd::Killed`], as the run is a kill whatever its ending left. The CPU the command
+/// used is not said, as the kill may have ended the leader before it reaped its children.
 fn killed<S: LineSink>(launch: &Launch<'_>, kill: Kill, ran: Result<Ran, NotRan>, verdict: &Verdict, output: &Output<S>) -> CommandEnd {
     if output.client_gone() {
         return CommandEnd::Gone;
@@ -1168,7 +1184,7 @@ mod tests {
     use gate_watchdog::{CpuSource, Kill, Pump};
     use gate_wire::slots::limit_ended_line;
     use gate_wire::stamp::{is_process_line, unstamped};
-    use gate_wire::{BoxKill, adjusted_line, adjusted_prefix, killed_line, started_line};
+    use gate_wire::{BoxKill, CpuUsed, adjusted_line, adjusted_prefix, cpu_line, cpu_prefix, killed_line, started_line};
 
     use super::{
         Beat, Ceiling, CrossEnd, Hold, LEFTOVER, Launch, Sampler, Verdict, command_record, cross_end, cross_of, end_of, ended, removed_if_held,
@@ -1587,6 +1603,67 @@ mod tests {
         );
     }
 
+    /// What a case's command used.
+    const USED: CpuUsed = CpuUsed {
+        user: 1_500_000,
+        system: 250_000,
+        processes: 3,
+        at_least: true,
+    };
+
+    #[test]
+    fn a_command_that_exits_says_its_cpu_after_its_adjusted_seconds_and_one_signalled_or_cut_says_none() {
+        let case = Case::new("cpu-end");
+        let words = ["/bin/sh".to_owned()];
+        let record = command_record(&case.work);
+        let verdict = Verdict {
+            adjusted: Some(1.5),
+            cpu: Some(USED),
+            ..Verdict::default()
+        };
+        let end_lines = |status: i32, gone: bool| {
+            let output = recording();
+            if gone {
+                output.mark_gone();
+            }
+            let ran = Ran {
+                status: ExitStatus::from_raw(status),
+                leftover: false,
+                ..leftover_ran()
+            };
+            ended(&case.launch(&words, &unwatched()), &record, Ok(ran), &verdict, &output);
+            output.sink().lines()
+        };
+        let wanted = [adjusted_line(NONCE, 1.5), cpu_line(NONCE, &USED)].map(|line| (Stream::Err, line));
+        for status in [0, 3 << 8] {
+            assert_eq!(end_lines(status, false), wanted, "wait status {status}");
+        }
+        // The signal may have ended the whole group, the leader before it reaped its children.
+        assert_eq!(end_lines(libc::SIGTERM, false), wanted[..1], "the adjusted line alone");
+        assert!(end_lines(0, true).is_empty(), "nothing is said to a gone client");
+    }
+
+    #[test]
+    fn a_kill_says_no_cpu_line() {
+        let case = Case::new("cpu-kill");
+        let output = recording();
+        let words = ["/bin/sh".to_owned()];
+        let record = command_record(&case.work);
+        let ran = Ran {
+            status: ExitStatus::from_raw(libc::SIGKILL),
+            leftover: false,
+            ended_by: Some(EndedBy::Halted(Halt("backstop".to_owned()))),
+            ..leftover_ran()
+        };
+        let verdict = Verdict {
+            cpu: Some(USED),
+            ..backstop_verdict()
+        };
+        ended(&case.launch(&words, &unwatched()), &record, Ok(ran), &verdict, &output);
+        let lines: Vec<String> = output.sink().lines().iter().map(|(_, line)| unstamped(line).text.to_owned()).collect();
+        assert_eq!(lines, [backstop().line("/bin/sh"), killed_line(NONCE, BoxKill::Backstop)]);
+    }
+
     #[test]
     fn a_backstop_kill_with_a_leftover_says_its_line_before_the_kill_line_and_the_tag() {
         let case = Case::new("leftover-kill");
@@ -1914,7 +1991,8 @@ mod tests {
         assert_eq!(status, 0, "{:?}", output.sink().lines());
         let lines = output.sink().lines();
         let seconds = lines
-            .last()
+            .iter()
+            .rfind(|(_, line)| !line.starts_with(&cpu_prefix(NONCE)))
             .filter(|(stream, _)| *stream == Stream::Err)
             .and_then(|(_, line)| adjusted_of(line))
             .expect("the adjusted line on standard error, after every line of the command");
@@ -1973,7 +2051,8 @@ mod tests {
         Arc::new(Output::new(RecordingSink::default()))
     }
 
-    /// The lines `output` said on `stream`, unstamped, the process lines and their note left out.
+    /// The lines `output` said on `stream`, unstamped, the process lines, their note and the CPU line, which only a system
+    /// whose CPU figures can be read has, left out.
     fn said(output: &Output<RecordingSink>, stream: Stream) -> Vec<String> {
         output
             .sink()
@@ -1982,6 +2061,7 @@ mod tests {
             .filter(|(said, _)| *said == stream)
             .map(|(_, line)| unstamped(&line).text.to_owned())
             .filter(|text| !is_process_line(text) && !text.starts_with("process lines: "))
+            .filter(|text| !text.starts_with(&cpu_prefix(NONCE)))
             .collect()
     }
 

@@ -1635,6 +1635,35 @@ fn a_routed_release_whose_box_said_no_peak_commit_has_no_key_for_it() {
     assert!(released.get("peakCommitMiB").is_none(), "{released}");
 }
 
+#[test]
+fn a_routed_run_s_log_and_release_say_the_box_s_cpu() {
+    let case = client_case("client-cpu");
+    let steps = ssh_steps(&case, "ssh", &["ok", "ok"]);
+
+    let outcome = finish(client_gate(&case, "out.log", &steps, &[r".\tool.exe", "out", "ran there"]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let log = fs::read_to_string(case.folder().join("out.log")).expect("the log was written");
+    let texts: Vec<&str> = log.lines().map(|line| unstamped(line).text).collect();
+    let verdict = texts.iter().position(|text| text.starts_with("gate: passed in "));
+    let verdict = verdict.expect("the log has the verdict line");
+    let total = Regex::new(r"^gate: cpu (\d+\.\d) s \(user (\d+\.\d) s, system (\d+\.\d) s\), (\d+) process(?:es)?$")
+        .expect("the pattern is valid")
+        .captures(texts[verdict - 1]);
+    let total = total.expect("the total stands right before the verdict, its count exact");
+    let released = routed_release(&case);
+    for (at, field) in [(1, "cpuSeconds"), (2, "cpuUserSeconds"), (3, "cpuSystemSeconds"), (4, "processes")] {
+        let logged: f64 = total[at].parse().expect("the line's figures are numbers");
+        assert_eq!(released[field].as_f64(), Some(logged), "{field} as the log says it: {released}");
+    }
+    assert!(released["processes"].as_u64() >= Some(1), "the command's own process: {released}");
+    assert!(!log.contains("gate-remote-cpu:"), "the box's line is not in the log: {log}");
+    for said in [&outcome.stdout, &outcome.stderr] {
+        assert!(!said.contains("gate: cpu"), "the console shows neither line: {outcome:?}");
+        assert!(!said.contains("gate-remote-cpu:"), "nor the box's: {outcome:?}");
+    }
+}
+
 /// The request the stand-in of the steps file `steps` was fed by its last call that kept it (`fed-hold`), decoded: its
 /// first line, base64 JSON.
 fn last_request(steps: &Path) -> Value {

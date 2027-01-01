@@ -1085,11 +1085,14 @@ The lines of a run that starts its command:
 
   After the pass cap's reason comes `; first: <first problem>`: the first problem of the last pass that ended processes, then of the counting pass, so a terminate refused up to the cap is said; a problem of an earlier pass is not.
 - At the end of a local run, before the process lines' last wait, in the log only: `gate: waiting for <n> ending process(es) of the command's job: <pid>, <pid>`, said once and only when members a kill ended have left the job's list but not yet ended ([Log and tail](#log-and-tail), the process lines). A box says no such note.
-- At the end of a local run whose command started and reached its verdict, before the verdict, in the log only, under the `gat` tag: `gate: cpu by program: <image> <s> s in <n>, <image> <s> s in <n>`, then `gate: cpu <total> s (user <user> s, system <system> s), <n> processes` (`1 process` for one). Each figure has one decimal and is rounded on its own. A box says neither.
+- At the end of a local run whose command started and reached its verdict, before the verdict, in the log only, under the `gat` tag: `gate: cpu by program: <image> <s> s in <n>, <image> <s> s in <n>`, then `gate: cpu <total> s (user <user> s, system <system> s), <n> processes` (`1 process` for one). Each figure has one decimal and is rounded on its own.
 
   The first names the five programs of the command's job that used the most CPU, most first, then by more processes, then by name, each with its CPU and its processes; `?` is an image that could not be read. A process counts once its exit gave a CPU figure, and with no such figure there is no line.
 
   The second is the job's accounting, read once the command's leftovers have ended: processes that have ended and a nested gate's processes count, and a process that escaped the job does not. It is left out when the accounting cannot be read. Both are process lines ([Log and tail](#log-and-tail)).
+- A routed run says the second line in the same place, in the PC's log only, from its builder's CPU line ([The box side](#the-box-side)), with `at least <n> processes` for a count that is a floor (a macOS builder's). A run whose builder said no figure has no such line.
+
+  A Windows builder also ends the process lines of each command's job, a warm-up's and a stage preparation's included, with the first line, unless the lines were stopped or the client is gone. A macOS builder says none.
 - A gate failure after the slot is taken: `gate: the gate failed while running the command: <message>`, exit 1. The job is terminated with 124, with its follow-up lines `gate: and could not terminate the command's job: <error>`, `gate: the command was still running 5 s after its job was terminated` or `gate: cannot wait for the command after terminating its job: <error>`.
 - Failures before queueing, exit 1: `gate: cannot read the working directory: <error>`, `gate: cannot build the command's environment: <error>`, `gate: cannot create the log's folder <dir>: <error>` and `gate: cannot remove the earlier <path>: <error>`.
 - A `--cd` folder the gate cannot enter, on stderr only, exit 2, before any slot and with nothing queued or journalled, the flag named as the caller spelled it (`--cd` or `-Cd`): `gate: <flag> <value> is not a folder` (nothing is there, or a file); `gate: <flag> <value> is not a folder on a drive` (a UNC, `\\?\` or device value, refused before any filesystem call); `gate: cannot run in <flag> <value>: <error>` (any other OS error, such as access denied).
@@ -1970,7 +1973,9 @@ Fields beyond J1's:
 - `release`: the run trace, after `verdict` and before `cold`, in this order, each field left out when the run measured nothing for it (a run that measured none writes none), so a reader treats every one as optional:
   - `cpuSeconds`: the user and kernel CPU every process of the command's job used, in seconds of one decimal. `cpuUserSeconds` and `cpuSystemSeconds`: its user and kernel parts, in seconds of one decimal. `processes`: the processes the job ever held, those that exited included; `peakProcesses`: the most it held at one sample.
 
-    `cpuSeconds`, its parts and `processes` are read once the command's leftovers have ended, the same read as the log's `gate: cpu` line ([Output lines](#output-lines)). They are left out when the job's accounting cannot be read, and a run whose gate fails before its verdict has none of them.
+    A routed run takes `cpuSeconds`, its parts and `processes` from its builder's CPU line ([The box side](#the-box-side)), and has none of them when the builder said none, a warm-up included.
+
+    A local run's `cpuSeconds`, its parts and `processes` are read once the command's leftovers have ended, the same read as the log's `gate: cpu` line ([Output lines](#output-lines)). They are left out when the job's accounting cannot be read, and a run whose gate fails before its verdict has none of them.
   - `peakCommitMiB`: the most memory the command's job had committed at once (Windows' `PeakJobMemoryUsed`), to the nearest whole MiB; committed memory, not memory in use. A run here takes it from its own job, a routed run from its builder's peak commit line ([The box side](#the-box-side)), the largest of a warm-up's commands.
 
     A nested job counts in its parent, so a gate inside a gate counts in both release lines; a process outside the job (a packaged app, the WSL VM, a service's children) does not count, nor do the builder's tool and package restores. Left out when not measured: a Mac builder, a run cut before the builder said it, or a job that cannot be read.
@@ -2973,7 +2978,7 @@ A period with no beat due flushes instead, and the box's flush probes stderr for
 
   When a process ends it has `exit pid=<pid> code=<code> ran=<s>.<ffffff>s`; a signal (a Unix box's) reads `signal=<n>` for the code, an end that could not be read `code=?`, and a Windows status of 0x80000000 or more is written in decimal followed by its hex (`code=3221225477 (0xC0000005)`).
 
-  A Windows exit line, local or from a Windows builder, ends with ` cpu=<s>.<ffffff>s`, the process's own user and kernel time, left out when unknown. It is read as the exit is reported, so it can miss the last clock tick. A Unix box's exit lines have none.
+  A Windows exit line, local or from a Windows builder, ends with ` cpu=<s>.<ffffff>s`, the process's own user and kernel time, left out when unknown. It is read as the exit is reported, so it can miss the last clock tick. On a macOS builder only the exit line of the command's own process has `cpu=`, its own CPU; no other exit line of a Unix box has one.
 
   A process that joined but could not be read is `spawn pid=<pid> missed (<why>)`. The command's own process is remembered when it is assigned to the job, so its lines never say `missed (ended before it could be opened)` or `ppid=M ?`; only the processes it starts can.
 
@@ -2983,7 +2988,7 @@ A period with no beat due flushes instead, and the box's flush probes stderr for
 
   A spawn line carries the process's kernel create time as its stamp and an exit line its kernel exit time, so they can sit a few milliseconds out of order with the lines about them; the stamp is the truth.
 
-  A process line is not the command's output: it never resets the stall, and the console tail, a claim's last log line, a routed run's console and the failure-marker scan pass it over. The `gate: cpu by program:` and `gate: cpu` lines of a local run ([Output lines](#output-lines)) are process lines too.
+  A process line is not the command's output: it never resets the stall, and the console tail, a claim's last log line, a routed run's console and the failure-marker scan pass it over. The `gate: cpu by program:` and `gate: cpu` lines ([Output lines](#output-lines)) are process lines too.
 - Lines end at CR LF, LF or a lone CR, as .NET's `ReadLine` ends them, for the marker scan and the tail. Both decode the log as UTF-8 lossily: an invalid byte reads as U+FFFD. The scan, the tail and the last-line read behind the verdict read the text after the tag, a line with no stamp whole, so a pattern anchored with `^` anchors at the text.
 
   Marker line numbers are numbers of the raw log's lines, process lines included. The gate writes the tail to stdout as UTF-8 (through the wide console API when stdout is a console), as text with no stamp or tag.
@@ -4354,7 +4359,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The box's output passes through to the log and the console, except the box's heartbeats and its machine lines, which the client hides from both and keeps out of the lines it holds.
 
-    The machine lines are the start marker `gate-remote-started: <nonce>` and the refusal tag `gate-remote-refused: <nonce> busy|tools|layout|inputs|sent|lfs|desktop|install|drain|full|critical|going|uncounted`, each naming this run's `Nonce` and read on stderr only, as a whole line, and the kill tag, the adjusted line, the status line, the no-back-commit line and the checkout lines below.
+    The machine lines are the start marker `gate-remote-started: <nonce>` and the refusal tag `gate-remote-refused: <nonce> busy|tools|layout|inputs|sent|lfs|desktop|install|drain|full|critical|going|uncounted`, each naming this run's `Nonce` and read on stderr only, as a whole line, and the kill tag, the adjusted line, the peak commit line, the CPU line, the status line, the no-back-commit line and the checkout lines below.
 
     The client matches those protocol lines on the raw line, before any unstamping, so a command's own line, stamped by the box, never reads as one; the checkout lines alone are matched with their stamp, which must be tagged `gat`.
 
@@ -4373,6 +4378,8 @@ A command that names none of those, whose first positional word is a folder that
     The adjusted line `gate-remote-adjusted: <nonce> <s.sss>` carries the load-adjusted seconds the box counted, said once the command's output has drained unless the sampler failed, read like the tag on stderr only and the last one winning; another run's, a malformed one or one whose seconds are not a finite number is a line like any other.
 
     The peak commit line `gate-remote-peak-commit: <nonce> <bytes>` carries the most memory the command's job had committed at once, `<bytes>` an unsigned 64-bit decimal with no sign. It is read on stderr only, as a whole line, the largest one winning, and is neither shown nor logged; another run's, a malformed or out-of-range one is a line like any other.
+
+    The CPU line `gate-remote-cpu: <nonce> <user> <system> <processes> exact|least` carries the CPU the command used, user then system in whole microseconds, and its process count, exact or a floor ([The box side](#the-box-side)). It is read on stderr only, as a whole line, the last one winning, and is neither shown nor logged; another run's, or one with any other text after its prefix, is a line like any other.
 
     The status line `gate-remote-status: <nonce> <code>` carries the command's whole exit code, because the Windows builder's OpenSSH returns only the low byte of the box's exit. `<code>` is an unsigned 32-bit decimal, with no sign and no leading zero but a lone `0`. It is read like the adjusted line, on stderr only, as a whole line, the raw line before unstamping and the last one winning, and hidden from the log, the console and the kept lines; another run's, a malformed or out-of-range one is a line like any other.
 
@@ -5229,7 +5236,7 @@ A preflight's status 75 with no refusal tag this PC reads, from a builder statin
 
 Builders are configured only in the local `%LOCALAPPDATA%\gate\remote.json`. The repo, its docs and its tests name no builder; the suite's remote cases run against a stub.
 
-The box keeps the PowerShell wrapper's lines for the verbs and the refusals, and adds tagged machine lines the wrapper never emits: the start marker, the refusal tags, the kill tag, the adjusted line, the peak commit line and the status line (Run call, in [Routing](#routing)). `gate box` is what the Rust remote client calls on a builder, so it runs whenever a routed run goes through the remote client.
+The box keeps the PowerShell wrapper's lines for the verbs and the refusals, and adds tagged machine lines the wrapper never emits: the start marker, the refusal tags, the kill tag, the adjusted line, the peak commit line, the CPU line and the status line (Run call, in [Routing](#routing)). `gate box` is what the Rust remote client calls on a builder, so it runs whenever a routed run goes through the remote client.
 
 **Install tripwire.** The box runs elevated, so a gate any other process of its user could replace is not trusted. Before any verb runs or stdin is read, `gate box` judges its own image with `gate_win32::check_installed_file` (the file, its folder and every folder above it are owned and changeable only by SYSTEM, Administrators and TrustedInstaller).
 
@@ -5574,7 +5581,7 @@ Built verbs:
 
   The command's stdout lines are `out` and its stderr lines `err`; the box's own lines, the forwarded output of git and of the tool and package restores, the root line `gate pid=<pid> ppid=<ppid>` for the box itself, the process lines of the command's job and the checkout lines are `gat`.
 
-  Bare, byte for byte: the start marker, every refusal tag (`busy` included), the kill tag, the adjusted line, the peak commit line, the status line, the no-back-commit line, the outputs line and the heartbeat. The process lines come from a thread of its own under the output lock, and none follows the box's final lines. The stamp is read once the line's lock is held.
+  Bare, byte for byte: the start marker, every refusal tag (`busy` included), the kill tag, the adjusted line, the peak commit line, the CPU line, the status line, the no-back-commit line, the outputs line and the heartbeat. The process lines come from a thread of its own under the output lock, and none follows the box's final lines. The stamp is read once the line's lock is held.
 
   On the desktop route the command's parent is the helper, a process outside the run's job, so the hand-off writes `gate: the desktop helper pid=<h> started the command pid=<c> on the hidden desktop gate-<32 hex>` for a hidden run or `... on the visible desktop` for a locked or session run, and the process tree joins the command to the box through it.
 
@@ -5598,7 +5605,7 @@ Built verbs:
 
   Its kill line is `gate: TIMED OUT on <host> after <n> s (wall <w> s, machine free <p>% on average); killed <command> and its children`, preceded by `gate: a critical run may hold a builder for 600 s; ended` when the 600 s ended it, with the tag `timed-out` and exit 124. When the 600 s are over before a command starts, it is not started: `gate: a critical run may hold a builder for 600 s; they passed before the command started`, and the run fails with status 1.
 
-  At a kill the box writes nothing of its own before the job is ended. It ends the job and drains the command's output first, then says, in order, any failure lines kept while it watched (below), the peak commit line, the kill line, `gate-remote-killed: <nonce> timed-out|backstop` and the adjusted line `gate-remote-adjusted: <nonce> <s.sss>`, and exits 124. It makes no back commit (`refs/gate-back/<key>`).
+  At a kill the box writes nothing of its own before the job is ended. It ends the job and drains the command's output first, then says, in order, any failure lines kept while it watched (below), the CPU line, the peak commit line, the kill line, `gate-remote-killed: <nonce> timed-out|backstop` and the adjusted line `gate-remote-adjusted: <nonce> <s.sss>`, and exits 124. It makes no back commit (`refs/gate-back/<key>`).
 
   After a ceiling kill (`timed-out`), while at least the larger of 60 s and the ceiling remains before the box's estimate of the client's backstop (its own `run` start plus 5 x the payload's `Timeout` plus 60 s), when outputs were asked and the failed run's set is not empty, it then packs that set as a failed command's ([Outputs](#the-box-side)) and says its `gate-remote-outputs-size:` and `gate-remote-outputs:` lines after the tag, even when the kill left a process running; the status stays 124 whatever the pack gives.
 
@@ -5606,7 +5613,7 @@ Built verbs:
 
   When ending the job fails or leaves processes, the box tries once more to end it, at once, before it drains or says anything, so a client that goes during the drain has had both tries.
 
-  If the job is still not ended, it says, before the kill line, `gate: note: the box's ceiling|backstop kill left <n> process(es) running in job <job>` (or `gate: note: the box's ceiling|backstop kill could not end job <job>: <error>`), then the kill line, the tag and the adjusted line as on any kill, and exits 124: the run is still a kill. A job that could not be ended has no peak commit line.
+  If the job is still not ended, it says, before the kill line, `gate: note: the box's ceiling|backstop kill left <n> process(es) running in job <job>` (or `gate: note: the box's ceiling|backstop kill could not end job <job>: <error>`), then the kill line, the tag and the adjusted line as on any kill, and exits 124: the run is still a kill. A job that could not be ended has no CPU line and no peak commit line.
 
   A drain that ends with the output still held open says `gate: remote command's output is still held open by a leftover process; stopped reading`; the drain's rule is under "Output is forwarded" below. A client gone during the kill drain gets the box's client-gone status, not a kill.
 
@@ -5614,11 +5621,15 @@ Built verbs:
 
   `gate-remote-adjusted: <nonce> <s.sss>` is also said as any watched command exits, once its output has drained, unless the sampler failed. A failed sample says `gate: sampler failed: <message>; watching by wall time only` and only the backstop is read from then on.
 
-  The box keeps that line, `gate: cannot write the ceiling reading …` and `gate: cannot read the processor count: …` when they are met while the command is watched, so no look for a kill waits on the client. It says them once the command has ended and its output is drained, before the adjusted, peak commit and kill lines; after a failed wait they follow that wait's own lines, and a gone client is told none.
+  The box keeps that line, `gate: cannot write the ceiling reading …` and `gate: cannot read the processor count: …` when they are met while the command is watched, so no look for a kill waits on the client. It says them once the command has ended and its output is drained, before the adjusted, CPU, peak commit and kill lines; after a failed wait they follow that wait's own lines, and a gone client is told none.
 
   `gate-remote-status: <nonce> <code>` is said once per command that exits by itself, after its drained output and after any adjusted line: a run and each warm-up command. It is never said for a stage preparation, a kill, a gone client, a failed wait or a command that never started.
 
   `gate-remote-peak-commit: <nonce> <bytes>` is the job's peak committed memory in whole bytes, said on stderr once per command: right before the status line of one that exits, and before the kill lines of one the ceiling killed. It is never said for a stage preparation, a gone client, a failed wait, a command that never started or a job that cannot be read.
+
+  `gate-remote-cpu: <nonce> <user> <system> <processes> exact|least` is the CPU a run's command used, user then system in whole microseconds, and how many processes it ran, said on stderr once per run: right before the peak commit line of a command that exits, and, on the Windows box alone, before the kill lines of one the ceiling killed. The Windows box reads all of it from the job's accounting, and says `exact`.
+
+  Its count leaves out the console program the box itself puts in the job, but not that console's host process, so it reads one higher than a local run of the same command; that console program can show in the `gate: cpu by program:` line with almost no CPU. The line is never said for a warm-up, a stage preparation, a cross build, a gone client or a figure that cannot be read.
 
   The checkout lines: just before the checkout, the box says `gate-remote-checkout: <nonce> start` on stderr with the payload's `Nonce`, and just after the checkout succeeds `gate-remote-checkout: <nonce> done <s.sss>`, the seconds it took to three decimals. The span is the whole checkout: the fetch, the LFS cover check, the LFS scratch folder, the checkout and the clean. A checkout that fails says no done line. They are protocol lines, but stamped with the box's clock and tagged `gat`, which the PC needs before it takes one as the box's.
 
@@ -7286,7 +7297,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
     The kill lines are the Windows box's: `gate: TIMED OUT[ on <host>] after <t> s of load-adjusted time (wall <w> s, machine free <p>% on average); killed <words> and its children`, and for a command past 5 x its ceiling of wall time `gate: BACKSTOP[ on <host>]: <w> s of wall time (5 x <t> s ceiling, load-adjusted <a> s, machine free <p>% on average); killed <words> and its children`.
 
-    A command that exits, or is ended by a signal, is followed by its adjusted line.
+    A command that exits, or is ended by a signal, is followed by its adjusted line, and one that exits then by its CPU line.
 
     A failed read of the group's CPU or of the machine's load (off macOS the group's CPU is read first and fails, `a process group's CPU is not read on <os>`; on a Mac a failed load read says `cannot read the machine's CPU load: kern_return <n>`) marks the sampler failed and the run goes on by wall time: only the backstop can fire, its middle clause reads `machine load unknown: the sampler failed`, and no adjusted line is said.
 
@@ -7297,7 +7308,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 - **Checkout lines.** `run` says `gate-remote-checkout: <nonce> start` on stderr just before its checkout and `gate-remote-checkout: <nonce> done <s.sss>` just after it succeeds, both stamped and tagged `gat`, as the Windows box's are ([The box side](#the-box-side), `run`); a failed checkout says no done line.
 - **Stamped lines.** The same rule as the Windows box's ([The box side](#the-box-side), `run`): in `box run` every line but the heartbeat and the protocol lines, the checkout lines excepted, is stamped `<stamp> <tag> <text>`, the stamp taken under the output lock.
 
-  The command's streams are `out` and `err`; the box's own lines, git's and the tool restore's forwarded output, the back commit's lines and the process lines are `gat`. The start marker, the refusal and kill tags, the adjusted line, the no-back-commit line, the outputs line and the heartbeat stay bare and byte-exact, and the other verbs are unchanged.
+  The command's streams are `out` and `err`; the box's own lines, git's and the tool restore's forwarded output, the back commit's lines and the process lines are `gat`. The start marker, the refusal and kill tags, the adjusted line, the CPU line, the no-back-commit line, the outputs line and the heartbeat stay bare and byte-exact, and the other verbs are unchanged.
 
   The box writes a root line for itself, then a spawn line and an exit line for the leader. On macOS a sampler thread lists the command's process group every 10 ms for the spawn lines of the others (ppid, start time, image) and watches each new pid with an `EVFILT_PROC` kqueue knote for its exit code or signal.
 
@@ -7311,6 +7322,10 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   A setup failure before that exec is reached (the command's folder gone, a refused fork, the signal reset, the group record's readying or write, a lost work lock) is a runner failure, its `<why>` `could not start the child: <error>`, `its group record could not be readied: <error>` or the lost lock's text.
 
   A failed start is told from a setup failure by the staged group record's temp file: still there, no exec was reached; gone, the child had renamed it into place before its exec failed.
+
+  The box says the CPU line ([The box side](#the-box-side)) after the adjusted line of a command that exits by itself, with a count that is `least`. It says none of a command it killed or a signal ended: the signal can end the command's own process before it waits for its children, whose CPU would then be missing.
+
+  Its time is the command's own CPU and that of every descendant it waited for, read before the command is reaped, so a process orphaned before it was reaped is missing; its count is of the processes the box saw start. No line is said for a figure that cannot be read, which another Unix's always is, for a gone client or for a cross build.
 
   This box says no peak commit line, and no status line: its status is 8 bits, which ssh carries whole. The rest is as on the Windows box ([The box side](#the-box-side)).
   - **Rosetta.** Before the start marker, a `gate-box` translated by Rosetta (`sysctl.proc_translated` is 1) cannot read the CPU times of the run, so it refuses with status 75, `gate-remote-refused: <nonce> install` and `gate: remote gate-box runs under Rosetta on this builder, whose CPU times it cannot read: install the arm64 build`.

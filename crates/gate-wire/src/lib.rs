@@ -20,6 +20,7 @@ pub use gate_args::{MOST_LOCK_NAME_CHARS, is_lock_name};
 use gate_router::warm::MOST_COMMANDS;
 pub use gate_router::{GATE_FOLDER_MARK, escaped};
 use gate_router::{is_layout_name, repo_name};
+use jiff::SignedDuration;
 use serde_json::{Map, Value};
 
 pub mod commit_memory;
@@ -2155,6 +2156,98 @@ pub fn peak_commit_prefix(nonce: &str) -> String {
     format!("gate-remote-peak-commit: {nonce} ")
 }
 
+/// The CPU a run's command used and how many processes it ran, the command's own process included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuUsed {
+    /// The user time, in whole microseconds.
+    pub user: u64,
+    /// The system time, in whole microseconds.
+    pub system: u64,
+    /// How many processes the command ran.
+    pub processes: u32,
+    /// Whether `processes` is a floor, as from a box that samples its command's processes; an exact count otherwise.
+    pub at_least: bool,
+}
+
+impl CpuUsed {
+    /// The figure of `user` and `system` time in 100 ns ticks, as the systems' reads are counted, each cut to whole
+    /// microseconds, and of `processes` processes, a floor when `at_least`.
+    #[must_use]
+    pub fn of_ticks(user: u64, system: u64, processes: u32, at_least: bool) -> CpuUsed {
+        CpuUsed {
+            user: user / 10,
+            system: system / 10,
+            processes,
+            at_least,
+        }
+    }
+
+    /// [`CpuUsed::user`] as a duration.
+    #[must_use]
+    pub fn user_time(&self) -> SignedDuration {
+        duration_of_micros(self.user)
+    }
+
+    /// [`CpuUsed::system`] as a duration.
+    #[must_use]
+    pub fn system_time(&self) -> SignedDuration {
+        duration_of_micros(self.system)
+    }
+}
+
+/// `micros` microseconds as a duration, which holds any such count.
+fn duration_of_micros(micros: u64) -> SignedDuration {
+    SignedDuration::from_nanos_i128(i128::from(micros) * 1_000)
+}
+
+/// The line a box says on stderr once the command of the run whose payload carries `nonce` ended: the CPU it used, user
+/// then system, in whole microseconds, how many processes it ran, and whether that count is exact or a floor,
+/// `gate-remote-cpu: <nonce> <user> <system> <processes> exact|least`. The Windows box says it
+/// of a command it killed too, before the kill tag ([`killed_line`]); the Unix box only of one that exited by itself, as a
+/// signal may end the command's own process before it reaped its children. Never said when the figure cannot be read,
+/// for a client gone, or for a warm-up, a stage preparation or a cross build.
+#[must_use]
+pub fn cpu_line(nonce: &str, used: &CpuUsed) -> String {
+    let count = if used.at_least { AT_LEAST } else { EXACT };
+    format!("{}{} {} {} {count}", cpu_prefix(nonce), used.user, used.system, used.processes)
+}
+
+/// The prefix of the CPU line ([`cpu_line`]) of the run whose payload carries `nonce`, its figure after it.
+#[must_use]
+pub fn cpu_prefix(nonce: &str) -> String {
+    format!("gate-remote-cpu: {nonce} ")
+}
+
+/// The figure `text` spells when it is exactly what the CPU line ([`cpu_line`]) carries after its prefix: three counts
+/// of ASCII digits, fitting their fields, and one of the two words, a single space between each; `None` for anything
+/// else.
+#[must_use]
+pub fn cpu_used(text: &str) -> Option<CpuUsed> {
+    let mut words = text.split(' ');
+    let used = CpuUsed {
+        user: whole_count(words.next()?)?,
+        system: whole_count(words.next()?)?,
+        processes: u32::try_from(whole_count(words.next()?)?).ok()?,
+        at_least: match words.next()? {
+            EXACT => false,
+            AT_LEAST => true,
+            _ => return None,
+        },
+    };
+    words.next().is_none().then_some(used)
+}
+
+/// The count `text` spells in ASCII digits alone; `None` for anything else, a count too large included.
+fn whole_count(text: &str) -> Option<u64> {
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
+
+/// The word of a CPU line whose process count is exact.
+const EXACT: &str = "exact";
+/// The word of a CPU line whose process count is a floor.
+const AT_LEAST: &str = "least";
+
 /// The line the Windows box says on stderr once a command of the run whose payload carries `nonce` exited by itself and
 /// its readers drained: the command's whole exit code `code`, as an unsigned 32-bit decimal, `gate-remote-status:
 /// <nonce> <code>`. ssh passes on only the low byte of the box's own exit, so the client reads the whole code from this
@@ -2786,10 +2879,10 @@ mod tests {
         use serde_json::{Value, json};
 
         use crate::{
-            BoxKill, DrainAction, IDENTITY_NAMES, LAYOUT_CHANGING, LAYOUT_SINGLE, PathForm, Payload, Refusal, WARM_READ_LIMIT, adjusted_line,
-            adjusted_prefix, busy_line, checkout_done_line, checkout_prefix, checkout_start_line, killed_line, layout_line, layout_text,
-            layout_text_for, names_another_layout, peak_commit_line, peak_commit_prefix, pre_restore_line, readies_single, refused_line,
-            started_line, status_line, status_prefix, tools_line, warm_record_hash,
+            BoxKill, CpuUsed, DrainAction, IDENTITY_NAMES, LAYOUT_CHANGING, LAYOUT_SINGLE, PathForm, Payload, Refusal, WARM_READ_LIMIT,
+            adjusted_line, adjusted_prefix, busy_line, checkout_done_line, checkout_prefix, checkout_start_line, cpu_line, cpu_prefix, cpu_used,
+            killed_line, layout_line, layout_text, layout_text_for, names_another_layout, peak_commit_line, peak_commit_prefix, pre_restore_line,
+            readies_single, refused_line, started_line, status_line, status_prefix, tools_line, warm_record_hash,
         };
 
         const NONCE: &str = "0123456789abcdef0123456789abcdef";
@@ -2947,6 +3040,59 @@ mod tests {
                 peak_commit_line(NONCE, u64::MAX),
                 format!("gate-remote-peak-commit: {NONCE} 18446744073709551615")
             );
+        }
+
+        #[test]
+        fn the_cpu_line_carries_the_nonce_and_reads_back_as_the_same_figure() {
+            let compiled = CpuUsed {
+                user: 38_020_001,
+                system: 3_260_000,
+                processes: 37,
+                at_least: false,
+            };
+            assert_eq!(cpu_line(NONCE, &compiled), format!("gate-remote-cpu: {NONCE} 38020001 3260000 37 exact"));
+            let sampled = CpuUsed { at_least: true, ..compiled };
+            assert_eq!(cpu_line(NONCE, &sampled), format!("gate-remote-cpu: {NONCE} 38020001 3260000 37 least"));
+            let none = CpuUsed::of_ticks(9, 0, 0, false);
+            let most = CpuUsed {
+                user: u64::MAX,
+                system: u64::MAX,
+                processes: u32::MAX,
+                at_least: true,
+            };
+            for used in [compiled, sampled, none, most] {
+                let line = cpu_line(NONCE, &used);
+                let read = line.strip_prefix(&cpu_prefix(NONCE)).and_then(cpu_used);
+                assert_eq!(read, Some(used), "{line}");
+            }
+        }
+
+        #[test]
+        fn a_malformed_cpu_line_gives_no_figure() {
+            assert!(cpu_used("1 2 3 exact").is_some(), "a well-formed one does");
+            for text in [
+                "",
+                "1 2 3",
+                "1 2 3 ",
+                "1 2 exact",
+                "1 2 3 4 exact",
+                "1 2 3 exact ",
+                " 1 2 3 exact",
+                "1  2 3 exact",
+                "1 2 3\texact",
+                "1 2 3 Exact",
+                "1 2 3 about",
+                "+1 2 3 exact",
+                "-1 2 3 exact",
+                "1 2.0 3 exact",
+                "1 2 0x3 exact",
+                "\u{0661} 2 3 exact",
+                "18446744073709551616 2 3 exact",
+                "1 18446744073709551616 3 exact",
+                "1 2 4294967296 exact",
+            ] {
+                assert_eq!(cpu_used(text), None, "{text:?}");
+            }
         }
 
         #[test]

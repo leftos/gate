@@ -37,7 +37,7 @@ The gate box of a macOS builder, the bin gate-box. Back to the [index](../ARCHIT
 
   Beside them are `console.rs` (stdout and stderr, or a captured pair for tests, and `Output`, the thread-safe line sink with its client-gone flag; each say takes a `Stamp`, `Bare` or `Now(tag)`, and `GAT` is the box's own) and `forward.rs` (the pipe readers: one thread per pipe writing each line itself, the bounded drain).
 
-  `process_lines.rs` is `box run`'s root line and process lines, written `gat` through a writer thread of their own: the leader's spawn and exit everywhere, and on macOS a 10 ms sampler of the process group with a kqueue knote per new pid for the exit.
+  `process_lines.rs` is `box run`'s root line and process lines, written `gat` through a writer thread of their own: the leader's spawn and exit everywhere, and on macOS a 10 ms sampler of the process group with a kqueue knote per new pid for the exit. It gives the CPU line's figure (`ProcessLines::cpu`).
 
   `drain.rs` is the builder drain's barrier on this box: raise, lift and status over `{root}/drain/`, the shared admission (`preflight`, `run` and `inputs` pass it; `outputs` only renews; `prune` reads the barrier), the folder judged by owner and mode, the session's holder `flock`, and the drained test over a session's group records and the process scan. `process_scan.rs` lists the box user's processes through libc on macOS (an error elsewhere) for `gate_wire::drain::counted_processes`.
 
@@ -85,7 +85,7 @@ The gate box of a macOS builder, the bin gate-box. Back to the [index](../ARCHIT
 
   After and before the command come `back.rs` (`back_commit`: the tree the command left, unless it is the snapshot's, committed on the snapshot, or on a `HEAD` left elsewhere so the PC ignores it, and pushed to `refs/gate-back/<key>`, then the lines of a moved `HEAD`; `back_paths`: the `diff-tree` step that lists the back commit's paths so the pack leaves them out), `tools.rs` (`update`: the repo's dotnet local tools restored before the command when the manifests differ from the `<Work>.tools` record, in a process group of its own recorded in `<Work>.tools.pgid`) and `packages.rs` (the pnpm, bun or npm install before a routed `pnpm`, `bun`, `bunx`, `npm` or `npx` command, its `<Work>.packages` record and `<Work>.packages.pgid`; the rules are pure and build on any OS, the `restore` block is `cfg(unix)`).
 
-  `cpu.rs` holds the command group's CPU: the tally that counts each process's CPU once, by (pid, start) and reaper, from `proc_pid_rusage` and `proc_pidinfo` reads, the mach timebase; `LoadTotals` and `host_cpu_load`, the machine's CPU load from `host_processor_info` as 64-bit totals.
+  `cpu.rs` holds the command group's CPU: the tally that counts each process's CPU once, by (pid, start) and reaper, from `proc_pid_rusage` and `proc_pidinfo` reads, the mach timebase; `exited_cpu`, what an exited, unreaped leader used (macOS); `LoadTotals` and `host_cpu_load`, the machine's CPU load from `host_processor_info` as 64-bit totals.
 
   `prune.rs` holds `prune`: the age prune with its folder cap, free-space floor and `/tmp` sweep, and the keyed prune with its refs, each key's work folder renamed aside under its lock and its records removed, the root checked as `stop` checks it; its only environment seams, `GATE_BOX_TEST_TMP_ROOT`, `GATE_BOX_TEST_FREE_BYTES`, `GATE_BOX_TEST_TOTAL_BYTES` and `GATE_BOX_TEST_FOLDER_BYTES`, exist in a `test-seams` build.
 

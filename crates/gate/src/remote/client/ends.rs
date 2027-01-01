@@ -398,6 +398,7 @@ impl Attempt<'_, '_> {
             split: self.split,
             adjusted: self.adjusted,
             peak_commit: self.peak_commit,
+            cpu: self.cpu,
             box_killed: self.box_killed,
             pc_cut: self.pc_cut,
             transfer_failed,

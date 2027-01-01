@@ -46,7 +46,7 @@ use super::toolchain::Reported;
 use super::transport::Transport;
 use super::watchdog::{self, Kill};
 use super::worktree_lock::Locked;
-use super::{BoxKill, KeyWait, RemoteCall, RemoteClient, RemoteOutcome, Sibling, Split, TRANSFER_FAILED, WarmEnd};
+use super::{BoxKill, CpuUsed, KeyWait, RemoteCall, RemoteClient, RemoteOutcome, Sibling, Split, TRANSFER_FAILED, WarmEnd};
 use crate::boxside::outputs::OUTPUTS_BUDGET;
 use crate::commit::forward::Checked;
 
@@ -538,6 +538,9 @@ pub(super) struct Attempt<'c, 'a> {
     /// The most memory the box said the command's job had committed at once, in bytes, `None` until the run call that
     /// counts said it.
     peak_commit: Option<u64>,
+    /// The CPU the box said the command used and how many processes it ran, `None` until the run call that counts said
+    /// them.
+    cpu: Option<CpuUsed>,
     /// The kill the box's kill tag named, set once the run call that counts heard it, which then ends as the box's own
     /// kill however the call ended.
     box_killed: Option<BoxKill>,
@@ -716,6 +719,7 @@ impl<'c, 'a> Attempt<'c, 'a> {
             pulled_last: None,
             adjusted: None,
             peak_commit: None,
+            cpu: None,
             box_killed: None,
             box_kill_pulls: false,
             pc_cut: None,

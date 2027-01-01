@@ -209,9 +209,9 @@ A search of a log therefore never anchors at the line start: `rg ' gat gate: (ST
 
 The process lines are `gate pid= ppid=`, `spawn pid= ppid= <image>` and `exit pid= code= ran=`, for the processes of the command: on Windows each one, while on a macOS builder one shorter than its 10 ms look, or one that leaves the process group, can be missing, and another Unix lists only the command itself. Standard error is interleaved in the log where it happened, so there is no `<log>.err` file. The console output carries no stamps and no process lines.
 
-**CPU figures are in the log alone.** A run on this PC ends its log, before the verdict, with `gate: cpu by program: cl.exe 34.5 s in 12, link.exe 3.2 s in 1` (the programs that used the most) and `gate: cpu 41.3 s (user 38.0 s, system 3.3 s), 37 processes`. A Windows exit line also gives that process's own `cpu=`.
+**CPU figures are in the log alone.** A run on this PC ends its log, before the verdict, with `gate: cpu by program: cl.exe 34.5 s in 12, link.exe 3.2 s in 1` (the programs that used the most) and `gate: cpu 41.3 s (user 38.0 s, system 3.3 s), 37 processes`. A Windows exit line also gives that process's own `cpu=`. A routed run's log has the second line too (`at least 37 processes` from a macOS builder, which gives none for a run it killed or a signal ended), and a Windows builder's process lines end with the first.
 
-Use them to compare two versions of a suite. Run the two side by side, since CPU time moves with load too, and read the process count as the steadier figure.
+Use them to compare two versions of a suite. Run the two side by side on one machine, since CPU time moves with load too, and read the process count as the steadier figure.
 
 The hint lines, said before the verdict, each ask for an action:
 

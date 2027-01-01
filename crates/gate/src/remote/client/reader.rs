@@ -117,8 +117,8 @@ pub(super) struct Reading {
 }
 
 impl Reading {
-    /// The box's start marker, refusal tag, kill tag, adjusted line, peak commit line, status line or no-back-commit line
-    /// for the run that `line` is, of standard error when `error`; `None` for a line of standard output, any line of a
+    /// The box's start marker, refusal tag, kill tag, adjusted line, peak commit line, CPU line, status line or
+    /// no-back-commit line for the run that `line` is, of standard error when `error`; `None` for a line of standard output, any line of a
     /// call that is no run call, and any other line.
     fn protocol(&self, line: &str, error: bool) -> Option<Protocol> {
         self.lines.as_deref().filter(|_| error).and_then(|lines| lines.of(line))
@@ -297,8 +297,8 @@ impl Reader {
     }
 
     /// A whole line, `bytes`, came: it is passed on and kept, unless it is past the cap of a capped reading, which
-    /// stops, `false`. The box's heartbeat, start marker, refusal tag, kill tag, adjusted line, peak commit line, status
-    /// line and no-back-commit line, matched on the line as it came, are kept but never passed on. The box's checkout line,
+    /// stops, `false`. The box's heartbeat, start marker, refusal tag, kill tag, adjusted line, peak commit line, CPU
+    /// line, status line and no-back-commit line, matched on the line as it came, are kept but never passed on. The box's checkout line,
     /// stamped and tagged `gat`, is never passed on either: the PC's line for it is passed on and kept in its place,
     /// under the box's stamp. Every other line is read once without its stamp: the log gets it as it came, stamped `gat`
     /// now when it came with none, and the console and what is kept get its text. A process line or a load line of the

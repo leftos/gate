@@ -302,8 +302,25 @@ pub struct ProcessSnapshot {
     pub cpu: u64,
 }
 
+/// What a process that has exited used, in 100 ns ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitedCpu {
+    /// The CPU it used itself, user and system.
+    pub own: u64,
+    /// Its own user time and that of the children it reaped, and of theirs.
+    pub user: u64,
+    /// Its own system time and that of the same children.
+    pub system: u64,
+}
+
 #[cfg(target_os = "macos")]
-pub(crate) use mac::all_processes;
+pub(crate) use mac::{all_processes, exited_cpu};
+
+/// An exited process's CPU is read only on macOS.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn exited_cpu(_pid: i32) -> Option<ExitedCpu> {
+    None
+}
 
 /// The processes are listed only on macOS.
 ///
@@ -346,7 +363,7 @@ mod mac {
 
     use gate_watchdog::CpuSource;
 
-    use super::{ProcRead, ProcessSnapshot, Tally, UNKNOWN_PARENT, mach_to_ticks};
+    use super::{ExitedCpu, ProcRead, ProcessSnapshot, Tally, UNKNOWN_PARENT, mach_to_ticks};
     use crate::process_scan::all_pids;
 
     /// The bytes a process's name is read into.
@@ -365,7 +382,7 @@ mod mac {
                     pid: u32::try_from(pid).ok()?,
                     start: read.start,
                     name: name_of(pid),
-                    cpu: mach_to_ticks(read.own, numer, denom),
+                    cpu: mach_to_ticks(read.own(), numer, denom),
                 })
             })
             .collect())
@@ -415,8 +432,34 @@ mod mac {
     #[derive(Clone, Copy)]
     struct Usage {
         start: u64,
-        own: u64,
-        children: u64,
+        own_user: u64,
+        own_system: u64,
+        children_user: u64,
+        children_system: u64,
+    }
+
+    impl Usage {
+        /// The CPU it used itself, user and system.
+        fn own(&self) -> u64 {
+            self.own_user.saturating_add(self.own_system)
+        }
+
+        /// The CPU of the children it reaped, user and system.
+        fn children(&self) -> u64 {
+            self.children_user.saturating_add(self.children_system)
+        }
+    }
+
+    /// The CPU of the process `pid`, which has exited and is not reaped yet; `None` when it cannot be read.
+    pub(crate) fn exited_cpu(pid: i32) -> Option<ExitedCpu> {
+        let (numer, denom) = timebase().ok()?;
+        let read = usage(pid).ok()?;
+        let ticks = |mach: u64| mach_to_ticks(mach, numer, denom);
+        Some(ExitedCpu {
+            own: ticks(read.own()),
+            user: ticks(read.own_user.saturating_add(read.children_user)),
+            system: ticks(read.own_system.saturating_add(read.children_system)),
+        })
     }
 
     /// What `proc_pidinfo(PROC_PIDTBSDINFO)` reads of a process.
@@ -509,8 +552,8 @@ mod mac {
                     pid: candidate.pid,
                     start: candidate.start,
                     ppid: candidate.ppid,
-                    own: read.own,
-                    children: read.children,
+                    own: read.own(),
+                    children: read.children(),
                 }),
                 Err(errno) if candidate.tracked && errno != libc::ESRCH => held.push((candidate.pid, candidate.start)),
                 Ok(_) | Err(_) => {}
@@ -546,8 +589,10 @@ mod mac {
         }
         Ok(Usage {
             start: info.ri_proc_start_abstime,
-            own: info.ri_user_time.saturating_add(info.ri_system_time),
-            children: info.ri_child_user_time.saturating_add(info.ri_child_system_time),
+            own_user: info.ri_user_time,
+            own_system: info.ri_system_time,
+            children_user: info.ri_child_user_time,
+            children_system: info.ri_child_system_time,
         })
     }
 
@@ -606,7 +651,7 @@ mod mac {
 
         /// The CPU, in mach ticks, of the children `leader` has reaped; 0 when it cannot be read.
         fn children_mach(leader: i32) -> u64 {
-            usage(leader).map_or(0, |read| read.children)
+            usage(leader).map_or(0, |read| read.children())
         }
 
         /// A listing holding a pid no process has, then the real group's.

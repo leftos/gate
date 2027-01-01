@@ -6,13 +6,13 @@ use gate_state::FallbackReason;
 
 use super::RETRY_WRITTEN;
 use super::heard::{Heard, Raised};
-use crate::remote::BoxKill;
 use crate::remote::channel;
 use crate::remote::drain::Drain;
 use crate::remote::launch::KILLED;
 use crate::remote::outputs;
 use crate::remote::retry::{self, Ended};
 use crate::remote::watchdog::{self, Cut};
+use crate::remote::{BoxKill, CpuUsed};
 
 /// Where a call's lines go besides the log.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,9 @@ pub(in crate::remote) struct Called {
     /// The most memory the command's job had committed at once, in bytes: the largest the box's peak commit lines on
     /// standard error said, as a warm-up says one for each of its commands ([`gate_wire::peak_commit_line`]).
     pub(super) peak_commit: Option<u64>,
+    /// The CPU the command used and how many processes it ran, as the box's last CPU line on standard error said them
+    /// ([`gate_wire::cpu_line`]); `None` when it said none.
+    pub(super) cpu: Option<CpuUsed>,
     /// The command's whole exit code the box's last status line on standard error said ([`gate_wire::status_line`]);
     /// `None` when it said none, as for a kill, or a box too old to say it. [`Called::status`] stays ssh's code, which
     /// keeps only the low byte of the box's exit; only [`status_end`](super::ends::status_end) reads this one, and only where the two agree.
@@ -194,6 +197,7 @@ impl Called {
             box_killed: None,
             adjusted: None,
             peak_commit: None,
+            cpu: None,
             whole: None,
             written: None,
             received: None,
@@ -303,6 +307,7 @@ pub(super) fn called_of(ended: CallEnd, raised: Raised, mut heard: Heard) -> Res
         box_killed: heard.box_killed,
         adjusted: heard.adjusted,
         peak_commit: heard.peak_commit,
+        cpu: heard.cpu,
         whole: heard.whole,
         written: None,
         received: None,

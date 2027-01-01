@@ -6,6 +6,8 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gate_wire::stamp::{Tag, is_process_line, unstamped};
+use gate_wire::{CpuUsed, cpu_prefix, cpu_used};
 use regex::Regex;
 use serde_json::{Value, json};
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -21,6 +23,47 @@ use crate::support::{Case, FAKE_TOOL, HANG_GUARD, Outcome, box_payload, shown, w
 fn place_of(outcome: &Outcome, prefix: &str) -> usize {
     assert_eq!(lines_starting(outcome, prefix).len(), 1, "one {prefix} line: {outcome:?}");
     outcome.stderr.lines().position(|line| line.starts_with(prefix)).expect("counted above")
+}
+
+/// The place and the figure of the one `gate-remote-cpu:` line in `outcome`'s stderr, which names the nonce of
+/// `payload`.
+fn cpu_said(outcome: &Outcome, payload: &Value) -> (usize, CpuUsed) {
+    let at = place_of(outcome, "gate-remote-cpu:");
+    let line = outcome.stderr.lines().nth(at).expect("it was just found");
+    let used = line.strip_prefix(&cpu_prefix(field(payload, "Nonce"))).and_then(cpu_used);
+    (at, used.expect("this run's CPU line carries a figure"))
+}
+
+/// The texts of the process lines in `outcome`'s stderr, in order.
+fn process_texts(outcome: &Outcome) -> Vec<&str> {
+    outcome
+        .stderr
+        .lines()
+        .map(unstamped)
+        .filter(|line| line.tag == Some(Tag::Gat) && is_process_line(line.text))
+        .map(|line| line.text)
+        .collect()
+}
+
+/// `gate box run` of `wanted`, whose command's `tools` processes of fake-tool all wait for the file `go`, to its end, its
+/// lines as they came: stamped, the process lines among them. `go` is made only once each of them has its spawn line, so
+/// none ends before the box could open it, which would leave it a `missed` line that names no program.
+fn let_go_once_named(case: &Case, wanted: &Value, tools: usize, go: &Path) -> Outcome {
+    let running = box_call(case, &["box", "run"], &payload(wanted)).start();
+    running.wait_for_stderr_where("the spawn line of each process of the command", |said| {
+        let named = |line: &&str| line.contains(" gat spawn pid=") && line.to_lowercase().ends_with(" fake-tool.exe");
+        said.lines().filter(named).count() == tools
+    });
+    fs::write(go, "").expect("the go file can be written");
+    running.finish()
+}
+
+/// How many processes the process lines of `outcome` say joined the job, one they missed the name of included, but for the
+/// box's donor: the command's own, and the console host the system starts for their console.
+fn own_processes(outcome: &Outcome) -> u32 {
+    let texts = process_texts(outcome);
+    let spawns = texts.iter().filter(|text| text.starts_with("spawn pid=")).count();
+    u32::try_from(spawns).expect("a run starts few processes").saturating_sub(1)
 }
 
 #[test]
@@ -285,6 +328,69 @@ fn a_box_run_says_its_command_s_peak_commit_right_before_its_status() {
         "right before the status line: {outcome:?}"
     );
     assert!(place_of(&outcome, "e1") < at, "after the command's drained output: {outcome:?}");
+}
+
+#[test]
+fn a_box_run_says_its_command_s_cpu_and_own_processes_before_its_status() {
+    let case = Case::new("box_run_cpu");
+    let go = case.folder().join("go");
+    let go_text = shown(&go);
+    // The command starts a second process, which runs to its own end.
+    let mut wanted = box_payload(&case, "k", &[FAKE_TOOL, "err", "e1", "spawn-wait", &go_text, "wait", &go_text]);
+    snapshot(&case, &mut wanted, &[("a.txt", "a\n")]);
+
+    let outcome = let_go_once_named(&case, &wanted, 2, &go);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let (at, used) = cpu_said(&outcome, &wanted);
+    assert!(at < place_of(&outcome, "gate-remote-status:"), "before the status line: {outcome:?}");
+    let output = outcome.stderr.lines().position(|line| unstamped(line).text == "e1");
+    assert!(
+        output.is_some_and(|output| output < at),
+        "after the command's drained output: {outcome:?}"
+    );
+    assert!(!used.at_least, "the job counts every process: {outcome:?}");
+    assert_eq!(used.processes, own_processes(&outcome), "the box's donor left out: {outcome:?}");
+}
+
+#[test]
+fn a_box_run_s_cpu_by_program_line_is_its_last_process_line() {
+    let case = Case::new("box_run_cpu_by_program");
+    let go = case.folder().join("go");
+    let mut wanted = box_payload(&case, "k", &[FAKE_TOOL, "wait", &shown(&go), "exit", "3"]);
+    snapshot(&case, &mut wanted, &[("a.txt", "a\n")]);
+
+    let outcome = let_go_once_named(&case, &wanted, 1, &go);
+
+    assert_eq!(outcome.code, Some(3), "{outcome:?}");
+    let texts = process_texts(&outcome);
+    let last = texts.last().expect("the run has process lines");
+    let programs = Regex::new(r"^gate: cpu by program: .*\bfake-tool\.exe \d+\.\d s in 1(?:,|$)").expect("the pattern is valid");
+    assert!(programs.is_match(last), "after the last exit line: {texts:#?}");
+    assert_eq!(
+        texts.iter().filter(|text| text.starts_with("gate: cpu ")).count(),
+        1,
+        "said once, and no total from the box: {texts:#?}"
+    );
+}
+
+#[test]
+fn a_command_the_box_s_ceiling_kills_has_its_cpu_said_before_the_kill_tag() {
+    let case = Case::new("box_run_cpu_killed");
+    let mut wanted = box_payload(&case, "k", ENDLESS);
+    wanted["Timeout"] = json!(1);
+    wanted["Host"] = json!("builder");
+    snapshot(&case, &mut wanted, &[("a.txt", "a\n")]);
+
+    let seams = ["box", "--test-box-sample-ms", "20", "--test-box-free-percent", "100", "run"];
+    let outcome = box_call(&case, &seams, &payload(&wanted)).start().finish();
+
+    assert_eq!(outcome.code, Some(124), "{outcome:?}");
+    let (at, used) = cpu_said(&outcome, &wanted);
+    assert!(at < place_of(&outcome, "gate-remote-killed:"), "before the kill tag: {outcome:?}");
+    assert!(!used.at_least, "the job counts every process: {outcome:?}");
+    assert_eq!(used.processes, own_processes(&outcome), "the box's donor left out: {outcome:?}");
+    wait_until_closed(Path::new(field(&wanted, "Lock")));
 }
 
 #[test]

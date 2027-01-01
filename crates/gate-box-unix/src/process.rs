@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::console::{Forwarding, GAT, Stamp, Stream};
+use crate::cpu::exited_cpu;
 use crate::files::{self, HeldLock};
 use crate::forward::{COMMAND_SOURCE, GIT_SOURCE, Readers, Take};
 use crate::lines::{Login, leader_start_text};
@@ -382,7 +383,7 @@ pub fn run_fed(command: Command, watch: &Watch<'_>, feed: Option<&[u8]>) -> Resu
     if let Some(processes) = watch.processes {
         processes.group_ended();
         if !matches!(settled, Settled::Ended) {
-            processes.leader_ended(None);
+            processes.leader_ended(None, None);
         }
     }
     match settled {
@@ -408,9 +409,11 @@ pub fn run_fed(command: Command, watch: &Watch<'_>, feed: Option<&[u8]>) -> Resu
         }
     }
     let unrecorded = watch.record.map_or(Ok(()), GroupRecord::removed);
+    // Read while the leader, its exit seen, is still unreaped: the reap takes its figures with it.
+    let used = watch.processes.and_then(|_| exited_cpu(group));
     let status = leader.reap();
     if let Some(processes) = watch.processes {
-        processes.leader_ended(status.as_ref().ok());
+        processes.leader_ended(status.as_ref().ok(), used);
     }
     let drained = readers.drain();
     let ended_by = match &why {

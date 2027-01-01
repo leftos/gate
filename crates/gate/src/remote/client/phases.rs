@@ -43,25 +43,23 @@ pub(super) enum Phases {
     DrainPoll,
 }
 
-/// Why `transport` starts nothing for `call`: its program lies inside one of the call's worktrees, which are known only
-/// once the call is made.
-fn judged_outside(transport: &mut dyn Transport, call: &RemoteCall<'_>) -> Result<(), String> {
+/// `transport`, or why it starts nothing for `call`: its program lies inside one of the call's worktrees, which are known
+/// only once the call is made.
+fn judged_outside<'t>(transport: &'t mut dyn Transport, call: &RemoteCall<'_>) -> Result<&'t mut dyn Transport, String> {
     std::iter::once(call.root)
         .chain(call.siblings.iter().map(super::Sibling::root))
-        .try_for_each(|root| transport.judge(Path::new(root)))
+        .try_for_each(|root| transport.judge(Path::new(root)))?;
+    Ok(transport)
 }
 
 impl RustClient {
     /// One attempt of `call` with fresh limits, making `phases`, and its outcome. A drain poll says neither the raised
     /// stall line nor the missing handler's, which the run's own attempts say.
     pub(super) fn attempted(&mut self, call: &RemoteCall<'_>, phases: Phases) -> RemoteOutcome {
-        let transport = match found(&mut self.transport) {
+        let transport = match found(&mut self.transport).and_then(|transport| judged_outside(transport, call)) {
             Ok(transport) => transport,
             Err(why) => return RemoteOutcome::not_started(why),
         };
-        if let Err(why) = judged_outside(transport, call) {
-            return RemoteOutcome::not_started(why);
-        }
         let one = self.watch_call.as_deref();
         let (stall_ms, one_stall) = stall_seam(self.stall_ms, one, self.cut_from_line.is_some());
         let (stall, raised) = watchdog::stall_window(call.stall, stall_ms);
@@ -115,6 +113,7 @@ impl RustClient {
             pulled_last: None,
             adjusted: None,
             peak_commit: None,
+            cpu: None,
             box_killed: None,
             box_kill_pulls: false,
             pc_cut: None,

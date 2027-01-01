@@ -14,7 +14,7 @@ use crate::boxside::run::{Beat, CLOSED_STATUS, FAILED_STATUS, Launched, Of, Stop
 use crate::boxside::stamping;
 use crate::boxside::stop::{Ending, end_for_kill, terminate_and_wait};
 use crate::console::Console;
-use crate::remote::{peak_commit_line, status_line};
+use crate::remote::{CpuUsed, cpu_line, peak_commit_line, status_line};
 use crate::resolve::{self, Environment};
 use crate::run::end_leftovers;
 
@@ -47,9 +47,10 @@ pub(super) fn watch(started: Started<'_, '_>, console: &mut Console) -> Result<R
     watch_of(started, Of::Run, console)
 }
 
-/// [`watch`] for a command of `of`: a command that exited by itself has its whole exit code said in the status line once
+/// [`watch`] for a command of `of`, whose CPU only a run's command has said ([`say_cpu`]), right before its peak commit
+/// line: a command that exited by itself has its whole exit code said in the status line once
 /// its readers drained, after any adjusted line and right after its job's peak commit line; a killed one has its peak
-/// commit line said by [`killed`], once its job was ended. A stage preparation's says no adjusted line, no peak commit
+/// commit line said by [`killed`], once its job was ended. A stage preparation's says no adjusted line, no CPU or peak commit
 /// line, no status line and no kill line or tag, since the run has not started for the PC and goes on to its hooks or to a refusal ([`killed`]).
 pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) -> Result<Ran, u32> {
     let for_the_run = of != Of::StagePrep;
@@ -62,6 +63,7 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
         wsl,
         nonce,
     } = started;
+    let told = Told { nonce, keep, of };
     let Launched { running, pipes } = launched;
     let forwarders = match Forwarders::start(
         pipes.stdout,
@@ -110,7 +112,7 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
             }
             // ssh passes on only the low byte of the box's exit, so the whole code goes to the client as a line.
             if for_the_run {
-                say_peak_commit(job, beat, nonce, console);
+                say_used(job, beat, &told, console);
                 beat.say_protocol(console, &status_line(nonce, code));
             }
             Ok(Ran::Exited(code))
@@ -118,7 +120,7 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
         WaitEnd::Killed((kill, ceiling)) => {
             let ceiling = ceiling.closed();
             beat.adjusted.set(ceiling.adjusted_seconds());
-            Ok(killed(watched, kill, (&ceiling, for_the_run.then_some(nonce)), beat, console))
+            Ok(killed(watched, kill, (&ceiling, for_the_run.then_some(&told)), beat, console))
         }
         WaitEnd::ClientGone => {
             watched.client_gone(console);
@@ -136,6 +138,35 @@ pub(super) fn watch_of(started: Started<'_, '_>, of: Of, console: &mut Console) 
 fn say_failures(ceiling: Option<&Ceiling<'_>>, console: &mut Console) {
     if let Some(ceiling) = ceiling {
         ceiling.say_failures(console);
+    }
+}
+
+/// What the client is told of an ended command's job ([`say_used`]): of the run of `nonce`, the processes `keep` that the
+/// box itself put in the job, and what the command was for.
+struct Told<'a> {
+    nonce: &'a str,
+    keep: &'a [u32],
+    of: Of,
+}
+
+/// Says what the ended command of `job` used, as `told` says: a run's command's CPU ([`say_cpu`]), then its peak
+/// committed memory ([`say_peak_commit`]).
+fn say_used(job: &Job, beat: &Beat<'_>, told: &Told<'_>, console: &mut Console) {
+    if told.of == Of::Run {
+        say_cpu(job, beat, told, console);
+    }
+    say_peak_commit(job, beat, told.nonce, console);
+}
+
+/// Says the CPU the processes of `job` used and how many it ever held, those the box itself put in it not counted
+/// ([`cpu_line`]), all from one read; nothing for a job that cannot be read, whose run then has no figure.
+fn say_cpu(job: &Job, beat: &Beat<'_>, told: &Told<'_>, console: &mut Console) {
+    if let Ok(accounting) = job.accounting() {
+        let own = accounting
+            .total_processes
+            .saturating_sub(u32::try_from(told.keep.len()).unwrap_or(u32::MAX));
+        let used = CpuUsed::of_ticks(accounting.user, accounting.system, own, false);
+        beat.say_protocol(console, &cpu_line(told.nonce, &used));
     }
 }
 
@@ -165,13 +196,13 @@ pub(in crate::boxside) enum Ran {
 /// The box's ceiling found the command of `watched` past a limit for `kill`: its job is ended, once more when it still
 /// holds processes or could not be ended, and the readers drain ([`Watched::killed`]), a client gone meanwhile answered as
 /// [`Ran::Gone`], with no kill said. Nothing is written before the last of those ends, so the command's end waits on no
-/// client. Then the failures `ceiling` kept are said ([`Ceiling::say_failures`]) and, for a run, whose `nonce` is given,
-/// the job's peak committed memory, unless the job could not be ended ([`say_peak_commit`]), and the ceiling says the
-/// kill, a note first when the job was still not ended: the client reads little past the kill tag, so the peak comes
-/// before it. The run goes on as [`Ran::Killed`], a kill whatever the ending left. With no `nonce`, a stage preparation's
+/// client. Then the failures `ceiling` kept are said ([`Ceiling::say_failures`]) and, for a run, whose `told` is given,
+/// what the job used, unless the job could not be ended ([`say_used`]), and the ceiling says the
+/// kill, a note first when the job was still not ended: the client reads little past the kill tag, so what it used comes
+/// before it. The run goes on as [`Ran::Killed`], a kill whatever the ending left. With no `told`, a stage preparation's
 /// kill, only the kept failures are said here: [`ended_whole`] says what the ending left.
 /// `--test-box-kill-leaves` stands in for what that last ending leaves.
-fn killed(watched: Watched<'_>, kill: Kill, (ceiling, nonce): (&Ceiling<'_>, Option<&str>), beat: &Beat<'_>, console: &mut Console) -> Ran {
+fn killed(watched: Watched<'_>, kill: Kill, (ceiling, told): (&Ceiling<'_>, Option<&Told<'_>>), beat: &Beat<'_>, console: &mut Console) -> Ran {
     let job = watched.job;
     // The client went while the readers drained, before the kill was said: the closed connection is said instead.
     let Ok(ending) = watched.killed(console) else {
@@ -185,9 +216,9 @@ fn killed(watched: Watched<'_>, kill: Kill, (ceiling, nonce): (&Ceiling<'_>, Opt
         None => ending,
     };
     ceiling.say_failures(console);
-    if let Some(nonce) = nonce {
+    if let Some(told) = told {
         if ending.is_ok() {
-            say_peak_commit(job, beat, nonce, console);
+            say_used(job, beat, told, console);
         }
         ceiling.killed(kill, &ending, console);
     }
@@ -204,7 +235,7 @@ pub(super) struct Started<'s, 'b> {
     pub(super) beat: &'s Beat<'b>,
     pub(super) ceiling: Option<Ceiling<'s>>,
     pub(super) wsl: bool,
-    /// The run's nonce, which the peak commit line ([`peak_commit_line`]) and the status line of a command that exited
+    /// The run's nonce, which the CPU line ([`cpu_line`]), the peak commit line ([`peak_commit_line`]) and the status line of a command that exited
     /// ([`status_line`]) name.
     pub(super) nonce: &'s str,
 }

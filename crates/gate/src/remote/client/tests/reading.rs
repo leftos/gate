@@ -756,6 +756,52 @@ fn the_peak_commit_line_is_read_from_this_run_s_line_on_standard_error_alone_and
 }
 
 #[test]
+fn the_cpu_line_is_read_from_this_run_s_line_on_standard_error_alone_and_the_last_kept() {
+    let line = |figure: &str| format!("gate-remote-cpu: {NONCE} {figure}\n");
+    let used = CpuUsed {
+        user: 38_020_000,
+        system: 3_260_000,
+        processes: 37,
+        at_least: false,
+    };
+    let less = CpuUsed {
+        user: 1,
+        system: 2,
+        processes: 3,
+        at_least: true,
+    };
+    let other = cpu_line("fedcba9876543210fedcba9876543210", &used);
+    let cases: [(&str, String, String, Option<CpuUsed>); 10] = [
+        ("cpu-read", String::new(), format!("{}\n", cpu_line(NONCE, &used)), Some(used)),
+        ("cpu-floor", String::new(), line("1 2 3 least"), Some(less)),
+        (
+            "cpu-last",
+            String::new(),
+            format!("{}{}", line("38020000 3260000 37 exact"), line("1 2 3 least")),
+            Some(less),
+        ),
+        ("cpu-stdout", line("1 2 3 exact"), String::new(), None),
+        ("cpu-other-nonce", String::new(), format!("{other}\n"), None),
+        ("cpu-no-nonce", String::new(), "gate-remote-cpu: 1 2 3 exact\n".to_owned(), None),
+        ("cpu-no-word", String::new(), line("1 2 3"), None),
+        ("cpu-other-word", String::new(), line("1 2 3 about"), None),
+        ("cpu-negative", String::new(), line("-1 2 3 exact"), None),
+        ("cpu-padded", String::new(), line("1 2 3 exact "), None),
+    ];
+    for (name, stdout, stderr, cpu) in cases {
+        let (called, said) = run_call_said(&stdout, &stderr, name);
+        assert_eq!(called.cpu, cpu, "{name}");
+        if cpu.is_some() {
+            assert_eq!(said, "", "this run's CPU line is not passed on: {name}");
+            assert!(called.lines.is_empty(), "nor kept: {name}");
+        } else {
+            assert_eq!(said, format!("{stdout}{stderr}"), "any other line is passed on: {name}");
+            assert!(!called.lines.is_empty(), "and kept: {name}");
+        }
+    }
+}
+
+#[test]
 fn a_run_call_whose_box_said_the_start_marker_never_failed_before_the_banner() {
     let marker = started_line(NONCE);
     let (mut called, _) = run_call_said("", &format!("Connection timed out during banner exchange\n{marker}\n"), "banner-words");

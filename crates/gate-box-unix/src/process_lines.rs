@@ -6,7 +6,8 @@
 //! The others come from a sampler on a thread of its own, never from the runner's waiting loop, which takes no output
 //! lock: every [`TICK`] it lists the group, says a spawn for each process it has not seen, keyed on its pid and start
 //! time as pids are reused, and watches each one's exit with a kqueue `EVFILT_PROC` knote, whose event gives the exit's
-//! code or signal. The sampler is stopped once the group has ended: what is still in the group then is said as left.
+//! code or signal. The leader's exit line alone gives the CPU the process used. The sampler is stopped once the group has
+//! ended: what is still in the group then is said as left.
 //!
 //! Every process line is handed to a writer thread of its own, which says it through the output, so neither the
 //! runner's thread nor the sampler ever waits on the output lock. The lines end with [`ProcessLines::finish`], before
@@ -14,16 +15,18 @@
 
 use std::path::Path;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
+use gate_wire::CpuUsed;
 use gate_wire::stamp::{self, Ended, Tag};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 use crate::console::{Forwarding, GAT, Stamp, Stream};
+use crate::cpu::ExitedCpu;
 use crate::forward::DRAIN;
 #[cfg(target_os = "macos")]
 use crate::forward::HANG_GUARD;
@@ -40,10 +43,13 @@ const NOTE: &str = "process lines: the group is sampled every 10 ms; a process s
 #[cfg(not(target_os = "macos"))]
 const NOTE: &str = "process lines: descendants are not listed on this system; only the command's own process is";
 
-/// Where the process lines go: the writer thread's queue.
+/// Where the process lines go: the writer thread's queue, and the count of the processes given a spawn line.
 #[derive(Clone)]
 struct Lines {
     queue: mpsc::Sender<(Stamp, String)>,
+    /// How many processes a spawn was said for, the leader included ([`ProcessLines::spawned`]).
+    #[cfg(target_os = "macos")]
+    spawned: Arc<AtomicU32>,
 }
 
 impl Lines {
@@ -51,6 +57,13 @@ impl Lines {
     fn say(&self, stamp: Stamp, text: &str) {
         // A writer that has ended has stopped the lines: nothing more is said.
         let _ = self.queue.send((stamp, text.to_owned()));
+    }
+
+    /// Hands the spawn line `text` of a process other than the leader to the writer and counts the process.
+    #[cfg(target_os = "macos")]
+    fn say_spawn(&self, stamp: Stamp, text: &str) {
+        self.spawned.fetch_add(1, Ordering::SeqCst);
+        self.say(stamp, text);
     }
 }
 
@@ -71,6 +84,10 @@ pub struct ProcessLines {
     writer: Mutex<Option<Running>>,
     /// The leader's pid and start, once it started.
     leader: Mutex<Option<(u32, Timestamp)>>,
+    /// How many processes a spawn was said for, the leader included.
+    spawned: Arc<AtomicU32>,
+    /// What the leader and the children it reaped used, once it was reaped and when that could be read.
+    used: Mutex<Option<ExitedCpu>>,
     /// The sampler, while it runs.
     sampler: Mutex<Option<Running>>,
 }
@@ -84,6 +101,7 @@ impl ProcessLines {
         let (queue, queued) = mpsc::channel::<(Stamp, String)>();
         let (done, ended) = mpsc::channel();
         let flag = Arc::clone(&stopped);
+        let spawned = Arc::new(AtomicU32::new(0));
         let started = thread::Builder::new().name("gate-box-process-lines".to_owned()).spawn(move || {
             for (stamp, text) in queued {
                 // A client that has gone has no one left to tell; the run finds it gone at its own next line.
@@ -94,7 +112,11 @@ impl ProcessLines {
         });
         let (lines, writer) = match started {
             Ok(_detached) => (
-                Some(Lines { queue }),
+                Some(Lines {
+                    queue,
+                    #[cfg(target_os = "macos")]
+                    spawned: Arc::clone(&spawned),
+                }),
                 Some(Running {
                     quit: Arc::clone(&stopped),
                     ended,
@@ -107,6 +129,8 @@ impl ProcessLines {
             stopped,
             writer: Mutex::new(writer),
             leader: Mutex::new(None),
+            spawned,
+            used: Mutex::new(None),
             sampler: Mutex::new(None),
         }
     }
@@ -133,6 +157,7 @@ impl ProcessLines {
         };
         let at = Timestamp::now();
         *self.leader.lock().unwrap_or_else(PoisonError::into_inner) = Some((pid, at));
+        self.spawned.fetch_add(1, Ordering::SeqCst);
         self.say(Stamp::At(Tag::Gat, at), &stamp::spawn_text(pid, Some(std::process::id()), image));
         self.say(GAT, NOTE);
         self.sampler_started(pid);
@@ -191,17 +216,32 @@ impl ProcessLines {
     #[expect(clippy::unused_self, reason = "the macOS build stops its sampler here")]
     pub fn group_ended(&self) {}
 
-    /// The leader was reaped with `status`, or, for `None`, left unreaped: says its exit line, stamped now, or its left
-    /// line.
-    pub fn leader_ended(&self, status: Option<&ExitStatus>) {
+    /// The leader was reaped with `status`, having `used` what was read just before, or, for `None`, left unreaped: says
+    /// its exit line, stamped now, with the CPU it used itself when that was read, or its left line.
+    pub fn leader_ended(&self, status: Option<&ExitStatus>, used: Option<ExitedCpu>) {
+        *self.used.lock().unwrap_or_else(PoisonError::into_inner) = used;
         let Some((pid, start)) = *self.leader.lock().unwrap_or_else(PoisonError::into_inner) else {
             return;
         };
         let text = match status {
-            Some(status) => stamp::exit_text(pid, ended_of(*status), Some(Timestamp::now().duration_since(start)), None),
+            Some(status) => stamp::exit_text(
+                pid,
+                ended_of(*status),
+                Some(Timestamp::now().duration_since(start)),
+                used.map(|used| duration_of(used.own)),
+            ),
             None => stamp::left_text(pid),
         };
         self.say(GAT, &text);
+    }
+
+    /// What the ended command used, for the client: the CPU of its leader and of the children the leader reaped, and how
+    /// many processes a spawn line named, a floor, as a process the lines miss is not counted. `None` when the leader was
+    /// not reaped or its CPU could not be read.
+    #[must_use]
+    pub fn cpu(&self) -> Option<CpuUsed> {
+        let used = (*self.used.lock().unwrap_or_else(PoisonError::into_inner))?;
+        Some(CpuUsed::of_ticks(used.user, used.system, self.spawned.load(Ordering::SeqCst), true))
     }
 
     /// Ends the process lines, before the run's final lines: the writer's queue closed, the writer given [`DRAIN`] to
@@ -222,6 +262,11 @@ impl Drop for ProcessLines {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+/// `ticks` of 100 ns as a duration.
+fn duration_of(ticks: u64) -> SignedDuration {
+    SignedDuration::from_nanos_i128(i128::from(ticks) * 100)
 }
 
 /// How the exit `status` says its process ended.
@@ -392,7 +437,8 @@ mod mac {
                 return;
             };
             let stamp = at.map_or(GAT, |at| Stamp::At(Tag::Gat, at));
-            self.lines.say(stamp, &stamp::spawn_text(shown, Some(parent), image(pid).as_deref()));
+            self.lines
+                .say_spawn(stamp, &stamp::spawn_text(shown, Some(parent), image(pid).as_deref()));
             let watching = match self.attached(pid) {
                 Ok(()) => Watching::Knote,
                 Err(error) if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EACCES)) => Watching::Unattached,
