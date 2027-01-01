@@ -24,15 +24,15 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-    FileRemoteProtocolInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFinalPathNameByHandleW, READ_CONTROL,
+    VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_ALLOWED_OBJECT_ACE_TYPE,
     ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE, ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
 };
 
-use crate::file::{Share, delete_opened, make_folder_beneath};
+use crate::file::{Share, delete_opened, make_folder_beneath, on_network_volume};
 use crate::security::{Descriptor, protected_sddl};
 
 /// The owners a trusted file or folder may have, as SIDs' string forms: SYSTEM, Administrators and `TrustedInstaller`.
@@ -361,7 +361,7 @@ pub fn check_installed_file(path: &Path) -> Result<(), Untrusted> {
         return Err(refused(Problem::Link));
     }
     let full = final_path(&file).map_err(unreadable)?;
-    if is_remote(&full, &file) {
+    if is_remote(&full, &file).map_err(unreadable)? {
         return Err(refused(Problem::Network));
     }
     if !same_path(&shown(&full), &shown(&expected)) {
@@ -537,7 +537,7 @@ fn held_parent(parent: &Path, root: &Path) -> Result<(File, PathBuf), Untrusted>
         return Err(refused(parent, Problem::ReparsePoint));
     }
     let full = final_path(&held).map_err(unreadable)?;
-    if is_remote(&full, &held) {
+    if is_remote(&full, &held).map_err(unreadable)? {
         return Err(refused(root, Problem::NetworkVolume));
     }
     let full = shown(&full);
@@ -643,7 +643,7 @@ fn judge_held_root(held: &File, expected: &Path, trust: Trust<'_>) -> Result<(),
         return Err(Problem::NotAFolder);
     }
     let full = final_path(held).map_err(unreadable)?;
-    if is_remote(&full, held) {
+    if is_remote(&full, held).map_err(unreadable)? {
         return Err(Problem::NetworkVolume);
     }
     still_at(held, expected)?;
@@ -739,18 +739,17 @@ fn is_reparse_point(file: &File) -> io::Result<bool> {
 
 /// Whether the open `file`, whose final path is `full`, is on a network share: its final path is a `\\?\UNC\` one, or
 /// the system has a remote protocol for its handle.
-fn is_remote(full: &Path, file: &File) -> bool {
+///
+/// # Errors
+///
+/// As [`on_network_volume`], so a caller never takes a failed query for a local volume.
+fn is_remote(full: &Path, file: &File) -> io::Result<bool> {
     let unc: Vec<u16> = VERBATIM_UNC.encode_utf16().collect();
     let wide: Vec<u16> = full.as_os_str().encode_wide().collect();
     if wide.len() >= unc.len() && same_units(&wide[..unc.len()], &unc) {
-        return true;
+        return Ok(true);
     }
-    let mut info = FILE_REMOTE_PROTOCOL_INFO::default();
-    let Ok(size) = u32::try_from(size_of::<FILE_REMOTE_PROTOCOL_INFO>()) else {
-        return true;
-    };
-    // SAFETY: the handle is open for the whole call, and `info` is writable for `size` bytes, the most it writes.
-    unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileRemoteProtocolInfo, (&raw mut info).cast(), size) != 0 }
+    on_network_volume(file)
 }
 
 /// Whether the paths `left` and `right` are equal without regard to ASCII case.

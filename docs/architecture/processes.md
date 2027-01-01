@@ -101,6 +101,8 @@ Creating, watching and ending processes: the Win32 layer, the watchdog rules and
 
 ## Integration Footguns
 
+- **Hand Windows a buffer for an information class** (`GetFileInformationByHandleEx` and its kin) → several classes refuse a buffer that is not aligned to eight bytes with `ERROR_NOACCESS` (998), while `windows-sys` declares some of their types with four-byte alignment, such as `FILE_REMOTE_PROTOCOL_INFO`. A local of such a type is aligned by luck of the stack layout, so it gets a wrapper aligned by its type, as `RemoteProtocolBuffer` in `crates/gate-win32/src/file.rs` is, or a buffer of `u64` units, as `entries_beneath` uses.
+
 - **Change how a kill reaches a command's tree** → the escaped-tree kill in `crates/gate/src/escaped.rs` (a `gate run` kill) and the other kill sites (the box's stop, the remote client, `gate push`: GATE-140) must agree on what is ended. The escaped-tree kill spares no build server or shared daemon, since each run's build servers live in its own job (GATE-190).
 
   The stall check, the cores and the clock already count the escaped tree under the job's members (`escaped::outside_the_job` in each sample), and every kill of a running `gate run` command ends the recorded escaped processes too, whose launcher may have exited.

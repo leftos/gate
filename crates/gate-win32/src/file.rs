@@ -944,6 +944,12 @@ fn index_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(information)
 }
 
+/// The buffer of the `FileRemoteProtocolInfo` class, aligned to eight bytes. Windows refuses a buffer of this class that
+/// is not so aligned with `ERROR_NOACCESS`, and the `windows-sys` type is four-byte aligned.
+#[repr(C, align(8))]
+#[derive(Default)]
+struct RemoteProtocolBuffer(FILE_REMOTE_PROTOCOL_INFO);
+
 /// Whether the open file or folder `file` is on a network volume: whether the system gives its remote protocol
 /// information (`FileRemoteProtocolInfo`), which it gives only for a file a network redirector serves; a local file
 /// system fails the call with `ERROR_INVALID_PARAMETER`.
@@ -953,11 +959,12 @@ fn index_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
 /// The system's error when the call fails with any other error, so a caller never takes a failed query for a local
 /// volume.
 pub fn on_network_volume(file: &File) -> io::Result<bool> {
-    let mut information = FILE_REMOTE_PROTOCOL_INFO::default();
+    let mut information = RemoteProtocolBuffer::default();
     let size = u32::try_from(size_of::<FILE_REMOTE_PROTOCOL_INFO>()).map_err(io::Error::other)?;
     // SAFETY: the handle `file` owns is open for the whole call, and `information` is a writable
-    // `FILE_REMOTE_PROTOCOL_INFO` of `size` bytes, the buffer the `FileRemoteProtocolInfo` class fills.
-    let read = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileRemoteProtocolInfo, (&raw mut information).cast(), size) };
+    // `FILE_REMOTE_PROTOCOL_INFO` of `size` bytes, aligned to eight bytes by `RemoteProtocolBuffer`, the buffer the
+    // `FileRemoteProtocolInfo` class fills.
+    let read = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileRemoteProtocolInfo, (&raw mut information.0).cast(), size) };
     if read != 0 {
         return Ok(true);
     }
@@ -1096,10 +1103,24 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_ID_128, FILE_ID_INFO};
 
     use super::{
-        Fresh, Make, Share, delete_fresh_beneath, delete_opened, delete_pending, delete_tree_opened, deleted_if_fresh, identity_by_either,
-        make_file_beneath, move_no_replace, names_beneath, open_beneath, open_beneath_as, open_beneath_if_there, rename_beneath,
-        rename_beneath_no_replace, same_file, verbatim,
+        Fresh, Make, RemoteProtocolBuffer, Share, delete_fresh_beneath, delete_opened, delete_pending, delete_tree_opened, deleted_if_fresh,
+        identity_by_either, make_file_beneath, move_no_replace, names_beneath, on_network_volume, open_beneath, open_beneath_as,
+        open_beneath_if_there, rename_beneath, rename_beneath_no_replace, same_file, verbatim,
     };
+
+    #[test]
+    fn the_remote_protocol_buffer_is_aligned_to_eight_bytes() {
+        let folder = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(crate::test_support::temp_dir())
+            .expect("the temporary folder can be opened");
+
+        let remote = on_network_volume(&folder).expect("the temporary folder's volume can be asked about");
+
+        assert_eq!(align_of::<RemoteProtocolBuffer>(), 8);
+        assert!(!remote, "the temporary folder is on a local volume");
+    }
 
     #[test]
     fn the_delete_judges_freshness_again_through_the_handle_it_deletes_by() {

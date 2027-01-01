@@ -5160,7 +5160,7 @@ The check refuses: a root DACL with any allow entry, for a SID other than SYSTEM
 
 It also refuses a root or root parent that is a reparse point, a root whose final path is not its own path (a `subst` drive, a junction above it), and a root on a network volume. The held root's final path is read again after the walk, so a folder swapped above it meanwhile is refused too.
 
-It also refuses a reparse point at the root or its parent; a final path other than the expected one (a `subst` drive); and a network volume.
+It also refuses a reparse point at the root or its parent; a final path other than the expected one (a `subst` drive); and a network volume, or a volume it cannot ask.
 
 A missing root is made, locked, only after its parent and the folders above it pass, and created beneath the held parent; a root this check made and then refuses is deleted through its handle. The root is then held (`FILE_GENERIC_READ`, no delete sharing) until the preflight has readied its folders, so no other account can rename or delete it meanwhile.
 
@@ -7511,8 +7511,7 @@ The compatibility layer is deleted once no caller uses `-Log`, `-TimeoutSeconds`
 
 ## Crate layout
 
-A virtual Cargo workspace (`resolver = "3"`) with every crate under `crates/`, listed by path. The root copies ops-tower's `[workspace.lints.clippy]` table, its `[profile.test-release]` and its `rustfmt.toml`, so moved code lints and formats as it did.
-
+A virtual Cargo workspace (`resolver = "3"`) with every crate under `crates/`, listed by path. The root copies ops-tower's `[workspace.lints.clippy]` table and its `rustfmt.toml`, so moved code lints and formats as it did.
 | Crate | Owns | Builds on Linux |
 |---|---|---|
 | `gate-state` | Every file format in the state root (claim, ticket, counts, journal, archive, `remote.json`), their readers and writers, path and object-name rules, journal history and `normalize_command`, the dashboard state ops-tower shows. Moved from ops-tower with its history (GATE-4). | yes; a pure crate |
