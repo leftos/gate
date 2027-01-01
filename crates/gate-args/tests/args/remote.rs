@@ -123,8 +123,8 @@ fn remote_unknown_verbs_sections_and_options_are_usage_errors() {
     assert_eq!(
         problems(&["remote", "add", "warmup", "gate", "x"]),
         [concat!(
-            "gate: remote: unknown section warmup; one of repos, first, outputs, failureOutputs, noOutputs, inputs, ",
-            "desktop, desktopSession, critical, siblings, carriedFolders, repoRouting"
+            "gate: remote: unknown section warmup; one of repos, first, outputs, failureOutputs, noOutputs, onlyReports, ",
+            "inputs, desktop, desktopSession, critical, siblings, carriedFolders, repoRouting"
         )]
     );
     assert_eq!(
@@ -175,6 +175,20 @@ fn remote_add_and_remove_take_the_no_outputs_section_and_no_builder_has_it() {
     assert_eq!(
         problems(&["remote", "add", "noOutputs", "gate", "x", "--builder", "one@example"]),
         ["gate: remote: a builder has no section noOutputs; with --builder, one of repos, first, outputs, failureOutputs"]
+    );
+}
+
+#[test]
+fn remote_add_and_remove_take_the_only_reports_section_and_no_builder_has_it() {
+    for (word, verb) in [("add", RemoteVerb::Add), ("remove", RemoteVerb::Remove)] {
+        assert_eq!(
+            invocation(&["remote", word, "onlyReports", "gate", "dotnet test*"]),
+            Invocation::Remote(remote(verb, "onlyReports", "gate", &["dotnet test*"]))
+        );
+    }
+    assert_eq!(
+        problems(&["remote", "add", "onlyReports", "gate", "x", "--builder", "one@example"]),
+        ["gate: remote: a builder has no section onlyReports; with --builder, one of repos, first, outputs, failureOutputs"]
     );
 }
 

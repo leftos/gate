@@ -465,6 +465,41 @@ fn under_outputs_full_a_box_output_the_command_did_not_write_is_listed_unwritten
 }
 
 #[test]
+fn under_outputs_written_a_passing_run_packs_only_the_files_its_command_wrote() {
+    let case = Case::new("box_outputs_written");
+    let writes = [
+        FAKE_TOOL,
+        "write",
+        r"bin\old.txt",
+        "old",
+        "write",
+        r"bin\changed.txt",
+        "old",
+        "write",
+        r"bin\held.txt",
+        "old",
+    ];
+    let mut first = outputs_payload(&case, &writes, &["bin/**"]);
+    snapshot(&case, &mut first, &[IGNORE_BIN]);
+    let built = run_with_manifest(&case, &first, &manifest(&[]));
+    assert!(has_line(&built.stderr, &packed_line(&first, 3)), "{built:?}");
+
+    let mut second = renamed(&first, 1);
+    second["Command"] = json!([FAKE_TOOL, "write", r"bin\changed.txt", "changed", "write", r"bin\new.txt", "new"]);
+    second["OutputsWritten"] = json!(true);
+    let outcome = run_with_manifest(&case, &second, &manifest(&[("bin/held.txt", "pc-held")]));
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert!(has_line(&outcome.stderr, &packed_line(&second, 2)), "{outcome:?}");
+    let expected: BTreeMap<String, Option<Value>> = [("bin/changed.txt".to_owned(), None), ("bin/new.txt".to_owned(), None)].into();
+    assert_eq!(
+        unwritten_marks(&archive_path(&second)),
+        expected,
+        "the file the PC lacks and the one it holds otherwise stay, as an earlier run left both"
+    );
+}
+
+#[test]
 fn a_glob_naming_test_results_packs_the_trx_below_it() {
     let case = Case::new("box_outputs_test_results");
     let command = [

@@ -1,8 +1,9 @@
 //! A routed run's outputs on the PC, up to its run call's end: the manifest of the files the PC holds under the run's
 //! output globs, hashed before the run call, each file whose stamp the hash cache holds taking its hash from it, and
 //! sent on its standard input; the pending marker, written after the push and before the run call and removed once the
-//! outputs step completes, whose presence makes the next routed run of the worktree ask for every output that differs
-//! from the PC's (`OutputsFull`); the box's `gate-remote-outputs:` line the client takes from the run call; and the
+//! outputs step completes, whose presence makes the next routed run of the worktree that the routing file does not declare
+//! to bring back less ask for every output that differs from the PC's (`OutputsFull`); the box's `gate-remote-outputs:` line
+//! the client takes from the run call; and the
 //! outputs call that fetches the archive it names into the worktree's `.tmp` folder, for [`install`](super::install)
 //! to put into the worktree.
 
@@ -241,16 +242,22 @@ pub(super) struct Sent<'a> {
     pub(super) failure_globs: &'a [String],
     /// Whether the run asks for every output that differs from the PC's: the pending marker was there, or the record of
     /// the worktree's outputs names no whole set of this run's builder and work folder, or an install that did not finish
-    /// ([`from::at_manifest`]).
+    /// ([`from::at_manifest`]). Never for a run the routing file declares ([`asks_for_all`]).
     pub(super) full: bool,
     /// The manifest line, fed on the run call's standard input.
     pub(super) manifest: Option<Arc<str>>,
-    /// The pending marker, written after the push by [`marked`]. A run declared to bring nothing back has it in the
-    /// worktree's own work folder ([`sent`]), and no end clears it, as such a run has no outputs step. `None` for any
-    /// other run with no output globs and no failure output globs, for one with only failure output globs whose manifest could not be built, which carries nothing,
-    /// and for a run whose outputs the route withheld, whose marker is [`Sent::withheld`] alone.
+    /// The pending marker, written after the push by [`marked`], which an end that finds or brings every output clears.
+    /// `None` for a run with no output globs and no failure output globs, for one with only failure output globs whose
+    /// manifest could not be built, which carries nothing,
+    /// for a run whose outputs the route withheld, whose marker is [`Sent::withheld`] alone, and for one the routing file
+    /// declares to bring back nothing or only its test reports, whose marker is [`Sent::lasting`] alone.
     marker: Option<PathBuf>,
-    /// The pending marker a run whose outputs the route withheld writes after the push ([`marked`]) and never clears:
+    /// The pending marker a run the routing file declares to bring back nothing or only its test reports
+    /// ([`RemoteCall::declared_no_outputs`]) writes after the push ([`marked`]), in the worktree's own work folder alone:
+    /// no end clears it, and a landed send of the PC's build leaves it.
+    lasting: Option<PathBuf>,
+    /// The pending marker a run whose outputs the route withheld, by no declaration of the routing file, writes after the
+    /// push ([`marked`]) and never clears:
     /// the builder builds and its bins do not come back, so the next run asks for every output that differs from the
     /// PC's.
     /// Taken out when its send of the PC's build lands ([`Sent::take_withheld`]), so such a run writes no marker.
@@ -270,9 +277,28 @@ impl Sent<'_> {
             full: false,
             manifest: None,
             marker: None,
+            lasting: None,
             withheld: None,
             built: Ok(Manifest::default()),
         }
+    }
+
+    /// What `call`'s run carries before its manifest is built: no globs yet, and the pending marker that no end clears, as
+    /// [`Sent::lasting`] for a run the routing file declares to bring back nothing or only its test reports, else as
+    /// [`Sent::withheld`] for one whose outputs the route withheld.
+    fn unbuilt(call: &RemoteCall<'_>) -> Self {
+        let mut sent = Sent::nothing();
+        let marker = || Some(v1::outputs_pending_path(call.state_dir, call.base_key()));
+        if call.declared_no_outputs {
+            // Not `withheld`, which a landed send of the PC's build takes out: the command may still write under globs the
+            // run no longer has. The marker stands for the worktree's own work folder, so a run in a later one leaves none.
+            if call.key == call.base_key() {
+                sent.lasting = marker();
+            }
+        } else if call.outputs_withheld {
+            sent.withheld = marker();
+        }
+        sent
     }
 
     /// Whether the run has an outputs step ([`ended`]): a manifest build was made for it, built or not.
@@ -295,19 +321,21 @@ impl Sent<'_> {
 
 /// What `attempt`'s run call carries of its outputs. A run whose outputs the route withheld (its bin globs dropped, its
 /// other globs kept) records the marker's path as [`Sent::withheld`] alone, for [`marked`] to write unless its send of
-/// the PC's build lands, and no end to clear, whatever globs it has. A run the routing file declares to bring nothing
-/// back ([`RemoteCall::declared_no_outputs`]) records it as [`Sent::marker`] in the worktree's own work folder, to write
-/// whether or not that send lands and for no end to clear: its command may write files there that are then current on
-/// the builder while the PC keeps the old ones. The marker stands for that folder alone, so in a later one it records
-/// none: the one run that brings outputs back from such a folder is one whose `--no-build` was dropped, for its globs
-/// that name no bin folder. A run with no output globs and no failure output globs carries none, and reads neither the
+/// the PC's build lands, and no end to clear, whatever globs it has. A run the routing file declares to bring
+/// back nothing or only its test reports ([`RemoteCall::declared_no_outputs`]), withheld or not, records it as [`Sent::lasting`]
+/// alone, in the worktree's own work folder, to write whether or not that send lands and for no end to clear: its command may write files there that
+/// are then current on the builder while the PC keeps the old ones. The marker stands for that folder alone, so in a later
+/// one it records none: the one run that brings outputs back from such a folder is one whose `--no-build` was dropped, for
+/// its globs that name no bin folder.
+/// A run with no output globs and no failure output globs carries none, and reads neither the
 /// pending marker nor the record of the worktree's outputs. One with either reads both, asking for every output that
-/// differs from the PC's ([`Sent::full`]) as they say ([`asks_for_all`]), builds the manifest over both lists ([`manifest_over`]), polling
+/// differs from the PC's ([`Sent::full`]) as they say, a declared run never ([`asks_for_all`]),
+/// builds the manifest over both lists ([`manifest_over`]), polling
 /// the console interrupt as it hashes and taking each hash the worktree's hash cache holds at the file's stamp, saves
 /// the cache that build leaves, whatever the run's end, unless it equals the one it read or
 /// the route withheld the run's outputs or its bins ([`RemoteCall::bins_withheld`]),
-/// and, unless the route withheld its outputs, records the marker's path for [`marked`] to write once the snapshot is
-/// pushed. A run with only failure output globs does so too: a failed command brings back the
+/// and, unless the route withheld its outputs or the routing file declares it, records the marker's path for
+/// [`marked`] to write once the snapshot is pushed. A run with only failure output globs does so too: a failed command brings back the
 /// files under them, and a passing one nothing. When the build over both lists fails and one over the output globs
 /// alone does not, the failure output globs are dropped from the run call, said in a line, and that manifest is sent; a
 /// run with no output globs then carries nothing, as one with no globs at all. When the output globs alone fail too,
@@ -315,16 +343,7 @@ impl Sent<'_> {
 /// outputs step, saves no cache, and the run call then carries no globs. Else the interrupt that ended the build.
 pub(super) fn sent<'a>(attempt: &mut Attempt<'_, 'a>) -> Result<Sent<'a>, End> {
     let call: &RemoteCall<'a> = attempt.call;
-    let mut sent = Sent::nothing();
-    if call.outputs_withheld {
-        sent.withheld = Some(v1::outputs_pending_path(call.state_dir, call.base_key()));
-    }
-    // Not `withheld`, which a landed send of the PC's build takes out: the command may still write under globs the run no
-    // longer has. The marker stands for the worktree's own work folder, so a run in a later one leaves none, though a run
-    // whose `--no-build` was dropped brings its other globs back from such a folder.
-    if call.declared_no_outputs && call.key == call.base_key() {
-        sent.marker = Some(v1::outputs_pending_path(call.state_dir, call.base_key()));
-    }
+    let mut sent = Sent::unbuilt(call);
     if call.outputs.is_empty() && call.failure_outputs.is_empty() {
         return Ok(sent);
     }
@@ -342,8 +361,9 @@ pub(super) fn sent<'a>(attempt: &mut Attempt<'_, 'a>) -> Result<Sent<'a>, End> {
         attempt.say(format!("gate: failure outputs not asked for this run: {why}"));
     }
     let failure_globs: &'a [String] = if manifested.dropped.is_some() { &[] } else { call.failure_outputs };
-    // A withheld run's marker lives in `sent.withheld` alone, so a landed send of the PC's build leaves none to write.
-    let marker = (!call.outputs_withheld).then_some(marker);
+    // A withheld run's marker lives in `sent.withheld` alone, so a landed send of the PC's build leaves none to write, and a
+    // declared run's in `sent.lasting` alone, so no end clears it.
+    let marker = (!call.outputs_withheld && !call.declared_no_outputs).then_some(marker);
     match manifested.built {
         None => return Ok(sent),
         Some(Ok((line, files, next))) => {
@@ -371,10 +391,11 @@ pub(super) fn sent<'a>(attempt: &mut Attempt<'_, 'a>) -> Result<Sent<'a>, End> {
 /// the push, at the preflight or by the parity check, leaves none. A run with no output globs and no failure output
 /// globs records none, nor does one with only failure output globs whose manifest could not be built, unless the route
 /// withheld its outputs, whose marker no end clears and which a landed send of the PC's build takes out, or the routing
-/// file declares it to bring nothing back, whose marker neither an end nor a landed send takes out. A run with
+/// file declares it to bring back nothing or only its test reports, whose marker ([`Sent::lasting`]) neither an end nor a landed
+/// send takes out. A run with
 /// only failure output globs records it as one with output globs does. Else why it could not be written.
 pub(super) fn marked(sent: &Sent<'_>) -> Result<(), End> {
-    match sent.marker.as_ref().or(sent.withheld.as_ref()) {
+    match sent.marker.as_ref().or(sent.lasting.as_ref()).or(sent.withheld.as_ref()) {
         Some(marker) => mark_pending(marker).map_err(End::Failed),
         None => Ok(()),
     }
@@ -456,7 +477,8 @@ fn step_end(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, ran: &Ran<'_>, synce
     if !sent.stepped() {
         return (synced, false);
     }
-    // The marker is cleared here or as the install settles, and a withheld run's never is: `sent.withheld` stays out of it.
+    // The marker is cleared here or as the install settles, and a withheld or declared run's never is: `sent.withheld` and
+    // `sent.lasting` stay out of it.
     let marker = sent.marker.as_deref();
     if let Some(reason) = reason {
         attempt.say(not_brought_back(Bringing::Outputs, reason));
@@ -1110,7 +1132,8 @@ fn stopped_reason(received: Option<client::Received>) -> String {
 /// hit in a row keeps the run's status: the box's work is sound, the archive of it is not, and the next routed run asks
 /// for it again. A later hit in a row says the cap was passed again and fails the run. A run whose outputs the route
 /// withheld ([`RemoteCall::outputs_withheld`]) counts no hit and keeps its status: its marker makes every such run ask
-/// for everything again, so its hits would fail a run of sound work.
+/// for everything again, or a declared one brings back what its own command wrote alone, so its hits would fail a run of
+/// sound work.
 fn capped(attempt: &mut Attempt<'_, '_>, archive: &Archive, reason: &str, synced: End) -> End {
     let end = unfetched(attempt, (archive, Bringing::Outputs), reason, synced);
     if attempt.call.outputs_withheld {
@@ -1426,10 +1449,13 @@ fn pending(marker: &Path) -> bool {
 
 /// Whether `attempt`'s run asks for every output that differs from the PC's: the pending marker at `marker` is there, or
 /// the record of the worktree's outputs has it do so ([`from::at_manifest`]). Only a run with output globs claims a whole
-/// set, so only one is held to the record: a failure-only run brings nothing back.
+/// set, so only one is held to the record: a failure-only run brings nothing back. A run the routing file declares
+/// to bring back nothing or only its test reports ([`RemoteCall::declared_no_outputs`]) never does, whatever either says: it brings back what its
+/// own command wrote, not what earlier runs left in the work folder, and the marker stays for the next run that is not
+/// declared.
 fn asks_for_all(attempt: &mut Attempt<'_, '_>, marker: &Path) -> bool {
     let by_record = from::at_manifest(attempt);
-    pending(marker) || (by_record && !attempt.call.outputs.is_empty())
+    !attempt.call.declared_no_outputs && (pending(marker) || (by_record && !attempt.call.outputs.is_empty()))
 }
 
 /// Writes the pending marker at `marker`, its folder made when missing; else why it could not be written.
@@ -3474,6 +3500,60 @@ mod tests {
                     !v1::outputs_from_path(&state, KEY).exists(),
                     "{name}: no complete outputs pull is recorded"
                 );
+            }
+        }
+
+        /// A command the routing file declares to bring back only its test reports carries its report and failure output globs,
+        /// its other outputs withheld. In the worktree's own work folder it leaves the pending marker, whatever its end and
+        /// though its send of the PC's build landed; in a later one it leaves none. It saves no hash cache.
+        #[test]
+        fn an_only_reports_run_keeps_its_marker_at_every_end_and_when_its_send_lands() {
+            let later = format!("{KEY}-2");
+            let (outputs, failure_outputs) = (["**/TestResults/**".to_owned()], ["dumps/*.dmp".to_owned()]);
+            for (name, status, key, lane, marked_there) in [
+                ("passed", 0, KEY, None, true),
+                ("failed", 3, KEY, None, true),
+                ("later", 0, later.as_str(), Some(KEY), false),
+            ] {
+                let (root, state, log) = worktree(&format!("only-reports-{name}"));
+                for file in [root.join("TestResults").join("r.trx"), root.join("dumps").join("a.dmp")] {
+                    fs::create_dir_all(file.parent().expect("the file has a folder")).expect("the folder can be made");
+                    fs::write(&file, "text").expect("the file can be written");
+                    written_at(&file, SystemTime::now() - HOUR);
+                }
+                let root = root.to_string_lossy().into_owned();
+                let call = RemoteCall {
+                    key,
+                    lane: lane.map(|base| LaneCall {
+                        base,
+                        worktree_wait: Duration::ZERO,
+                    }),
+                    outputs: &outputs,
+                    failure_outputs: &failure_outputs,
+                    outputs_withheld: true,
+                    declared_no_outputs: true,
+                    ..call_in(&root, &state, &log)
+                };
+                let transport = nowhere();
+                let mut attempt = attempt_of(&call, &transport);
+                let mut sent = sent(&mut attempt).expect("the manifest is built");
+                assert!(sent.manifest.is_some(), "{name}: the run has an outputs step");
+
+                sent.take_withheld();
+                marked(&sent).expect("the marker can be written");
+                let marker = v1::outputs_pending_path(&state, KEY);
+                assert_eq!(marker.exists(), marked_there, "{name}: as its send lands");
+
+                let place = location();
+                let ran = Ran { status, ..passed(&place) };
+                let synced = Synced {
+                    end: End::Status(status),
+                    reason: None,
+                };
+                ended(&mut attempt, &sent, &ran, synced, Some(&Brought::Nothing));
+
+                assert_eq!(marker.exists(), marked_there, "{name}: at its end");
+                assert!(!v1::outputs_hashes_path(&state, None, key).exists(), "{name}: no hash cache");
             }
         }
 

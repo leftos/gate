@@ -39,6 +39,7 @@ use crate::support::{
 };
 
 mod installs;
+mod only_reports;
 
 pub(super) const HOST: &str = "builder";
 /// How a run of the seam says its commits: `gate: remote snapshot <commit> bridge <commit or none>`.

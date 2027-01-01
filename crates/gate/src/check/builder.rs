@@ -672,7 +672,7 @@ impl Answer<'_> {
             ssh_problem: None,
             desktop_session_problem: None,
             critical_problem: None,
-            no_outputs_problem: None,
+            outputs_problems: Vec::new(),
             cross_build_problems: Vec::new(),
             routing: None,
             root_problem: None,

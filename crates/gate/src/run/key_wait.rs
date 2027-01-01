@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use gate_args::RunRequest;
-use gate_router::{MOST_LANES, RemoteRun, lane_key};
+use gate_router::{Declared, MOST_LANES, RemoteRun, lane_key};
 use gate_state::{FallbackReason, JournalEvent, KernelObject, key_hash};
 use gate_win32::{AcquireError, Interrupt, NamedMutex, OwnedMutexGuard};
 
@@ -592,7 +592,7 @@ impl Run<'_> {
         self.request.test_seams.lanes.unwrap_or(MOST_LANES)
     }
 
-    /// Whether the routed run `remote` keeps to the worktree's own work folder: one that pulls its outputs back whole
+    /// Whether the routed run `remote` keeps to the worktree's own work folder: one that pulls its outputs or reports back
     /// ([`pulls_outputs`]), carries siblings, uses the builder's desktop, is given an option only a builder can do
     /// ([`RunRequest::builder_only`]), holds a builder ([`RunRequest::holds_builder`]), is a commit's stage, or is a
     /// light run a critical request sent here.
@@ -849,11 +849,13 @@ fn free_lane<'k>(client: &dyn RemoteClient, call: &RemoteCall<'k>, lanes: &'k [S
     Ok(None)
 }
 
-/// Whether the routed run `remote` pulls outputs back whole, which keeps it to its worktree's own work folder: it has
-/// output or failure output globs, and the route did not withhold its outputs. A command the routing file declares to
-/// bring nothing back ([`RemoteRun::declared_no_outputs`]) has neither.
+/// Whether the routed run `remote` pulls outputs back in a way that keeps it to its worktree's own work folder: it has
+/// output or failure output globs, and the route did not withhold its outputs, or withheld them as the routing file
+/// declares that the command brings back only its test reports ([`Declared::OnlyReports`]), since two such runs at once
+/// would install into the same folders. A command the file declares to bring nothing back has no globs.
 fn pulls_outputs(remote: &RemoteRun) -> bool {
-    (!remote.outputs.is_empty() || !remote.failure_outputs.is_empty()) && !remote.outputs_withheld
+    let has_globs = !remote.outputs.is_empty() || !remote.failure_outputs.is_empty();
+    has_globs && (!remote.outputs_withheld || remote.declared == Declared::OnlyReports)
 }
 
 /// Whether a key wait at its bound keeps waiting for a holder with `usual_left` left of its usual run time, for a run

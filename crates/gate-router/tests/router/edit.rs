@@ -233,6 +233,7 @@ fn removing_the_last_pattern_of_a_list_that_reads_as_absent_deletes_the_repo_key
     for (section, pattern) in [
         ("first", "pwsh *"),
         ("noOutputs", "cargo clippy*"),
+        ("onlyReports", "dotnet test*"),
         ("failureOutputs", "TestResults/**"),
         ("inputs", "fixtures/**"),
         ("siblings", "lib"),
@@ -329,8 +330,8 @@ fn an_unknown_section_is_refused() {
     let refusal = add(BASE, "nonsense", "gate", &["x"]).expect_err("refused");
     assert_eq!(
         refusal.to_string(),
-        "unknown section nonsense; one of repos, first, outputs, failureOutputs, noOutputs, inputs, desktop, \
-         desktopSession, critical, siblings, carriedFolders, repoRouting"
+        "unknown section nonsense; one of repos, first, outputs, failureOutputs, noOutputs, onlyReports, inputs, \
+         desktop, desktopSession, critical, siblings, carriedFolders, repoRouting"
     );
 }
 
@@ -366,6 +367,24 @@ fn a_no_outputs_pattern_is_added_and_removed_and_a_builder_has_no_such_section()
     assert_eq!(
         refusal.to_string(),
         "a builder has no section noOutputs; one of repos, first, outputs, failureOutputs"
+    );
+}
+
+#[test]
+fn an_only_reports_pattern_is_added_and_removed_and_a_builder_has_no_such_section() {
+    let edited = add(BASE, "onlyReports", "GATE", &["dotnet test*"]).expect("the edit is made");
+    assert_eq!(edited.lines, ["remote: onlyReports.GATE: + dotnet test*"]);
+    assert_eq!(value(&edited.text)["onlyReports"]["GATE"], serde_json::json!(["dotnet test*"]));
+    let more = add(&edited.text, "onlyReports", "gate", &["pytest *"]).expect("the edit is made");
+    assert_eq!(more.lines, ["remote: onlyReports.GATE: + pytest *"], "the file's spelling is kept");
+    let removed = remove(&more.text, "onlyReports", "gate", &["dotnet test*"]).expect("the edit is made");
+    assert_eq!(removed.lines, ["remote: onlyReports.GATE: - dotnet test*"]);
+    assert_eq!(value(&removed.text)["onlyReports"]["GATE"], serde_json::json!(["pytest *"]));
+
+    let refusal = edit(BUILDERS, EditVerb::Add, "onlyReports", Some("two@example"), "gate", &["y*"]).expect_err("refused");
+    assert_eq!(
+        refusal.to_string(),
+        "a builder has no section onlyReports; one of repos, first, outputs, failureOutputs"
     );
 }
 
@@ -517,7 +536,7 @@ struct SoftTable {
 }
 
 /// The list tables `gate remote` edits whose problems the soft-problem guard compares.
-const SOFT_TABLES: [SoftTable; 7] = [
+const SOFT_TABLES: [SoftTable; 8] = [
     SoftTable {
         section: "siblings",
         good: "src",
@@ -566,6 +585,15 @@ const SOFT_TABLES: [SoftTable; 7] = [
     SoftTable {
         section: "noOutputs",
         good: "cargo clippy*",
+        bad: "[a",
+        other_bad_json: r#""[b""#,
+        planted_bad_json: r#""[a""#,
+        added_bad: "[b",
+        reason: "is not a valid wildcard pattern",
+    },
+    SoftTable {
+        section: "onlyReports",
+        good: "dotnet test*",
         bad: "[a",
         other_bad_json: r#""[b""#,
         planted_bad_json: r#""[a""#,

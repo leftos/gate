@@ -86,7 +86,7 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 2. Set the builder up ([Builder setup](#builder-setup)). A session installs what a routed repo needs, at the repo's pinned version, and changes the builder's configuration (PATH, ACLs, environment) directly over ssh.
 
    A change to the builder's toolchains, tools, work root or git config is also made in `tools/builder/install-toolchains.ps1` in the same item, so a new builder gets the same setup. A change to the machine's provisioning goes to claude-config as a repo inbox note with what changed and the exact commands. Run `gate check --builder <alias>` from the repo (the builder's `remote.json` host).
-3. Add the repo's patterns with `gate remote add repos <repo> <pattern>...`, plus `outputs`, `failureOutputs`, `noOutputs`, `inputs`, `siblings`, `desktop` and `desktopSession` entries the same way where the repo needs them ([design.md, `gate remote`](design.md#gate-remote)).
+3. Add the repo's patterns with `gate remote add repos <repo> <pattern>...`, plus `outputs`, `failureOutputs`, `noOutputs`, `onlyReports`, `inputs`, `siblings`, `desktop` and `desktopSession` entries the same way where the repo needs them ([design.md, `gate remote`](design.md#gate-remote)).
 
 
 
@@ -119,6 +119,12 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
    Such a run says `gate: remote.json declares that this command brings nothing back (noOutputs)`. It loses everything a run brings back, on a failure and a kill too: no `outputs`, no test reports and no `failureOutputs` files. So a command whose reports or dumps you read is not declared.
 
    A declared run in the worktree's own work folder makes the next run that brings outputs back ask for every output that differs. A declared dotnet build also counts as having brought nothing back, so a later `--no-build` run may build first. A bad `noOutputs` value declares nothing, and `gate check` says why ([design.md, remote.json](design.md#remotejson)).
+
+   A test command whose TRX reports you read, and whose bins this PC never uses, goes in `onlyReports` instead, written the same way: `gate remote add onlyReports <repo> 'dotnet test *'`. It brings back only the files under `outputs` globs that name a `TestResults` folder, on a pass too, and on a failure, a kill or a cut its `failureOutputs` files as well. Tracked files it writes still come back by the sync-back.
+
+   Such a run says `gate: remote.json declares that this command brings back only its test reports and, on a failure, its failure outputs (onlyReports)`. A command both sections list is a `noOutputs` one. One of a repo with no `outputs` globs is as undeclared.
+
+   It brings only the reports its own command wrote, never those an earlier run left on the builder. It keeps to the worktree's own work folder, so two of them in one worktree run one after the other. What is said above about the next run and a later `--no-build` run holds for it too. A bad `onlyReports` value declares nothing, and `gate check` says why.
 
   A failure output over 256 MiB, or past 1 GiB in all, stays on the builder and the box says so (`gate: remote failure output left on the builder: ...`). A run whose command the builder kills at its ceiling brings back the same set as a failed command (its `TestResults` globs' files and the `failureOutputs` files, never the full `outputs`) and still ends 124. A run the PC cuts by a stall or the PC backstop brings the same set back after its stop and still ends as the cut's verdict. A run whose connection is lost after its command started, before the builder said its own end, brings the same set back and still ends lost. A builder backstop kill, a restarted or unreachable builder, a lost connection after the builder's own end lines and Ctrl+C bring nothing back.
 

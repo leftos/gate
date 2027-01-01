@@ -2783,6 +2783,36 @@ mod unix {
         case.ended_clean();
     }
 
+    #[test]
+    fn under_outputs_written_a_passing_run_packs_only_the_files_its_command_wrote() {
+        let case = Case::new("outputs-written");
+        let commit = case.snapshot_holding(&[(".gitignore", "bin/\n")]);
+        let first = outputs_keys(
+            "mkdir -p bin && echo old > bin/old.txt && echo old > bin/changed.txt && echo old > bin/held.txt",
+            &["bin/**"],
+        );
+        let request = case.outputs_request(&commit, &first, &Manifest::default());
+        let ended = ran(&[], &request, Reading::All, &case.base.join("beaten-old"));
+        assert_eq!(outputs_said(&ended), [packed_line(3)], "{:?}", ended.err);
+        fs::remove_file(case.archive()).expect("the first archive is removed");
+
+        let mut second = outputs_keys("echo changed > bin/changed.txt && echo new > bin/new.txt", &["bin/**"]);
+        second["OutputsWritten"] = json!(true);
+        let held = manifest_of(&[("bin/held.txt", b"pc-held\n")]);
+        let request = case.outputs_request(&commit, &second, &held);
+        let ended = ran(&[], &request, Reading::All, &case.base.join("beaten-new"));
+
+        assert_eq!(ended.status, Some(0), "{:?}", ended.err);
+        assert_eq!(outputs_said(&ended), [packed_line(2)], "{:?}", ended.err);
+        let archive = fs::read(case.archive()).expect("the archive is read");
+        assert_eq!(
+            members_of(&archive),
+            ["bin/changed.txt", "bin/new.txt"],
+            "the file the PC lacks and the one it holds otherwise stay, as an earlier run left both"
+        );
+        case.ended_clean();
+    }
+
     /// The idle heartbeat a waiting `outputs` call says.
     const IDLE_BEAT: &str = "gate-remote-heartbeat: 0";
 

@@ -166,6 +166,10 @@ pub(crate) struct RunCall<'a> {
     /// there is one); a warm-up never sends them.
     pub failure_outputs: &'a [String],
     pub full: bool,
+    /// Whether a passing run brings back only the files under its output globs that its command created or changed
+    /// (`OutputsWritten`, sent only when true and with output globs, and never beside a true `full`); a warm-up never sends
+    /// it.
+    pub written: bool,
     pub timeout: u64,
     pub host: &'a str,
     pub sibling_snapshots: &'a [(String, String)],
@@ -390,7 +394,8 @@ fn desktop_wait(timeout: u64) -> u64 {
 /// which takes no desktop lock (a box that does not know the key takes the lock), and `DesktopHidden: true` beside
 /// those for a hidden run, a session run on a desktop of its own that no one sees, `RunLock` with `RunLockWait`
 /// ([`desktop_wait`], the run's `Timeout`) for a run that holds a `--lock`, `CrossBuild` (`Rid` and `Words`) for
-/// a run with a cross build and output globs, `PreRestore` for a run with a pre-restore, and the repos' default branches
+/// a run with a cross build and output globs, `OutputsWritten: true` for a run with output globs that brings back only what its command
+/// wrote, `PreRestore` for a run with a pre-restore, and the repos' default branches
 /// as `Base` and `SiblingBases` when any has one, `CommitStage: true` with the PC's `Head` for a commit's pre-commit
 /// stage, and `Critical: true` for a run that holds the builder with nothing beside it.
 pub(crate) fn run_word(location: &Location, run: &RunCall<'_>) -> String {
@@ -411,6 +416,9 @@ pub(crate) fn run_word(location: &Location, run: &RunCall<'_>) -> String {
     if !run.env.is_empty() {
         let env: Map<String, Value> = run.env.iter().map(|(name, value)| (name.clone(), Value::String(value.clone()))).collect();
         object.insert("Env".to_owned(), Value::Object(env));
+    }
+    if run.written && !run.outputs.is_empty() {
+        object.insert("OutputsWritten".to_owned(), json!(true));
     }
     if !run.failure_outputs.is_empty() {
         object.insert("FailureOutputs".to_owned(), json!(run.failure_outputs));
@@ -465,9 +473,9 @@ pub(crate) struct WarmCall<'a> {
 }
 
 /// The payload word of a warm-up's run call: the keys of `run`'s word, its `Timeout` always among them, with the
-/// warm-up's `WarmCommands` and `WarmHash` in place of `Command`, and no `Outputs`, `FailureOutputs` or `OutputsFull`,
-/// as the box takes a warm-up only without them; `run`'s words, output globs, failure output globs and `full` are not
-/// read.
+/// warm-up's `WarmCommands` and `WarmHash` in place of `Command`, and no `Outputs`, `FailureOutputs`, `OutputsFull`
+/// or `OutputsWritten`, as the box takes a warm-up only without them; `run`'s words, output globs, failure output globs,
+/// `full` and `written` are not read.
 pub(crate) fn warm_word(location: &Location, run: &RunCall<'_>, warm: &WarmCall<'_>) -> String {
     let mut object = location.object();
     for (name, value) in [
@@ -754,6 +762,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 1,
             host: "builder",
             sibling_snapshots,
@@ -1133,6 +1142,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 300,
             host: "builder",
             sibling_snapshots: &[],
@@ -1189,6 +1199,7 @@ mod tests {
             outputs: &globs,
             failure_outputs: &[],
             full: true,
+            written: false,
             timeout: 1,
             host: "builder",
             sibling_snapshots: &[],
@@ -1256,6 +1267,25 @@ mod tests {
         assert!(sent.get("FailureOutputs").is_none(), "a run with none sends no FailureOutputs: {sent}");
     }
 
+    #[test]
+    fn a_run_sends_outputs_written_only_when_declared_and_with_output_globs_and_the_box_reads_it_back() {
+        let words = ["./tool.exe".to_owned()];
+        let (globs, dumps) = (["**/TestResults/**".to_owned()], ["dumps/*.dmp".to_owned()]);
+        for (written, outputs, sends) in [(true, &globs[..], true), (false, &globs[..], false), (true, &[][..], false)] {
+            let run = RunCall {
+                written,
+                outputs,
+                failure_outputs: &dumps,
+                words: &words,
+                ..warm_run(&[], None)
+            };
+            let word = run_word(&location(), &run);
+            let expected = sends.then_some(&Value::Bool(true));
+            assert_eq!(decoded(&word).get("OutputsWritten"), expected, "declared: {written}, globs: {outputs:?}");
+            assert_eq!(on_the_box(&word).outputs_written(), Ok(sends));
+        }
+    }
+
     /// Every word, each built on the location's keys, sends `SpareFolders` only when there are some: the run, inputs,
     /// put, LFS and warm-up words alike, as each of their verbs may lay the work folder out.
     #[test]
@@ -1306,6 +1336,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 1,
             host: "builder",
             sibling_snapshots: &[],
@@ -1355,6 +1386,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 1,
             host: "builder",
             sibling_snapshots: &[],
@@ -1410,6 +1442,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 1,
             host: "builder",
             sibling_snapshots: &[],
@@ -1465,6 +1498,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 1,
             host: "builder",
             sibling_snapshots: &[],
@@ -1524,6 +1558,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 1,
             host: "builder",
             sibling_snapshots: &[],
@@ -1584,6 +1619,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 300,
             host: "builder",
             sibling_snapshots: &[],
@@ -1676,6 +1712,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 300,
             host: "builder",
             sibling_snapshots: &[],
@@ -1728,6 +1765,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout,
             host: "builder",
             sibling_snapshots: &[],
@@ -1820,6 +1858,7 @@ mod tests {
             snapshot: SHA,
             outputs: &outputs,
             full: false,
+            written: false,
             timeout: 300,
             host: "builder",
             sibling_snapshots: &[],
@@ -1922,6 +1961,7 @@ mod tests {
             outputs: &[],
             failure_outputs: &[],
             full: false,
+            written: false,
             timeout: 1800,
             host: "builder",
             sibling_snapshots,
@@ -1977,7 +2017,7 @@ mod tests {
             expected[name] = value.clone();
         }
         assert_eq!(sent, expected);
-        for key in ["Command", "Outputs", "FailureOutputs", "OutputsFull"] {
+        for key in ["Command", "Outputs", "FailureOutputs", "OutputsFull", "OutputsWritten"] {
             assert!(sent.get(key).is_none(), "a warm word sends no {key}: {sent}");
         }
     }

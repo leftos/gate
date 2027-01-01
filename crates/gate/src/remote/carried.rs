@@ -131,7 +131,7 @@ mod tests {
             cross_build: None,
             cross_build_blocked: None,
             bins_withheld: false,
-            declared_no_outputs: false,
+            declared: gate_router::Declared::No,
             pre_restore: None,
         }
     }

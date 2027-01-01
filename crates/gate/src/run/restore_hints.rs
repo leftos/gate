@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gate_wire::CEILING_FILE_VARIABLE;
 
 use gate_inputs::glob::names_tmp;
-use gate_router::{CARRIED_INPUT, DEFAULT_OUTPUTS, RemoteRun, builds_in_place, dotnet_builds, escaped, named_tree_paths};
+use gate_router::{CARRIED_INPUT, DEFAULT_OUTPUTS, Declared, RemoteRun, builds_in_place, dotnet_builds, escaped, named_tree_paths};
 use gate_win32::{Interrupt, Launch};
 
 use crate::console::Console;
@@ -372,7 +372,7 @@ pub(super) fn stale_lines(remote: &RemoteRun, outcome: &RemoteOutcome, words: Op
     if outcome.status != 0 || !dotnet_builds(words) {
         return Vec::new();
     }
-    let judging = judging_globs(&remote.outputs);
+    let judging = judging_globs(&remote.outputs, remote.declared);
     let brought_back = if brought_everything_back(outcome) {
         remote.outputs.clone()
     } else {
@@ -390,9 +390,11 @@ pub(super) fn stale_lines(remote: &RemoteRun, outcome: &RemoteOutcome, words: Op
 
 /// The globs [`stale_lines`] judges a tree's folders by: the run's `outputs` but those that name a `.tmp` folder
 /// ([`names_tmp`]), so no `.tmp` folder is ever judged stale, and the defaults beside them, even in a repo whose
-/// `outputs` list is empty ([`DEFAULT_OUTPUTS`]).
-pub(super) fn judging_globs(outputs: &[String]) -> Vec<String> {
-    let mut judging: Vec<String> = outputs.iter().filter(|glob| !names_tmp(glob)).cloned().collect();
+/// `outputs` list is empty ([`DEFAULT_OUTPUTS`]). A run `declared` to bring back only its test reports carries the globs
+/// that name a `TestResults` folder alone, whose files its command wrote came back, so the defaults alone judge it.
+pub(super) fn judging_globs(outputs: &[String], declared: Declared) -> Vec<String> {
+    let judged = |glob: &&String| declared != Declared::OnlyReports && !names_tmp(glob);
+    let mut judging: Vec<String> = outputs.iter().filter(judged).cloned().collect();
     judging.extend(DEFAULT_OUTPUTS.iter().map(|glob| (*glob).to_owned()));
     judging
 }

@@ -468,6 +468,16 @@ impl Payload {
         }
     }
 
+    /// Whether `OutputsWritten` is set, as the client sets it for a run that brings back only the outputs its own command
+    /// created or changed; false when the key is absent or null. Else the usage line saying it is not true or false.
+    pub fn outputs_written(&self) -> Result<bool, String> {
+        match self.object.get("OutputsWritten") {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(written)) => Ok(*written),
+            Some(_) => Err("gate: box payload OutputsWritten is not true or false".to_owned()),
+        }
+    }
+
     /// The run's cross build, `CrossBuild`: an object whose `Rid` is a non-empty text of ASCII letters, digits, `-` and
     /// `.`, not starting with `.`, and whose `Words` are a non-empty list of non-empty texts, its program first, in a
     /// payload that asks for `Outputs` globs; `None` when the key is absent or null. Else the usage line, a `Rid` shown
@@ -848,10 +858,17 @@ impl Payload {
         Ok(names)
     }
 
+    /// Whether the payload asks for outputs in any way: an `Outputs` or `FailureOutputs` glob, or `OutputsFull` or
+    /// `OutputsWritten` true. Else the usage line of the first of them that cannot be read.
+    fn asks_for_outputs(&self) -> Result<bool, String> {
+        let globs = !self.output_globs()?.is_empty() || !self.failure_output_globs()?.is_empty();
+        Ok(globs || self.outputs_full()? || self.outputs_written()?)
+    }
+
     /// What the run runs ([`Commands`]): the one `Command` of a payload that sets no `WarmCommands`, else the warm-up's
     /// `WarmCommands` and its `WarmHash`, in a payload that sets no `Command`, asks for no outputs (no `Outputs` or
-    /// `FailureOutputs` glob, `OutputsFull` not true), sets no `Env` or `PreRestore` and gives a `Timeout`. Else the
-    /// usage line.
+    /// `FailureOutputs` glob, neither `OutputsFull` nor `OutputsWritten` true), sets no `Env` or `PreRestore` and gives a
+    /// `Timeout`. Else the usage line.
     pub fn commands(&self) -> Result<Commands<'_>, String> {
         if !self.sets("WarmCommands") {
             return Ok(Commands {
@@ -864,7 +881,7 @@ impl Payload {
         }
         let words = self.warm_commands()?;
         let warm_hash = self.warm_hash()?;
-        if !self.output_globs()?.is_empty() || !self.failure_output_globs()?.is_empty() || self.outputs_full()? {
+        if self.asks_for_outputs()? {
             return Err("gate: box payload asks a warm-up for outputs".to_owned());
         }
         if self.sets("Env") {
@@ -3650,6 +3667,7 @@ mod tests {
         for json in [
             json!({"WarmCommands": [["x"]], "WarmHash": WARM_HASH, "Outputs": ["bin/**"]}),
             json!({"WarmCommands": [["x"]], "WarmHash": WARM_HASH, "OutputsFull": true}),
+            json!({"WarmCommands": [["x"]], "WarmHash": WARM_HASH, "OutputsWritten": true}),
             json!({"WarmCommands": [["x"]], "WarmHash": WARM_HASH, "FailureOutputs": ["dumps/*.dmp"]}),
         ] {
             assert_eq!(commands(&json), Err("gate: box payload asks a warm-up for outputs".to_owned()), "{json}");
@@ -3877,6 +3895,22 @@ mod tests {
             assert_eq!(
                 full(json!({ "OutputsFull": bad })),
                 Err("gate: box payload OutputsFull is not true or false".to_owned()),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn outputs_written_is_true_or_false_and_false_when_absent() {
+        let written = |json: serde_json::Value| decoded(&json.to_string()).and_then(|payload| payload.outputs_written());
+        assert_eq!(written(json!({})), Ok(false), "absent");
+        assert_eq!(written(json!({ "OutputsWritten": null })), Ok(false), "null");
+        assert_eq!(written(json!({ "OutputsWritten": true })), Ok(true));
+        assert_eq!(written(json!({ "OutputsWritten": false })), Ok(false));
+        for bad in [json!("true"), json!(1), json!([true])] {
+            assert_eq!(
+                written(json!({ "OutputsWritten": bad })),
+                Err("gate: box payload OutputsWritten is not true or false".to_owned()),
                 "{bad}"
             );
         }

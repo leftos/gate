@@ -232,7 +232,7 @@ pub struct Request<'p> {
     /// The digest of the inputs manifest the PC sent before the run, `InputsDigest`; `None` for none.
     pub inputs_digest: Option<&'p str>,
     /// The outputs the run brings back after a passing command, and the test reports among them after a failed one,
-    /// `Outputs` and `OutputsFull`; `None` without globs.
+    /// `Outputs`, `OutputsFull` and `OutputsWritten`; `None` without globs.
     pub outputs: Option<Asked<'p>>,
     /// The cross build run after a passing command, before its outputs are brought back, `CrossBuild`; `None` for none.
     pub cross: Option<CrossBuild>,
@@ -270,8 +270,9 @@ impl<'p> Request<'p> {
         let failure = payload.failure_output_globs()?;
         let cross = payload.cross_build()?;
         let nonce = payload.nonce()?;
+        let written = payload.outputs_written()?;
         let outputs = Asked::new((&globs, &failure), full, key, nonce, payload.output_folder(work)?)?
-            .map(|asked| asked.crossed_for(cross.as_ref().map(|cross| cross.rid.as_str())));
+            .map(|asked| asked.written_only(written).crossed_for(cross.as_ref().map(|cross| cross.rid.as_str())));
         let (timeout, host) = (payload.timeout()?, payload.optional_text("Host")?);
         // Judged here, before the admission; the run's take of the builder reads it.
         payload.critical()?;

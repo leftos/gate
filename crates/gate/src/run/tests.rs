@@ -26,10 +26,11 @@ use crate::console::Console;
 use crate::environment::Variables;
 use crate::escaped::{Found, Look, Reached, Recorded};
 use crate::nesting::{Nesting, Parent};
+use crate::outputs::stale::stale_lines;
 use crate::remote::drain::{Drain, utc_clock};
 use crate::remote::{RemoteOutcome, Split};
 use crate::watch::Watched;
-use gate_router::DEFAULT_OUTPUTS;
+use gate_router::{DEFAULT_OUTPUTS, Declared};
 use gate_state::v1::{Claim, ClaimKind};
 use gate_state::{Estimate, Verdict};
 use jiff::Timestamp;
@@ -587,11 +588,42 @@ fn stale_folders_are_not_judged_by_a_glob_naming_tmp() {
     let mut expected = vec!["bin/**".to_owned(), "out/*.tmp".to_owned()];
     expected.extend(DEFAULT_OUTPUTS.iter().map(|glob| (*glob).to_owned()));
     assert_eq!(
-        judging_globs(&outputs),
+        judging_globs(&outputs, Declared::No),
         expected,
         "every glob naming a .tmp folder is left out; the rest, and the defaults, judge"
     );
-    assert_eq!(judging_globs(&[]), expected[2..], "the defaults judge a repo with no outputs");
+    assert_eq!(
+        judging_globs(&[], Declared::No),
+        expected[2..],
+        "the defaults judge a repo with no outputs"
+    );
+}
+
+/// The run of a command `onlyReports` lists carries the globs that name a `TestResults` folder alone, and never counts as
+/// having brought everything back, though its reports came back.
+#[test]
+fn a_run_declared_for_its_reports_leaves_no_test_results_folder_stale() {
+    let outputs = ["**/TestResults/**".to_owned()];
+    let files = [
+        "src/App/bin/Debug/x.dll",
+        "tests/A/TestResults/r.trx",
+        "tests/A/bin/Debug/TestResults/r.trx",
+    ];
+    let lines = |declared| {
+        stale_lines("X:/dev/app", &[], &judging_globs(&outputs, declared), &[], |_, globs| {
+            Ok(files.iter().filter(|file| globs.matches(file)).map(|file| (*file).to_owned()).collect())
+        })
+    };
+
+    assert_eq!(
+        lines(Declared::OnlyReports),
+        ["gate: routed build left stale: src/App/bin"],
+        "the build folders alone are judged"
+    );
+    assert!(
+        lines(Declared::No).concat().contains("TestResults"),
+        "a repo's own report glob still judges"
+    );
 }
 
 #[test]

@@ -9,10 +9,11 @@ use gate_router::desktop::{DesktopDeclaration, DesktopMode};
 use gate_router::windows::WindowsChange;
 use gate_router::{
     BuildSettings, BuildTarget, Builder, BuilderOs, CARRIED_INPUT, Config, ConfigProblem, CrossBlocked, CrossTarget, DECLARED_NO_OUTPUTS_LINE,
-    DROPPED_NO_BUILD_LINE, DotnetTarget, ElsewhereRead, Facts, FolderSends, GitignoredInput, Inputs, InstalledLayout, LocalReason, NO_OUTPUTS_LINE,
-    Nested, PROJECT_EXTENSIONS, Pattern, PinRefusal, Place, RemoteRun, Route, SiblingFolder, Slot, Target, UsedTool, UserToolKind, build_settings,
-    builder_words, decide, dotnet_builds, dotnet_target, is_cargo, is_dotnet, is_prek_naming_files, is_usable_host, kept_here, later_run,
-    named_tree_paths, pattern_for, pre_restore_words, sdk_build_target, target, without_no_build, without_no_restore, work_folder_key,
+    DECLARED_ONLY_REPORTS_LINE, DROPPED_NO_BUILD_LINE, Declared, DotnetTarget, ElsewhereRead, Facts, FolderSends, GitignoredInput, Inputs,
+    InstalledLayout, LocalReason, NO_OUTPUTS_LINE, Nested, PROJECT_EXTENSIONS, Pattern, PinRefusal, Place, RemoteRun, Route, SiblingFolder, Slot,
+    Target, UsedTool, UserToolKind, build_settings, builder_words, decide, dotnet_builds, dotnet_target, is_cargo, is_dotnet, is_prek_naming_files,
+    is_usable_host, kept_here, later_run, named_tree_paths, pattern_for, pre_restore_words, sdk_build_target, target, without_no_build,
+    without_no_restore, work_folder_key,
 };
 
 use crate::support::{FakeFacts, HEAD, ROOT, carried, fake_id, heavy, light, place_at, sibling_root, words};
@@ -176,7 +177,7 @@ fn the_control_command_routes_from_the_root() {
             dropped_no_build: false,
             send: None,
             outputs_withheld: false,
-            declared_no_outputs: false,
+            declared: Declared::No,
             desktop: None,
             source_revision: Some(HEAD.to_owned()),
             later: Vec::new(),
@@ -2733,7 +2734,7 @@ fn a_dotnet_no_build_command_keeps_its_inputs_while_its_outputs_are_withheld() {
 
 /// Checks that `run` carries no output or failure output glob because `noOutputs` lists its command.
 fn assert_declared(run: &RemoteRun) {
-    assert!(run.declared_no_outputs, "{run:?}");
+    assert_eq!(run.declared, Declared::Nothing, "{run:?}");
     assert_eq!(run.outputs, Vec::<String>::new());
     assert_eq!(run.failure_outputs, Vec::<String>::new());
     assert!(!run.outputs_withheld, "nothing is left to withhold");
@@ -2760,7 +2761,7 @@ fn a_command_no_outputs_lists_brings_back_neither_outputs_nor_failure_outputs() 
         let run = routed(decide(&heavy(&clippy), &no_outputs_facts(tables)));
         assert_declared(&run);
         assert_eq!(run.lines(), [DECLARED_NO_OUTPUTS_LINE], "{tables}");
-        assert!(run.for_lane(2).declared_no_outputs, "a later work folder's run stays declared");
+        assert_eq!(run.for_lane(2).declared, Declared::Nothing, "a later work folder's run stays declared");
     }
     assert_eq!(
         DECLARED_NO_OUTPUTS_LINE,
@@ -2773,7 +2774,7 @@ fn a_command_no_outputs_does_not_list_keeps_its_globs_and_says_nothing() {
     let facts = no_outputs_facts(r#", "outputs": {"yaat": ["out/**"]}, "failureOutputs": {"yaat": ["dumps/*.dmp"]}"#);
     let run = routed(decide(&heavy(&words(&["cargo", "build"])), &facts));
 
-    assert!(!run.declared_no_outputs);
+    assert_eq!(run.declared, Declared::No);
     assert_eq!(
         (run.outputs.as_slice(), run.failure_outputs.as_slice()),
         (&words(&["out/**"])[..], &words(&["dumps/*.dmp"])[..])
@@ -2788,7 +2789,7 @@ fn a_listed_command_of_a_repo_with_no_globs_is_as_it_was() {
         &no_outputs_facts(r#", "outputs": {"yaat": []}"#),
     ));
 
-    assert!(!run.declared_no_outputs, "it had nothing to bring back");
+    assert_eq!(run.declared, Declared::No, "it had nothing to bring back");
     assert_eq!(run.lines(), Vec::<String>::new());
 }
 
@@ -2798,7 +2799,7 @@ fn a_no_outputs_value_that_cannot_be_used_lists_no_command() {
     let facts = FakeFacts::with_config(Config::parse(config).expect("usable"));
     let run = routed(decide(&heavy(&words(&["cargo", "clippy"])), &facts));
 
-    assert!(!run.declared_no_outputs);
+    assert_eq!(run.declared, Declared::No);
     assert_eq!(run.outputs, ["out/**"]);
 }
 
@@ -2854,6 +2855,104 @@ fn a_command_no_outputs_lists_is_declared_on_every_builder_and_plans_no_cross_bu
     assert_eq!(host.builder.alias, "builder-1");
     assert_declared(&host);
     assert_eq!(host.lines(), [DECLARED_NO_OUTPUTS_LINE]);
+}
+
+/// A gate at the root whose routing file sends every command of `yaat` to `builder-1`, lists `cargo test*` and
+/// `dotnet test*` in `onlyReports` and holds the `tables` too.
+fn only_reports_facts(tables: &str) -> FakeFacts {
+    let config =
+        format!(r#"{{"host": "builder-1", "repos": {{"yaat": ["*"]}}, "onlyReports": {{"Yaat": ["cargo test*", "dotnet test*"]}}{tables}}}"#);
+    FakeFacts::with_config(Config::parse(&config).expect("usable"))
+}
+
+#[test]
+fn a_command_only_reports_lists_keeps_its_report_globs_and_its_failure_outputs() {
+    let facts = only_reports_facts(
+        r#", "outputs": {"yaat": ["**/bin/**", "tests/*/bin/*/*/TestResults/*.trx", "out/TestResults"]},
+           "failureOutputs": {"yaat": [".tmp/dumps/**"]}"#,
+    );
+    let run = routed(decide(&heavy(&words(&["cargo", "test"])), &facts));
+
+    assert_eq!(run.outputs, ["tests/*/bin/*/*/TestResults/*.trx"]);
+    assert_eq!(run.failure_outputs, [".tmp/dumps/**"]);
+    assert_eq!(run.declared, Declared::OnlyReports);
+    assert!(run.outputs_withheld, "its other outputs stay on the builder");
+    assert_eq!(run.lines(), [DECLARED_ONLY_REPORTS_LINE]);
+    assert_eq!(
+        DECLARED_ONLY_REPORTS_LINE,
+        concat!(
+            "gate: remote.json declares that this command brings back only its test reports and, on a failure, ",
+            "its failure outputs (onlyReports)"
+        )
+    );
+}
+
+#[test]
+fn no_outputs_wins_over_only_reports() {
+    let tables = r#", "outputs": {"yaat": ["**/bin/**", "**/TestResults/**"]}, "failureOutputs": {"yaat": ["dumps/*.dmp"]}"#;
+    let command = words(&["dotnet", "test", "tests/A.Tests"]);
+    let both = format!(r#", "onlyReports": {{"yaat": ["dotnet test*"]}}{tables}"#);
+    let run = routed(decide(&heavy(&command), &no_outputs_facts(&both)));
+
+    assert_declared(&run);
+    assert_eq!(run, routed(decide(&heavy(&command), &no_outputs_facts(tables))));
+}
+
+#[test]
+fn a_command_only_reports_lists_with_no_output_globs_is_not_declared() {
+    let tables = r#", "outputs": {"yaat": []}, "failureOutputs": {"yaat": ["dumps/*.dmp"]}"#;
+    let run = routed(decide(&heavy(&words(&["cargo", "test"])), &only_reports_facts(tables)));
+
+    assert_eq!(run.outputs, Vec::<String>::new());
+    assert_eq!(run.failure_outputs, ["dumps/*.dmp"]);
+    assert_eq!(run.declared, Declared::No);
+    assert!(!run.outputs_withheld);
+    assert_eq!(run.lines(), Vec::<String>::new());
+}
+
+/// It drops no glob, yet earlier runs' reports stay on the builder, as for any listed command.
+#[test]
+fn a_command_only_reports_lists_with_report_globs_alone_is_declared_and_keeps_them() {
+    let tables = r#", "outputs": {"yaat": ["tests/TestResults/**"]}, "failureOutputs": {"yaat": ["dumps/*.dmp"]}"#;
+    let run = routed(decide(&heavy(&words(&["cargo", "test"])), &only_reports_facts(tables)));
+
+    assert_eq!(run.outputs, ["tests/TestResults/**"]);
+    assert_eq!(run.failure_outputs, ["dumps/*.dmp"]);
+    assert_eq!(run.declared, Declared::OnlyReports);
+    assert!(run.outputs_withheld);
+    assert_eq!(run.lines(), [DECLARED_ONLY_REPORTS_LINE]);
+}
+
+#[test]
+fn a_listed_no_build_test_says_the_declaration_in_place_of_the_bins_line() {
+    let facts = only_reports_facts(r#", "outputs": {"yaat": ["**/bin/**", "**/TestResults/**"]}"#);
+    let run = routed(decide(&heavy(&words(&["dotnet", "test", "--no-build"])), &facts));
+
+    assert_eq!(run.lines(), [DROPPED_NO_BUILD_LINE, DECLARED_ONLY_REPORTS_LINE]);
+}
+
+#[test]
+fn an_unusable_only_reports_value_lists_no_command() {
+    let config = r#"{"host": "builder-1", "repos": {"yaat": ["*"]}, "outputs": {"yaat": ["out/**"]}, "onlyReports": {"yaat": ["*", ""]}}"#;
+    let facts = FakeFacts::with_config(Config::parse(config).expect("usable"));
+    let run = routed(decide(&heavy(&words(&["cargo", "test"])), &facts));
+
+    assert_eq!(run.declared, Declared::No);
+    assert_eq!(run.outputs, ["out/**"]);
+}
+
+#[test]
+fn a_listed_test_on_an_opted_in_mac_plans_no_cross_build() {
+    let config = r#"{"host": "builder-1", "repos": {"yaat": ["*"]}, "onlyReports": {"yaat": ["dotnet test*"]},
+                     "builders": [{"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["dotnet *"]},
+                                   "outputs": {"yaat": ["**/bin/**", "**/TestResults/**"]}, "crossBuild": {"yaat": "win-x64"}}]}"#;
+    let command = words(&["dotnet", "test", "tests/A.Tests"]);
+    let run = routed(decide(&heavy(&command), &cross_facts(Config::parse(config).expect("usable"))));
+
+    assert_eq!(run.builder.alias, "mac-1");
+    assert_eq!(run.cross_build, None);
+    assert_eq!(run.cross_build_blocked, None);
+    assert_eq!(run.outputs, ["**/TestResults/**"]);
 }
 
 #[test]

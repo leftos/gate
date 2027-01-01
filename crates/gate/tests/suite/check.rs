@@ -1359,6 +1359,27 @@ fn check_says_an_unusable_no_outputs_value() {
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
 }
 
+/// An `onlyReports` value that cannot be used declares no command and fails the check once, saying why.
+#[test]
+fn check_says_an_unusable_only_reports_value() {
+    let case = repo_case("check_bad_only_reports_value");
+    write_remote_json(&case, r#"{"host": "builder-1", "repos": {"app": ["*"]}, "onlyReports": {"app": "x"}}"#);
+
+    let outcome = check(&case, &[], &[]);
+
+    assert_eq!(
+        lines(&outcome.stdout),
+        [
+            format!("check: here: app at {}", root(&case)).as_str(),
+            "check: here: app declares no toolchain",
+            r#"check: here: remote.json: onlyReports."app" is not an array of strings"#,
+            "check: here: 1 missing, 0 too old",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+}
+
 /// A routing file that lists `app` with two input globs and lets its own routing declaration replace them.
 const CONSENTED_ROUTING: &str =
     r#"{"host": "builder-1", "repos": {"app": ["*"]}, "inputs": {"app": ["a/**", "b"]}, "repoRouting": {"app": ["inputs"]}}"#;

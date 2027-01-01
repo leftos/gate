@@ -208,8 +208,9 @@ pub(crate) struct Checked {
     pub desktop_session_problem: Option<String>,
     /// Why this PC's routing file's `critical` value cannot be used, when it cannot; none for a builder.
     pub critical_problem: Option<String>,
-    /// Why this PC's routing file's `noOutputs` value cannot be used, when it cannot; none for a builder.
-    pub no_outputs_problem: Option<String>,
+    /// Why this PC's routing file's `noOutputs` and `onlyReports` values cannot be used, one per such value in that order;
+    /// none for a builder.
+    pub outputs_problems: Vec<String>,
     /// Why each `builders` entry's `crossBuild` in this PC's routing file cannot be used, one per such entry in file
     /// order; none for a builder.
     pub cross_build_problems: Vec<String>,
@@ -426,10 +427,7 @@ fn items(at: At<'_>, checked: &Checked) -> Vec<Item> {
     if let Some(problem) = &checked.critical_problem {
         items.push(Item::new(format!("remote.json: {}", escaped(problem)), Kind::Missing));
     }
-    if let Some(problem) = &checked.no_outputs_problem {
-        items.push(Item::new(format!("remote.json: {}", escaped(problem)), Kind::Missing));
-    }
-    for problem in &checked.cross_build_problems {
+    for problem in checked.outputs_problems.iter().chain(&checked.cross_build_problems) {
         items.push(Item::new(format!("remote.json: {}", escaped(problem)), Kind::Missing));
     }
     items.extend(routing::items(checked));
@@ -904,7 +902,7 @@ mod tests {
             ssh_problem: None,
             desktop_session_problem: None,
             critical_problem: None,
-            no_outputs_problem: None,
+            outputs_problems: Vec::new(),
             cross_build_problems: Vec::new(),
             routing: None,
             root_problem: None,
@@ -1907,7 +1905,7 @@ mod tests {
     #[test]
     fn a_no_outputs_value_that_cannot_be_used_is_an_escaped_missing_line() {
         let checked = Checked {
-            no_outputs_problem: Some("noOutputs must be a JSON object\u{202e}".to_owned()),
+            outputs_problems: vec!["noOutputs must be a JSON object\u{202e}".to_owned()],
             ..checked(Vec::new())
         };
         assert_eq!(

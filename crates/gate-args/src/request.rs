@@ -1042,12 +1042,13 @@ pub enum RemoteVerb {
 }
 
 /// The sections `gate remote` edits; `first` ranks a builder first for its patterns, edited as `repos` is.
-pub const REMOTE_SECTIONS: [&str; 12] = [
+pub const REMOTE_SECTIONS: [&str; 13] = [
     "repos",
     "first",
     "outputs",
     "failureOutputs",
     "noOutputs",
+    "onlyReports",
     "inputs",
     "desktop",
     "desktopSession",

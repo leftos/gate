@@ -5,7 +5,8 @@
 //! the optional `first` (each repo name's list of the patterns whose commands rank the builder before every other while
 //! it has a free slot) and the optional `outputs` (each repo name's globs for the files a routed run brings back), the optional `inputs` (each
 //! repo name's globs for the ignored files a routed run sends) and the optional `noOutputs` (each repo name's list of the
-//! `-like` patterns whose commands bring nothing back) and the optional `siblings` (each repo name's list of
+//! `-like` patterns whose commands bring nothing back) and the optional `onlyReports` (each repo name's list of those whose
+//! commands bring back only their test reports and a failed one's failure outputs) and the optional `siblings` (each repo name's list of
 //! the sibling folder names a routed run of it may carry) and the optional `warmup` (the repo names whose
 //! `.gate/warmup.toml` may warm their builder work folders) and the optional `desktop` (each repo name's list of the
 //! `.gate/desktop.toml` patterns whose commands may run on the builder's desktop) and the optional `desktopSession`
@@ -106,6 +107,9 @@ pub struct Config {
     inputs: Vec<(String, Vec<Pattern>)>,
     /// Each repo name's patterns whose commands bring nothing back, or why `noOutputs` cannot be used, which lists none.
     no_outputs: Result<RepoTable, String>,
+    /// Each repo name's patterns whose commands bring back only their test reports and a failed one's failure outputs, or
+    /// why `onlyReports` cannot be used, which lists none.
+    only_reports: Result<RepoTable, String>,
     /// Each repo name's allowed sibling names, or why `siblings` cannot be used, which allows none.
     siblings: Result<Vec<(String, Vec<String>)>, String>,
     /// Each repo name's folder globs whose folders a routed run carries whole when a word names a path in one, or why
@@ -193,7 +197,8 @@ impl Config {
     /// [`Config::siblings_required`] gives its reason, and a bad `ssh`, naming no ssh, and [`Config::ssh`] gives its
     /// reason, and a bad `sendBuild`, letting no repo send its build, and
     /// [`Config::send_build_allowed`] gives its reason, and a bad `noOutputs`, declaring no command, and
-    /// [`Config::no_outputs`] gives its reason, and a bad `declarations`, naming no folder, and
+    /// [`Config::no_outputs`] gives its reason, and a bad `onlyReports`, declaring no command either, and
+    /// [`Config::only_reports`] gives its reason, and a bad `declarations`, naming no folder, and
     /// [`Config::declarations_folder`] gives its reason, and a bad `repoRouting`, consenting to no repo's own routing
     /// file, and [`Config::repo_inputs_allowed`] gives its reason. A `builders` entry's bad `crossBuild` (no object, on an entry
     /// whose `os` is not `macos`, a value that is no string or no runtime identifier, or a repo without a non-empty
@@ -241,6 +246,7 @@ impl Config {
             failure_outputs,
             inputs,
             no_outputs: read_item_table(&data, "noOutputs", judge_command_pattern),
+            only_reports: read_item_table(&data, "onlyReports", judge_command_pattern),
             siblings: read_siblings(&data),
             carried_folders: read_carried_folders(&data),
             user_tools: read_user_tools(&data),
@@ -448,6 +454,22 @@ impl Config {
     /// the rest of the file is read whatever it holds.
     pub fn no_outputs(&self, repo: &str) -> Result<&[Pattern], &str> {
         match &self.no_outputs {
+            Err(problem) => Err(problem),
+            Ok(table) => Ok(find(table, repo).unwrap_or(&[])),
+        }
+    }
+
+    /// The patterns `onlyReports` lists for `repo`, its repo name matched in any letter case: none when it does not name the
+    /// repo or there is no such key. A command one of them matches, on the words the `repos` patterns are matched on,
+    /// brings back only the outputs under its globs that name a `TestResults` folder and, when it fails, its failure
+    /// outputs, on every builder, unless `noOutputs` lists it too ([`Config::no_outputs`]).
+    ///
+    /// # Errors
+    ///
+    /// Why `onlyReports` cannot be used: not an object of arrays of non-empty valid patterns. Such a value lists none, and
+    /// the rest of the file is read whatever it holds.
+    pub fn only_reports(&self, repo: &str) -> Result<&[Pattern], &str> {
+        match &self.only_reports {
             Err(problem) => Err(problem),
             Ok(table) => Ok(find(table, repo).unwrap_or(&[])),
         }
@@ -1580,8 +1602,8 @@ fn read_declarations(data: &Map<String, Value>) -> Result<Vec<(String, String)>,
         .collect()
 }
 
-/// The `desktop`, `desktopSession`, `critical` or `noOutputs` table, `key`: each repo name's patterns, in file order, each as
-/// `judge` reads it; an empty table when the key is missing. A problem writes the repo name quoted and escaped, so no
+/// The `desktop`, `desktopSession`, `critical`, `noOutputs` or `onlyReports` table, `key`: each repo name's patterns, in file
+/// order, each as `judge` reads it; an empty table when the key is missing. A problem writes the repo name quoted and escaped, so no
 /// control character in it reaches the console.
 fn read_item_table<T>(data: &Map<String, Value>, key: &str, judge: fn(&Value) -> Result<T, &'static str>) -> Result<Vec<(String, Vec<T>)>, String> {
     let Some(value) = property(data, key) else {
@@ -1614,7 +1636,8 @@ fn judge_consent_pattern(item: &Value) -> Result<String, &'static str> {
     }
 }
 
-/// The `critical` or `noOutputs` pattern `item` gives, or why it cannot be used, judged as a `repos` pattern is ([`read_pattern`]).
+/// The `critical`, `noOutputs` or `onlyReports` pattern `item` gives, or why it cannot be used, judged as a `repos` pattern
+/// is ([`read_pattern`]).
 fn judge_command_pattern(item: &Value) -> Result<Pattern, &'static str> {
     read_pattern("noOutputs", item)
 }
@@ -1679,7 +1702,7 @@ impl SoftProblem {
 }
 
 /// Every problem of the soft tables an edit can change: `siblings`, `carriedFolders`, `desktop`, `desktopSession`,
-/// `critical`, `noOutputs`, `repoRouting` and each `builders` entry's `crossBuild`, in that order.
+/// `critical`, `noOutputs`, `onlyReports`, `repoRouting` and each `builders` entry's `crossBuild`, in that order.
 pub(crate) fn soft_table_problems(file: &Value) -> Vec<SoftProblem> {
     let Some(data) = file.as_object() else {
         return Vec::new();
@@ -1691,6 +1714,7 @@ pub(crate) fn soft_table_problems(file: &Value) -> Vec<SoftProblem> {
     collect_item_table(data, "desktopSession", judge_consent_pattern, &mut problems);
     collect_item_table(data, "critical", judge_command_pattern, &mut problems);
     collect_item_table(data, "noOutputs", judge_command_pattern, &mut problems);
+    collect_item_table(data, "onlyReports", judge_command_pattern, &mut problems);
     collect_item_table(data, "repoRouting", judge_kind, &mut problems);
     collect_cross_build(data, &mut problems);
     problems

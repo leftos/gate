@@ -374,6 +374,7 @@ impl Attempt<'_, '_> {
             outputs: sent.globs,
             failure_outputs: sent.failure_globs,
             full: sent.full,
+            written: self.call.declared_no_outputs,
             timeout: raised.unwrap_or(self.call.timeout),
             host: self.call.host(),
             sibling_snapshots: &sibling_snapshots,

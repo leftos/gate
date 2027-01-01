@@ -108,7 +108,8 @@ impl Request<'_> {
             return Err("gate: box payload CrossBuild is a macOS builder's key; this box cannot cross-build".to_owned());
         }
         let nonce = payload.nonce()?;
-        let outputs = Asked::new((&globs, &failure), full, key, nonce, payload.output_folder(work)?)?;
+        let written = payload.outputs_written()?;
+        let outputs = Asked::new((&globs, &failure), full, key, nonce, payload.output_folder(work)?)?.map(|asked| asked.written_only(written));
         let (timeout, host) = (payload.timeout()?, payload.optional_text("Host")?);
         // Judged here, before the admission; the run's take of the builder reads it.
         payload.critical()?;

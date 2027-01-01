@@ -164,7 +164,7 @@ impl Attempt<'_, '_> {
 
     /// The send of the PC's build the route plans ([`inputs::sent_build`]), after the inputs and the LFS content. Once it
     /// landed, the builder keeps `--no-build` and builds nothing: the withheld-outputs marker is taken out of `sent`, so
-    /// none is written, but a run declared to bring nothing back keeps its own ([`outputs::sent`]), and the run's outcome
+    /// none is written, but a run whose output globs the routing file dropped keeps its own ([`outputs::sent`]), and the run's outcome
     /// no longer counts `--no-build` dropped. `None` with no send planned, and for
     /// a send that did not land or was not made while the last build's outputs are not back ([`Attempt::outputs_not_back`]),
     /// or while another run held the worktree past the lock wait, the dropped line then said; else the end a Ctrl+C or an

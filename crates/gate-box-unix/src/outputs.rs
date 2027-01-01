@@ -72,7 +72,7 @@ pub struct Asked<'a> {
     full: bool,
     capping: Capping,
     /// Whether only the files the run created or changed are packed: a failed command's set, whose test reports and
-    /// failure outputs say what this run did.
+    /// failure outputs say what this run did, and a passing command's under `OutputsWritten`.
     written_only: bool,
     /// The runtime identifier of the run's cross build, whose outputs the walk lists at their PC paths
     /// ([`cross::crossed`]); `None` for a run without one.
@@ -112,6 +112,16 @@ impl<'a> Asked<'a> {
         }))
     }
 
+    /// These outputs, holding only the files the run created or changed for a passing command too when `written` says so
+    /// (`OutputsWritten`).
+    #[must_use]
+    pub fn written_only(self, written: bool) -> Asked<'a> {
+        Asked {
+            written_only: written,
+            ..self
+        }
+    }
+
     /// What a failed command brings back, in the same archive and folder and without a cross build's: the failed run's
     /// set of these outputs ([`failure::failed_run_globs`]), its failure outputs held to `caps` ([`Capping`]), holding
     /// only the files the run created or changed; `None` when no glob names a `TestResults` folder and there are no
@@ -146,8 +156,8 @@ impl<'a> Asked<'a> {
         if self.rid.is_some() { cross::crossed(found) } else { found }
     }
 
-    /// The files of `chosen` this set packs: only those the run wrote ([`Wrote::ThisRun`]) for a failed command's set,
-    /// else all of them.
+    /// The files of `chosen` this set packs: only those the run wrote ([`Wrote::ThisRun`]) for a failed command's set
+    /// and under `OutputsWritten`, else all of them.
     fn kept<'found>(&self, chosen: Vec<Chosen<'found>>) -> Vec<Chosen<'found>> {
         if self.written_only {
             chosen.into_iter().filter(|item| item.wrote == Wrote::ThisRun).collect()
@@ -608,9 +618,10 @@ fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
 
 /// The stat listing of the files under [`Asked::listed`]'s globs in the folder `work`, taken before the command so a
 /// file below a `.tmp` folder comes back only from the run that wrote it, marked [`Listing::under_outputs_full`] under
-/// `OutputsFull`, and a failed command's set holds only the files it shows the run created or changed; or, when the
+/// `OutputsFull`, and a failed command's set, and a passing one's under `OutputsWritten`, hold only the files it shows the run created or
+/// changed; or, when the
 /// walk fails, no listing and the line saying so ([`unlisted_line`]): then every file outside a `.tmp` folder counts as
-/// changed and none below one comes back ([`select`]), and a failed command's set holds none.
+/// changed and none below one comes back ([`select`]), and a set of only the files the run wrote holds none.
 #[must_use]
 pub fn listing(asked: &Asked<'_>, work: &Path) -> (Option<Listing>, Option<String>) {
     let listed = asked.listed();
@@ -622,20 +633,22 @@ pub fn listing(asked: &Asked<'_>, work: &Path) -> (Option<Listing>, Option<Strin
             .and_then(|top| walk(&top, work, &listed, false));
         match walked {
             Ok(walked) => listed.deduped(walked.found),
-            Err(error) => return (None, Some(unlisted_line(&error.to_string()))),
+            Err(error) => return (None, Some(unlisted_line(&error.to_string(), asked.written_only))),
         }
     };
     let listing = Listing::of(&found);
     (Some(if asked.full { listing.under_outputs_full() } else { listing }), None)
 }
 
-/// The line the box says when its listing before the command could not be taken for `error`.
-fn unlisted_line(error: &str) -> String {
-    format!(
-        "gate: remote could not list the outputs before the command: {}; outputs under .tmp, and every output of a failed command, \
-         are not brought back this run",
-        escaped(error)
-    )
+/// The line the box says when its listing before the command could not be taken for `error`, and what is then not brought back: every
+/// output of a run that brings back only what its command wrote, as `written_only` says.
+fn unlisted_line(error: &str, written_only: bool) -> String {
+    let left = if written_only {
+        "the outputs are not brought back this run"
+    } else {
+        "outputs under .tmp, and every output of a failed command, are not brought back this run"
+    };
+    format!("gate: remote could not list the outputs before the command: {}; {left}", escaped(error))
 }
 
 /// A folder a walk reads: the names leading to it from the walk's top, its path relative to the top, and whether the
@@ -867,7 +880,8 @@ impl Brought {
     }
 }
 
-/// Packs the files under `asked`'s globs in the folder `work` to bring back after a passing command ([`select`]), or a
+/// Packs the files under `asked`'s globs in the folder `work` to bring back after a passing command ([`select`]),
+/// under `OutputsWritten` only those its command created or changed, or a
 /// failed one's test reports and failure outputs ([`Asked::failed_run`]), only the files `listing` shows the run created
 /// or changed ([`Wrote::ThisRun`]), the failure outputs held to their caps, leaving out `skip`, the paths of the run's
 /// back commit, which the sync-back replaces on the PC, so no copy is made from the PC's file at one of them either: the

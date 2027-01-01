@@ -247,14 +247,17 @@ pub(crate) struct RemoteCall<'a> {
     pub outputs: &'a [String],
     /// Whether the route withheld the run's bins, its command a dotnet `--no-build` one whose word the builder dropped:
     /// the builder builds, so [`RemoteCall::outputs`] holds only the globs that name no `bin` folder, whose files come
-    /// back while the run never counts as a whole outputs pull.
+    /// back while the run never counts as a whole outputs pull. Or whether the routing file declares that the command brings
+    /// back only its test reports ([`gate_router::Declared::OnlyReports`]), when it holds only the globs that name a
+    /// `TestResults` folder.
     pub outputs_withheld: bool,
     /// Whether the route dropped the run's bin globs, its macOS builder cross-building the repo but not this run
     /// ([`gate_router::RemoteRun::bins_withheld`]): what comes back is never every output.
     pub bins_withheld: bool,
-    /// Whether the routing file declares that the command brings nothing back, so the route dropped every glob it had
-    /// ([`gate_router::RemoteRun::declared_no_outputs`]): in the worktree's own work folder ([`RemoteCall::base_key`]) the
-    /// run leaves the outputs pending marker, as a withheld one does.
+    /// Whether the routing file declares that the run brings back nothing, or only the test reports its command writes
+    /// ([`gate_router::RemoteRun::declared`]): in the worktree's own work folder ([`RemoteCall::base_key`]) the run
+    /// leaves the outputs pending marker, which no end clears and no landed send of the PC's build takes out,
+    /// and never asks for every output that differs from the PC's itself.
     pub declared_no_outputs: bool,
     /// The failure output globs a failed run brings back beside its test reports
     /// ([`gate_router::RemoteRun::failure_outputs`]).
