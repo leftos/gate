@@ -6,19 +6,21 @@
 
 - [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
 - [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
+- [ ] GATE-1484 Let a run wait on every builder that can take it, and take the first free slot — Urgent · Remote
+- [ ] GATE-1485 Keep gate check from reporting a closed pipe when the box exits before reading its request — Urgent · Remote
 - [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
 - [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
 - [!] GATE-439 Trial routing all of delve-the-dungeon's work, Godot imports and test-all.ps1 included — High · Remote
 - [!] GATE-449 Trial routed commit hooks in delve-the-dungeon and ship the slim pass-through launcher — High · Remote
-- [ ] GATE-1456 Read a repo's outputs and failure outputs from its .gate/routing.toml — High · Remote
+- [/] GATE-1456 Read a repo's outputs and failure outputs from its .gate/routing.toml — High · Remote
 - [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml — High · Remote
 - [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml — High · Remote
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
 - [ ] GATE-1389 Make outputs-from name its folder and open it before an install moves a file — High · Remote
-- [ ] GATE-1439 End a local build without waiting for a routed run's work folder key — High · Remote
+- [/] GATE-1439 End a local build without waiting for a routed run's work folder key — High · Remote
 - [ ] GATE-1390 Merge two runs' outputs by snapshot time — High · Remote
 - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes — High · Remote
 - [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back — High · Remote
@@ -83,7 +85,6 @@
 - [ ] GATE-1134 Remove dead drain session records on a builder at admission
 - [ ] GATE-290 Make the worktree lock exclude every gate that can write the worktree
 - [ ] GATE-294 End the box's tool restore and drain its output when its wait fails
-- [ ] GATE-296 Name the box's own reason when a preflight exits 2 and the run falls back
 - [ ] GATE-297 Bound each field of a box request, now that the command line no longer does
 - [ ] GATE-300 Find whether a routed run call's stdin read end leaks into the client's later children
 - [ ] GATE-262 Escape the outputs key and read global.json only as a regular file
@@ -219,7 +220,6 @@
 - [ ] GATE-713 Close three low edge cases in the Unix box's inputs verb
 - [ ] GATE-720 Bridge each push on a snapshot the builder still advertises
 - [ ] GATE-733 Say a descendant's exec on the Unix box when its image changes after spawn
-- [ ] GATE-737 Routed Godot --build-solutions fails on the builder: no .godot/imported in its copy
 - [ ] GATE-744 Say why a local project build adds no key to the nothing-back record
 - [ ] GATE-746 Pin a failing routed command's written tracked files coming back
 - [ ] GATE-747 Read --artifacts-path and --property as option values in dotnet target parsing
@@ -280,7 +280,6 @@
 - [ ] GATE-933 Order the probe's exit-during-dial test on an event and share its launch with the preflight
 - [ ] GATE-934 Share the layout record's reader and one escaping rule for refused payload names
 - [ ] GATE-935 Journal which gitignored-input rule kept a run local, and the input that tripped it
-- [ ] GATE-936 Route godot-mcp's delve import run from the project folder
 - [ ] GATE-949 Tidy the several-pool wait's edges: a retried run's room check, early not-trying notes, one drain-marker note per builder, a non-list alsoPools
 - [ ] GATE-950 Bound git_ran's post-exit reader and feed joins on the Windows box with the forwarders' drain, saying GIT_LEFTOVER
 - [ ] GATE-951 Say the tailscale-path-not-read line only when the read is truly late, not after every routed run
@@ -344,13 +343,10 @@
 - [!] GATE-1435 Give the Windows builder a fixed 64 GB page file at its next reboot
 - [ ] GATE-1440 Tie outputs-from's whole claim to the output globs it was made under
 - [ ] GATE-1444 Keep files that name this PC's folders out of routed inputs
-- [ ] GATE-1445 Start the box's watch before it writes anything about the started command
-  - [ ] GATE-1452 Write nothing to the client between two looks of the Windows box's wait
-  - [ ] GATE-1453 Start the Unix box's watch before it writes about the started command
 - [ ] GATE-1460 Keep a commit stage from removing globbed inputs in a repo with submodules
 - [ ] GATE-1462 Hold --no-build runs after builds whose configuration the nothing-back record cannot tell
-- [ ] GATE-1475 Make clippy pass on Rust 1.99 and bring the builders to it
-- [ ] GATE-1476 Start the real git.exe in place of Git's launcher
+- [/] GATE-1476 Start the real git.exe in place of Git's launcher
+- [ ] GATE-1483 Clear a script's unfinished install by a whole claim of its own builder folder and globs
 
 ## Cutover sweep
 
@@ -517,7 +513,6 @@
 - [ ] GATE-1425 Count the queue and an unreadable claim in an unknown builder's wait
 - [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
 - [ ] GATE-1446 Stop reading -s as a package source in the cross build of dotnet build
-- [ ] GATE-1463 Tell a refused critical run apart in the local-run watch's report
 - [ ] GATE-1479 End a command whose gate was killed before it resumed it
 - [ ] GATE-1480 Follow the two testing conventions the suite does not meet yet
 - [ ] GATE-1481 Say when gate csharp format's file is compiled by no project it opens
