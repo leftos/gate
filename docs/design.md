@@ -4047,6 +4047,8 @@ A command that names none of those, whose first positional word is a folder that
 
     Status 9009 or 2 (no `gate box` verb there), or a Unix shell's 126 or 127 (a box program it cannot run or does not find), says `gate: not routed: <host> has no gate box that takes this run (preflight status <n>)` and falls back `version`.
 
+    A status 2 whose last standard error line is the box's refusal of the request (`gate: the box request …` or `gate: box payload …`) says that reason in its place, `gate: not routed: <host>'s gate box did not take this run (preflight status 2): <why>`, its first 4 KiB, escaped, and falls back `version` too.
+
     A status 1 with the box's install line (`gate: the builder's gate install is not trusted: <why>`, Install tripwire in [The box side](#the-box-side)) among the preflight's lines says `gate: not routed: <host>'s gate is not installed where only administrators can change it (<why>); run gate check --builder` and falls back `install`; the why is cut to 4 KiB and escaped.
 
     The same line and fallback answer the inputs call, and the run call when the install line is the call's only line, before the start marker; a run call that carries the `install` refusal tag (status 75) says the same line from the box's install line after the tag. No stop call follows a refused install, since nothing started.

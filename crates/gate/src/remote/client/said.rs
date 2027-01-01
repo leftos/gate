@@ -103,6 +103,18 @@ pub(crate) fn shell_said(status: i32, last: Option<&str>) -> String {
     }
 }
 
+/// Why the box of a preflight that ended with `status`, `last` its last line on standard error, did not take the
+/// request: the first [`git::FAILURE_BYTES`] of that line without its stamp and its `gate: `, escaped, after a usage
+/// status and a line that says the box request or its payload was refused; `None` otherwise.
+pub(super) fn request_refused(status: i32, last: Option<&str>) -> Option<String> {
+    if status != USAGE {
+        return None;
+    }
+    let why = stamp::unstamped(last?).text.strip_prefix("gate: ")?;
+    let refused = ["the box request ", "box payload "].iter().any(|start| why.starts_with(start));
+    refused.then(|| escaped(git::first_bytes(why, git::FAILURE_BYTES)))
+}
+
 /// What the builder's preflight said of the work folder's warm-up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Warm {

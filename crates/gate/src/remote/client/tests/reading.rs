@@ -494,6 +494,56 @@ fn preflight_ended_carries_the_builder_s_version_when_this_pc_refuses_it() {
 }
 
 #[test]
+fn a_preflight_at_usage_names_the_box_s_reason_when_the_box_refused_the_request() {
+    let not_taken = |why: &str| format!("gate: not routed: builder's gate box did not take this run (preflight status 2): {why}");
+    let no_box = "gate: not routed: builder has no gate box that takes this run (preflight status 2)";
+    let failed = r"gate: preparing C:\builder on builder failed (status 1)";
+    // Cut at its end, so the reason at its start stays.
+    let long = format!("gate: box payload Key is not a work-folder key: {}", "a".repeat(5000));
+    let cases = [
+        (
+            "gate: the box request is missing on standard input",
+            2,
+            not_taken("the box request is missing on standard input"),
+        ),
+        (
+            "gate: box payload Critical is not true or false",
+            2,
+            not_taken("box payload Critical is not true or false"),
+        ),
+        (
+            "2026-10-22T09:31:38.120001-07:00 gat gate: box payload Critical is not true or false",
+            2,
+            not_taken("box payload Critical is not true or false"),
+        ),
+        (
+            "gate: box payload Key is not a work-folder key: a\u{1b}b",
+            2,
+            not_taken(r"box payload Key is not a work-folder key: a\u{1b}b"),
+        ),
+        (
+            &long,
+            2,
+            not_taken(&format!("box payload Key is not a work-folder key: {}", "a".repeat(4096 - 42))),
+        ),
+        ("usage: gate box preflight ...", 2, no_box.to_owned()),
+        ("gate: something else", 2, no_box.to_owned()),
+        ("", 2, no_box.to_owned()),
+        ("gate: box payload lacks Key", 1, failed.to_owned()),
+    ];
+    for (row, (said, status, expected)) in cases.into_iter().enumerate() {
+        let (called, _) = run_call_ended("", &format!("{said}\n"), status, &format!("version-usage-{row}"));
+        let (line, end) = preflight_ended("builder", r"C:\builder", &called).expect_err(said);
+        assert_eq!(line.as_deref(), Some(expected.as_str()), "{said:?}");
+        let fits = match status {
+            super::USAGE => matches!(end, End::Refused(FallbackReason::Version)),
+            _ => matches!(end, End::Status(1)),
+        };
+        assert!(fits, "{said:?}: {end:?}");
+    }
+}
+
+#[test]
 fn a_preflight_refused_full_ends_refused_full_so_the_run_goes_to_the_next_builder() {
     let version = format!("{VERSION_PREFIX}{}\n", gate_wire::build_version());
     let full = format!("{}\n{}\n", refused_line(NONCE, Refusal::Full), gate_wire::slots::full_line(1, 1));

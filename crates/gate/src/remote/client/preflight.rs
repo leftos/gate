@@ -14,7 +14,9 @@ use jiff::Timestamp;
 use super::called::{Called, Echo};
 use super::feed::CallOnly;
 use super::limits::Watch;
-use super::said::{boot_time, box_slots_kept, created_of, new_work_tree, no_box, other_build, sdks_of, shell_said, their_version, user_tools_of};
+use super::said::{
+    boot_time, box_slots_kept, created_of, new_work_tree, no_box, other_build, request_refused, sdks_of, shell_said, their_version, user_tools_of,
+};
 use super::{Attempt, End, Prepared, low_disk_of};
 use crate::remote::git::{self, Git};
 use crate::remote::payload::{self, Location};
@@ -266,9 +268,10 @@ pub(super) fn volume_line(host: &str, what: &str, cut: Cut, volume: Volume) -> S
 /// How the preflight call `called` to the builder `host` under `root` ends the attempt, a kill ruled out first by its
 /// caller: the drain's refusal, read before anything else the box said, its version line included; then a refusal
 /// tag with the refusal's status, `full` a builder whose own slots are all held; then a refusal of its install or work
-/// root; then the ends [`preflight_status_ended`] gives for its status (a failed connection, a builder with no
-/// `gate box`, or another failure line); and then the version compare, a builder that stated another version refused,
-/// which also reads a status 75 with an unreadable refusal tag of another build. `Ok` for a preflight that passed.
+/// root; then the ends [`preflight_status_ended`] gives for its status (a box that says why it did not take the
+/// request, a failed connection, a builder with no `gate box`, or another failure line); and then the version compare, a
+/// builder that stated another version refused, which also reads a status 75
+/// with an unreadable refusal tag of another build. `Ok` for a preflight that passed.
 pub(super) fn preflight_ended(host: &str, root: &str, called: &Called) -> Result<(), (Option<String>, End)> {
     if let Some(drain) = called.draining() {
         return Err((None, End::Draining(drain)));
@@ -293,11 +296,19 @@ pub(super) fn preflight_ended(host: &str, root: &str, called: &Called) -> Result
     }
 }
 
-/// The end the preflight call `called` to the builder `host` under `root` takes for its status alone: a failed
-/// connection, a builder with no `gate box`, or any other status with its failure line; `None` for a status 0, and for
-/// a status 75 with no refusal tag this build reads and a stated builder version other than this build's, which
-/// [`preflight_ended`] reads as another build's refusal.
+/// The end the preflight call `called` to the builder `host` under `root` takes for its status and, at a usage status,
+/// its last error line: a box that says why it did not take the request, a failed connection, a builder with no
+/// `gate box`, or any other status with its failure line; `None` for a status 0, and for a status 75 with no refusal
+/// tag this build reads and a stated builder version other than this build's, which [`preflight_ended`] reads as
+/// another build's refusal.
 fn preflight_status_ended(host: &str, root: &str, called: &Called) -> Option<(Option<String>, End)> {
+    if let Some(why) = request_refused(called.status, called.last_error.as_deref()) {
+        let line = format!(
+            "gate: not routed: {host}'s gate box did not take this run (preflight status {}): {why}",
+            called.status
+        );
+        return Some((Some(line), End::Refused(FallbackReason::Version)));
+    }
     match called.status {
         0 => None,
         SSH_FAILED => {

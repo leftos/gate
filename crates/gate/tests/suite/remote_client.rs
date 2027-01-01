@@ -41,6 +41,7 @@ use crate::support::{
 
 mod installs;
 mod only_reports;
+mod refused_requests;
 
 pub(super) const HOST: &str = "builder";
 /// How a run of the seam says its commits: `gate: remote snapshot <commit> bridge <commit or none>`.
@@ -4137,7 +4138,8 @@ fn a_command_a_macos_builder_picks_is_sent_its_unix_wire_and_caches_in_its_own_f
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
-    let refused = "gate: not routed: mac-1 has no gate box that takes this run (preflight status 2)";
+    let refused = "gate: not routed: mac-1's gate box did not take this run (preflight status 2): \
+                   box payload Bare is not an absolute path on a drive";
     assert!(outcome.stderr.contains(refused), "{outcome:?}");
     assert_eq!(calls(&steps), ["preflight"]);
     let lines = fs::read_to_string(beside(&steps, ".lines")).expect("the stand-in kept the call's line");
