@@ -17,6 +17,7 @@
 - [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
 - [/] GATE-1363 Offer the Mac mini every test, format and check it can run — High · Remote
 - [!] GATE-1448 Route vs-chromium-mcp's dotnet test to the Windows builder — High · Remote
+- [ ] GATE-1473 Keep a routed Godot run from playing a build older than the tree's last one — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
@@ -369,6 +370,8 @@
 - [ ] GATE-1013 Close the install.ps1 toolchain check's leftover gaps: rustc beside rustup, toolchain overrides, test PATH shims
 - [ ] GATE-1014 Close the macOS builder prep's leftover gaps: root-side home reads, sshd -T re-read, tailscale ownership
 - [ ] GATE-1015 Close the Windows builder prep's leftover gaps: Public fallback at reboot, stock ssh rule after a late OpenSSH install
+- [ ] GATE-1471 Say a run's CPU time and process count, and each process's CPU time
+- [ ] GATE-1472 Name the refusing builder, an unreadable marker folder and a hold's remaining runs in the dashboard state
 
 ## Backlog
 
@@ -515,6 +518,8 @@
 - [ ] GATE-1425 Count the queue and an unreadable claim in an unknown builder's wait
 - [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
 - [ ] GATE-1446 Stop reading -s as a package source in the cross build of dotnet build
+- [ ] GATE-1463 Tell a refused critical run apart in the local-run watch's report
+- [ ] GATE-1468 Profile the test suite and apply the shared testing rules
 
 ## Design files
 
