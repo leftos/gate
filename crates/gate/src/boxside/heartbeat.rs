@@ -1,15 +1,16 @@
 //! `gate box run`'s heartbeat: `gate-remote-heartbeat: <cpu ms>` on stderr every period, on `gate-watchdog`'s
 //! [`Pump`], so the client knows a quiet command is still working. While no command is watched the pump writes every
-//! period; while one is, only when the CPU its job used since the last beat reaches 1% of the time since it, as the
-//! PowerShell wrapper's heartbeat counts it, or, for a WSL command, the WSL VM's CPU reaches a tenth of it: the VM's
-//! work runs outside the job. The command's build servers are its run's own and run in its job, so the job's CPU counts
-//! them. Each line takes the box's output lock, so none lands inside a forwarded line. A beat's line is written only
-//! once the work root answered an open, so a volume that stops answering silences the box and the PC's stall watch ends
-//! the run; the look for a gone client goes on without it. On a period with no line due the pump flushes, and the box's
-//! flush probes stderr with a zero-byte write under the same lock; a line or a probe that fails because stderr's reader
-//! has gone sets the run's [`ClientGone`], so the run sees a gone client within a period even while its command writes
-//! nothing. A probe that fails any other way ends the probing for the rest of the run and the lines go on; any other
-//! failed line or flush ends the heartbeats. Neither sets the flag. The heartbeat starts no process.
+//! period; while one is, only when its job has started a process since the last beat, or the CPU the job used since it
+//! reaches 1% of the time since it, as the PowerShell wrapper's heartbeat counts it, or, for a WSL command, the WSL VM's
+//! CPU reaches a tenth of it: the VM's work runs outside the job. The command's build servers are its run's own and run
+//! in its job, so the job's CPU counts them. Each line takes the box's output lock, so none lands inside a forwarded
+//! line. A beat's line is written only once the work root answered an open, so a volume that stops answering silences
+//! the box and the PC's stall watch ends the run; the look for a gone client goes on without it. On a period with no
+//! line due the pump flushes, and the box's flush probes stderr with a zero-byte write under the same lock; a line or a
+//! probe that fails because stderr's reader has gone sets the run's [`ClientGone`], so the run sees a gone client
+//! within a period even while its command writes nothing. A probe that fails any other way ends the probing for the
+//! rest of the run and the lines go on; any other failed line or flush ends the heartbeats. Neither sets the flag. The
+//! heartbeat starts no process.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -21,7 +22,7 @@ use std::sync::{Arc, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use gate_args::BoxSeams;
-use gate_watchdog::{CpuSource, Pump, Ticker};
+use gate_watchdog::{CpuSource, JobReading, Pump, Ticker};
 use gate_win32::Job;
 use gate_wire::PathForm;
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, INVALID_HANDLE_VALUE};
@@ -232,11 +233,15 @@ struct JobCpu {
 }
 
 impl CpuSource for JobCpu {
-    /// The job's CPU, in 100 ns ticks; it only rises, as the job's accounting keeps what its ended processes used.
-    fn job_cpu_ticks(&self) -> Result<u64, String> {
+    /// The job's CPU, in 100 ns ticks, and the processes ever started in it; both only rise, as the job's accounting
+    /// keeps what its ended processes used and counts them still.
+    fn job_reading(&self) -> Result<JobReading, String> {
         self.job
             .accounting()
-            .map(|accounting| accounting.cpu())
+            .map(|accounting| JobReading {
+                cpu_ticks: accounting.cpu(),
+                started: u64::from(accounting.total_processes),
+            })
             .map_err(|error| format!("cannot read the CPU of job {}: {error}", self.job.name()))
     }
 
@@ -507,12 +512,17 @@ mod tests {
     }
 
     /// A `cmd.exe` that spins on the CPU until it is ended, writing nothing.
-    #[expect(clippy::expect_used, reason = "a test that cannot find the system folder must fail loudly")]
     fn burner() -> Launch {
+        cmd(r#""for /l %i in (0,0,1) do @rem""#)
+    }
+
+    /// A `cmd.exe /d /c` running `script`, its output piped.
+    #[expect(clippy::expect_used, reason = "a test that cannot find the system folder must fail loudly")]
+    fn cmd(script: &str) -> Launch {
         let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is set"));
         Launch {
             application: system.join(r"System32\cmd.exe"),
-            command_line: r#"cmd.exe /d /c "for /l %i in (0,0,1) do @rem""#.encode_utf16().collect(),
+            command_line: format!("cmd.exe /d /c {script}").encode_utf16().collect(),
             directory: system,
             environment: EnvironmentBlock::new(std::env::vars_os()).expect("the block is built"),
             output: LaunchOutput::Piped,
@@ -527,7 +537,7 @@ mod tests {
         // Kill-on-close, so a failing case leaves no burner spinning.
         let job = Arc::new(gate_win32::Job::create_kill_on_close(&name).expect("the job is created"));
         let source = job_cpu(Arc::clone(&job), false);
-        let first = source.job_cpu_ticks();
+        let first = source.job_reading().map(|reading| reading.cpu_ticks);
 
         let start = own_cpu();
         let mut reads: u64 = 0;
@@ -538,7 +548,7 @@ mod tests {
                 "the process's own CPU did not rise by {BURN} ticks in {READ_GUARD} reads"
             );
         }
-        let second = source.job_cpu_ticks();
+        let second = source.job_reading().map(|reading| reading.cpu_ticks);
 
         assert_eq!((first, second), (Ok(0), Ok(0)), "CPU outside the empty job counts nothing");
 
@@ -548,7 +558,7 @@ mod tests {
             .assign_and_resume(&job)
             .expect("the burner is put in the job and resumed");
         let mut looks: u64 = 0;
-        while source.job_cpu_ticks().expect("the job's CPU can be read") == 0 {
+        while source.job_reading().expect("the job's CPU can be read").cpu_ticks == 0 {
             looks += 1;
             assert!(
                 looks < RISE_LOOKS,
@@ -563,6 +573,25 @@ mod tests {
             Some(1),
             "the burner ends with its job"
         );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "a test that cannot create its job or run its process must fail loudly")]
+    fn heartbeat_reading_counts_a_process_that_started_and_ended() {
+        let name = format!("gate-heartbeat-started-test-{}", std::process::id());
+        let job = Arc::new(gate_win32::Job::create_kill_on_close(&name).expect("the job is created"));
+        let source = job_cpu(Arc::clone(&job), false);
+        let before = source.job_reading().map(|reading| reading.started);
+
+        let member = cmd("exit 0")
+            .start_suspended()
+            .expect("the process starts")
+            .assign_and_resume(&job)
+            .expect("the process is put in the job and resumed");
+        assert_eq!(member.wait(GUARD).expect("the process is waited for"), Some(0), "the process ends");
+        let after = source.job_reading().map(|reading| reading.started);
+
+        assert_eq!((before, after), (Ok(0), Ok(1)), "the ended process is counted still");
     }
 
     #[test]

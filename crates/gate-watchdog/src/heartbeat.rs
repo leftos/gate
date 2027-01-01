@@ -1,5 +1,6 @@
-//! The box heartbeat: the rule that decides when a watched command's CPU is worth a line, and the pump that writes
-//! those lines from a thread of its own, so a write a full pipe blocks holds up no one else.
+//! The box heartbeat: the rule that decides when a watched command's work is worth a line, its CPU used or a process
+//! started, and the pump that writes those lines from a thread of its own, so a write a full pipe blocks holds up no
+//! one else.
 
 use std::any::Any;
 use std::io::{self, Write};
@@ -23,14 +24,23 @@ const TICKS_PER_MS: u64 = 10_000;
 /// The pump thread's name, for a debugger.
 const THREAD_NAME: &str = "gate-heartbeat";
 
-/// The CPU a watched command has used, read on demand from whatever the caller samples.
+/// What a watched job has done so far, both figures read in one look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobReading {
+    /// The job's total CPU time in 100 ns ticks.
+    pub cpu_ticks: u64,
+    /// The processes ever started in the job, those that have ended included: not how many run now.
+    pub started: u64,
+}
+
+/// The CPU a watched command has used and the processes it has started, read on demand from whatever the caller samples.
 pub trait CpuSource: Send + Sync {
-    /// The watched job's total CPU time in 100 ns ticks.
+    /// The watched job's total CPU time and its total of processes ever started.
     ///
     /// # Errors
     ///
-    /// The message the heartbeats report once and stop for, when the job's CPU cannot be read.
-    fn job_cpu_ticks(&self) -> Result<u64, String>;
+    /// The message the heartbeats report once and stop for, when the job cannot be read.
+    fn job_reading(&self) -> Result<JobReading, String>;
 
     /// The WSL VM's total CPU time in 100 ns ticks, for a command whose work runs in the VM, outside its job; `None`
     /// for a command that is not a WSL one, or when no VM runs.
@@ -47,13 +57,15 @@ pub trait Ticker: Send + Sync {
     fn now_ticks(&self) -> u64;
 }
 
-/// The beat rule: a command's CPU is worth a heartbeat once its job has used at least 1% of one core since the last
-/// beat, or the WSL VM it works in a tenth of one, the CPU of each carried forward between samples until one is written.
+/// The beat rule: a command is worth a heartbeat once its job has started a process since the last beat, or has used at
+/// least 1% of one core since it, or the WSL VM it works in a tenth of one; a start and the CPU of each are carried
+/// forward between samples until a beat is written.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BeatClock {
     last_beat: u64,
     job_carried: u64,
     vm_carried: u64,
+    started_carried: bool,
 }
 
 impl BeatClock {
@@ -63,22 +75,24 @@ impl BeatClock {
         Self::default()
     }
 
-    /// Restarts the clock at `now_ticks`, with no CPU carried forward.
+    /// Restarts the clock at `now_ticks`, with no CPU and no start carried forward.
     pub fn reset(&mut self, now_ticks: u64) {
         self.last_beat = now_ticks;
         self.job_carried = 0;
         self.vm_carried = 0;
+        self.started_carried = false;
     }
 
-    /// Adds the job's and the WSL VM's CPU ticks used since the last sample and says whether a beat is due at
-    /// `now_ticks`; a due one restarts the clock there.
-    pub fn sample(&mut self, cpu_ticks_used: u64, vm_ticks_used: u64, now_ticks: u64) -> bool {
+    /// Adds the job's and the WSL VM's CPU ticks used and the processes the job started since the last sample and says
+    /// whether a beat is due at `now_ticks`; a due one restarts the clock there. None is due at no elapsed time.
+    pub fn sample(&mut self, cpu_ticks_used: u64, vm_ticks_used: u64, processes_started: u64, now_ticks: u64) -> bool {
         self.job_carried = self.job_carried.saturating_add(cpu_ticks_used);
         self.vm_carried = self.vm_carried.saturating_add(vm_ticks_used);
+        self.started_carried |= processes_started > 0;
         let elapsed = u128::from(now_ticks.saturating_sub(self.last_beat));
         let job_due = u128::from(self.job_carried) * 100 >= elapsed;
         let vm_due = u128::from(self.vm_carried) * 10 >= elapsed;
-        if elapsed == 0 || !(job_due || vm_due) {
+        if elapsed == 0 || !(self.started_carried || job_due || vm_due) {
             return false;
         }
         self.reset(now_ticks);
@@ -88,12 +102,13 @@ impl BeatClock {
 
 /// The heartbeat pump: every period it writes a heartbeat whatever the CPU while no run is watched — the CPU total
 /// summed over every run watched so far, as the wrapper's `cpuTotal` is, and zero before any — and only when the
-/// watched command's CPU earns one while a run is. Its own thread does the sampling and the writing, so a write a full
-/// pipe blocks holds up no one else. A period with no heartbeat due flushes the writer instead. A WSL VM whose CPU
-/// cannot be read is said once in the pump's life, through the same writer; that period counts the job's CPU alone,
-/// and every period still reads the VM again. A write or a flush that fails, a job CPU read that fails and a panic in
-/// the thread all end the heartbeats for the rest of the run, and the pump never ends the run itself; a writer may act
-/// on its own failure first, as the box's sets its run's client-gone flag, which then ends the run.
+/// watched command earns one ([`BeatClock`]: CPU used or a process started) while a run is. Its own thread does the
+/// sampling and the writing, so a write a full pipe blocks holds up no one else. A period with no heartbeat due flushes
+/// the writer instead. A WSL VM whose CPU cannot be read is said once in the pump's life, through the same writer; that
+/// period counts the job alone, and every period still reads the VM again. A write or a flush that fails, a job read
+/// that fails and a panic in the thread all end the heartbeats for the rest of the run, and the pump never ends the run
+/// itself; a writer may act on its own failure first, as the box's sets its run's client-gone flag, which then ends the
+/// run.
 pub struct Pump {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -110,6 +125,8 @@ struct Shared {
 struct State {
     cpu: Option<Arc<dyn CpuSource>>,
     job_ticks: u64,
+    /// The job's total of processes started at the last reading.
+    job_started: u64,
     /// The WSL VM's CPU at the last reading, `None` when there was none to count from.
     vm_ticks: Option<u64>,
     /// Set once a failed VM read has been said, so a later failure is not said again.
@@ -131,6 +148,7 @@ impl State {
         Self {
             cpu: None,
             job_ticks: 0,
+            job_started: 0,
             vm_ticks: None,
             vm_said: false,
             cpu_total: 0,
@@ -143,12 +161,14 @@ impl State {
         }
     }
 
-    /// Watches `cpu` from now on: its job's CPU and its VM's are baselined, and the beat clock restarted at `ticker`'s
-    /// time. A job CPU read that fails is the notice the heartbeats stop for; a VM read that fails is said once.
+    /// Watches `cpu` from now on: its job's CPU and count of processes started and its VM's CPU are baselined, and the
+    /// beat clock restarted at `ticker`'s time. A job read that fails is the notice the heartbeats stop for; a VM read
+    /// that fails is said once.
     fn watch(&mut self, cpu: Arc<dyn CpuSource>, ticker: &dyn Ticker) {
-        match cpu.job_cpu_ticks() {
-            Ok(ticks) => {
-                self.job_ticks = ticks;
+        match cpu.job_reading() {
+            Ok(reading) => {
+                self.job_ticks = reading.cpu_ticks;
+                self.job_started = reading.started;
                 self.vm_ticks = None;
                 self.vm_used(cpu.as_ref());
                 self.clock.reset(ticker.now_ticks());
@@ -216,9 +236,9 @@ impl Pump {
         })
     }
 
-    /// Samples `cpu`, the run watched from now on: its job's CPU and its WSL VM's are baselined there, the beat clock
-    /// restarted, and a heartbeat is written only when that CPU earns one. A job CPU read that fails here reports why
-    /// the heartbeats stopped, as one during the pump does; a VM read that fails is said once, as one during the pump is.
+    /// Samples `cpu`, the run watched from now on: its job's CPU and processes started and its WSL VM's CPU are
+    /// baselined there, the beat clock restarted, and a heartbeat is written only when that run earns one. A job read
+    /// that fails here reports why the heartbeats stopped, as one during the pump does; a VM read that fails is said once, as one during the pump is.
     pub fn watch(&self, cpu: Arc<dyn CpuSource>) {
         lock(&self.shared.state).watch(cpu, self.shared.ticker.as_ref());
     }
@@ -367,13 +387,15 @@ fn tick(state: &mut State, ticker: &dyn Ticker) -> Tick {
             ended: false,
         };
     };
-    match cpu.job_cpu_ticks() {
-        Ok(ticks) => {
-            let used = ticks.saturating_sub(state.job_ticks);
-            state.job_ticks = ticks;
+    match cpu.job_reading() {
+        Ok(reading) => {
+            let used = reading.cpu_ticks.saturating_sub(state.job_ticks);
+            state.job_ticks = reading.cpu_ticks;
             state.cpu_total = state.cpu_total.saturating_add(used);
+            let started = reading.started.saturating_sub(state.job_started);
+            state.job_started = reading.started;
             let vm_used = state.vm_used(cpu.as_ref());
-            let beat = state.clock.sample(used, vm_used, ticker.now_ticks());
+            let beat = state.clock.sample(used, vm_used, started, ticker.now_ticks());
             Tick {
                 said: state.said.take(),
                 line: beat.then(|| heartbeat(state.cpu_total)),
@@ -394,7 +416,7 @@ fn heartbeat(cpu_total: u64) -> String {
     format!("{PREFIX} {}", cpu_total / TICKS_PER_MS)
 }
 
-/// The line saying the heartbeats stopped, with the reason a CPU read gave.
+/// The line saying the heartbeats stopped, with the reason a job read gave.
 #[must_use]
 fn stopped_line(message: &str) -> String {
     format!("{STOPPED_PREFIX} {message}")
@@ -442,6 +464,13 @@ mod tests {
 
     use super::*;
 
+    mod starts;
+
+    /// A reading of `cpu_ticks` of CPU from a job that has started no process.
+    fn cpu_only(cpu_ticks: u64) -> JobReading {
+        JobReading { cpu_ticks, started: 0 }
+    }
+
     /// How long a test waits for an event before it calls the run hung: no test asserts on how long anything took,
     /// only on the order its channels give. A pump that never delivers fails the test after this guard, except in
     /// `a_stuck_write_does_not_block_unwatch`, where a `watch` or `unwatch` that waited for the stuck writer hangs and
@@ -472,8 +501,8 @@ mod tests {
     }
 
     impl CpuSource for FixedCpu {
-        fn job_cpu_ticks(&self) -> Result<u64, String> {
-            Ok(self.0.load(Ordering::SeqCst))
+        fn job_reading(&self) -> Result<JobReading, String> {
+            Ok(cpu_only(self.0.load(Ordering::SeqCst)))
         }
 
         fn vm_cpu_ticks(&self) -> Result<Option<u64>, String> {
@@ -485,7 +514,7 @@ mod tests {
     struct AlwaysFailingCpu;
 
     impl CpuSource for AlwaysFailingCpu {
-        fn job_cpu_ticks(&self) -> Result<u64, String> {
+        fn job_reading(&self) -> Result<JobReading, String> {
             Err("the job is gone".to_string())
         }
 
@@ -501,8 +530,8 @@ mod tests {
     }
 
     impl CpuSource for ScriptedVm {
-        fn job_cpu_ticks(&self) -> Result<u64, String> {
-            Ok(self.job.load(Ordering::SeqCst))
+        fn job_reading(&self) -> Result<JobReading, String> {
+            Ok(cpu_only(self.job.load(Ordering::SeqCst)))
         }
 
         fn vm_cpu_ticks(&self) -> Result<Option<u64>, String> {
@@ -642,8 +671,8 @@ mod tests {
     }
 
     impl CpuSource for VmFailsAfterTheWatch {
-        fn job_cpu_ticks(&self) -> Result<u64, String> {
-            Ok(if self.job_reads.fetch_add(1, Ordering::SeqCst) == 0 { 0 } else { SECOND })
+        fn job_reading(&self) -> Result<JobReading, String> {
+            Ok(cpu_only(if self.job_reads.fetch_add(1, Ordering::SeqCst) == 0 { 0 } else { SECOND }))
         }
 
         fn vm_cpu_ticks(&self) -> Result<Option<u64>, String> {
@@ -674,9 +703,9 @@ mod tests {
     struct FailAfterFirst(AtomicUsize);
 
     impl CpuSource for FailAfterFirst {
-        fn job_cpu_ticks(&self) -> Result<u64, String> {
+        fn job_reading(&self) -> Result<JobReading, String> {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                Ok(0)
+                Ok(JobReading::default())
             } else {
                 Err("the job is gone".to_string())
             }
@@ -692,9 +721,9 @@ mod tests {
 
     impl CpuSource for PanicAfterFirst {
         #[expect(clippy::panic, clippy::panic_in_result_fn, reason = "the pump must catch a panic in the code it samples")]
-        fn job_cpu_ticks(&self) -> Result<u64, String> {
+        fn job_reading(&self) -> Result<JobReading, String> {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                Ok(0)
+                Ok(JobReading::default())
             } else {
                 panic!("the CPU source blew up")
             }
@@ -942,7 +971,7 @@ mod tests {
             let mut got = Vec::new();
             for ms in cpu_ms {
                 now += period;
-                got.push(clock.sample(ms * MS, 0, now));
+                got.push(clock.sample(ms * MS, 0, 0, now));
             }
             assert_eq!(got, want, "{name}");
         }
@@ -952,7 +981,7 @@ mod tests {
     fn elapsed_zero_is_no_beat() {
         let mut clock = BeatClock::new();
         clock.reset(1000);
-        assert!(!clock.sample(1_000_000, 1_000_000, 1000), "no time passed, so no beat");
+        assert!(!clock.sample(1_000_000, 1_000_000, 0, 1000), "no time passed, so no beat");
     }
 
     #[test]

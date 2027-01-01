@@ -195,7 +195,7 @@ impl Reads {
             Sampler::Machine => true,
             Sampler::FreePercent(_) => false,
         };
-        let job_cpu = Ticks(self.cpu.job_cpu_ticks()?);
+        let job_cpu = Ticks(self.cpu.job_reading()?.cpu_ticks);
         let at = started.elapsed();
         let system = if machine {
             self.totals.add(host_cpu_load()?)
@@ -1193,7 +1193,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use gate_watchdog::{CpuSource, Kill, Pump};
+    use gate_watchdog::{CpuSource, JobReading, Kill, Pump};
     use gate_wire::slots::limit_ended_line;
     use gate_wire::stamp::{is_process_line, unstamped};
     use gate_wire::{BoxKill, CpuUsed, adjusted_line, adjusted_prefix, cpu_line, cpu_prefix, killed_line, started_line};
@@ -1356,12 +1356,15 @@ mod tests {
     }
 
     impl CpuSource for CountingCpu {
-        fn job_cpu_ticks(&self) -> Result<u64, String> {
+        fn job_reading(&self) -> Result<JobReading, String> {
             let reads = self.reads.fetch_add(1, Ordering::SeqCst);
             if self.unwatched.load(Ordering::SeqCst) {
                 self.after_unwatch.fetch_add(1, Ordering::SeqCst);
             }
-            Ok(self.step.saturating_mul(u64::try_from(reads).unwrap_or(u64::MAX)))
+            Ok(JobReading {
+                cpu_ticks: self.step.saturating_mul(u64::try_from(reads).unwrap_or(u64::MAX)),
+                started: 0,
+            })
         }
 
         fn vm_cpu_ticks(&self) -> Result<Option<u64>, String> {

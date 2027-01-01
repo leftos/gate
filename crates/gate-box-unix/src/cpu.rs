@@ -347,7 +347,7 @@ impl GroupCpu {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 impl gate_watchdog::CpuSource for GroupCpu {
-    fn job_cpu_ticks(&self) -> Result<u64, String> {
+    fn job_reading(&self) -> Result<gate_watchdog::JobReading, String> {
         Err(format!("a process group's CPU is not read on {}", std::env::consts::OS))
     }
 
@@ -361,7 +361,7 @@ mod mac {
     use std::collections::BTreeSet;
     use std::sync::{Mutex, PoisonError};
 
-    use gate_watchdog::CpuSource;
+    use gate_watchdog::{CpuSource, JobReading};
 
     use super::{ExitedCpu, ProcRead, ProcessSnapshot, Tally, UNKNOWN_PARENT, mach_to_ticks};
     use crate::process_scan::all_pids;
@@ -488,6 +488,20 @@ mod mac {
     }
 
     impl CpuSource for GroupCpu {
+        /// The group's CPU ([`GroupCpu::job_cpu_ticks`]); the processes it starts are not counted, so `started` is 0.
+        fn job_reading(&self) -> Result<JobReading, String> {
+            Ok(JobReading {
+                cpu_ticks: self.job_cpu_ticks()?,
+                started: 0,
+            })
+        }
+
+        fn vm_cpu_ticks(&self) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+    }
+
+    impl GroupCpu {
         /// The group's CPU in 100 ns ticks: each listed process still in the group and each tracked one, read in start
         /// order, a process that cannot be read skipped, each process's CPU counted once ([`Tally`]).
         fn job_cpu_ticks(&self) -> Result<u64, String> {
@@ -499,10 +513,6 @@ mod mac {
             let candidates = admitted(pids, tally, group);
             let (reads, held) = read_in_start_order(candidates);
             Ok(mach_to_ticks(tally.tick(&reads, &held), numer, denom))
-        }
-
-        fn vm_cpu_ticks(&self) -> Result<Option<u64>, String> {
-            Ok(None)
         }
     }
 
@@ -621,8 +631,6 @@ mod mac {
         use std::sync::PoisonError;
         use std::thread;
         use std::time::{Duration, Instant};
-
-        use gate_watchdog::CpuSource;
 
         use super::{GroupCpu, bsd_read, timebase, usage};
         use crate::cpu::{LoadTotals, host_cpu_load, mach_to_ticks};

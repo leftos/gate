@@ -2697,7 +2697,7 @@ All kept, with each knob's default unchanged:
 
   Progress as the watchdog crate counts it resets the stall clock when the sum of the bytes the command wrote to its stdout and stderr changed (it only grows), the CPU of the job and of the processes outside it under its members (the escaped tree, below) since the last progress reached 1% of one core over the stall window together, a pid appeared in the job that the last sample did not have, a process outside it appeared that the last sample did not have (by pid and start), a nested gate is paused, or the job holds a live nested gate.
 
-  Output is the command's own bytes alone: a line the gate writes to the log (a `gat` line, a process line included) never resets the stall. A new pid in the job, or the job's CPU, still counts as progress, so a job that keeps starting processes never stalls on a local run, whatever its process lines say.
+  Output is the command's own bytes alone: a line the gate writes to the log (a `gat` line, a process line included) never resets the stall. A new pid in the job, or the job's CPU, still counts as progress, so a job that keeps starting processes never stalls on a local run, whatever its process lines say, and on a Windows builder its starts earn heartbeats (The box side, below).
 
   A nested gate is a `gate.exe` in the job other than the watching gate that started at or after the command's start (a routed or local gate, on any slot; it matters most for a `--slot none` or light parent of a routed hook build, whose child writes next to nothing and uses next to no CPU here). Its own watchdog judges its command, so the parent is not stalled while it lives.
 
@@ -2900,9 +2900,9 @@ The arithmetic (stall progress, the free share, the clock, the three kills and t
 
 A builder counts a routed run's ceiling with the same arithmetic ([The box side](#the-box-side)) and says the lines with the host: `gate: TIMED OUT on <host> after <timeout> s of load-adjusted time (...)` and `gate: BACKSTOP on <host>: <wall> s of wall time (...)`, the host left out (`gate: TIMED OUT after ...`) when the payload names none; its stall stays the client's.
 
-The box heartbeat (BW9) is the box wrapper's command-time heartbeat, not the wait heartbeat: a pump thread writes `gate-remote-heartbeat: <cpu ms>` every period, and while a command is watched only when the CPU used since the last beat is at least 1% of the time elapsed since it.
+The box heartbeat (BW9) is the box wrapper's command-time heartbeat, not the wait heartbeat: a pump thread writes `gate-remote-heartbeat: <cpu ms>` every period, and while a command is watched only when its job has started a process since the last beat, or the CPU used since it is at least 1% of the time elapsed since it.
 
-A period with no beat due flushes instead, and the box's flush probes stderr for a gone client ([The box side](#the-box-side)). A failed CPU read writes `gate: remote heartbeat stopped: <message>` and ends the heartbeats, never the run. `gate box run` is the crate's caller ([The box side](#the-box-side)).
+A period with no beat due flushes instead, and the box's flush probes stderr for a gone client ([The box side](#the-box-side)). A failed job read writes `gate: remote heartbeat stopped: <message>` and ends the heartbeats, never the run. `gate box run` is the crate's caller ([The box side](#the-box-side)).
 
 ## Command launching
 
@@ -5686,7 +5686,7 @@ Built verbs:
 
   A beat vouches for the work volume: before each heartbeat line the box opens the work root and closes it, outside its output lock, so a volume that stops answering silences the box and the PC's stall watch ends the run. An open that fails changes nothing, and the look for a gone client goes on without it. The `outputs` call's wait for a run's archive beats the same way; its wait for the PC's ack does not touch the volume. A volume that holds an open for longer than the stall window therefore cuts the run.
 
-  While the command runs it writes only when the CPU of the command's job since the last beat reaches 1% of the time since it. The command's build servers are its run's own and run in the job, so a build server outside the job counts for nothing.
+  While the command runs it writes only when the command's job has started a process since the last beat, or the CPU of the job since it reaches 1% of the time since it. The starts are counted by the job's total of processes ever started, so one that started and ended between two looks counts. The command's build servers are its run's own and run in the job, so a build server outside the job counts for nothing.
 
   For a command whose first word is `wsl` or `wsl.exe` (`is_wsl_command`, the test the local watch uses), the WSL VM's CPU (process `vmmemWSL`, read as W6 reads it) also writes a beat when it reaches a tenth of one core over the beat period, since the work runs in the VM outside the job.
 
@@ -5750,7 +5750,7 @@ Built verbs:
 
   A failed CPU read writes `gate: remote heartbeat stopped: cannot read the CPU of job <name>: <error>` (or `... cannot list the processes of job <name>: <error>`) and a thread that cannot start writes `gate: remote heartbeat stopped: cannot start the heartbeat: <error>`; the heartbeats end and the run does not, and with them the heartbeat's finding of a gone client: a forwarded line's failed write still finds it.
 
-  A failed read of the WSL VM's CPU writes `gate: remote heartbeat cannot read the WSL VM's CPU: <why>` at most once per pump, and the beats go on from the job's CPU. Every later tick reads the VM again; the first good reading after a failure is only a baseline, and the next one can beat.
+  A failed read of the WSL VM's CPU writes `gate: remote heartbeat cannot read the WSL VM's CPU: <why>` at most once per pump, and the beats go on from the job's CPU and the processes it starts. Every later tick reads the VM again; the first good reading after a failure is only a baseline, and the next one can beat.
 
   Ending the heartbeat waits at most 2 s (`Pump::stop_within`), so a pump stuck on a client that stopped reading is left behind and the work folder's lock is released.
 
@@ -7373,7 +7373,9 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
     It is kept when a signal ended the command, the box ended it (client gone), the client is gone at the end, the runner failed once the command had started or left the group, the lock was lost, or a leftover process still held the output; it is removed after a clean exit, for a command that never started, for one the stop marker refused and for one whose setup failed (Statuses, below), each removal only while the work lock is still held.
 
     A failed write says `gate: remote could not write <Work>.command: <error>` with status 1; a failed removal says `gate: remote could not remove <Work>.command: <error>` and the run's status stands. A `<Work>.command` that is not a plain file (a folder, a link) refuses `layout` (75) before the start marker, with the layout line `<Work>.command is a link or not a file`.
-  - **Heartbeat.** From before the checkout to the run's end the box says `gate-remote-heartbeat: <cpu ms>` on stderr every 5 s, with the command group's CPU, each process counted once and mach ticks converted by the timebase. It is said under the output lock and dropped once the client is gone. A heartbeat that cannot start says `gate: remote heartbeat stopped: cannot start the heartbeat: <error>` and the run goes on.
+  - **Heartbeat.** From before the checkout to the run's end the box says `gate-remote-heartbeat: <cpu ms>` on stderr every 5 s, with the command group's CPU, each process counted once and mach ticks converted by the timebase.
+
+    While the command is watched it says one only when the group's CPU since the last beat reaches 1% of the time since it; a process the group starts earns none. It is said under the output lock and dropped once the client is gone. A heartbeat that cannot start says `gate: remote heartbeat stopped: cannot start the heartbeat: <error>` and the run goes on.
 
     The figure folds by reaper: each live process counts as its own CPU plus that of the children it reaped (`proc_pid_rusage`, which still reads a zombie), read in start order. A process that vanishes is dropped when a live member of the group will report it in its children, and added to a running total when its parent chain leaves the group (launchd for an orphan, the box for the leader).
 
