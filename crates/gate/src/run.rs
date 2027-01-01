@@ -145,6 +145,14 @@ impl Untaken {
     }
 }
 
+/// This gate as its own process reads it, a failure said and answered with the exit status.
+fn this_gate(request: &RunRequest, console: &mut Console) -> Result<ThisGate, u32> {
+    ThisGate::read(request).map_err(|line| {
+        console.err(&line);
+        exit_status(GATE_FAILED)
+    })
+}
+
 /// Runs `request`'s command, logging to `log` (absolute) under `root`, routing a heavy one by `environment`'s routing
 /// file and git hook, saying each line as it goes; returns the gate's exit status.
 ///
@@ -168,12 +176,9 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot, started
         return u32::from(USAGE_STATUS);
     }
     let request = &*asked;
-    let gate = match ThisGate::read(request) {
+    let gate = match this_gate(request, console) {
         Ok(gate) => gate,
-        Err(line) => {
-            console.err(&line);
-            return exit_status(GATE_FAILED);
-        }
+        Err(status) => return status,
     };
     let at = Where {
         root,

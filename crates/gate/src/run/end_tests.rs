@@ -1,6 +1,6 @@
 //! Tests of the passes that end what a command left in its job.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io;
 use std::time::Duration;
@@ -11,18 +11,19 @@ use proc_table::{ProcessInfo, ProcessTree};
 use gate_state::{KernelObject, StateRoot};
 
 use super::END_PASSES;
-use super::ending::{EndPass, Endable, Origin, by_start, end_and_wait, in_passes, job_under_roots, opened_member, spared_gates};
+use super::ending::{ByStart, EndPass, Endable, Origin, by_start, end_and_wait, end_found, in_passes, job_under_roots, opened_member, spared_gates};
 use crate::escaped::EMPTY_SNAPSHOT;
 
 /// `ERROR_ACCESS_DENIED`, as a refused terminate reports it.
 const ACCESS_DENIED: i32 = 5;
 
 /// A process a pass ends, which records each call made to it in `calls`: it refuses the terminate when `refuses`,
-/// and its waits see it ended when `ends`.
+/// and its waits see it ended from the `ends_at`th one on, never when `None`.
 struct Fake<'a> {
     pid: u32,
     refuses: bool,
-    ends: bool,
+    ends_at: Option<usize>,
+    waits: Cell<usize>,
     calls: &'a RefCell<Vec<String>>,
 }
 
@@ -38,7 +39,8 @@ impl Endable for Fake<'_> {
 
     fn wait(&self, _timeout: Duration) -> io::Result<bool> {
         self.calls.borrow_mut().push(format!("wait {}", self.pid));
-        Ok(self.ends)
+        self.waits.set(self.waits.get() + 1);
+        Ok(self.ends_at.is_some_and(|ends_at| ends_at <= self.waits.get()))
     }
 }
 
@@ -60,6 +62,7 @@ fn listed(pid: u32, parent_pid: u32, name: &str) -> ProcessInfo {
 fn pass(left: usize, problems: &[&str]) -> Result<EndPass, String> {
     Ok(EndPass {
         left,
+        going: false,
         problems: problems.iter().map(|&problem| problem.to_owned()).collect(),
     })
 }
@@ -208,16 +211,17 @@ fn a_console_host_name_is_compared_ascii_case_insensitively() {
 #[test]
 fn a_refused_terminate_does_not_delay_the_others() {
     let calls = RefCell::new(Vec::new());
-    let fake = |pid, refuses, ends| Fake {
+    let fake = |pid, refuses, ends: bool| Fake {
         pid,
         refuses,
-        ends,
+        ends_at: ends.then_some(1),
+        waits: Cell::new(0),
         calls: &calls,
     };
-    let doomed = [(7, fake(7, true, false)), (8, fake(8, false, true)), (9, fake(9, true, true))];
+    let doomed = vec![(7, fake(7, true, false)), (8, fake(8, false, true)), (9, fake(9, true, true))];
     let mut problems = Vec::new();
 
-    end_and_wait(&doomed, &mut problems);
+    end_and_wait(doomed, Vec::new(), &mut problems);
 
     assert_eq!(
         calls.into_inner(),
@@ -229,6 +233,111 @@ fn a_refused_terminate_does_not_delay_the_others() {
         problems.first().is_some_and(|problem| problem.starts_with("TerminateProcess(7) failed")),
         "{problems:?}"
     );
+}
+
+/// What the run's end says of a job whose members its pass `n`, counted from 1, lists as `listing(n)`, each refusing that
+/// pass's terminate when `refuses(n)` and seen to end by the wait for it `ends_at(pid)` counts to, never when `None`; the
+/// calls made to its members, in order; and how many times the job was listed.
+fn said_of_members(
+    listing: impl Fn(usize) -> Vec<u32>,
+    refuses: impl Fn(usize) -> bool,
+    ends_at: impl Fn(u32) -> Option<usize>,
+) -> (Option<String>, Vec<String>, usize) {
+    let calls = RefCell::new(Vec::new());
+    let mut terminated = Vec::new();
+    let mut number = 0;
+    let said = in_passes(|ending| {
+        number += 1;
+        end_found(&listing(number), &mut terminated, ending, |unended, _| {
+            let opened = |&pid: &u32| {
+                let process = Fake {
+                    pid,
+                    refuses: refuses(number),
+                    ends_at: ends_at(pid),
+                    waits: Cell::new(0),
+                    calls: &calls,
+                };
+                (pid, process)
+            };
+            Ok(ByStart {
+                ended: unended.iter().map(opened).collect(),
+                passed_over: 0,
+            })
+        })
+    });
+    (said, calls.take(), number)
+}
+
+#[test]
+fn a_terminated_process_still_going_away_is_not_left() {
+    let (said, calls, listings) = said_of_members(|_| vec![7], |_| false, |_| None);
+
+    let mut expected = vec!["terminate 7"];
+    expected.extend(["wait 7"; END_PASSES]);
+    assert_eq!(said, None, "its terminate was accepted, so it is going, however long that takes");
+    assert_eq!(calls, expected, "it is terminated once, and waited for in each ending pass");
+    assert_eq!(listings, END_PASSES + 1, "every ending pass, and the counting one");
+}
+
+#[test]
+fn a_child_a_dying_process_starts_late_is_ended() {
+    let (said, calls, listings) = said_of_members(
+        |number| if number < 3 { vec![7] } else { vec![7, 8] },
+        |_| false,
+        |pid| (pid == 8).then_some(1),
+    );
+
+    assert_eq!(said, None, "both were terminated");
+    assert_eq!(
+        calls,
+        ["terminate 7", "wait 7", "wait 7", "terminate 8", "wait 8", "wait 7", "wait 7", "wait 7"],
+        "the third pass ends the child, and each pass waits for the process still going"
+    );
+    assert_eq!(listings, END_PASSES + 1);
+}
+
+#[test]
+fn the_passes_stop_once_a_dying_process_has_ended() {
+    let ending_at_the_third_wait = |listing: fn(usize) -> Vec<u32>| said_of_members(listing, |_| false, |_| Some(3));
+    let expected = (None, ["terminate 7", "wait 7", "wait 7", "wait 7"].map(str::to_owned).to_vec(), 4);
+
+    let gone = ending_at_the_third_wait(|number| if number <= 3 { vec![7] } else { vec![] });
+    let listed_after_its_end = ending_at_the_third_wait(|_| vec![7]);
+
+    assert_eq!(gone, expected, "the listing after its end is the last");
+    assert_eq!(
+        listed_after_its_end, expected,
+        "a process seen to end is not waited for while the list still names it"
+    );
+}
+
+#[test]
+fn a_process_whose_terminate_is_refused_is_still_left() {
+    let (lasting, calls, _) = said_of_members(|_| vec![7], |_| true, |_| None);
+    let (accepted_by_the_last, ..) = said_of_members(|_| vec![7], |number| number < END_PASSES, |_| None);
+
+    assert!(
+        lasting.as_ref().is_some_and(|said| said.starts_with(&format!(
+            "1 of its processes still ran after {END_PASSES} passes; first: TerminateProcess(7) failed"
+        ))),
+        "{lasting:?}"
+    );
+    assert_eq!(calls, ["terminate 7", "wait 7"].repeat(END_PASSES), "every ending pass tries again");
+    assert_eq!(
+        accepted_by_the_last, None,
+        "one the last ending pass terminated is not counted by the counting pass"
+    );
+}
+
+#[test]
+fn a_child_found_beside_a_dying_process_is_ended_by_the_next_pass() {
+    let (said, calls, listings) = said_of_members(|number| if number == 1 { vec![7] } else { vec![7, 8] }, |_| false, |_| None);
+
+    let mut expected = vec!["terminate 7", "wait 7", "terminate 8", "wait 8", "wait 7"];
+    expected.extend(["wait 7", "wait 8"].repeat(END_PASSES - 2));
+    assert_eq!(said, None, "both were terminated");
+    assert_eq!(calls, expected, "the second pass ends the child alone, and waits for both");
+    assert_eq!(listings, END_PASSES + 1);
 }
 
 /// The member `pid` whose own handle reads its start as second `second` and its parent as `parent`.

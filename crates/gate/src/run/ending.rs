@@ -181,10 +181,13 @@ pub(super) fn interrupted(ends: &impl Ends, recorded: Option<&RefCell<Recorded>>
 /// it holds, with the processes each one started and those in its job under `root`, since each such gate ends what its
 /// own command leaves when that command exits; but the console hosts, which end with their last client; and but the
 /// processes of `keep`, which the caller ends itself. It goes over the job in passes ([`in_passes`], [`end_pass`]), so
-/// what a leftover starts while one pass ends it is ended by the next. A run that left nothing says nothing; a
-/// failure, or processes left after the last pass, is said once, on stderr and in the log, and the run's status stands.
+/// what a leftover starts while one pass ends it is ended by the next. A process a pass terminated is not terminated
+/// again nor counted as left, but the passes go on while it is still going, up to the last ([`end_found`]). A run that
+/// left nothing says nothing; a failure, or processes left after the last pass, is said once, on stderr and in the log,
+/// and the run's status stands.
 pub(crate) fn end_leftovers(job: &Job, root: &StateRoot, keep: &[u32], console: &mut Console) {
-    if let Some(problem) = in_passes(|ending| end_pass(job, root, keep, ending)) {
+    let mut terminated = Vec::new();
+    if let Some(problem) = in_passes(|ending| end_pass(job, root, keep, &mut terminated, ending)) {
         console.err(&format!("gate: cannot end the run's job: {problem}"));
     }
 }
@@ -193,15 +196,17 @@ pub(crate) fn end_leftovers(job: &Job, root: &StateRoot, keep: &[u32], console: 
 /// it could not open, judge or end.
 pub(super) struct EndPass {
     pub(super) left: usize,
+    /// Whether the job listed a process an earlier pass terminated that no wait had seen end by then.
+    pub(super) going: bool,
     pub(super) problems: Vec<String>,
 }
 
-/// Runs `pass` over the run's job, ending what it finds (`pass(true)`), until a pass finds nothing left to end, at most
-/// [`END_PASSES`] times; one more pass then only counts (`pass(false)`). What to say: why a pass could not run; when
-/// the passes left processes, how many, with the first problem of the last pass that ended processes or, after it, of
-/// the counting pass, so a terminate refused up to the cap is said; else the first problem of the pass that found
-/// nothing left, or `None` when it met none. A problem of an earlier pass is not said once a pass finds nothing left,
-/// since the process it was about had gone by then, or was met again.
+/// Runs `pass` over the run's job, ending what it finds (`pass(true)`), until a pass finds nothing left to end and no
+/// terminated process still going, at most [`END_PASSES`] times; one more pass then only counts (`pass(false)`). What
+/// to say: why a pass could not run; when the passes left processes, how many, with the first problem of the last pass
+/// that ended processes or, after it, of the counting pass, so a terminate refused up to the cap is said; else the
+/// first problem of the pass that found nothing left, or `None` when it met none. A problem of an earlier pass is not
+/// said once a pass finds nothing left, since the process it was about had gone by then, or was met again.
 pub(super) fn in_passes(mut pass: impl FnMut(bool) -> Result<EndPass, String>) -> Option<String> {
     let mut ending_problems = Vec::new();
     for _ in 0..END_PASSES {
@@ -209,7 +214,7 @@ pub(super) fn in_passes(mut pass: impl FnMut(bool) -> Result<EndPass, String>) -
             Ok(found) => found,
             Err(problem) => return Some(problem),
         };
-        if found.left == 0 {
+        if found.left == 0 && !found.going {
             return found.problems.into_iter().next();
         }
         ending_problems = found.problems;
@@ -234,28 +239,78 @@ pub(super) fn in_passes(mut pass: impl FnMut(bool) -> Result<EndPass, String>) -
 /// and still running ([`opened_members`]), a member whose own handle shows it ended not counted, and with the start and
 /// the parent the snapshot lists for its pid ([`by_start`]), so a pid freed and taken by a new process since the
 /// snapshot, a spared gate's command's child included, is passed over, and left to the next pass to look at again. The
-/// processes ended are given [`TERMINATE_CHECK`] together to leave the job before the next pass lists it
-/// ([`end_and_wait`]).
+/// processes ended, and those earlier passes `terminated` that are still going, are given [`TERMINATE_CHECK`] together to
+/// end before the next pass lists the job ([`end_and_wait`]). Those earlier passes terminated are not judged or ended
+/// again, and those this one terminates are added to them ([`end_found`]).
 ///
 /// # Errors
 ///
 /// The job's processes or the process snapshot cannot be read: nothing is ended.
-fn end_pass(job: &Job, root: &StateRoot, keep: &[u32], ending: bool) -> Result<EndPass, String> {
+fn end_pass(
+    job: &Job,
+    root: &StateRoot,
+    keep: &[u32],
+    terminated: &mut Vec<TerminatedProcess<StoppableProcess>>,
+    ending: bool,
+) -> Result<EndPass, String> {
     let members = job.process_ids().map_err(|error| failure("QueryInformationJobObject", &error))?;
+    end_found(&members, terminated, ending, |unended, problems| {
+        let tree = ProcessTree::new(Win32ProcessTable.snapshot_without_command_lines());
+        let mut spared = spared_gates(&members, &tree, |gate| gate_job(root, gate), problems)?;
+        spared.extend(keep);
+        let opened = opened_members(job, unended.iter().copied().filter(|pid| !spared.contains(pid)), problems);
+        Ok(by_start(started(opened, problems), &tree))
+    })
+}
+
+/// A process a pass terminated, the call accepted. Its handle stays open while the passes run, which keeps its pid from
+/// being given to another process, so a member listed with that pid is this process.
+pub(super) struct TerminatedProcess<P> {
+    pid: u32,
+    process: P,
+    /// Whether a wait has seen it end; one not seen to end may still be finishing the start of a child.
+    ended: bool,
+}
+
+/// What a pass over the job's `members` comes to. Those no earlier pass `terminated` are given to `find`, which judges
+/// which of them to end and adds what it cannot judge to the problems; those it finds are counted as left and, when
+/// `ending`, ended, each whose terminate was accepted added to `terminated`. Those an earlier pass terminated are
+/// neither counted nor terminated again, but each that no wait had seen end before this listing makes the pass one with
+/// processes still `going`, and is waited for with the new ones when `ending` ([`end_and_wait`]): it can stay in the
+/// job for many seconds on a machine that gives it no CPU, and a start of a child it was in when it was terminated can
+/// still finish, so only a listing after its end shows all it started. With no member left to judge, `find` is not
+/// called.
+///
+/// # Errors
+///
+/// The failure of `find`: nothing is ended.
+pub(super) fn end_found<P: Endable>(
+    members: &[u32],
+    terminated: &mut Vec<TerminatedProcess<P>>,
+    ending: bool,
+    find: impl FnOnce(&[u32], &mut Vec<String>) -> Result<ByStart<(u32, P)>, String>,
+) -> Result<EndPass, String> {
+    let (ours, unended): (Vec<u32>, Vec<u32>) = members
+        .iter()
+        .partition(|&&member| terminated.iter().any(|earlier| earlier.pid == member));
     let mut problems = Vec::new();
-    if members.is_empty() {
-        return Ok(EndPass { left: 0, problems });
+    let mut left = 0;
+    let mut doomed = Vec::new();
+    if !unended.is_empty() {
+        let found = find(&unended, &mut problems)?;
+        left = found.left();
+        doomed = found.ended;
     }
-    let tree = ProcessTree::new(Win32ProcessTable.snapshot_without_command_lines());
-    let mut spared = spared_gates(&members, &tree, |gate| gate_job(root, gate), &mut problems)?;
-    spared.extend(keep);
-    let opened = opened_members(job, members.into_iter().filter(|pid| !spared.contains(pid)), &mut problems);
-    let found = by_start(started(opened, &mut problems), &tree);
-    let left = found.left();
+    let still: Vec<_> = terminated
+        .iter_mut()
+        .filter(|earlier| !earlier.ended && ours.contains(&earlier.pid))
+        .collect();
+    let going = !still.is_empty();
     if ending {
-        end_and_wait(&found.ended, &mut problems);
+        let accepted = end_and_wait(doomed, still, &mut problems);
+        terminated.extend(accepted);
     }
-    Ok(EndPass { left, problems })
+    Ok(EndPass { left, going, problems })
 }
 
 /// Each of `members` that its own handle shows in `job` still, opened to be ended ([`opened_member`]); what cannot be
@@ -307,8 +362,8 @@ pub(super) struct ByStart<T> {
 }
 
 impl<T> ByStart<T> {
-    /// How many members the pass leaves for the next one to look at: those it ends, which may not have left the job by
-    /// then, and those it passed over, which the next pass's snapshot lists.
+    /// How many members make another pass needed: those it ends, which may have started others before they ended or
+    /// refuse the terminate, and those it passed over, which the next pass's snapshot lists.
     pub(super) fn left(&self) -> usize {
         self.ended.len() + self.passed_over
     }
@@ -335,27 +390,40 @@ pub(super) fn by_start<T>(started: Vec<((u32, T), Origin)>, tree: &ProcessTree) 
     }
 }
 
-/// How long a process whose termination failed is given to end before the failure counts.
+/// How long a pass gives the processes it terminated, and those earlier passes terminated that are still going, to end,
+/// all together.
 const TERMINATE_CHECK: Duration = Duration::from_secs(1);
 
-/// Terminates every one of `doomed`, then gives them [`TERMINATE_CHECK`] together, from the first wait, to leave the
-/// job before the next pass lists it, each wait taking what is left of that time ([`escaped::wait_left`]). A process
-/// that was ending already counts as terminated; one that refused the terminate is added to `problems` only when its
-/// wait has not seen it end.
-pub(super) fn end_and_wait(doomed: &[(u32, impl Endable)], problems: &mut Vec<String>) {
+/// Terminates every one of `doomed`, then gives them and those `still` going after an earlier pass's terminate
+/// [`TERMINATE_CHECK`] together, from the first wait, to end before the next pass lists the job, each wait taking what
+/// is left of that time ([`escaped::wait_left`]), `doomed` first. A process that was ending already counts as
+/// terminated; one that refused the terminate is added to `problems` only when its wait has not seen it end. Returns
+/// those of `doomed` whose terminate was accepted, and marks each process its wait saw end; a failed wait saw nothing.
+pub(super) fn end_and_wait<P: Endable>(
+    doomed: Vec<(u32, P)>,
+    still: Vec<&mut TerminatedProcess<P>>,
+    problems: &mut Vec<String>,
+) -> Vec<TerminatedProcess<P>> {
     let refusals: Vec<Option<io::Error>> = doomed.iter().map(|(_, process)| process.terminate(STOPPED).err()).collect();
     let mut deadline = None;
-    for ((pid, process), refused) in doomed.iter().zip(refusals) {
+    let mut seen_to_end = |process: &P| {
         let (end, left) = escaped::wait_left(deadline, TERMINATE_CHECK, Instant::now());
         deadline = Some(end);
-        // A failed wait leaves a terminated process to the next pass, which lists it again while it is in the job.
-        let ended = matches!(process.wait(left), Ok(true));
-        if let Some(error) = refused
-            && !ended
-        {
-            problems.push(failure(&format!("TerminateProcess({pid})"), &error));
+        matches!(process.wait(left), Ok(true))
+    };
+    let mut accepted = Vec::new();
+    for ((pid, process), refused) in doomed.into_iter().zip(refusals) {
+        let ended = seen_to_end(&process);
+        match refused {
+            None => accepted.push(TerminatedProcess { pid, process, ended }),
+            Some(error) if !ended => problems.push(failure(&format!("TerminateProcess({pid})"), &error)),
+            Some(_) => {}
         }
     }
+    for earlier in still {
+        earlier.ended = seen_to_end(&earlier.process);
+    }
+    accepted
 }
 
 /// A process the run's end ends: terminated, then waited for.
