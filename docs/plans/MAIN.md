@@ -6,26 +6,25 @@
 
 - [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
 - [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
-- [ ] GATE-1484 Let a run wait on every builder that can take it, and take the first free slot — Urgent · Remote
-- [ ] GATE-1485 Keep gate check from reporting a closed pipe when the box exits before reading its request — Urgent · Remote
+- [/] GATE-1484 Let a run wait on every builder that can take it, and take the first free slot — Urgent · Remote
+- [/] GATE-1492 Find why a command starved by a busier thread was judged stalled on a loaded builder — Urgent · Remote
 - [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
 - [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
 - [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
 - [!] GATE-439 Trial routing all of delve-the-dungeon's work, Godot imports and test-all.ps1 included — High · Remote
 - [!] GATE-449 Trial routed commit hooks in delve-the-dungeon and ship the slim pass-through launcher — High · Remote
-- [/] GATE-1456 Read a repo's outputs and failure outputs from its .gate/routing.toml — High · Remote
 - [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml — High · Remote
 - [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml — High · Remote
 - [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
 - [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
 - [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
-- [ ] GATE-1389 Make outputs-from name its folder and open it before an install moves a file — High · Remote
-- [/] GATE-1439 End a local build without waiting for a routed run's work folder key — High · Remote
 - [ ] GATE-1390 Merge two runs' outputs by snapshot time — High · Remote
 - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes — High · Remote
 - [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back — High · Remote
 - [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
 - [!] GATE-1448 Route vs-chromium-mcp's dotnet test to the Windows builder — High · Remote
+- [/] GATE-1488 List every builder in a run's wait for a slot, and rank them again on each pass — High · Remote
+- [ ] GATE-1489 Queue for a builder a measuring run holds beside the others, instead of leaving it — High · Remote
 - [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
 
 ## Local gate
@@ -345,8 +344,9 @@
 - [ ] GATE-1444 Keep files that name this PC's folders out of routed inputs
 - [ ] GATE-1460 Keep a commit stage from removing globbed inputs in a repo with submodules
 - [ ] GATE-1462 Hold --no-build runs after builds whose configuration the nothing-back record cannot tell
-- [/] GATE-1476 Start the real git.exe in place of Git's launcher
 - [ ] GATE-1483 Clear a script's unfinished install by a whole claim of its own builder folder and globs
+- [ ] GATE-1490 Have a run under a declared empty outputs list end the PC's whole set
+- [ ] GATE-1495 Leave a Mac a Windows-only light run cannot use out of its line wait
 
 ## Cutover sweep
 
