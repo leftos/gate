@@ -72,6 +72,7 @@ Every start arms both watches as soon as this profile is loaded, before anything
   Compare each with the pins in `tools/builder/install-toolchains.ps1` and `tools/builder/install-macos.sh` and with `dotnet --list-sdks` on each builder over ssh. A channel this PC has and the builders lack counts as behind: a repo with no SDK pin needs this PC's newest major there.
 
   When a pin or a builder is behind, book the bump High and work it: the pins and their hashes, `tools/builder/test-install-macos.sh` and `docs/routing-a-repo.md` in one commit, then the changed installer step on every builder ("Reinstall"). A fetch that fails is said in one line and skipped. The builders keep SDK 8 while a caller repo still targets `net8.0`.
+- **Trade testing and Rust lessons with the other projects.** On a full start, run the user-level `conventions-sync` skill once with `--stack testing,rust`, before the queue is read. When it changed anything, `docs/TESTING_CONVENTIONS.md`, `docs/RUST_CONVENTIONS.md` and their `docs/.conventions-sync-<stack>.json` ledgers land on `main` as their own `docs:` commit, staged by name, before the first worktree is cut; the skill commits its side of `~/.claude` itself. The repo is public, so a rule's origin in a private project reads "another project".
 
 ## Gates
 
@@ -184,6 +185,10 @@ To probe a builder without writing files there, pass the script as `ssh {builder
 A hold rig on a box LFS case roots on `box run`: the box's LFS checkout starts two `sh.exe` and `uname.exe`, which git-lfs waits on with no limit. `GIT_TRACE2_EVENT` reaches box children through `-Env` with an absolute builder path. Keep a hanging routed run's log before its worktree is removed: it records every process start and exit, so a hung process shows as a start with no exit. Compare the hung process's children there with a passing run of the same case first: that is how GATE-939's cause was found, a race inside git-lfs's `filter-process`, and `uname.exe` cleared. The builder's Security log keeps under an hour under load.
 
 To count a routed case's git processes, pass a nextest target runner by `--config target.x86_64-pc-windows-msvc.runner=['pwsh','-NoProfile','-NonInteractive','-CommandWithArgs','<decode-and-run>','<base64 script>']` (pwsh 7.4+; `-EncodedCommand` refuses trailing arguments) with `--success-output immediate`; the script passes a `--list` call straight through, sets `GIT_TRACE2_EVENT`, and rewrites any `gate: FAILED` it echoes from a case's logs. The decode word passes the rest on through a variable splat, `$a = @($args | Select-Object -Skip 1); & ([scriptblock]::Create(...)) @a`: an inline `@(...)` hands the whole list over as one argument, and the `--list` call then returns no tests. Builder load swings a routed case's seconds several-fold, so a before-and-after compares git counts and fixed waits, and reads seconds only within one run (GATE-940).
+
+In such a count `windows/ancestry` names Git's launcher `git.exe` first: count calls with a one-part session id, and take the first ancestor that is not `git.exe` as the starter.
+
+One routed run can hold a whole interleaved comparison: the target runner starts nested `cargo nextest run` calls, one per arm, after clearing the `NEXTEST` and `CARGO` variables. It takes one builder slot, where separate runs each wait for theirs; keep it under nextest's 15 minutes.
 
 The suspend rig cannot stretch a box whose own CPU use is small and whose git children live only briefly: a one-target freezer that catches the box at its creation (by the case folder in its command line) and cycles freeze and run on it alone does. GATE-859 was found that way (rig in `.tmp/859-rig/` of its worktree while it lasts).
 

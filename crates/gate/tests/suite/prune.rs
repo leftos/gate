@@ -13,6 +13,7 @@ use gate_win32::NamedMutex;
 use serde_json::{Value, json};
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
+use crate::git_repo::git_program;
 use crate::support::{
     Case, FAKE_SSH, GATE, GATE_VARIABLE, GIT_REDIRECTS, Outcome, ROOT_WALK_STOP_VARIABLE, STEPS_VARIABLE, calls, finish, git, git_home_for,
     hold_folder_mutex, shown, ssh_steps, write_remote_json,
@@ -213,7 +214,7 @@ fn leave_refs(case: &Case, repo: &str) {
 /// A commit of the head's tree of the repo in the case's folder `repo`, its committer date set in 2020 through
 /// `GIT_COMMITTER_DATE`: its id.
 fn old_commit(case: &Case, repo: &str) -> String {
-    let mut command = Command::new("git");
+    let mut command = Command::new(git_program());
     for name in GIT_REDIRECTS {
         command.env_remove(name);
     }

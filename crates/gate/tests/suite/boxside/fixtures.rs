@@ -13,6 +13,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::calls::{BoxCall, Folders, ReadBack, bare_box_call, box_call, gate_box, git, lines, passed, payload};
+use crate::git_repo::{Prepared, git_program, new_repository};
 use crate::support::{
     Case, FAKE_TOOL, GIT_REDIRECTS, HANG_GUARD, Outcome, Running, allow_breakaway, box_payload, shown, wait_until, wait_until_closed,
 };
@@ -109,8 +110,7 @@ pub(super) fn push_repo_snapshot(case: &Case, source: &str, bare: &str, key: &st
     let source = case.folder().join(source);
     let source_text = source.to_str().expect("the case folder is Unicode").to_owned();
     if !source.exists() {
-        git(&["init", "-q", &source_text]);
-        git(&["-C", &source_text, "config", "core.autocrlf", "false"]);
+        new_repository(&source, Prepared::NoAutocrlf);
     }
     for (name, content) in files {
         let file = source.join(name);
@@ -186,7 +186,7 @@ pub(super) fn has_ref(payload: &Value, name: &str) -> bool {
 
 /// Whether the bare repository `bare` has the ref `name`.
 pub(super) fn has_ref_in(bare: &str, name: &str) -> bool {
-    let mut command = Command::new("git");
+    let mut command = Command::new(git_program());
     for variable in GIT_REDIRECTS {
         command.env_remove(variable);
     }

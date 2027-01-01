@@ -285,7 +285,7 @@ fn the_priority_class_reaches_the_command() {
 #[test]
 fn a_job_holds_a_grandchild_whose_parent_has_exited_and_terminate_ends_it() {
     let dir = case_dir("grandchild");
-    let job = Job::create(&unique_name("grandchild")).expect("the job is created");
+    let job = Job::create_kill_on_close(&unique_name("grandchild")).expect("the job is created");
     let running = launch(&dir, &cmd(), "cmd /d /c start /b ping -n 120 127.0.0.1", &[])
         .start_suspended()
         .expect("the command starts")

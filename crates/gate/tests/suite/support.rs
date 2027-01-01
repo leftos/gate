@@ -18,10 +18,13 @@ use gate_win32::StoppableProcess;
 use gate_win32::socket::{Listener, random_port};
 use gate_wire::stamp::{Tag, is_process_line, unstamped};
 use jiff::Timestamp;
+use proc_table::win32::Win32ProcessTable;
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{ERROR_OPERATION_ABORTED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+use crate::git_repo::{Prepared, git_program, launcher_folder, new_repository, real_git_folder};
 
 /// The gate under test.
 pub const GATE: &str = env!("CARGO_BIN_EXE_gate");
@@ -77,15 +80,18 @@ The PowerShell form (gate -Log <path> -TimeoutSeconds <n> -Slot <kind> [...] -- 
 ";
 
 /// The git variables a caller's environment, such as a git hook around the suite, may hold that point git at another
-/// repository, index, object store or config; no case's gate or git gets them, and a gate with `GIT_INDEX_FILE` set
+/// repository, index, object store or config, or change what `git init` makes; no case's gate or git gets them, and a gate with `GIT_INDEX_FILE` set
 /// routes only when `remote.json`'s `hooks` names its repo.
-pub const GIT_REDIRECTS: [&str; 6] = [
+pub const GIT_REDIRECTS: [&str; 9] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_CONFIG_PARAMETERS",
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
+    "GIT_TEMPLATE_DIR",
+    "GIT_DEFAULT_HASH",
+    "GIT_DEFAULT_REF_FORMAT",
 ];
 /// The variables a real gate or box run around the suite may have set, which no case's gate may inherit.
 pub const INHERITED: [&str; 6] = [
@@ -740,6 +746,31 @@ impl Running {
         }
     }
 
+    /// Kills the program, a gate running a fake-tool command, and returns that command, which outlives it, to be ended
+    /// when the case ends. The command is found while the gate's handle is still open, so no later process has the gate's
+    /// pid, and only when it started after the gate did, so one an earlier process of that pid left is another case's.
+    pub fn kill_for_orphans(mut self) -> Orphans {
+        let gate = self.child.id();
+        let started = Win32ProcessTable
+            .snapshot_without_command_lines()
+            .into_iter()
+            .find(|process| process.pid == gate)
+            .and_then(|process| process.created)
+            .expect("the gate runs until it is killed, and its start can be read");
+        self.child.kill().expect("the program can be killed");
+        self.child.wait().expect("a killed program can be waited for");
+        let orphans = Win32ProcessTable
+            .snapshot_without_command_lines()
+            .into_iter()
+            .filter(|process| process.parent_pid == gate && process.name.eq_ignore_ascii_case("fake-tool.exe"))
+            .filter(|process| process.created.is_some_and(|created| created >= started))
+            .filter_map(|process| StoppableProcess::open(process.pid).expect("the killed gate's command opens"))
+            .collect();
+        let orphans = Orphans(orphans);
+        self.let_readers_end();
+        orphans
+    }
+
     /// Whether the program has not exited yet.
     pub fn is_running(&mut self) -> bool {
         self.child.try_wait().expect("the program's status can be read").is_none()
@@ -1370,7 +1401,7 @@ pub fn none_words<'a>(log: &'a str, extra: &[&'a str], command: &[&'a str]) -> V
 
 /// The global git config every case's git reads in place of the user's own: line ends as the developer's config sets
 /// them over the system config's `core.autocrlf=true`, and no auto-maintenance or gc after a commit, push or fetch.
-const GIT_CONFIG: &str = "\
+pub const GIT_CONFIG: &str = "\
 [core]
 \tautocrlf = false
 \teol = lf
@@ -1397,8 +1428,10 @@ const GIT_CONFIG_INDEXED: [&str; 2] = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
 /// Points `command`'s git, and every git it starts, at [`git_home`] as its home and XDG config folder, so it reads
 /// the suite's global config and attributes, not the user's or a caller's; the system config still applies, under
 /// them. The config variables a caller may have set ([`GIT_CONFIG_REDIRECTS`], [`GIT_CONFIG_INDEXED`]) are removed, as
-/// the gate removes them from every git it starts.
+/// the gate removes them from every git it starts. So is `MSYSTEM`: the real git started with it and no Git `usr\bin` on its
+/// `PATH` crashes at its first shell start.
 pub fn git_home_for(command: &mut Command) {
+    command.env_remove("MSYSTEM");
     for name in GIT_CONFIG_REDIRECTS {
         command.env_remove(name);
     }
@@ -1474,14 +1507,26 @@ fn ssh_guard() -> &'static Path {
     })
 }
 
-/// This process's `PATH` with the suite's ssh guard folder first ([`ssh_guard`]): a case that reaches ssh without naming a
+/// This process's `PATH` with the suite's ssh guard folder first ([`ssh_guard`]), then the folder of the real git when there
+/// is one ([`real_git_folder`]), so no git call of a case starts the launcher too: a case that reaches ssh without naming a
 /// stand-in of its own runs the guard, which fails its call at once, and never the machine's own ssh, which on a builder
 /// whose ssh blocks writing its first line to a piped standard error holds the preflight to the gate's whole stall window.
 /// A case that sets `PATH` of its own afterwards keeps its own, the last `Command::env` winning.
 fn guard_path() -> OsString {
+    own_path_after(real_git_folder())
+}
+
+/// As [`guard_path`] with Git for Windows' launcher first in place of the real git ([`launcher_folder`]), as a gate outside
+/// the suite finds git; `None` when this machine has no launcher.
+pub fn launcher_path() -> Option<OsString> {
+    launcher_folder().map(|launcher| own_path_after(Some(&launcher)))
+}
+
+/// The suite's ssh guard folder, `git` when given, then this process's `PATH`.
+fn own_path_after(git: Option<&Path>) -> OsString {
     let own = std::env::var_os("PATH").expect("PATH is set");
-    std::env::join_paths(std::iter::once(ssh_guard().to_path_buf()).chain(std::env::split_paths(&own)))
-        .expect("the suite's ssh guard and this process's PATH join into a PATH")
+    let first = std::iter::once(ssh_guard()).chain(git).map(Path::to_path_buf);
+    std::env::join_paths(first.chain(std::env::split_paths(&own))).expect("the suite's folders and this process's PATH join into a PATH")
 }
 
 /// Copies the program `source` to `path`, as many test processes may at once: a copy already there is left alone, so no
@@ -1527,14 +1572,14 @@ fn place_program(path: &Path, source: &Path) {
 
 /// Makes the case folder a git worktree of its own, so a gate there is at the root of a checkout named as the folder.
 pub fn git_init(case: &Case) {
-    git(case, &["init", "--quiet"]);
+    new_repository(&case.folder(), Prepared::Plain);
 }
 
 /// Runs git with `args` in the case folder, as a committer of the suite's own, with no hook and no signing, and
 /// returns what it printed on stdout, its trailing line end cut; fails the case, naming the arguments, the folder,
 /// git's exit status and both its streams, when git fails.
 pub fn git(case: &Case, args: &[&str]) -> String {
-    let mut command = Command::new("git");
+    let mut command = Command::new(git_program());
     for name in GIT_REDIRECTS {
         command.env_remove(name);
     }
@@ -1763,6 +1808,28 @@ impl Drop for Go {
     }
 }
 
+/// Processes no program of the case's holds any more, as a killed gate leaves its command: ended when this drops, each by its
+/// own handle, so a case that panics before it lets them go leaves none. A go file written by a drop would not do: the
+/// case folder goes next, and the file with it, before the process may have looked, and a command whose gate was killed
+/// before resuming it never looks.
+pub struct Orphans(pub Vec<StoppableProcess>);
+
+impl Drop for Orphans {
+    /// Never panics, as a panic in drop would abort the run: one that cannot be ended is said on stderr.
+    fn drop(&mut self) {
+        for process in &self.0 {
+            if matches!(process.wait(Duration::ZERO), Ok(true)) {
+                continue;
+            }
+            let terminated = process.terminate(1);
+            let ended = process.wait(HANG_GUARD);
+            if !matches!(ended, Ok(true)) {
+                let _ = writeln!(io::stderr(), "could not end a case's orphan: {terminated:?}, {ended:?}");
+            }
+        }
+    }
+}
+
 /// The mutex of the work folder `key` in the case's state root, the one a routed run in that folder holds, held as
 /// such a run holds it until the returned guard is dropped.
 pub fn hold_folder_mutex(case: &Case, key: &str) -> gate_win32::OwnedMutexGuard {
@@ -1776,9 +1843,8 @@ pub fn hold_folder_mutex(case: &Case, key: &str) -> gate_win32::OwnedMutexGuard 
         .expect("the work folder's mutex is free")
 }
 
-/// Returns once every handle on `path` is closed: an open that shares nothing succeeds only then. A command a killed
-/// gate left running holds its log open until it ends, so this waits until no process of that command has the log
-/// open.
+/// Returns once every handle on `path` is closed: an open that shares nothing succeeds only then. On a gate's log it does
+/// not show that the gate's command has ended, which may run on with no handle on it.
 pub fn wait_until_closed(path: &Path) {
     wait_until(&format!("every handle on {} closing", path.display()), || {
         fs::OpenOptions::new().read(true).share_mode(0).open(path).is_ok()

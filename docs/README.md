@@ -9,6 +9,8 @@
 
   And [remote-client](architecture/remote-client.md), [sync-back](architecture/sync-back.md), [inputs](architecture/inputs.md), [outputs](architecture/outputs.md), [no-build](architecture/no-build.md), [toolchain](architecture/toolchain.md), [builders](architecture/builders.md), [testing](architecture/testing.md).
 - Test map: [test-map.md](test-map.md), which tests each source area reaches, as cargo-nextest filtersets.
+- Testing conventions: [TESTING_CONVENTIONS.md](TESTING_CONVENTIONS.md), the testing rules that hold in any language, shared with the user's other projects.
+- Rust conventions: [RUST_CONVENTIONS.md](RUST_CONVENTIONS.md), the Rust test rules, shared the same way.
 - Glossary: [GLOSSARY.md](GLOSSARY.md), every term the docs use in a project sense.
 - Routing a repo: [routing-a-repo.md](routing-a-repo.md), how a caller repo's heavy gates come to route: builder setup, `remote.json`, the routing trial, and what stays local.
 - Designs for queued features: [design/gate-durations.md](design/gate-durations.md) (learned durations, GATE-7), [design/gate-remote-slot.md](design/gate-remote-slot.md) (remote follow-ups, GATE-10), [design/gate-box-critical.md](design/gate-box-critical.md) (a critical run's hold of a builder, GATE-21).

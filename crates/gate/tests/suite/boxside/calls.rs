@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, PIPE_WAIT, PeekNamedPipe, SetNamedPipeHandleState};
 
 use super::fixtures::SUITE_GIT_LONG_MS;
+use crate::git_repo::git_program;
 use crate::support::{
     Case, GIT_REDIRECTS, HANG_GUARD, Outcome, Running, StderrCloser, shown, start_with_closable_stderr, start_with_closed_stdout,
     start_with_stderr_to, start_with_stdin,
@@ -414,7 +415,7 @@ impl Folders {
 
 /// `git` with `args`, which must succeed; its stdout less the line end.
 pub(super) fn git(args: &[&str]) -> String {
-    let mut command = Command::new("git");
+    let mut command = Command::new(git_program());
     for name in GIT_REDIRECTS {
         command.env_remove(name);
     }

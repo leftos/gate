@@ -10,7 +10,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -125,12 +125,17 @@ fn the_times_of_an_exited_259_process_are_none() {
 #[test]
 fn a_child_started_after_now_was_created_at_or_after_it() {
     let since = file_time_now();
-    let mut child = Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().expect("cmd starts");
-    let times = process_times(child.id()).expect("the child can be queried");
+    // Started directly, so killing the child ends ping itself, and killed before its times are checked.
+    let mut child = Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("ping starts");
+    let times = process_times(child.id());
     child.kill().expect("the child can be killed");
     child.wait().expect("the killed child can be waited for");
 
-    let times = times.expect("the child ran when it was queried");
+    let times = times.expect("the child can be queried").expect("the child ran when it was queried");
     assert!(times.created >= since, "created {} before {since}", times.created);
 }
 

@@ -1361,11 +1361,7 @@ fn a_pair_carries_a_gitignored_file_of_its_sibling_into_the_sibling_s_tree() {
 #[test]
 fn a_tracked_sibling_file_a_pair_s_command_names_is_not_carried() {
     let (case, _, name, sibling) = carried_pair_case("client-inputs-pair-carried-tracked");
-    let added = std::process::Command::new("git")
-        .args(["-C", &shown(&sibling), "add", "--force", SIBLING_CARRIED.0])
-        .output()
-        .expect("git can be started");
-    assert!(added.status.success(), "the sibling's file is tracked: {added:?}");
+    git(&case, &["-C", &shown(&sibling), "add", "--force", SIBLING_CARRIED.0]);
     let steps = ssh_steps(&case, "ssh", &["ok"; 4]);
     let word = sibling_word(&name);
 

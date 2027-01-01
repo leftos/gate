@@ -3392,7 +3392,7 @@ fn a_killed_longer_run_lets_no_known_short_light_gate_start_ahead_of_the_request
     wait_until_no_gate_takes(&case);
     let request = alone_heavies_held();
     plant(&case, &request);
-    longs.remove(0).kill();
+    let _orphans = longs.remove(0).kill_for_orphans();
     let claim = v1::claim_path(&case.root(), KernelObject::LightSlot(0)).expect("a light slot has a claim");
     assert!(claim.exists(), "the killed gate left its claim");
 
@@ -3825,7 +3825,7 @@ fn a_known_short_light_gate_takes_over_the_slot_kept_for_them_from_a_killed_one(
     assert_starts_on_the_short_slot(&case, &killed);
     // A gate journals its take before it lets the beside mutex go, so it is killed holding no more than its slot.
     wait_until_no_gate_takes(&case);
-    killed.kill();
+    let _orphans = killed.kill_for_orphans();
 
     let next = second.start(&case, &POLL);
     assert_starts_on_the_short_slot(&case, &next);

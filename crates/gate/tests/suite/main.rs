@@ -22,6 +22,7 @@ mod desktop_hold;
 mod diagnostics;
 mod drain;
 mod durations;
+mod git_repo;
 mod harness;
 mod hold;
 mod image;

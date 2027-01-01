@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use gate_router::repo_name;
 use serde_json::{Value, json};
 
+use crate::git_repo::git_program;
 use crate::remote_client::GIT_HANG_GUARDS;
 use crate::support::{Case, GATE, GIT_REDIRECTS, allow_breakaway, copy_tool, events, finish, git_init, heavy_words, shown, write_remote_json};
 
@@ -72,7 +73,7 @@ fn sync_back_gate(case: &Case, command: &[&str]) -> Command {
 /// What git with `args` printed on stdout in the case folder, its trailing line end cut, with none of the variables
 /// that point git elsewhere; fails the case when git fails.
 fn git_out(case: &Case, args: &[&str]) -> String {
-    let mut command = Command::new("git");
+    let mut command = Command::new(git_program());
     for name in GIT_REDIRECTS {
         command.env_remove(name);
     }

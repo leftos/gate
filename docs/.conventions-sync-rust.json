@@ -1,0 +1,41 @@
+{
+  "rules": {
+    "find-test-binary-at-run-time": {
+      "repo": "6c6293c23add1757",
+      "user": "6d6dbbd7d0c154b8"
+    },
+    "flaky-result-fails": {
+      "repo": "43cfcede9d3245f9",
+      "user": "0b4a33d7b739c49b"
+    },
+    "mutants-in-diff": {
+      "repo": "ad0ab7bba137a346",
+      "user": "ad0ab7bba137a346"
+    },
+    "nextest-hang-guard": {
+      "repo": "684628cf5c092fc1",
+      "user": "4f52486917e75d1a"
+    },
+    "own-crates-unoptimised-for-tests": {
+      "repo": "1c29b7256b98a397",
+      "user": "926d703103f2ce2e"
+    },
+    "paused-clock-needs-tokio-fix": {
+      "repo": "4d8ae7d753311e4d",
+      "user": "4d8ae7d753311e4d"
+    },
+    "spawned-process-in-job": {
+      "repo": "9e7a916bb02507f5",
+      "user": "e9336c88562c6ef8"
+    },
+    "test-group-not-mutex": {
+      "repo": "843080ddc4bb82b7",
+      "user": "9d83583782626966"
+    },
+    "test-profile-keeps-checks": {
+      "repo": "8af71fe8d7781db6",
+      "user": "780a50b47b194dbf"
+    }
+  },
+  "user_revision": 1
+}

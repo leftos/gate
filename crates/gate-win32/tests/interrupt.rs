@@ -43,7 +43,7 @@ fn a_raised_interrupt_ends_every_wait_but_loses_to_a_signalled_handle() {
     Interrupt::install().expect("a second install is the same interrupt");
     let event = NamedEvent::create(&format!(r"Local\gate-win32-test-{}-interrupt", std::process::id())).expect("the event is created");
     let dir = case_dir();
-    let job = Job::create(&format!(r"Local\gate-win32-test-{}-interrupt-job", std::process::id())).expect("the job is created");
+    let job = Job::create_kill_on_close(&format!(r"Local\gate-win32-test-{}-interrupt-job", std::process::id())).expect("the job is created");
     let running = launch(&dir, "cmd /d /c ping -n 120 127.0.0.1 >nul")
         .start_suspended()
         .expect("the command starts")

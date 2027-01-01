@@ -53,8 +53,8 @@ fn let_go(go: &Path) {
     fs::write(go, "").expect("the go file can be made");
 }
 
-/// Lets go the command a killed holder left running, which logs to `log`, and returns once every handle on that log is
-/// closed.
+/// Lets go the command a killed holder left running, and returns once every handle on the holder's log `log` is closed,
+/// which does not show that the command has ended.
 fn end_orphan(case: &Case, go: &Path, log: &str) {
     let_go(go);
     wait_until_closed(&case.folder().join(log));
@@ -430,13 +430,12 @@ fn a_slot_left_by_a_killed_holder_is_journalled_abandoned() {
     let go = case.folder().join("go");
     let holding = holder(&case, "holder.log", &go);
     wait_for_file(&claim_path(&case));
-    holding.kill();
-    // Read before the next run takes the slot over; asserted once the killed gate's command is gone.
+    let _orphans = holding.kill_for_orphans();
+    // Read before the next run takes the slot over; asserted once the killed gate's command is let go.
     let claim_left = claim_path(&case).exists();
 
     let outcome = run_once(&case);
-    // The killed gate's command is let go, and every handle on its log seen closed, before any assertion, so none is
-    // left waiting.
+    // The killed gate's command is let go, and every handle on the gate's log seen closed, before any assertion.
     end_orphan(&case, &go, "holder.log");
 
     assert!(claim_left, "a killed holder leaves its claim");
@@ -456,7 +455,7 @@ fn an_abandoned_mutex_is_journalled_too() {
     let holding = holder(&case, "holder.log", &go);
     wait_for_file(&claim_path(&case));
     let kept = NamedMutex::open(&name).expect("the slot's mutex opens beside its holder");
-    holding.kill();
+    let _orphans = holding.kill_for_orphans();
 
     let outcome = run_once(&case);
     drop(kept);

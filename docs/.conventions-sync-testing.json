@@ -1,0 +1,77 @@
+{
+  "rules": {
+    "cap-workers-across-layers": {
+      "repo": "9dfcdecab29ebe67",
+      "user": "b5053811e417bdf4"
+    },
+    "coverage-finds-gaps": {
+      "repo": "d04c471098b4f3d7",
+      "user": "d04c471098b4f3d7"
+    },
+    "cpu-time-on-shared-machines": {
+      "repo": "3e09a9be71e1732d",
+      "user": "579cdf0bb7f8dde2"
+    },
+    "expected-from-spec": {
+      "repo": "5384f1f470bfbd55",
+      "user": "bf20922a24cfed87"
+    },
+    "fake-before-mock": {
+      "repo": "54f1e0cf2b9a6a74",
+      "user": "6e7708b89275b042"
+    },
+    "flakes-by-cause": {
+      "repo": "690f7832d5d23e83",
+      "user": "690f7832d5d23e83"
+    },
+    "freeze-failing-test": {
+      "repo": "3088d7406def7583",
+      "user": "3088d7406def7583"
+    },
+    "hang-guard-per-run": {
+      "repo": "f34b1bb05269400b",
+      "user": "b0671ad0d02d8300"
+    },
+    "know-what-selection-misses": {
+      "repo": "00e27f19767381b0",
+      "user": "9c7765a90e348e2e"
+    },
+    "mutate-the-diff": {
+      "repo": "b41ea06481dec8eb",
+      "user": "b41ea06481dec8eb"
+    },
+    "profile-test-stand-ins": {
+      "repo": "92c3fa89a747228e",
+      "user": "2cd3bae09a6f5361"
+    },
+    "real-program-not-launcher": {
+      "repo": "a611678122678e9b",
+      "user": "74e27e1992424b92"
+    },
+    "seams-for-chance": {
+      "repo": "13aaa43b6abf5a9b",
+      "user": "8725ec6754f7610e"
+    },
+    "shared-template-own-copy": {
+      "repo": "fa6ddda575e72c10",
+      "user": "145d9bf328459266"
+    },
+    "small-properties-keep-case": {
+      "repo": "2f053e133936e95a",
+      "user": "2f053e133936e95a"
+    },
+    "snapshots-for-machines": {
+      "repo": "0a42a89225cc0f25",
+      "user": "0a42a89225cc0f25"
+    },
+    "stop-at-first-proof": {
+      "repo": "3996807cd90a9555",
+      "user": "3996807cd90a9555"
+    },
+    "strengthen-before-adding": {
+      "repo": "a37da8b7badc56b1",
+      "user": "90891846177d8ce8"
+    }
+  },
+  "user_revision": 3
+}

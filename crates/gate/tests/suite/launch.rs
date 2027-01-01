@@ -497,11 +497,10 @@ fn a_takeover_line_comes_before_the_command_output_in_the_log() {
     wait_until("the holder's command writing its log", || {
         log_texts(&held_log).lines().any(|text| text == "holding")
     });
-    holder.kill();
+    let _orphans = holder.kill_for_orphans();
 
     let outcome = case.run(&run_words("out.log", &[], &[FAKE_TOOL, "out", "the command's output", "exit", "0"]));
-    // The killed gate's command is let go, and every handle on its log seen closed, before any assertion, so none is
-    // left waiting.
+    // The killed gate's command is let go, and every handle on the gate's log seen closed, before any assertion.
     fs::write(&go, "").expect("the go file can be written");
     wait_until_closed(&held_log);
 

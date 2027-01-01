@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gate_win32::StoppableProcess;
 
-use crate::support::{Case, FAKE_TOOL, HANG_GUARD, USAGE, finish, shown, wait_for_file};
+use crate::support::{Case, FAKE_TOOL, HANG_GUARD, Orphans, USAGE, finish, shown, wait_for_file};
 
 #[test]
 fn a_format_of_no_files_says_nothing_and_ends_zero() {
@@ -171,6 +171,8 @@ fn a_clean_check_whose_child_outlives_it_does_not_wait_for_it() {
     let child = StoppableProcess::open(pid)
         .expect("the child opens")
         .expect("the child still runs after the gate exits");
+    let orphans = Orphans(vec![child]);
+    let child = &orphans.0[0];
     let running = matches!(child.wait(Duration::ZERO), Ok(false));
     fs::write(&go, "").expect("the go file can be written");
     let ended = matches!(child.wait(HANG_GUARD), Ok(true));
