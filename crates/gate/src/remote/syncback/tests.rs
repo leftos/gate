@@ -13,15 +13,20 @@ use gate_state::StateRoot;
 use gate_win32::Interrupt;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES};
 
+use super::compare::{Overlap, in_the_way_line, not_applied_line, overlap};
+use super::conversions::{
+    Attributes, AutoCrlf, LineEnds, attribute_slices, auto_crlf, converts_to_crlf, filtered, names_odd_driver, read_attributes, total, weight,
+    written_blobs, written_line,
+};
 use super::fetched::{
     BEFORE_FETCH, Back, FETCH_WORDS, Quarantine, Remote, alternates, fetch, has_back, incoming_name, incoming_owner, move_plan, swept, tree_removed,
 };
+use super::pair::pair_unchanged_line;
+use super::stage::{AFTER_STAGE_WRITE, BEFORE_CHECKED_TREE, Fixes, Staged};
 use super::{
-    AFTER_STAGE_WRITE, ATTRIBUTES, Attributes, AutoCrlf, BEFORE_CHECKED_TREE, BackCommit, Fixes, LineEnds, Overlap, PAIR_NOT_APPLIED, Staged, Synced,
-    Target, Worktree, advertised, after_keep, attribute_slices, auto_crlf, back_commits, converts_to_crlf, entries, filtered, forbidden,
-    from_snapshot, ignored_line, in_the_way_line, keep_back_commits_line, listed_paths, names_odd_driver, not_applied_line, overlap,
-    pair_unchanged_line, read_attributes, receive, refused_end, removed_or_said, see_diff, sync_back, sync_back_ended_line, synced_line,
-    syncing_line, targets, total, touched_line, unchanged_line, unmatched, unmoved_line, weight, written_blobs, written_line,
+    BackCommit, PAIR_NOT_APPLIED, Synced, Target, Worktree, advertised, after_keep, back_commits, entries, forbidden, from_snapshot, ignored_line,
+    keep_back_commits_line, listed_paths, receive, refused_end, removed_or_said, see_diff, sync_back, sync_back_ended_line, synced_line,
+    syncing_line, targets, touched_line, unchanged_line, unmatched, unmoved_line,
 };
 use crate::commit::forward::Checked;
 use crate::remote::RemoteCall;
@@ -31,6 +36,7 @@ use crate::remote::snapshot::{Snapshot, repository};
 use crate::remote::transport::{Local, Profile, Program, PushTarget, Transport, Wire};
 use crate::remote::worktree_lock::tests::{held_elsewhere, lock_name, routed};
 use crate::slots;
+use gate_inputs::lfs::ATTRIBUTES;
 use gate_router::escaped;
 use gate_router::{CarriedSibling, FolderId, RemoteRun, sibling_root};
 

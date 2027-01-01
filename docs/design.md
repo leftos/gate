@@ -4746,7 +4746,7 @@ A command that names none of those, whose first positional word is a folder that
       A lock left by a holder that ended is taken.
 
       The outputs install alone waits by its own limit, 30 minutes (Outputs install).
-    - **A pair's sync-back** (a run that carries siblings, built in `remote/syncback.rs` and the box) is all or nothing across its repos. It applies only the back commits of the box's last stderr line `gate: remote back commits: <name> <sha|none>, ...` (a standard output line never counts), which must name exactly the pair's repos, the main one first, in order.
+    - **A pair's sync-back** (a run that carries siblings, built in `remote/syncback/pair.rs` and the box) is all or nothing across its repos. It applies only the back commits of the box's last stderr line `gate: remote back commits: <name> <sha|none>, ...` (a standard output line never counts), which must name exactly the pair's repos, the main one first, in order.
 
       A pair says one `gate: syncing back from <builder>` before its first named repository's work (its lock wait included) and one `gate: sync-back from <builder> ended in <s.s> s` after the last, whatever happened, so every `gate: remote changes not applied: ...` line naming a repository falls between them. A back-commits line naming no repository says neither.
 
@@ -4772,7 +4772,7 @@ A command that names none of those, whose first positional word is a folder that
 
       It says `gate: synced back <n> file(s) in <repo>: <names>` for each, and in the log alone `gate: <n> other file(s) changed here during the run in <repo>; the remote changes touch none of them` for one with other changed paths.
     - An apply that fails after the first fails the run with `git apply failed in <repo> (<why>); applied: <repos or none>; not applied: <repos>`. Any step that fails or is interrupted keeps every taken back commit and ends `; the changes are kept: see git diff in each repo at refs/gate-remote/<key>-back` (an interrupt says it as the single repository's does).
-    - **A commit stage's sync-back** (`remote/syncback.rs`, [Commit run](#critical-drain-and-nesting)) applies the hooks' fixes to the real index and the worktree, and only the main repo's; it never goes through the pair's all-or-nothing path or the worktree comparison above. It always says `gate: syncing back from <builder>` and its end line, even with no back commit.
+    - **A commit stage's sync-back** (`remote/syncback/stage.rs`, [Commit run](#critical-drain-and-nesting)) applies the hooks' fixes to the real index and the worktree, and only the main repo's; it never goes through the pair's all-or-nothing path or the worktree comparison above. It always says `gate: syncing back from <builder>` and its end line, even with no back commit.
 
       It takes the main worktree's lock alone, once the main back commit is fetched, and holds it until the write is done; a sibling's worktree is neither read nor written. It does every check before any write, in this order:
       1. The back commit counts only if it is the advertised one and made from this snapshot; a stale one is ignored as above and counts as none.
