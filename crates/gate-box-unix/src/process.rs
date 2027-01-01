@@ -16,7 +16,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -290,7 +289,8 @@ pub struct Watch<'a> {
     /// through the runner's own ending, and the run gives [`EndedBy::Halted`].
     pub check: Option<&'a dyn Fn() -> Option<Halt>>,
     /// Called once on the waiting thread with the program's process group, once its readers started and before the
-    /// first look at the leader; never when the readers could not start.
+    /// first look at the leader; never when the readers could not start. It writes nothing to the client: a stalled one
+    /// would hold back the watch.
     pub on_started: Option<&'a dyn Fn(i32)>,
     /// Called once, when the runner stops watching the leader (its exit seen, or its group's ending decided), before
     /// the group is ended and the leader reaped.
@@ -360,7 +360,16 @@ pub fn run_watched(command: Command, watch: &Watch<'_>) -> Result<Ran, NotRan> {
 /// [`NotRan`], as [`run_watched`] gives it.
 pub fn run_fed(command: Command, watch: &Watch<'_>, feed: Option<&[u8]>) -> Result<Ran, NotRan> {
     let image = image_of(Path::new(command.get_program()));
-    let mut child = spawned_recorded(command, watch, feed.is_some())?;
+    let (child, unstamped) = spawned_recorded(command, watch, feed.is_some())?;
+    let ran = ran_started(child, image.as_deref(), watch, feed);
+    // Said once the run is over, so nothing is written to the client while the program is not yet watched.
+    unstamped_said(watch, unstamped.as_deref());
+    ran
+}
+
+/// The rest of [`run_fed`] once its program's leader `child`, of the image `image`, has started: fed, watched, ended,
+/// reaped and its output read.
+fn ran_started(mut child: Child, image: Option<&str>, watch: &Watch<'_>, feed: Option<&[u8]>) -> Result<Ran, NotRan> {
     let Ok(group) = i32::try_from(child.id()) else {
         // A pid that is no pid_t cannot be signalled as a group; the child alone is ended.
         let _ = child.kill();
@@ -370,7 +379,7 @@ pub fn run_fed(command: Command, watch: &Watch<'_>, feed: Option<&[u8]>) -> Resu
     let fed = feed.map_or(Ok(()), |feed| feed_started(&mut child, feed));
     // Before its readers start, so no line of its own comes before its spawn.
     if let Some(processes) = watch.processes {
-        processes.leader_started(group, image.as_deref());
+        processes.leader_started(group, image);
     }
     let mut readers = Readers::default();
     let started = readers_started(&mut readers, &mut child, watch);
@@ -523,7 +532,10 @@ fn unfed(error: &io::Error, watch: &Watch<'_>) -> Why {
 /// no record to watch or with the temp file gone (the child renamed it into place before its exec failed);
 /// [`NotRan::Stopped`] for any failed start of a stoppable record whose marker names its job. The record and its temp
 /// file are removed after a start that failed.
-fn spawned_recorded(mut command: Command, watch: &Watch<'_>, fed: bool) -> Result<Child, NotRan> {
+///
+/// With the started child comes the line [`unstamped_said`] is to say when its record keeps no leader start; nothing is
+/// written here.
+fn spawned_recorded(mut command: Command, watch: &Watch<'_>, fed: bool) -> Result<(Child, Option<String>), NotRan> {
     command
         .stdin(if fed { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -547,12 +559,11 @@ fn spawned_recorded(mut command: Command, watch: &Watch<'_>, fed: bool) -> Resul
         }
     }
     let child = spawned(&mut command).map_err(|error| start_failed(watch, staged.as_ref(), error))?;
-    if let Some(staged) = &staged
-        && let Err(why) = staged.stamped(&child)
-    {
-        unstamped_said(watch, &staged.path, &why);
-    }
-    Ok(child)
+    let unstamped = staged.as_ref().and_then(|staged| {
+        let why = staged.stamped(&child).err()?;
+        Some(format!("gate: remote job record {} keeps no leader start: {why}", staged.path.display()))
+    });
+    Ok((child, unstamped))
 }
 
 /// Why the start that failed with `error` never reached its program, what it left of its record `staged` removed: the
@@ -570,13 +581,12 @@ fn start_failed(watch: &Watch<'_>, staged: Option<&Staged<'_>>, error: io::Error
     }
 }
 
-/// Says on the run's standard error, through `watch.output`, that the job record `record` keeps no leader start, and
-/// `why`; a run with no output says nothing.
-fn unstamped_said(watch: &Watch<'_>, record: &Path, why: &str) {
-    if let Some(output) = &watch.output {
-        let line = format!("gate: remote job record {} keeps no leader start: {why}", record.display());
-        // A client gone takes no line; the run goes on whether or not it was said.
-        let _ = output.say_unless(&AtomicBool::new(false), Stream::Err, GAT, &line);
+/// Says `line`, that the job record keeps no leader start and why, on the run's standard error through
+/// `watch.output`, when there is one to say; a run with no output says nothing.
+fn unstamped_said(watch: &Watch<'_>, line: Option<&str>) {
+    if let (Some(output), Some(line)) = (&watch.output, line) {
+        // A client gone takes no line; the run's result stands whether or not it was said.
+        let _ = output.say(Stream::Err, GAT, line);
     }
 }
 
@@ -1190,6 +1200,10 @@ pub fn with_path<'c>(command: &'c mut Command, path: Option<&str>) -> &'c mut Co
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test whose folder or lock cannot be made must fail loudly")]
+mod started_tests;
+
+#[cfg(test)]
 #[expect(clippy::expect_used, reason = "a runner that cannot start sh must fail the test loudly")]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -1214,7 +1228,7 @@ mod tests {
     /// Far past what a run whose leftovers are ended takes, far short of the leftover's own sleep.
     const ENDED_WELL_BEFORE: Duration = Duration::from_secs(20);
 
-    fn sh(script: &str) -> Command {
+    pub(super) fn sh(script: &str) -> Command {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         command
@@ -1438,7 +1452,7 @@ mod tests {
     }
 
     /// A watch keeping 4 bytes, with a hang guard, `record` recorded, and no output or hooks.
-    fn recorded_watch<'a>(record: &'a GroupRecord<'a>) -> Watch<'a> {
+    pub(super) fn recorded_watch<'a>(record: &'a GroupRecord<'a>) -> Watch<'a> {
         Watch {
             cap: 4,
             deadline: Some(Instant::now() + HANG_GUARD),

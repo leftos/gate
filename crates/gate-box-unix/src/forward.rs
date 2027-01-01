@@ -586,6 +586,12 @@ mod tests {
             Ok(())
         }
 
+        fn say(&self, _stream: Stream, _stamp: Stamp, _line: &str) -> io::Result<()> {
+            let _held = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.said.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
         fn client_gone(&self) -> bool {
             true
         }

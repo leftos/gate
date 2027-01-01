@@ -175,6 +175,13 @@ pub trait Forwarding: Send + Sync {
     /// Why the line could not be written.
     fn say_unless(&self, stopped: &AtomicBool, stream: Stream, stamp: Stamp, line: &str) -> io::Result<()>;
 
+    /// [`Output::say`]: its wait for the output lock is bounded.
+    ///
+    /// # Errors
+    ///
+    /// Why the line could not be written.
+    fn say(&self, stream: Stream, stamp: Stamp, line: &str) -> io::Result<()>;
+
     /// Whether the client has gone, a write having failed or [`Output::client_gone_probe`] having seen it.
     fn client_gone(&self) -> bool;
 
@@ -192,6 +199,10 @@ impl<S: LineSink> Forwarding for Output<S> {
             return Ok(());
         }
         self.write_held(stream, stamp, line)
+    }
+
+    fn say(&self, stream: Stream, stamp: Stamp, line: &str) -> io::Result<()> {
+        Output::say(self, stream, stamp, line)
     }
 
     fn client_gone(&self) -> bool {

@@ -7160,7 +7160,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   It says `gate: remote new work tree` when a run of one repo has no plain file at `<Work>/.git/HEAD`, when anything is at `<Work>.command`, when the layout record names another layout than the run's, and when `<Work>.ran` is not a plain file.
 
-  A run writes `<Work>.ran` from `run_with`'s started hook, once the command has started and only when no plain file is there; a failed write says `gate: remote could not write <Work>.ran: <error>` and the command runs on.
+  A run writes `<Work>.ran` from `run_with`'s started hook, once the command has started and only when no plain file is there; a failed write leaves the command running and says `gate: remote could not write <Work>.ran: <error>` once it has ended.
 
   A bare is whole when it holds a plain file `HEAD` and folders `objects` and `refs`, none reached through a link; one that is not is made again under its own lock `<root>/<repo>.git.lock` (`<Bare>.lock`), a `flock`ed file beside it that is never deleted, for the reason and with the second look the Windows box has ([The box side](#the-box-side)). A whole bare takes no lock unless its `receive.autogc` has to be written.
 
@@ -7457,6 +7457,8 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
   The other lines are the Windows box's, with `could not start the <name> install: <why>` and `could not see the <name> install to its end: <why>` for the Unix install's own failures; a client gone during it ends 255.
 
 - **The run's git steps.** Each step runs as the leader of a process group of its own. Its output is read by one thread per pipe, which writes each line to the client itself, one write per line, so the thread that waits on git never writes and a stalled client cannot delay a step's bound.
+
+  The same holds for every program the box watches: from its start to the watch's first look the waiting thread writes nothing to the client and takes no output lock, and what it has to say of the start is kept until the program has ended.
   - **Bound by class.** Fetch, checkout, clean, `lfs checkout` and `add`: 30 min; `push`: long; `commit-tree` and the rest: 5 min. A step past its bound gets `SIGTERM`, then `SIGKILL` after 2 s, to the group.
   - **Ending.** The box learns of the leader's exit without reaping it, judges the group ended only when the leader has exited and the group lists no other process, ends the group's leftovers (`SIGTERM` with `SIGCONT` right after it, `SIGKILL` after 2 s), removes the record, then reaps, so no signal reaches the group after the reap. The step keeps git's status.
 
@@ -7470,7 +7472,7 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
     Right after the spawn the parent rewrites the record, atomically, as `<job>\n<pgid>\n<sid>\n<sec>.<usec>\n`, the fourth line being the leader's start (microseconds as six digits) from `proc_pidinfo`. A fifth line, or a fourth that is not digits, a dot and six digits, makes the record malformed; the two- and three-line forms are still read and carry no start.
 
-    When the fourth line cannot be written the run says `gate: remote job record <record> keeps no leader start: <why>` (stamped `gat`), with `<why>` one of `the start of its leader <pid> could not be read`, `the work folder lock <Lock> is no longer held`, `the work folder lock <Lock> could not be looked at: <error>`, `the session could not be read: <error>` and `it could not be rewritten: <error>`.
+    When the fourth line cannot be written the run says, once its program has ended and its output is drained, `gate: remote job record <record> keeps no leader start: <why>` (stamped `gat`), with `<why>` one of `the start of its leader <pid> could not be read`, `the work folder lock <Lock> is no longer held`, `the work folder lock <Lock> could not be looked at: <error>`, `the session could not be read: <error>` and `it could not be rewritten: <error>`.
 
     A step whose member stays past the 10 s wait after `SIGKILL` fails as `gate: remote <step> failed: its process group <G> was still there 10 s after SIGKILL` and keeps the record, so the next run refuses `busy`.
 

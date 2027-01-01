@@ -561,7 +561,7 @@ pub fn ran_removed(work: &str) -> io::Result<()> {
 /// command that never started, for one whose setup failed and for one the stop marker refused, no program reached.
 /// Every removal looks first that the work lock is still held. Once the command started, its ran record is written unless
 /// a plain file is there already
-/// ([`ran_record`]), a failure said and the command left to run.
+/// ([`ran_record`]), the command left to run on a failure, which is said once it has ended.
 ///
 /// Once the command's readers start, the heartbeat watches its group's CPU ([`GroupCpu`]) and the box's ceiling begins
 /// ([`Ceiling`]), reading the same source; the heartbeat stops watching, and the ceiling's clock stops, once the runner
@@ -622,6 +622,7 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
     let processes = ProcessLines::new(Arc::clone(&forwarding));
     let ceiling = Ceiling::new(launch.timeout, launch.sample, launch.sampler, launch.work).walled(launch.wall());
     let ran = ran_record(launch.work);
+    let unwritten = Cell::new(None);
     let started = |group: i32| {
         let cpu = (beat.cpu_of)(group);
         ceiling.begin(Arc::clone(&cpu));
@@ -630,7 +631,7 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
         }
         // Written once: a folder that has run keeps its record, so a warm folder's runs cost no write.
         if !has_run(launch.work) {
-            ran_written(&ran, output);
+            unwritten.set(ran_written(&ran));
         }
     };
     let leader_exited = || {
@@ -665,6 +666,7 @@ fn run_with<S: LineSink + 'static>(launch: &Launch<'_>, output: &Arc<Output<S>>,
         }
         Err(error) => Err(NotRan::Start(error)),
     };
+    unwritten_said(output, unwritten.take());
     ceiling.reading_removed(output);
     let verdict = Verdict {
         cpu: processes.cpu(),
@@ -1029,13 +1031,19 @@ fn now_round_trip() -> String {
 }
 
 /// Writes the ran record `record` ([`ran_record`]) for a command that just started, holding its UTC start
-/// ([`files::replace_plain`]). A write that fails is said and changes nothing else: the command runs on, and the next
-/// preflight says the folder new once more.
-fn ran_written<S: LineSink + 'static>(record: &str, output: &Output<S>) {
-    if let Err(failure) = files::replace_plain(Path::new(record), now_round_trip().as_bytes()) {
-        let (files::ReplaceFailure::NotWritten(error) | files::ReplaceFailure::Unsynced(error)) = &failure;
+/// ([`files::replace_plain`]). A write that fails changes nothing else, and its line is returned rather than said, as the
+/// command is not watched yet: the command runs on, and the next preflight says the folder new once more.
+fn ran_written(record: &str) -> Option<String> {
+    let failure = files::replace_plain(Path::new(record), now_round_trip().as_bytes()).err()?;
+    let (files::ReplaceFailure::NotWritten(error) | files::ReplaceFailure::Unsynced(error)) = &failure;
+    Some(write_failure(record, &error.to_string()))
+}
+
+/// Says the line [`ran_written`] kept, when it kept one, once the command has ended.
+fn unwritten_said<S: LineSink>(output: &Output<S>, line: Option<String>) {
+    if let Some(line) = line {
         // A client gone meanwhile has no one left to tell; the command's own end says it.
-        let _ = output.say(Stream::Err, GAT, &write_failure(record, &error.to_string()));
+        let _ = output.say(Stream::Err, GAT, &line);
     }
 }
 
@@ -1168,6 +1176,10 @@ pub fn proc_translated() -> io::Result<i32> {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test whose folder cannot be made must fail loudly")]
+mod started_tests;
+
+#[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test whose folder or lock cannot be made must fail loudly")]
 mod tests {
     use std::fs;
@@ -1209,16 +1221,16 @@ mod tests {
     const JOB: &str = "gate-remote-k-0123456789ab";
 
     /// A work folder `k` in a temp folder private to this process, its lock held, removed when the case ends.
-    struct Case {
+    pub(super) struct Case {
         base: PathBuf,
-        place: PathBuf,
-        work: String,
+        pub(super) place: PathBuf,
+        pub(super) work: String,
         lock_path: PathBuf,
         lock: HeldLock,
     }
 
     impl Case {
-        fn new(name: &str) -> Case {
+        pub(super) fn new(name: &str) -> Case {
             let base = std::env::temp_dir().join(format!("gate-box-unix-command-{}-{name}", std::process::id()));
             if base.exists() {
                 fs::remove_dir_all(&base).expect("a stale case folder is removed");
@@ -1240,7 +1252,13 @@ mod tests {
             PathBuf::from(command_record(&self.work))
         }
 
-        fn run<S: LineSink + 'static>(&self, words: &[&str], env: &[(String, String)], login_path: Option<&str>, output: &Arc<Output<S>>) -> u8 {
+        pub(super) fn run<S: LineSink + 'static>(
+            &self,
+            words: &[&str],
+            env: &[(String, String)],
+            login_path: Option<&str>,
+            output: &Arc<Output<S>>,
+        ) -> u8 {
             let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
             let launch = Launch {
                 env,
