@@ -4,28 +4,10 @@
 
 ## Do first
 
-- [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder — Urgent · Remote
-- [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files — Urgent · Remote
-- [/] GATE-1484 Let a run wait on every builder that can take it, and take the first free slot — Urgent · Remote
-- [/] GATE-1492 Find why a command starved by a busier thread was judged stalled on a loaded builder — Urgent · Remote
-- [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac — High · Remote
-- [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos — High · Remote
-- [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes — High · Remote
-- [!] GATE-439 Trial routing all of delve-the-dungeon's work, Godot imports and test-all.ps1 included — High · Remote
-- [!] GATE-449 Trial routed commit hooks in delve-the-dungeon and ship the slim pass-through launcher — High · Remote
-- [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml — High · Remote
-- [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml — High · Remote
-- [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU — High · Remote
-- [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases — High · Remote
-- [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder — High · Remote
-- [ ] GATE-1390 Merge two runs' outputs by snapshot time — High · Remote
-- [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes — High · Remote
-- [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back — High · Remote
-- [!] GATE-1339 Route craft-tester's prek run to the builder — High · Remote
-- [!] GATE-1448 Route vs-chromium-mcp's dotnet test to the Windows builder — High · Remote
-- [/] GATE-1488 List every builder in a run's wait for a slot, and rank them again on each pass — High · Remote
-- [ ] GATE-1489 Queue for a builder a measuring run holds beside the others, instead of leaving it — High · Remote
-- [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder — High · Backlog
+- [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml · release vNext — High · Remote
+- [ ] GATE-1497 Route by the patterns and requireSiblings a repo's .gate/routing.toml declares · release vNext — High · Remote
+- [ ] GATE-1499 Have the local-run watch read a repo's own routed patterns · release vNext — High · Remote
+- [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml · release vNext — High · Remote
 
 ## Local gate
 
@@ -33,6 +15,8 @@
 
 ## Remote
 
+- [ ] GATE-1504 Keep the busy count and the expected time in a wait beside a held builder
+- [!] GATE-1201 Trial routing world-of-intrigue, career-driver and delve-the-dungeon dotnet tests to the Mac
 - [ ] GATE-614 Lock the Unix box's work root down: held open, ACLs, the folders above it, a pinned root
   - [ ] GATE-775 Judge the Unix box's login PATH folders and the folder xcode-select names
   - [ ] GATE-776 Walk the folders above the Unix box's work root to /
@@ -47,9 +31,11 @@
   - [ ] GATE-800 Give folders the Unix box makes under the work root the box user's group, or judge the root's group
   - [ ] GATE-801 Check the Mac builder's home stays private after install, or move the restore caches under the work root
 - [ ] GATE-1091 Close five single-repo inputs gaps from GATE-332's invariant pass
+- [!] GATE-214 Toolchain 7: roll the manifest out to the gated repos
 - [ ] GATE-432 Harden the push script's registration run and helper rollback
 - [ ] GATE-429 Measure which Task Scheduler call frees its string argument, and quote the desktop task's command
 - [ ] GATE-428 Report a desktop task whose instance already ended as started with no process, not unknown
+- [!] GATE-1097 Find what ended a routed run's whole tree with status 143 on the Windows builder
 - [ ] GATE-273 Hash both dotnet tools manifests of a folder on the boxes, and delete the unread manifest parser
 - [ ] GATE-109 Remote: carry every verb of a routed run over one ssh connection (gate box serve)
 - [ ] GATE-1102 Bound an archive's list at the writer and by its item count
@@ -124,6 +110,7 @@
 - [ ] GATE-357 Look at the box's stop signal before the program lookup
 - [ ] GATE-358 Keep a preflight's read from making a run's layout read or write fail
 - [ ] GATE-360 Harden the box's desktop hand-off: first-thread, token, clock-step and case checks
+- [!] GATE-361 Answer yaat's routed-run report: env forwarding, a corrupt ref assembly, the stale line, formatter fixes
 - [ ] GATE-384 Refuse a run payload key the box does not know, so an older box never drops Env or a later key silently
 - [ ] GATE-385 Desktop run: tie the helper to the Task Scheduler and check the child's thread, user and siblings
 - [ ] GATE-389 Say why a misnamed Godot install is left out even when another install lists
@@ -137,8 +124,10 @@
 - [ ] GATE-430 Check the unverified review findings on the bun install and desktop routing code
 - [ ] GATE-435 Check whether the SourceRevisionId stamp makes a routed script's builds and direct dotnet builds rebuild each other
 - [ ] GATE-438 Stop the elevated ssh session trusting the builder user's profile (bare pwsh, HKCU environment, cmd AutoRun)
+- [!] GATE-439 Trial routing all of delve-the-dungeon's work, Godot imports and test-all.ps1 included
 - [ ] GATE-446 Judge the builder's installed gate.exe before the push runs it elevated
 - [ ] GATE-448 Read a Godot --script path against --path when deciding a route
+- [!] GATE-449 Trial routed commit hooks in delve-the-dungeon and ship the slim pass-through launcher
 - [ ] GATE-455 Escape the command word in the outside-the-worktree line
 - [ ] GATE-456 End or re-slot a gate that outlives its box run
 - [ ] GATE-460 Judge the --cd tree lookup by final paths, not spellings
@@ -239,9 +228,11 @@
 - [ ] GATE-823 Settle GATE-806's carried inputs: the exact-path match cost and what the sweep skips
 - [ ] GATE-825 Leave the drain wait out of the slot claim's start and a pinned run's held seconds
 - [ ] GATE-826 Harden GATE-806's carried-copy cleanup: marker before the put, no digest on the cleanup run, router tests
+- [!] GATE-828 Fix the flaky Unix box test a_clear_refuses_a_volume_mounted_in_the_work_folder_and_keeps_its_files
 - [ ] GATE-829 Harden the Unix drain's group-record reads: reused leader pids, a linked work folder, a test hang guard
 - [ ] GATE-830 Test an LFS call the drain refuses, and restart the still-waiting timer for a second drain wait
 - [ ] GATE-832 Keep a routed run's output tree consistent when a local process holds an installed file
+- [!] GATE-839 Route race-anywhere's Unreal editor and game runs: a desktop route with a GPU
 - [ ] GATE-845 Refresh a drain barrier only while it still stands, so a re-raise never undoes a lift
 - [ ] GATE-846 Leave the box call's ancestors out of the Windows box's drain count, as the Unix box does
 - [ ] GATE-850 Let the Unix box take the failure-cap test seam and test its caps
@@ -289,6 +280,7 @@
 - [ ] GATE-970 Pin a routed run's origin default branch to the base its own push sent
 - [ ] GATE-981 Name nested repos, git -C commits and light commits correctly in the local-run census
 - [ ] GATE-984 Bring back less than every bin after a routed yaat test-all
+- [!] GATE-991 Route yaat's GuideCapture once its capture no longer reads this PC's CRC aliases
 - [ ] GATE-992 Keep the desktop holder record in one box-wide place, not each payload's work root
 - [ ] GATE-993 Clear a refused desktop holder stage, and never name a killed holder from its stale record
 - [ ] GATE-994 Say an unusable remote.json desktop value in gate check
@@ -304,6 +296,7 @@
 - [ ] GATE-1029 Polish the console output of a routed commit stage
   - [ ] GATE-1031 Say the global.json sdk-pin note once per run
 - [ ] GATE-1055 Guard the launcher's CLI value options against gate-args drift
+- [!] GATE-1061 Route long headless Blender jobs, with a repo's data folder, to the Windows builder
 - [ ] GATE-1063 Close the stage prep's two edge cases: ceiling share and repeats across builders
 - [ ] GATE-1076 Reuse the hash cache for a withheld --no-build run's data globs
 - [ ] GATE-1077 Judge the gitignored hint's inputs coverage with the inputs step's exclusions
@@ -331,10 +324,13 @@
 - [ ] GATE-1240 Check the drain barrier before each removal of the box age prune's passes
 - [ ] GATE-1242 Place a merged cargo build key after a multi-line value, and handle CRLF configs on macOS
 - [ ] GATE-1262 Give lanes to routed runs that bring outputs back
+  - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes · release vNext+1
+  - [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back · release vNext+1
 - [!] GATE-1334 Give the Test-capable Unreal 5.9 a place on the Windows builder that a routed run can choose
 - [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
 - [!] GATE-1338 Route career-driver's Godot exports once its own export template is on the builder
+- [!] GATE-1339 Route craft-tester's prek run to the builder
 - [ ] GATE-1385 Keep a nothing-back record a routed run wrote while another build of the worktree ran
 - [ ] GATE-1402 Let a builder go at once when a critical run leaves it without running
 - [ ] GATE-1406 Let a macOS builder run a command that draws in a window
@@ -342,11 +338,14 @@
 - [!] GATE-1435 Give the Windows builder a fixed 64 GB page file at its next reboot
 - [ ] GATE-1440 Tie outputs-from's whole claim to the output globs it was made under
 - [ ] GATE-1444 Keep files that name this PC's folders out of routed inputs
-- [ ] GATE-1460 Keep a commit stage from removing globbed inputs in a repo with submodules
+- [!] GATE-1448 Route vs-chromium-mcp's dotnet test to the Windows builder
 - [ ] GATE-1462 Hold --no-build runs after builds whose configuration the nothing-back record cannot tell
 - [ ] GATE-1483 Clear a script's unfinished install by a whole claim of its own builder folder and globs
 - [ ] GATE-1490 Have a run under a declared empty outputs list end the PC's whole set
 - [ ] GATE-1495 Leave a Mac a Windows-only light run cannot use out of its line wait
+- [ ] GATE-1498 Keep a pair's commit stage from removing the main tree's globbed inputs
+- [ ] GATE-1500 Try a builder again that a run passed over after a failover
+- [ ] GATE-1503 Count a new process as life in a Mac builder's heartbeat too
 
 ## Cutover sweep
 
@@ -373,6 +372,7 @@
 - [ ] GATE-879 Release a builder slot a passing preflight took when the PC falls back on its own judgement
 - [ ] GATE-611 Prune the PC cache folder of a builder removed from remote.json
 - [ ] GATE-803 Add Task Index rows for suite cases, gate.ps1 arguments and the state journal
+- [!] GATE-594 Route Godot exports and Unreal builds to the Mac builder
 - [ ] GATE-140 End an escaped tree at the box, remote client and push kill sites
 - [ ] GATE-143 Measure whether mspdbsrv or a Framework MSBuild node leaves a gate's job
 - [ ] GATE-144 Harden the slot marker against a same-user forger: job DACL, parent claim check, job-name squatting
@@ -507,14 +507,14 @@
 - [ ] GATE-1314 Start gate.exe without loading user32 through ole32
 - [ ] GATE-1316 Keep a stop marker that another job's stop would overwrite on the Unix box
 - [ ] GATE-1372 Fall back here when a partial clone cannot give git write-tree an object
-- [ ] GATE-1395 Split or map the oversized remote, router and suite files agents re-read
-  - [ ] GATE-1449 Split docs/design.md by subject, behind the area docs
-  - [ ] GATE-1450 Split the suite's remote_client.rs by what the client does
+- [ ] GATE-1395 Split or map the oversized remote, router and suite files agents re-read · ships when ready
+  - [ ] GATE-1449 Split docs/design.md by subject, behind the area docs · ships when ready
+  - [ ] GATE-1450 Split the suite's remote_client.rs by what the client does · ships when ready
 - [ ] GATE-1425 Count the queue and an unreadable claim in an unknown builder's wait
 - [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
 - [ ] GATE-1446 Stop reading -s as a package source in the cross build of dotnet build
 - [ ] GATE-1479 End a command whose gate was killed before it resumed it
-- [ ] GATE-1480 Follow the two testing conventions the suite does not meet yet
+- [ ] GATE-1480 Follow the two testing conventions the suite does not meet yet · ships when ready
 - [ ] GATE-1481 Say when gate csharp format's file is compiled by no project it opens
 
 ## Design files
