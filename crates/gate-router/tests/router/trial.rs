@@ -152,21 +152,29 @@ fn a_light_trial_with_two_learned_builders_compares_with_the_best_of_them() {
     );
 }
 
-/// A light `dotnet build` of three Windows builders, `win-1` and `win-2` given `learned`, `win-3` free without a
-/// duration, its local p50 `p50`.
-fn light_beside_two(learned: BuilderFigures, p50: f64) -> Route {
-    let facts = FakeFacts {
+/// The facts of three Windows builders, `win-1` and `win-2` given `learned`, `win-3` free without a duration, for a
+/// command whose local p50 is `p50`.
+fn beside_two(learned: BuilderFigures, p50: f64) -> FakeFacts {
+    FakeFacts {
         local_p50: Some(p50),
         ..facts_of(THREE_WINDOWS, &[("win-1", learned), ("win-2", learned), ("win-3", roomy_figures(None))])
-    };
-    decide(&light(&words(&["dotnet", "build"])), &facts)
+    }
 }
 
 #[test]
 fn a_light_trial_compares_with_its_own_score_when_every_learned_builder_is_busy() {
-    let run = routed(light_beside_two(figures(500.0, Some(10.0)), 9.0));
+    let facts = FakeFacts {
+        line_wait: 500.0,
+        ..beside_two(figures(0, Some(10.0)), 9.0)
+    };
+    let route = decide(&light(&words(&["dotnet", "build"])), &facts);
+    assert!(
+        facts.line_wait_asked.borrow().is_empty(),
+        "the trial builder has room, so no wait is asked: {:?}",
+        facts.line_wait_asked.borrow()
+    );
     assert_run(
-        &run,
+        &routed(route),
         "win-3",
         &[("win-3", false, true), ("win-1", false, false), ("win-2", false, false)],
         &["win-1", "win-2"],
@@ -179,7 +187,7 @@ fn a_light_trial_compares_with_its_own_score_when_every_learned_builder_is_cold(
         holds_folder: false,
         ..roomy_figures(Some(100.0))
     };
-    let run = routed(light_beside_two(cold, 90.0));
+    let run = routed(decide(&light(&words(&["dotnet", "build"])), &beside_two(cold, 90.0)));
     assert_run(
         &run,
         "win-3",

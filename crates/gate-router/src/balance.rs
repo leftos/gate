@@ -1,21 +1,20 @@
-//! The order a routed run tries its capable builders in: by the earliest expected finish of each, read from the figures
-//! the caller gives for it ([`BuilderFigures`]), a held work folder and then file order breaking an exact tie
-//! ([`order`], [`ranked`]), a builder `first` for the command with a free slot going before all of them
-//! ([`ranked_with_first`]), and a top builder down to its last [`SPARE_SLOTS`] free slots giving way to one with more
-//! room whose expected finish is at most [`SPARE_SHARE`] times its own, so they stay for runs with no other builder, or,
-//! before either of those two, a builder without a learned duration beside one that has it going first as a trial until it
-//! has one or [`TRIAL_RUNS`] runs are counted there, a caller able to leave builders out of the trial and the spare;
-//! and the compare that keeps a light run here when its learned local p50 is under
-//! [`FASTER_HERE_SHARE`] of the expected finish of the builder it would go to, made from figures of this very command
-//! ([`faster_here`]).
+//! The order a routed run tries its capable builders in: a builder with a slot left for the run before a full one, then by
+//! the earliest expected finish of each, read from the figures the caller gives for it ([`BuilderFigures`]), a held work
+//! folder and then file order breaking an exact tie ([`order`], [`ranked`]), a builder `first` for the command with such a
+//! slot going before all of them ([`ranked_with_first`]), and a top builder down to its last [`SPARE_SLOTS`] free slots
+//! giving way to one with more room whose expected finish is at most [`SPARE_SHARE`] times its own, so they stay for runs
+//! with no other builder, or, before either of those two, a builder without a learned duration beside one that has it going
+//! first as a trial until it has one or [`TRIAL_RUNS`] runs are counted there, a caller able to leave builders out of the
+//! trial and the spare;
+//! and the compare that keeps a light run here when its learned local p50 is under [`FASTER_HERE_SHARE`] of the expected
+//! finish of the builder it would go to and the wait for a slot, made from figures of this very command ([`faster_here`]).
 
 /// What the PC knows of one builder for one command, each time in seconds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BuilderFigures {
-    /// How many of the builder's remote slots on this PC are free.
+    /// How many of the builder's remote slots on this PC are left for this run: the free ones less the live tickets ahead
+    /// of it there, never below 0. The builder has room for the run when this is above 0, and is full otherwise.
     pub free_slots: u32,
-    /// The expected wait, in seconds, for a slot of the builder's pool on this PC; 0 with a free slot.
-    pub queue_wait: f64,
     /// The learned duration, in seconds, of this command on the builder; `None` when it has none.
     pub duration: Option<f64>,
     /// Whether `duration` is that of this very command's exact key, not of similar commands; false without one.
@@ -29,11 +28,10 @@ pub struct BuilderFigures {
     pub runs: u64,
 }
 
-/// The figures every builder gets when the caller knows nothing to tell them apart: a free slot, no wait, no learned
+/// The figures every builder gets when the caller knows nothing to tell them apart: a free slot, no learned
 /// duration and a work folder held, so every builder scores alike and file order decides.
 pub const ALIKE: BuilderFigures = BuilderFigures {
     free_slots: 1,
-    queue_wait: 0.0,
     duration: None,
     exact: false,
     holds_folder: true,
@@ -41,12 +39,13 @@ pub const ALIKE: BuilderFigures = BuilderFigures {
     runs: 0,
 };
 
-/// The indexes of `figures`, best first: by expected finish, the queue wait plus the duration plus, for a builder that
-/// holds no work folder for the worktree, its learned cold gap, else the duration once more. A builder without a
-/// duration is given the median of the others' (for an even count the mean of the two middle ones); when no builder
-/// has one, the queue wait alone decides. An exact tie goes to a builder that holds a work folder first, then keeps the
-/// given (file) order, as the sort is stable. A trial and the spare then move a builder to the front, as
-/// [`ranked_with_first`] says. Every queue wait, duration and cold gap is non-negative and finite.
+/// The indexes of `figures`, best first: a builder with room ([`BuilderFigures::free_slots`] above 0) before every full
+/// one, then by expected finish, the duration plus, for a builder that holds no work folder for the worktree, its learned
+/// cold gap, else the duration once more. The wait for a slot is no part of it, as a run waits in one line for every
+/// builder that can take it. A builder without a duration is given the median of the others' (for an even count the mean
+/// of the two middle ones); when no builder has one, every finish is 0. An exact tie goes to a builder that holds a work
+/// folder first, then keeps the given (file) order, as the sort is stable. A trial and the spare then move a builder to
+/// the front, as [`ranked_with_first`] says. Every duration and cold gap is non-negative and finite.
 #[must_use]
 pub fn order(figures: &[BuilderFigures]) -> Vec<usize> {
     ranked(figures).ranks.into_iter().map(|rank| rank.index).collect()
@@ -57,9 +56,9 @@ pub fn order(figures: &[BuilderFigures]) -> Vec<usize> {
 pub struct Rank {
     /// The builder's index among the figures given.
     pub index: usize,
-    /// Its expected finish in seconds: the queue wait, plus the duration and, without a held work folder, the learned
-    /// cold gap, else the duration once more; the queue wait alone when no builder has a duration
-    /// ([`Ranking::has_duration`]).
+    /// Its expected finish in seconds once it has a slot: the duration and, without a held work folder, the learned cold
+    /// gap, else the duration once more; 0 when no builder has a duration ([`Ranking::has_duration`]). No wait for a slot
+    /// is in it.
     pub seconds: f64,
     /// Whether the builder's own duration is exact ([`BuilderFigures::exact`]); for a builder without one, whose score
     /// uses the median of the others', whether every builder with a duration has an exact one, and false when none has a
@@ -89,8 +88,8 @@ pub struct Ranking {
     /// Each builder's place, best first.
     pub ranks: Vec<Rank>,
     /// Whether every score includes a duration, the builder's own or the median of the others': `true` when any
-    /// builder has one, as then every builder without one is given that median; `false` when none has one, as the queue
-    /// wait alone then scores each.
+    /// builder has one, as then every builder without one is given that median; `false` when none has one, as
+    /// every score is then 0.
     pub has_duration: bool,
 }
 
@@ -103,8 +102,8 @@ pub fn ranked(figures: &[BuilderFigures]) -> Ranking {
 /// The builders of `figures`, best first, each with its score, as [`ranked`] gives them but for the builders `first`
 /// marks (one flag per figure, in their order; a figure past the flags is not first): a first builder with a free slot
 /// (`free_slots` above 0) ranks before every other builder, whatever their scores or warmth, and among several such
-/// builders the chain of [`ranked`] (expected finish, a held work folder, then the given order) decides. A first
-/// builder with no free slot ranks by that chain like any other, even when its queue wait reads 0. A top builder that
+/// builders the chain of [`ranked`] (expected finish, a held work folder, then the given order) decides. A full first
+/// builder ranks as any other full one, after every builder with room. A top builder that
 /// is no free first builder and has 1 to [`SPARE_SLOTS`] free slots is spared ([`Rank::spared`]) for the best builder
 /// after it with more free slots and an expected finish at most [`SPARE_SHARE`] times its own, which moves to the front
 /// ahead of it. With no free first builder, the best ranked builder due a trial ([`Rank::trial`]) goes to the front
@@ -126,19 +125,14 @@ pub(crate) fn ranked_without(figures: &[BuilderFigures], first: &[bool], left_ou
     debug_assert!(
         figures
             .iter()
-            .all(|builder| usable(builder.queue_wait) && builder.duration.is_none_or(usable) && builder.cold_gap.is_none_or(usable)),
-        "every queue wait, duration and cold gap is non-negative and finite: {figures:?}"
+            .all(|builder| builder.duration.is_none_or(usable) && builder.cold_gap.is_none_or(usable)),
+        "every duration and cold gap is non-negative and finite: {figures:?}"
     );
     let known: Vec<f64> = figures.iter().filter_map(|builder| builder.duration).collect();
     let fill = median(known);
     let scores: Vec<f64> = figures.iter().map(|builder| expected_finish(builder, fill)).collect();
     let free_first = |index: usize| first.get(index).copied().unwrap_or(false) && figures[index].free_slots > 0;
-    let mut indexes: Vec<usize> = (0..figures.len()).collect();
-    indexes.sort_by(|&left, &right| {
-        let first_ahead = free_first(right).cmp(&free_first(left));
-        let warm_first = figures[right].holds_folder.cmp(&figures[left].holds_folder);
-        first_ahead.then(scores[left].total_cmp(&scores[right])).then(warm_first)
-    });
+    let mut indexes = sorted(figures, &scores, free_first);
     let trial = trial_first(&mut indexes, figures, free_first, out);
     let spared = match trial {
         Some(_) => None,
@@ -163,6 +157,20 @@ pub(crate) fn ranked_without(figures: &[BuilderFigures], first: &[bool], left_ou
         ranks,
         has_duration: fill.is_some(),
     }
+}
+
+/// The indexes of `figures` sorted best first: a free first builder (`free_first`), then a builder with room before a full
+/// one, then the lower of `scores`, then a held work folder, then the given order.
+fn sorted(figures: &[BuilderFigures], scores: &[f64], free_first: impl Fn(usize) -> bool) -> Vec<usize> {
+    let has_room = |index: usize| figures[index].free_slots > 0;
+    let mut indexes: Vec<usize> = (0..figures.len()).collect();
+    indexes.sort_by(|&left, &right| {
+        let first_ahead = free_first(right).cmp(&free_first(left));
+        let room_ahead = has_room(right).cmp(&has_room(left));
+        let warm_first = figures[right].holds_folder.cmp(&figures[left].holds_folder);
+        first_ahead.then(room_ahead).then(scores[left].total_cmp(&scores[right])).then(warm_first)
+    });
+    indexes
 }
 
 /// Moves to the front of the sorted `indexes` the first builder due a trial, whatever its score, every other index keeping
@@ -218,9 +226,9 @@ fn spare_last_slots(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Balanced {
     /// The builder the run goes to first, then every other in rank order: a builder first for the command with a free
-    /// slot ahead ([`ranked_with_first`]), then score order, the pick being a builder ranked ahead of a spared one
-    /// ([`BalancedEntry::spared`]) when the run spared the top builder's last free slots, or a builder on trial
-    /// ([`BalancedEntry::trial`]) whatever its score.
+    /// slot ahead ([`ranked_with_first`]), then those with room before the full ones, each in score order, the pick being
+    /// a builder ranked ahead of a spared one ([`BalancedEntry::spared`]) when the run spared the top builder's last free
+    /// slots, or a builder on trial ([`BalancedEntry::trial`]) whatever its score.
     pub entries: Vec<BalancedEntry>,
     /// Whether the scores include a duration ([`Ranking::has_duration`]); the same for every builder of a decision.
     pub has_duration: bool,
@@ -233,7 +241,7 @@ pub struct BalancedEntry {
     pub alias: String,
     /// Its score ([`Rank::seconds`]) in whole tenths of a second, rounded ([`tenths`]).
     pub tenths: u64,
-    /// How many of the builder's remote slots on this PC were free.
+    /// How many of the builder's remote slots on this PC were left for the run ([`BuilderFigures::free_slots`]).
     pub free: u32,
     /// Whether the builder is not known to hold a work folder for the worktree.
     pub cold: bool,
@@ -282,23 +290,24 @@ pub fn tenths(seconds: f64) -> u64 {
     (seconds * 10.0).round() as u64
 }
 
-/// The share of the chosen builder's expected finish (the best capable one left after the steer-offs) under which a
-/// light run's learned local p50 keeps it here ([`faster_here`]).
+/// The share of the chosen builder's expected finish (the best capable one left after the steer-offs) and the wait for a
+/// slot, together, under which a light run's learned local p50 keeps it here ([`faster_here`]).
 pub const FASTER_HERE_SHARE: f64 = 0.8;
 
 /// The rank in `ranking` of the builder at index `chosen` among its figures, the one the run would go to, when a light
 /// run whose learned local p50 is `local_p50` seconds is proven faster here: its p50 strictly under
-/// [`FASTER_HERE_SHARE`] of that builder's expected finish. `None`, so the run routes, at or above that share, when no
-/// builder has a duration ([`Ranking::has_duration`]), as a queue wait alone is nothing to compare a run time with, when
-/// that builder's rank is not [`Rank::exact`], as figures of similar commands are no proof about this one, and when
-/// `chosen` is no index of the ranking.
+/// [`FASTER_HERE_SHARE`] of that builder's expected finish plus `wait`, the seconds the run would wait in the one line for
+/// every builder it may go to, 0 when one of them has room. The rank is as it stands in `ranking`, without the wait.
+/// `None`, so the run routes, at or above that share, when no builder has a duration ([`Ranking::has_duration`]), as a
+/// wait alone is nothing to compare a run time with, when that builder's rank is not [`Rank::exact`], as figures of
+/// similar commands are no proof about this one, and when `chosen` is no index of the ranking.
 #[must_use]
-pub fn faster_here(local_p50: f64, ranking: &Ranking, chosen: usize) -> Option<Rank> {
+pub fn faster_here(local_p50: f64, ranking: &Ranking, chosen: usize, wait: f64) -> Option<Rank> {
     if !ranking.has_duration {
         return None;
     }
     let rank = ranking.ranks.iter().find(|rank| rank.index == chosen)?;
-    (rank.exact && local_p50 < FASTER_HERE_SHARE * rank.seconds).then_some(*rank)
+    (rank.exact && local_p50 < FASTER_HERE_SHARE * (rank.seconds + wait)).then_some(*rank)
 }
 
 /// The figure, in seconds once rounded to the whole second, from which a span is said in minutes.
@@ -329,19 +338,19 @@ pub fn span_in(seconds: f64, in_minutes: bool) -> String {
     }
 }
 
-/// The builder's expected finish: its queue wait, plus its duration (`fill` for a builder without one) and, when it
-/// holds no work folder for the worktree, its learned cold gap, else that duration once more; the queue wait alone when
-/// `fill` is `None`, as no builder has a duration.
+/// The builder's expected finish once the run has a slot there: its duration (`fill` for a builder without one) and, when
+/// it holds no work folder for the worktree, its learned cold gap, else that duration once more; 0 when `fill` is `None`,
+/// as no builder has a duration.
 fn expected_finish(builder: &BuilderFigures, fill: Option<f64>) -> f64 {
     let Some(duration) = builder.duration.or(fill) else {
-        return builder.queue_wait;
+        return 0.0;
     };
     let penalty = if builder.holds_folder {
         0.0
     } else {
         builder.cold_gap.unwrap_or(duration)
     };
-    builder.queue_wait + duration + penalty
+    duration + penalty
 }
 
 /// The median of `durations`, the mean of the two middle ones for an even count; `None` when there are none.
@@ -360,10 +369,9 @@ pub fn median(mut durations: Vec<f64>) -> Option<f64> {
 mod tests {
     use super::{Balanced, BalancedEntry, BuilderFigures, Rank, faster_here, order, ranked, ranked_with_first, ranked_without};
 
-    fn figures(queue_wait: f64, duration: Option<f64>, holds_folder: bool) -> BuilderFigures {
+    fn figures(free_slots: u32, duration: Option<f64>, holds_folder: bool) -> BuilderFigures {
         BuilderFigures {
-            free_slots: u32::from(queue_wait <= 0.0),
-            queue_wait,
+            free_slots,
             duration,
             exact: duration.is_some(),
             holds_folder,
@@ -376,9 +384,9 @@ mod tests {
     fn a_learned_cold_gap_replaces_the_default_penalty() {
         let cold = BuilderFigures {
             cold_gap: Some(20.0),
-            ..figures(0.0, Some(100.0), false)
+            ..figures(1, Some(100.0), false)
         };
-        let ranking = ranked(&[figures(0.0, Some(150.0), true), cold]);
+        let ranking = ranked(&[figures(1, Some(150.0), true), cold]);
         assert_eq!(
             ranking.ranks[0],
             Rank {
@@ -396,100 +404,120 @@ mod tests {
     fn a_builder_holding_the_folder_pays_no_cold_gap() {
         let warm = BuilderFigures {
             cold_gap: Some(20.0),
-            ..figures(5.0, Some(100.0), true)
+            ..figures(0, Some(100.0), true)
         };
         assert_eq!(
             ranked(&[warm]).ranks,
             [Rank {
                 index: 0,
-                seconds: 105.0,
+                seconds: 100.0,
                 exact: true,
                 spared: false,
                 trial: false
             }],
-            "the wait and the duration alone"
+            "the duration alone"
         );
     }
 
     #[test]
     fn a_free_builder_beats_a_full_first_one() {
-        let given = [figures(60.0, Some(100.0), true), figures(0.0, Some(100.0), true)];
+        let given = [figures(0, Some(100.0), true), figures(1, Some(100.0), true)];
         assert_eq!(order(&given), [1, 0]);
     }
 
     #[test]
+    fn a_full_builder_ranks_after_one_with_room_whatever_their_durations() {
+        let given = [figures(0, Some(50.0), true), figures(1, Some(300.0), true)];
+        assert_eq!(order(&given), [1, 0]);
+        let given = [figures(0, Some(50.0), true), figures(1, Some(300.0), false)];
+        assert_eq!(order(&given), [1, 0], "nor for a cold folder");
+    }
+
+    #[test]
+    fn among_full_builders_the_shorter_duration_goes_first() {
+        let given = [figures(0, Some(300.0), true), figures(0, Some(50.0), true), figures(0, Some(100.0), true)];
+        assert_eq!(order(&given), [1, 2, 0]);
+    }
+
+    #[test]
     fn a_faster_builder_wins() {
-        let given = [figures(0.0, Some(300.0), true), figures(0.0, Some(100.0), true)];
+        let given = [figures(1, Some(300.0), true), figures(1, Some(100.0), true)];
         assert_eq!(order(&given), [1, 0]);
     }
 
     #[test]
     fn a_cold_builder_pays_one_more_duration() {
-        let given = [figures(0.0, Some(80.0), false), figures(0.0, Some(100.0), true)];
+        let given = [figures(1, Some(80.0), false), figures(1, Some(100.0), true)];
         assert_eq!(order(&given), [1, 0], "160 s cold against 100 s warm");
     }
 
     #[test]
     fn a_much_faster_cold_builder_still_beats_a_warm_one() {
-        let given = [figures(0.0, Some(300.0), true), figures(0.0, Some(100.0), false)];
+        let given = [figures(1, Some(300.0), true), figures(1, Some(100.0), false)];
         assert_eq!(order(&given), [1, 0], "200 s cold against 300 s warm");
     }
 
     #[test]
     fn an_exact_tie_keeps_file_order() {
         let given = [
-            figures(10.0, Some(100.0), true),
-            figures(0.0, Some(50.0), false),
-            figures(10.0, Some(100.0), true),
+            figures(0, Some(100.0), true),
+            figures(1, Some(50.0), false),
+            figures(0, Some(100.0), true),
         ];
-        assert_eq!(order(&given), [1, 0, 2]);
+        assert_eq!(order(&given), [1, 0, 2], "the full ones tie");
+        let given = [figures(1, Some(100.0), true), figures(1, Some(50.0), true), figures(1, Some(100.0), true)];
+        assert_eq!(order(&given), [1, 0, 2], "the ones with room tie");
     }
 
     #[test]
     fn a_builder_without_a_duration_scores_with_the_median_of_the_others() {
         let given = [
-            figures(0.0, Some(100.0), true),
-            figures(0.0, Some(200.0), true),
-            figures(0.0, Some(60.0), true),
-            figures(0.0, None, true),
+            figures(1, Some(100.0), true),
+            figures(1, Some(200.0), true),
+            figures(1, Some(60.0), true),
+            figures(1, None, true),
         ];
         assert_eq!(
             order(&given),
             [2, 0, 3, 1],
             "the fourth scores the median 100 s, tied with the first and after it"
         );
-        let given = [figures(0.0, Some(100.0), true), figures(0.0, Some(60.0), true), figures(0.0, None, true)];
+        let given = [figures(1, Some(100.0), true), figures(1, Some(60.0), true), figures(1, None, true)];
         assert_eq!(order(&given), [1, 2, 0], "the even count's median is the mean 80 s");
-        let given = [figures(0.0, Some(50.0), true), figures(0.0, None, false)];
+        let given = [figures(1, Some(50.0), true), figures(1, None, false)];
         assert_eq!(order(&given), [0, 1], "a cold builder pays the median once more");
     }
 
     #[test]
-    fn with_no_duration_anywhere_queue_wait_then_file_order_decide() {
+    fn with_no_duration_anywhere_room_then_warmth_then_file_order_decide() {
         let given = [
-            figures(30.0, None, true),
-            figures(0.0, None, false),
-            figures(30.0, None, false),
-            figures(0.0, None, true),
+            figures(0, None, true),
+            figures(1, None, false),
+            figures(0, None, false),
+            figures(1, None, true),
         ];
         assert_eq!(
             order(&given),
             [3, 1, 0, 2],
-            "no builder pays for a cold folder without a duration; a warm one wins the tie of the same wait"
+            "no builder pays for a cold folder without a duration; a warm one wins among those with room, and among the full"
         );
-        let given = [figures(30.0, None, false), figures(0.0, None, false), figures(0.0, None, false)];
-        assert_eq!(order(&given), [1, 2, 0], "the same wait and warmth keeps file order");
+        let given = [figures(0, None, false), figures(1, None, false), figures(1, None, false)];
+        assert_eq!(order(&given), [1, 2, 0], "the same room and warmth keeps file order");
     }
 
     #[test]
     fn an_exact_tie_goes_to_the_warm_builder_before_file_order() {
         let given = [
-            figures(0.0, Some(100.0), false),
-            figures(0.0, Some(200.0), true),
-            figures(0.0, Some(50.0), true),
-            figures(100.0, Some(100.0), true),
+            figures(1, Some(100.0), false),
+            figures(1, Some(200.0), true),
+            figures(1, Some(50.0), true),
+            figures(0, Some(50.0), true),
         ];
-        assert_eq!(order(&given), [2, 1, 3, 0], "all but the third tie at 200 s; the warm ones go first");
+        assert_eq!(
+            order(&given),
+            [2, 1, 0, 3],
+            "the first two tie at 200 s and the warm one goes first; the full one is last"
+        );
     }
 
     fn first_order(figures: &[BuilderFigures], first: &[bool]) -> Vec<usize> {
@@ -498,7 +526,7 @@ mod tests {
 
     #[test]
     fn a_free_first_builder_ranks_before_a_warm_faster_one() {
-        let given = [figures(0.0, Some(100.0), true), figures(0.0, Some(300.0), false)];
+        let given = [figures(1, Some(100.0), true), figures(1, Some(300.0), false)];
         assert_eq!(first_order(&given, &[false, true]), [1, 0], "first and free beats 100 s warm");
         let ranking = ranked_with_first(&given, &[false, true]);
         assert_eq!(
@@ -515,37 +543,43 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_first_builder_ranks_by_its_score() {
-        let given = [figures(30.0, Some(100.0), true), figures(0.0, Some(60.0), true)];
-        assert_eq!(first_order(&given, &[true, false]), [1, 0], "130 s waiting against 60 s free");
-        let given = [figures(10.0, Some(30.0), true), figures(0.0, Some(60.0), true)];
-        assert_eq!(first_order(&given, &[true, false]), [0, 1], "40 s waiting is still the best score");
+    fn a_full_first_builder_ranks_as_any_full_one() {
+        let given = [figures(0, Some(100.0), true), figures(1, Some(60.0), true)];
+        assert_eq!(first_order(&given, &[true, false]), [1, 0], "100 s full against 60 s free");
+        let given = [figures(0, Some(30.0), true), figures(1, Some(60.0), true)];
+        assert_eq!(
+            first_order(&given, &[true, false]),
+            [1, 0],
+            "a builder with room goes before a full first one, its better score or not"
+        );
+        let given = [figures(0, Some(100.0), true), figures(0, Some(60.0), true)];
+        assert_eq!(first_order(&given, &[true, false]), [1, 0], "both full, the score decides");
     }
 
     #[test]
     fn two_free_first_builders_keep_the_chain_between_them() {
         let given = [
-            figures(0.0, Some(10.0), true),
-            figures(0.0, Some(300.0), true),
-            figures(0.0, Some(200.0), true),
-            figures(0.0, Some(200.0), false),
+            figures(1, Some(10.0), true),
+            figures(1, Some(300.0), true),
+            figures(1, Some(200.0), true),
+            figures(1, Some(200.0), false),
         ];
         assert_eq!(
             first_order(&given, &[false, true, true, false]),
             [2, 1, 0, 3],
             "the two first ones by score, then the rest"
         );
-        let given = [figures(0.0, None, false), figures(0.0, None, true), figures(0.0, None, false)];
+        let given = [figures(1, None, false), figures(1, None, true), figures(1, None, false)];
         assert_eq!(first_order(&given, &[true, true, true]), [1, 0, 2], "warmth, then file order");
     }
 
     #[test]
     fn no_builder_first_ranks_as_ranked_does() {
         let given = [
-            figures(0.0, Some(100.0), false),
-            figures(0.0, Some(200.0), true),
-            figures(0.0, Some(50.0), true),
-            figures(100.0, Some(100.0), true),
+            figures(1, Some(100.0), false),
+            figures(1, Some(200.0), true),
+            figures(1, Some(50.0), true),
+            figures(0, Some(100.0), true),
         ];
         assert_eq!(first_order(&given, &[false; 4]), order(&given));
         assert_eq!(first_order(&given, &[]), order(&given), "a builder past the flags is not first");
@@ -553,9 +587,9 @@ mod tests {
 
     #[test]
     fn a_local_p50_under_80_percent_of_the_chosen_finish_stays_here() {
-        let ranking = ranked(&[figures(0.0, Some(20.0), true), figures(0.0, Some(10.0), true)]);
+        let ranking = ranked(&[figures(1, Some(20.0), true), figures(1, Some(10.0), true)]);
         assert_eq!(
-            faster_here(7.9, &ranking, 1),
+            faster_here(7.9, &ranking, 1, 0.0),
             Some(Rank {
                 index: 1,
                 seconds: 10.0,
@@ -565,7 +599,7 @@ mod tests {
             })
         );
         assert_eq!(
-            faster_here(15.9, &ranking, 0),
+            faster_here(15.9, &ranking, 0, 0.0),
             Some(Rank {
                 index: 0,
                 seconds: 20.0,
@@ -579,9 +613,9 @@ mod tests {
 
     #[test]
     fn only_exact_figures_prove_a_run_faster_here() {
-        let exact = figures(0.0, Some(10.0), true);
+        let exact = figures(1, Some(10.0), true);
         let family = BuilderFigures { exact: false, ..exact };
-        let none = figures(0.0, None, true);
+        let none = figures(1, None, true);
         let cases: [(&str, &[BuilderFigures], bool); 8] = [
             ("10 s exact, alone", &[exact], true),
             ("10 s family, alone", &[family], false),
@@ -593,31 +627,31 @@ mod tests {
             ("no duration anywhere", &[none, none], false),
         ];
         for (name, given, proven) in cases {
-            assert_eq!(faster_here(1.0, &ranked(given), 0).is_some(), proven, "{name}");
+            assert_eq!(faster_here(1.0, &ranked(given), 0, 0.0).is_some(), proven, "{name}");
         }
     }
 
     #[test]
     fn a_local_p50_at_80_percent_routes() {
-        let ranking = ranked(&[figures(0.0, Some(10.0), true)]);
-        assert_eq!(faster_here(8.0, &ranking, 0), None, "equal to the share routes");
-        assert_eq!(faster_here(9.0, &ranking, 0), None);
+        let ranking = ranked(&[figures(1, Some(10.0), true)]);
+        assert_eq!(faster_here(8.0, &ranking, 0, 0.0), None, "equal to the share routes");
+        assert_eq!(faster_here(9.0, &ranking, 0, 0.0), None);
     }
 
     #[test]
     fn no_builder_duration_or_no_chosen_rank_means_route() {
-        let ranking = ranked(&[figures(30.0, None, true), figures(60.0, None, false)]);
-        assert_eq!(faster_here(1.0, &ranking, 0), None, "a queue wait alone is nothing to compare with");
-        assert_eq!(faster_here(1.0, &ranked(&[]), 0), None, "no builder at all routes too");
-        let ranking = ranked(&[figures(0.0, Some(10.0), true)]);
-        assert_eq!(faster_here(1.0, &ranking, 1), None, "an index the ranking does not hold routes");
+        let ranking = ranked(&[figures(0, None, true), figures(0, None, false)]);
+        assert_eq!(faster_here(1.0, &ranking, 0, 0.0), None, "no duration is nothing to compare with");
+        assert_eq!(faster_here(1.0, &ranked(&[]), 0, 0.0), None, "no builder at all routes too");
+        let ranking = ranked(&[figures(1, Some(10.0), true)]);
+        assert_eq!(faster_here(1.0, &ranking, 1, 0.0), None, "an index the ranking does not hold routes");
     }
 
     #[test]
     fn the_chosen_finish_is_its_score_with_its_cold_penalty() {
-        let ranking = ranked(&[figures(0.0, Some(6.0), false), figures(0.0, Some(10.0), true)]);
+        let ranking = ranked(&[figures(1, Some(6.0), false), figures(1, Some(10.0), true)]);
         assert_eq!(
-            faster_here(9.5, &ranking, 0),
+            faster_here(9.5, &ranking, 0, 0.0),
             Some(Rank {
                 index: 0,
                 seconds: 12.0,
@@ -627,32 +661,25 @@ mod tests {
             }),
             "the cold 6 s builder finishes at 12 s"
         );
-        assert_eq!(faster_here(10.0, &ranking, 0), None, "at or above 80% of its 12 s");
-        let ranking = ranked(&[figures(5.0, Some(10.0), true)]);
+        assert_eq!(faster_here(10.0, &ranking, 0, 0.0), None, "at or above 80% of its 12 s");
+        let ranking = ranked(&[figures(0, Some(10.0), true)]);
         assert_eq!(
-            faster_here(11.9, &ranking, 0),
+            faster_here(11.9, &ranking, 0, 5.0),
             Some(Rank {
                 index: 0,
-                seconds: 15.0,
+                seconds: 10.0,
                 exact: true,
                 spared: false,
                 trial: false
             }),
-            "the queue wait counts"
+            "the line's wait counts: 11.9 s is under 80% of 10 s and 5 s"
         );
+        assert_eq!(faster_here(12.0, &ranking, 0, 5.0), None, "at 80% of the 15 s");
     }
 
-    /// A builder with `free_slots` free, no wait and a learned `duration`, holding a work folder when `holds_folder`.
+    /// A builder with `free_slots` free and a learned `duration`, holding a work folder when `holds_folder`.
     fn with_free(free_slots: u32, duration: f64, holds_folder: bool) -> BuilderFigures {
-        BuilderFigures {
-            free_slots,
-            queue_wait: 0.0,
-            duration: Some(duration),
-            exact: true,
-            holds_folder,
-            cold_gap: None,
-            runs: 0,
-        }
+        figures(free_slots, Some(duration), holds_folder)
     }
 
     /// The indexes `ranked` gives `given`, best first, and the indexes it marks spared.
@@ -730,8 +757,8 @@ mod tests {
         let given = [with_free(0, 100.0, true), with_free(6, 140.0, true)];
         assert_eq!(
             order_and_spared(&given),
-            (vec![0, 1], vec![]),
-            "a full builder whose wait reads 0 keeps its place"
+            (vec![1, 0], vec![]),
+            "the full builder ranks after the one with room, and is not said spared"
         );
     }
 

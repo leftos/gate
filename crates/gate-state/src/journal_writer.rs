@@ -200,9 +200,10 @@ pub struct RoutingFacts {
     /// `fellBackMissing`, after `fellBack`, one `{"attempt", "missing"}` object each, and left out when empty.
     pub fell_back_missing: Vec<FellBackMissing>,
     /// Every builder the run's routing decision scored when it scored two or more from the figures this PC read, the
-    /// pick first, then every other in score order, as its `balanced to` line says them: written as `balanced`, after
-    /// `fellBackMissing`, one `{"builder", "expectedSeconds", "free", "cold"}` object each, `expectedSeconds` the score to one
-    /// decimal or `null` when the scores include no duration, and left out when `None`.
+    /// pick first, then every other in rank order, those with room before the full ones, each in score order, as its
+    /// `balanced to` line says them: written as `balanced`, after `fellBackMissing`, one
+    /// `{"builder", "expectedSeconds", "free", "cold"}` object each, `expectedSeconds` the score to one decimal or `null`
+    /// when the scores include no duration, and left out when `None`.
     pub balanced: Option<Balanced>,
     /// The pid of the parent gate whose slot did not cover the run, as its `take` line says it: written as
     /// `parentPid`, after `balanced`, and left out when `None`.

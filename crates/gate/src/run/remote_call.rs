@@ -1156,15 +1156,16 @@ impl<'r> Run<'r> {
     }
 
     /// The other capable builders a several-pool wait of this attempt lists after the builder the `walk` goes to, in
-    /// score order, each one's run built: none for a pinned run, a light run a critical request sent here, a run with
+    /// rank order, each one's run built: none for a pinned run, a light run a critical request sent here, a run with
     /// nothing left of its remote budget `left`, and none when the pool of the builder it goes to, or of any of them,
     /// has room as the run queues, probed now: more free slots than live tickets ahead in it ([`PoolNow::has_room`]); but
     /// while a hold stands for the builder it goes to, whose waiters fill its pool, one with room is listed all the same. The
     /// pool of a builder a critical run of this PC holds counts as having none, and is listed too, but for a run that holds a
     /// builder itself, which lets a turn pass once that marker is gone ([`wait::HOLD_TURN`]) and would take a slot before it.
-    /// The run then queues on the builder it goes to alone, whose score already counted its pool's wait; the runs built
-    /// stay built for the walk, none counted tried. The candidates are every untried builder of the routed run `first`
-    /// that builds ([`Run::untried_runs`]). `None` when a Ctrl+C ended the walk as they were built.
+    /// The run then queues on the builder it goes to alone. The decision ranked the builders as they stood then, one with
+    /// room first, so a full pick beside a builder with room means the pools changed since; the run waits on its pick alone
+    /// all the same. The runs built stay built for the walk, none counted tried. The candidates are every untried builder of
+    /// the routed run `first` that builds ([`Run::untried_runs`]). `None` when a Ctrl+C ended the walk as they were built.
     fn listed_runs(&mut self, first: &RemoteRun, walk: &mut Walk, left: Duration, console: &mut Console) -> Option<Vec<RemoteRun>> {
         if left.is_zero() || self.request.builder.is_some() || self.rerouted_for.is_some() {
             return Some(Vec::new());
@@ -1197,7 +1198,8 @@ impl<'r> Run<'r> {
     }
 
     /// Whether the run queues for the full pool of the builder of `goes` alone, though it may take a slot of any of `pools`:
-    /// one of those has room, which the score that chose `goes` counted, and no hold stands for that builder.
+    /// one of those has room, and no hold stands for that builder. The decision that chose `goes` put a builder with room
+    /// first, so the pools changed since.
     fn queues_alone(&mut self, goes: &RemoteRun, pools: &[BuilderPool], console: &mut Console) -> bool {
         let id = goes.builder.id.as_deref();
         if pools.is_empty() || drain::hold_stood(&self.root.path, id, console, &mut drain::ProbeSaid::default()) {

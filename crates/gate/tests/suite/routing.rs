@@ -8352,32 +8352,34 @@ fn a_full_builder_whose_holder_overran_loses_to_a_free_one() {
 }
 
 #[test]
-fn a_run_whose_busy_pick_scores_best_waits_on_the_pick_with_a_free_builder_beside_it() {
+fn a_run_whose_best_scoring_builder_is_busy_goes_to_the_free_builder_at_once() {
     let case = balance_case("routing-busy-pick");
-    // The first builder's runs take 10 s and host's 1000 s: even behind its holder, the first builder finishes first.
+    // The first builder's runs take 10 s and host's 1000 s: a full builder gives way to one with room all the same.
     seed_both(&case, 10.0, 1000.0);
+    plant_worktree_record(&case, &[SLOT_FIRST, HOST]);
     let go = case.folder().join("go");
     let holder = several_pool_holder(&case, "holder.log", r".\tool.exe", &["--builder", SLOT_FIRST], &go);
     let call = case.folder().join("call.json");
     let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
-    let mut waiter = case.start(&routed_words("waiter.log", &steps, &[], &[r".\tool.exe", "out", "ran there"]));
-    let pid = waiter.id();
-
-    let waiting = format!("gate: waiting for a remote slot on {SLOT_FIRST} (");
-    waiter.wait_for_stderr_while_running("the run waits on the first builder", |stderr| stderr.contains(&waiting));
-    let text = ticket_text(&case, pid);
+    // A run that waited would give up after 1 ms and journal its fallback.
+    let waits = ["--test-remote-wait-ms", "1"];
+    let run = case.start(&routed_words("run.log", &steps, &waits, &[r".\tool.exe", "out", "ran there"]));
+    let pid = run.id();
+    let outcome = run.finish();
     let_go(&go);
-    let outcome = waiter.finish();
     assert_eq!(holder.finish().code, Some(0));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert!(!text.contains("alsoPools"), "the pick's pool alone: {text}");
-    let ticket: Value = serde_json::from_str(&text).expect("the ticket is JSON");
-    assert_eq!(ticket["pool"], json!(gate_router::builder_id(SLOT_FIRST)), "{ticket}");
     let own = own(&case, pid);
     assert_eq!(names(&own), ["queue", "take", "release"], "{own:#?}");
-    assert_eq!(took_on(&case, pid), [SLOT_FIRST], "{outcome:?}");
-    assert_eq!(recorded(&call)["host"], SLOT_FIRST, "the pick ran the command");
+    assert_eq!(took_on(&case, pid), [HOST], "{outcome:?}");
+    assert_eq!(recorded(&call)["host"], HOST, "the free builder ran the command");
+    assert!(!outcome.stderr.contains("gate: waiting for a remote slot"), "{outcome:?}");
+    assert_eq!(
+        balanced_lines(&outcome),
+        [format!("gate: balanced to {HOST}: about 17 min, 1 free ({SLOT_FIRST} about 10 s, full)")],
+        "no wait is in either score: {outcome:?}"
+    );
 }
 
 #[test]

@@ -595,8 +595,8 @@ pub trait Facts {
 
     /// What the PC knows of each of `builders` for the command `words`, rewritten for Windows, of the worktree at
     /// `place` ([`BuilderFigures`]): one entry per builder, in the order given, which [`balance::ranked_with_first`]
-    /// ranks, a builder first for the command with a free slot ahead, then score order, the top builder's last free slots
-    /// spared for a builder with room; `None` when these facts read no
+    /// ranks, a builder first for the command with a free slot ahead, then those with room before the full ones, each in
+    /// score order, the top builder's last free slots spared for a builder with room; `None` when these facts read no
     /// figures, which keeps the builders in file order, those first for the command ahead, and the run without a balanced pick
     /// ([`RemoteRun::balanced`]). Asked once per decision, with every builder one of whose own patterns matches the
     /// command, of a matched command whose worktree opened and that its `.gate/local.toml` does not keep here, only when
@@ -609,8 +609,17 @@ pub trait Facts {
     /// otherwise, and when these facts read no durations. Asked once per decision, only of a light gate's matched
     /// command that its `.gate/local.toml` does not keep here, before the builders' figures; a `Some` is compared with
     /// the expected finish of the builder the steer-offs choose, or of a lower-scoring best learned one when that one has
-    /// no duration of its own and two or more have one ([`balance::faster_here`]).
+    /// no duration of its own and two or more have one, plus the line's wait when every builder is full
+    /// ([`Facts::line_wait`], [`balance::faster_here`]).
     fn local_p50(&self, place: &Place, words: &[String]) -> Option<f64>;
+
+    /// The expected wait, in seconds, non-negative and finite, of a run that takes the first slot to free on any of
+    /// `builders`, in one line for all of them, and holds a slot for `duration` seconds, its learned duration on the
+    /// builder it is compared with, `None` when it has none there. Asked after the builders' figures, at most once per
+    /// decision, only to compare a light run's learned local p50 ([`Facts::local_p50`]), with every scored builder the
+    /// run may still go to once the steer-offs are done, and only when each of them is full
+    /// ([`BuilderFigures::free_slots`]) and a builder has a duration.
+    fn line_wait(&self, builders: &[&Builder], duration: Option<f64>) -> f64;
 }
 
 /// The id of an open folder: its volume's serial number and its 128-bit file id. Two handles give one id only when they
@@ -877,9 +886,10 @@ pub enum LocalReason {
     /// ([`Inputs::local_parent`]).
     LocalParent { reason: String },
     /// A light gate's command is proven faster here ([`balance::faster_here`]): its learned local p50, `here_tenths`,
-    /// is under the share of the expected finish, `there_tenths`, of `builder`; both in whole tenths of a second
-    /// ([`balance::tenths`]). `builder` is the builder the run would go to once the steer-offs chose it, or, when that one
-    /// has no duration of its own, two or more builders have one and the best of those scores lower, that best one.
+    /// is under the share of `there_tenths`, the expected finish of `builder` plus the wait for a slot when every builder
+    /// the run may go to is full ([`Facts::line_wait`]); both in whole tenths of a second ([`balance::tenths`]).
+    /// `builder` is the builder the run would go to once the steer-offs chose it, or, when that one has no duration of
+    /// its own, two or more builders have one and the best of those scores lower, that best one.
     FasterHere { here_tenths: u64, builder: String, there_tenths: u64 },
     /// The routing file at `path` is there but cannot be used, for `reason`.
     Ignored { path: PathBuf, reason: String },
@@ -1099,9 +1109,9 @@ pub enum Declared {
 )]
 pub struct RemoteRun {
     /// The builder this run goes to: the command's pick, the first builder listing the repo with a pattern that matches
-    /// (each `builders` entry, then `host`), a builder first for the command with a free slot or a trial ahead, then in
-    /// score order, the top builder's last free slots spared for a builder with room ([`balance::ranked_with_first`]), a
-    /// held work folder and then file order breaking ties.
+    /// (each `builders` entry, then `host`), a builder first for the command with a free slot or a trial ahead, then
+    /// those with room before the full ones, each in score order, the top builder's last free slots spared for a builder
+    /// with room ([`balance::ranked_with_first`]), a held work folder and then file order breaking ties.
     pub builder: Builder,
     /// The worktree root as git gives it.
     pub root: String,
@@ -1186,19 +1196,19 @@ pub struct RemoteRun {
     /// read it.
     pub source_revision: Option<String>,
     /// The builders the run may try next when it falls back, in the order it would try them: each `builders` entry
-    /// listing the repo, then `host`, a builder first for the command with a free slot or a trial ahead, then in score
-    /// order, the top builder's last free slots spared for a builder with room ([`balance::ranked_with_first`]), a held
-    /// work folder and then file order breaking ties, minus the builder this run goes to, each one a pattern of whose own
-    /// list the command matched, held by its alias alone. A caller that falls back builds a candidate's run when it tries
-    /// it ([`later_run`]); nothing is built here.
+    /// listing the repo, then `host`, a builder first for the command with a free slot or a trial ahead, then those
+    /// with room before the full ones, each in score order, the top builder's last free slots spared for a builder with
+    /// room ([`balance::ranked_with_first`]), a held work folder and then file order breaking ties, minus the builder
+    /// this run goes to, each one a pattern of whose own list the command matched, held by its alias alone. A caller
+    /// that falls back builds a candidate's run when it tries it ([`later_run`]); nothing is built here.
     pub later: Vec<LaterCandidate>,
     /// Every builder the decision scored, when it scored two or more from figures the facts read
     /// ([`Facts::builder_figures`], [`balance::ranked_with_first`]): the builder this run goes to first, then every other
-    /// in rank order, a builder first for the command with a free slot or a trial ahead, then score order, the top
-    /// builder's last free slots spared for a builder with room ([`balance::ranked_with_first`]), each with its score and
-    /// figures. `None` for a run pinned with `--builder`, a command only one builder may run, a decision whose facts read
-    /// no figures (a light run's reroute by a critical request, `gate warm`), and a later candidate's run
-    /// ([`later_run`]).
+    /// in rank order, a builder first for the command with a free slot or a trial ahead, then those with room before the
+    /// full ones, each in score order, the top builder's last free slots spared for a builder with room
+    /// ([`balance::ranked_with_first`]), each with its score and figures. `None` for a run pinned with `--builder`, a
+    /// command only one builder may run, a decision whose facts read no figures (a light run's reroute by a critical
+    /// request, `gate warm`), and a later candidate's run ([`later_run`]).
     pub balanced: Option<Balanced>,
     /// The cross build the macOS builder runs after the passing command, so its outputs come back built for Windows:
     /// set only for a direct `dotnet build`, or `dotnet test` without `--no-build`, of a repo the builder's entry
@@ -2458,8 +2468,8 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
         let (builder, pattern) = steer_off_macos((config, &ranked.order), &opened, &sent.words, facts, (first, &found_for_steer))?;
         let unix = slashed(&builder, &opened, words, &drives, facts);
         let (builder, pattern, unix) = steer_off_backslashes(&ranked.order, (builder, pattern, unix))?;
-        let (Scored { order, balanced, scores }, (builder, pattern)) = rerank::after_steer_off(ranked, picked_os, (builder, pattern));
-        let (later, balanced) = finish_pick(&order, scores.as_ref(), balanced, local_p50, &builder)?;
+        let (ranked, (builder, pattern)) = rerank::after_steer_off(ranked, picked_os, (builder, pattern));
+        let (later, balanced) = finish_pick(ranked, local_p50, &builder, facts)?;
         let kept = Kept {
             builder,
             pattern,
@@ -2477,20 +2487,19 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
 
 /// The steps every pick ends with once its builder is final ([`matched`]): a light run proven faster here than on
 /// `builder` stays here saying so ([`proven_faster_here`]), compared only now so a builder a steer-off turned away
-/// never sets the finish a light run must beat; else the builders after it in the score `order`
+/// never sets the finish a light run must beat; else the builders after it in the order `ranked` puts them
 /// ([`later_candidates`]) and the scored builders with it first ([`picked_first`]).
 fn finish_pick(
-    order: &[(Builder, String)],
-    scores: Option<&Scores>,
-    balanced: Option<Balanced>,
+    ranked: Scored,
     local_p50: Option<f64>,
     builder: &Builder,
+    facts: &dyn Facts,
 ) -> Result<(Vec<LaterCandidate>, Option<Balanced>), Here> {
-    if let Some(reason) = proven_faster_here(local_p50, scores, builder) {
+    if let Some(reason) = proven_faster_here(local_p50, &ranked, builder, facts) {
         return Err(Some(reason));
     }
-    let later = later_candidates(order, builder);
-    Ok((later, balanced.map(|balanced| picked_first(balanced, builder))))
+    let later = later_candidates(&ranked.order, builder);
+    Ok((later, ranked.balanced.map(|balanced| picked_first(balanced, builder))))
 }
 
 /// A builder the pipeline kept for the command, once its steer-off rules let it run it.
@@ -3670,9 +3679,10 @@ fn why_skipped(here: Here) -> String {
     here.map_or_else(|| "the routing decision would now run it here".to_owned(), |reason| reason.reason())
 }
 
-/// The builders the run may try next after the `chosen` one, in the order it would try them: the decision's score
-/// `order` ([`scored`]), a free first builder or a trial ahead, the top builder's last free slots spared for a builder
-/// with room and ties broken as [`balance::ranked_with_first`] ranks them, minus the chosen builder. No fact is asked.
+/// The builders the run may try next after the `chosen` one, in the order it would try them: the decision's
+/// `order` ([`scored`]), a free first builder or a trial ahead, then those with room before the full ones, the top
+/// builder's last free slots spared for a builder with room and ties broken as [`balance::ranked_with_first`] ranks
+/// them, minus the chosen builder. No fact is asked.
 fn later_candidates(order: &[(Builder, String)], chosen: &Builder) -> Vec<LaterCandidate> {
     order
         .iter()
@@ -4491,7 +4501,7 @@ fn in_rank_order(routes: Vec<(Builder, String)>, ranking: &balance::Ranking) -> 
 struct Scored {
     /// The builders, best first.
     order: Vec<(Builder, String)>,
-    /// Each scored builder in score order, when two or more were scored from figures the facts read; `None` otherwise.
+    /// Each scored builder in that order, when two or more were scored from figures the facts read; `None` otherwise.
     balanced: Option<Balanced>,
     /// Every builder's score, when the facts read figures for them; `None` when nothing was scored.
     scores: Option<Scores>,
@@ -4512,23 +4522,52 @@ struct Scores {
     ranking: balance::Ranking,
 }
 
+impl Scores {
+    /// Whether the run may still go to the builder at `index`, no steer-off having left it out.
+    fn left_in(&self, index: usize) -> bool {
+        self.left_out.get(index) != Some(&true)
+    }
+}
+
 /// Why a light run whose learned local p50 is `local_p50` runs here: proven faster here than on the builder
-/// [`rerank::compared_with`] names for `chosen`, the builder the steer-offs left it, by that builder's score
-/// ([`balance::faster_here`]). `None`, so the run routes, without a p50 or `scores`, and when the p50 is no proof.
-fn proven_faster_here(local_p50: Option<f64>, scores: Option<&Scores>, chosen: &Builder) -> Option<LocalReason> {
-    let (here, scores) = (local_p50?, scores?);
+/// [`rerank::compared_with`] names for `chosen`, the builder the steer-offs left it, by that builder's score and the
+/// line's wait ([`line_wait`], [`balance::faster_here`]). `None`, so the run routes, without a p50 or scores, and when the
+/// p50 is no proof.
+fn proven_faster_here(local_p50: Option<f64>, ranked: &Scored, chosen: &Builder, facts: &dyn Facts) -> Option<LocalReason> {
+    let (here, scores) = (local_p50?, ranked.scores.as_ref()?);
     let index = scores.aliases.iter().position(|alias| *alias == chosen.alias)?;
     let index = rerank::compared_with(scores, index);
-    let rank = balance::faster_here(here, &scores.ranking, index)?;
+    let wait = line_wait(&ranked.order, scores, index, facts);
+    let rank = balance::faster_here(here, &scores.ranking, index, wait)?;
     Some(LocalReason::FasterHere {
         here_tenths: balance::tenths(here),
         builder: scores.aliases[index].clone(),
-        there_tenths: balance::tenths(rank.seconds),
+        there_tenths: balance::tenths(rank.seconds + wait),
     })
 }
 
+/// The seconds the run would wait in one line for a slot of any builder of `order` it may still go to
+/// ([`Scores::left_in`]): 0, nothing asked, when one of them has room or no builder has a duration to compare; else as
+/// the facts say it ([`Facts::line_wait`]) for the run's duration on the builder at `compared`.
+fn line_wait(order: &[(Builder, String)], scores: &Scores, compared: usize, facts: &dyn Facts) -> f64 {
+    let left_in: Vec<usize> = (0..scores.figures.len()).filter(|&index| scores.left_in(index)).collect();
+    if !scores.ranking.has_duration || left_in.iter().any(|&index| scores.figures[index].free_slots > 0) {
+        return 0.0;
+    }
+    let builders: Vec<&Builder> = left_in
+        .iter()
+        .filter_map(|&index| {
+            order
+                .iter()
+                .map(|(builder, _)| builder)
+                .find(|builder| builder.alias == scores.aliases[index])
+        })
+        .collect();
+    facts.line_wait(&builders, scores.figures[compared].duration)
+}
+
 /// The scored builders as the run that goes to `chosen` tells them ([`RemoteRun::balanced`]): the chosen builder first,
-/// then every other in score order. The chosen builder is never said spared ([`balance::BalancedEntry::spared`]), as the run
+/// then every other in rank order. The chosen builder is never said spared ([`balance::BalancedEntry::spared`]), as the run
 /// takes its slot after all, and no other is said a trial ([`balance::BalancedEntry::trial`]), as a run tries nothing on a builder
 /// it does not go to.
 fn picked_first(mut balanced: Balanced, chosen: &Builder) -> Balanced {

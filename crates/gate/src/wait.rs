@@ -1318,20 +1318,27 @@ fn live_ahead(root: &Path, others: &[Ticket], pool: Pool, order: (u64, u32), sur
 /// How many of the live tickets `others` wait ahead of a gate at the place `order` in the queue of `pool`
 /// ([`queued_ahead`]), a ticket whose gate is among `holders`, the gates a live claim names, left out.
 fn unheld_ahead(others: &[Ticket], pool: Pool, order: (u64, u32), holders: &HashSet<(u32, u64)>) -> usize {
+    unheld_gates_ahead(others, pool, order, holders).count()
+}
+
+/// The pid and start of the gate of each ticket [`unheld_ahead`] counts, which name one ticket.
+fn unheld_gates_ahead(others: &[Ticket], pool: Pool, order: (u64, u32), holders: &HashSet<(u32, u64)>) -> impl Iterator<Item = (u32, u64)> {
     others
         .iter()
-        .filter(|ticket| queued_ahead(ticket, pool, order) && !holders.contains(&(ticket.pid, ticket.start_ms)))
-        .count()
+        .filter(move |ticket| queued_ahead(ticket, pool, order))
+        .map(|ticket| (ticket.pid, ticket.start_ms))
+        .filter(|gate| !holders.contains(gate))
 }
 
 /// What this PC knows now of a builder's remote pool, read as the wait reads it and with nothing taken: how many of its
-/// slots are free, how many live tickets wait for it, and how fast its busy slots are expected to free.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// slots are free, which live tickets wait for it, and how fast its busy slots are expected to free.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PoolNow {
     /// The slots no gate has open; a slot that cannot be probed is not free.
     pub free: u32,
-    /// The live tickets of the pool, every one ahead of a run arriving now.
-    pub ahead: usize,
+    /// The live tickets of the pool, each by its gate's pid and start, every one ahead of a run arriving now. A ticket that
+    /// lists several pools is in each of them.
+    pub ahead: HashSet<(u32, u64)>,
     /// The releases a second expected of the busy slots together ([`release_rate`]), 0 for a pool with none busy;
     /// `None` when a slot cannot be probed, or a slot is busy and the claims cannot be read.
     pub release_rate: Option<f64>,
@@ -1341,7 +1348,12 @@ impl PoolNow {
     /// Whether a run arriving now may take a slot of the pool at once: more of its slots are free than live tickets
     /// wait ahead in it.
     pub(crate) fn has_room(&self) -> bool {
-        usize::try_from(self.free).unwrap_or(usize::MAX) > self.ahead
+        self.room() > 0
+    }
+
+    /// The slots of the pool left for a run arriving now: the free ones less the live tickets ahead in it, never below 0.
+    pub(crate) fn room(&self) -> u32 {
+        self.free.saturating_sub(u32::try_from(self.ahead.len()).unwrap_or(u32::MAX))
     }
 }
 
@@ -1373,7 +1385,7 @@ pub(crate) fn pools_now(root: &ResolvedRoot, builders: &[BuilderPool], survey: &
             let pool = Pool::Remote(*builder);
             PoolNow {
                 free: u32::try_from(slots_where(&probe, false)).unwrap_or(u32::MAX),
-                ahead: unheld_ahead(&tickets, pool, (u64::MAX, u32::MAX), &holders),
+                ahead: unheld_gates_ahead(&tickets, pool, (u64::MAX, u32::MAX), &holders).collect(),
                 release_rate: release_rate(pool, &probe, claims.as_deref(), now),
             }
         })
@@ -1412,25 +1424,30 @@ fn expected_hold(claim: Option<&Claim>, now: Timestamp) -> f64 {
     p50.max(elapsed).max(SHORTEST_HOLD_SECONDS)
 }
 
-/// The expected wait, in seconds, for a slot of the pool `now` describes, by a run whose learned duration there is
-/// `duration`: 0 while more slots are free than tickets wait ahead; else the releases the run needs, one for each
-/// ticket ahead and one for itself less the free slots, over the pool's releases a second: its busy slots'
-/// ([`PoolNow::release_rate`]) and one per `duration` for each free slot, [`UNKNOWN_RUN_SECONDS`] when there is none.
-/// A pool whose release rate is unknown, or that releases nothing, waits [`REMOTE_LIMIT`], the longest the run waits
-/// before it moves on, so it never scores as free. Always finite and non-negative.
-pub(crate) fn queue_wait(now: &PoolNow, duration: Option<f64>) -> f64 {
-    if now.has_room() {
+/// The expected wait, in seconds, of a run that waits in one line for every pool of `pools` and takes the first slot to
+/// free in any, its learned duration `duration`: 0 while one of them has room ([`PoolNow::has_room`]); else the releases
+/// the run needs, one for each ticket ahead, a ticket in several of the pools counted once, and one for itself less the
+/// free slots of them all, over the pools' releases a second together: their busy slots' ([`PoolNow::release_rate`]) and
+/// one per `duration` for each free slot, [`UNKNOWN_RUN_SECONDS`] when there is none. With a pool whose release rate is
+/// unknown, or pools that release nothing, it is [`REMOTE_LIMIT`], the longest the run waits before it moves on, so they
+/// never read as free. Always finite and non-negative.
+pub(crate) fn line_wait(pools: &[PoolNow], duration: Option<f64>) -> f64 {
+    if pools.iter().any(PoolNow::has_room) {
         return 0.0;
     }
     let limit = REMOTE_LIMIT.as_secs_f64();
-    let Some(busy_rate) = now.release_rate else { return limit };
+    let Some(busy_rate) = pools.iter().map(|pool| pool.release_rate).sum::<Option<f64>>() else {
+        return limit;
+    };
+    let free: f64 = pools.iter().map(|pool| f64::from(pool.free)).sum();
     let hold = duration.unwrap_or(UNKNOWN_RUN_SECONDS).max(SHORTEST_HOLD_SECONDS);
-    let rate = busy_rate + f64::from(now.free) / hold;
+    let rate = busy_rate + free / hold;
     if rate <= 0.0 {
         return limit;
     }
-    let ahead = u32::try_from(now.ahead).unwrap_or(u32::MAX);
-    (f64::from(ahead) + 1.0 - f64::from(now.free)) / rate
+    let tickets: HashSet<&(u32, u64)> = pools.iter().flat_map(|pool| &pool.ahead).collect();
+    let ahead = u32::try_from(tickets.len()).unwrap_or(u32::MAX);
+    ((f64::from(ahead) + 1.0 - free) / rate).max(0.0)
 }
 
 /// Whether `ticket` waits ahead of a gate at the place `order` in the queue of `pool`: of the pool's ticket kind,
@@ -1998,6 +2015,7 @@ mod tests {
 
     use std::collections::HashSet;
     use std::fs;
+    use std::ops::Range;
     use std::time::{Duration, Instant};
 
     use gate_state::v1::ClaimKind;
@@ -2008,7 +2026,7 @@ mod tests {
     use super::scratch::{Holder, Scratch, holding, request};
     use super::{
         Arrival, Barrier, Beside, Host, LendFacts, Wait, Waited, Which, barrier, beside_cap, beside_of, beside_place, beside_room, first_heartbeat,
-        held_back, holder_eta, kept_ahead, lends, licensing, light_barrier, may_take, passed_line, pool_eta, probe_pool, queue_wait, queued_ahead,
+        held_back, holder_eta, kept_ahead, lends, licensing, light_barrier, line_wait, may_take, passed_line, pool_eta, probe_pool, queued_ahead,
         release_rate, slot_range, spare_left, took_line,
     };
     use crate::console::Console;
@@ -2058,16 +2076,93 @@ mod tests {
     fn an_idle_pool_with_one_ticket_ahead_waits_one_duration() {
         let idle = PoolNow {
             free: 1,
-            ahead: 1,
+            ahead: gates(0..1),
             // Its one slot was probed free, and no claim could be read: there is no holder to wait for.
             release_rate: release_rate(Pool::Local(SlotKind::Heavy), &vec![Some(false)], None, now()),
         };
 
         assert!(
-            (queue_wait(&idle, Some(90.0)) - 90.0).abs() < f64::EPSILON,
+            (line_wait(std::slice::from_ref(&idle), Some(90.0)) - 90.0).abs() < f64::EPSILON,
             "no holder to wait for, then one run's duration: {}",
-            queue_wait(&idle, Some(90.0))
+            line_wait(&[idle], Some(90.0))
         );
+    }
+
+    /// The gates of the pids `pids`, as the tickets of a pool.
+    fn gates(pids: Range<u32>) -> HashSet<(u32, u64)> {
+        pids.map(|pid| (pid, 7)).collect()
+    }
+
+    #[test]
+    fn a_line_for_two_pools_counts_a_ticket_in_both_once() {
+        let pool = |ahead: Range<u32>, hold: f64| PoolNow {
+            free: 0,
+            ahead: gates(ahead),
+            release_rate: Some(1.0 / hold),
+        };
+        assert_waits(&[
+            (
+                "pids 1 and 2, then 2 and 3: three tickets and the run",
+                line_wait(&[pool(1..3, 100.0), pool(2..4, 50.0)], Some(5.0)),
+                4.0 / (1.0 / 100.0 + 1.0 / 50.0),
+            ),
+            (
+                "no ticket: the first release of either",
+                line_wait(&[pool(0..0, 100.0), pool(0..0, 50.0)], Some(5.0)),
+                1.0 / (1.0 / 100.0 + 1.0 / 50.0),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_line_for_two_pools_takes_the_free_slots_of_either_off_its_tickets() {
+        let pool = |free: u32, ahead: Range<u32>, release_rate: f64| PoolNow {
+            free,
+            ahead: gates(ahead),
+            release_rate: Some(release_rate),
+        };
+        assert_waits(&[
+            (
+                "one free slot for two tickets and the run, released once a 50 s run",
+                line_wait(&[pool(1, 1..2, 0.0), pool(0, 2..3, 1.0 / 100.0)], Some(50.0)),
+                2.0 / (1.0 / 100.0 + 1.0 / 50.0),
+            ),
+            (
+                "the same, no duration known",
+                line_wait(&[pool(1, 1..2, 0.0), pool(0, 2..3, 1.0 / 100.0)], None),
+                2.0 / (1.0 / 100.0 + 1.0 / 60.0),
+            ),
+            (
+                "one ticket for a free slot of each",
+                line_wait(&[pool(1, 1..2, 0.0), pool(1, 1..2, 0.0)], Some(50.0)),
+                0.0,
+            ),
+            (
+                "more free slots than the two tickets in both",
+                line_wait(&[pool(2, 1..3, 0.0), pool(2, 1..3, 0.0)], Some(50.0)),
+                0.0,
+            ),
+            (
+                "room in one, tickets in the other",
+                line_wait(&[pool(2, 1..2, 0.0), pool(0, 2..9, 1.0)], Some(50.0)),
+                0.0,
+            ),
+        ]);
+        assert_eq!(pool(3, 1..2, 0.0).room(), 2, "the free slots less the ticket ahead");
+        assert_eq!(pool(1, 1..3, 0.0).room(), 0, "never below 0");
+    }
+
+    #[test]
+    fn a_line_with_an_unknown_pool_or_no_release_waits_the_remote_limit() {
+        let pool = |release_rate: Option<f64>| PoolNow {
+            free: 0,
+            ahead: gates(0..0),
+            release_rate,
+        };
+        assert_waits(&[
+            ("one of two unknown", line_wait(&[pool(Some(1.0)), pool(None)], Some(5.0)), 300.0),
+            ("none releases", line_wait(&[pool(Some(0.0)), pool(Some(0.0))], Some(5.0)), 300.0),
+        ]);
     }
 
     /// The fixed moment the ETA cases count from.
@@ -2095,7 +2190,7 @@ mod tests {
 
     /// The queue wait of the local heavy pool of `slots`, with `ahead` tickets waiting, for a run of `duration`; the
     /// claims cannot be read when `readable` is false.
-    fn wait_of(slots: &[Held], ahead: usize, duration: Option<f64>, readable: bool) -> f64 {
+    fn wait_of(slots: &[Held], ahead: u32, duration: Option<f64>, readable: bool) -> f64 {
         let pool = Pool::Local(SlotKind::Heavy);
         let probe = slots
             .iter()
@@ -2116,10 +2211,10 @@ mod tests {
         let free = slots.iter().filter(|slot| matches!(slot, Held::Free)).count();
         let pool_now = PoolNow {
             free: u32::try_from(free).expect("a few slots"),
-            ahead,
+            ahead: gates(0..ahead),
             release_rate: release_rate(pool, &probe, readable.then_some(claims.as_slice()), now()),
         };
-        queue_wait(&pool_now, duration)
+        line_wait(&[pool_now], duration)
     }
 
     fn assert_waits(cases: &[(&str, f64, f64)]) {

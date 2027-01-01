@@ -194,6 +194,10 @@ pub struct FakeFacts {
     pub figures: Vec<(String, BuilderFigures)>,
     /// How many times the builders' figures were asked, kept apart from [`FakeFacts::asked`].
     pub figures_asked: Cell<usize>,
+    /// The wait the line of full builders is said to have, in seconds; 0 unless a case sets it.
+    pub line_wait: f64,
+    /// Each ask of that wait: the builders it was asked of and the run's duration, kept apart from [`FakeFacts::asked`].
+    pub line_wait_asked: RefCell<Vec<(Vec<String>, Option<f64>)>>,
     /// The command's learned local p50 as proof needs it; `None`, no proof, unless a case sets it.
     pub local_p50: Option<f64>,
     /// How many times the local p50 was asked, kept apart from [`FakeFacts::asked`].
@@ -261,6 +265,8 @@ impl FakeFacts {
             sets_configuration: false,
             figures: Vec::new(),
             figures_asked: Cell::new(0),
+            line_wait: 0.0,
+            line_wait_asked: RefCell::new(Vec::new()),
             local_p50: None,
             local_p50_asked: Cell::new(0),
             commit_stage: false,
@@ -556,6 +562,12 @@ impl Facts for FakeFacts {
     fn local_p50(&self, _place: &Place, _words: &[String]) -> Option<f64> {
         self.local_p50_asked.set(self.local_p50_asked.get() + 1);
         self.local_p50
+    }
+
+    fn line_wait(&self, builders: &[&Builder], duration: Option<f64>) -> f64 {
+        let aliases = builders.iter().map(|builder| builder.alias.clone()).collect();
+        self.line_wait_asked.borrow_mut().push((aliases, duration));
+        self.line_wait
     }
 }
 

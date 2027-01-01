@@ -59,17 +59,17 @@ pub(super) fn after_steer_off(ranked: Scored, picked_os: BuilderOs, kept: (Build
 /// The index, among the figures of `scores`, of the builder whose expected finish a light run that goes to the builder at
 /// `chosen` must beat: that one, but for one without a duration of its own while two or more builders have one, then
 /// whichever scores lower of it and the best builder with a duration that is not left out, it on a tie and when none is
-/// left in. So a learned builder's queue wait or cold penalty, which the run would not pay, never keeps it here.
+/// left in. So a learned builder's cold penalty, which the run would not pay, never keeps it here. The wait for a slot is in
+/// neither score, as the one line of every builder is waited in alike.
 pub(super) fn compared_with(scores: &Scores, chosen: usize) -> usize {
     let learned = |index: usize| scores.figures[index].duration.is_some();
     if learned(chosen) || (0..scores.figures.len()).filter(|&index| learned(index)).count() < 2 {
         return chosen;
     }
-    let left_in = |index: usize| scores.left_out.get(index) != Some(&true);
     let ranks = &scores.ranking.ranks;
     let best = ranks
         .iter()
-        .filter(|rank| learned(rank.index) && left_in(rank.index))
+        .filter(|rank| learned(rank.index) && scores.left_in(rank.index))
         .min_by(|left, right| left.seconds.total_cmp(&right.seconds));
     let own = ranks.iter().find(|rank| rank.index == chosen);
     match (best, own) {

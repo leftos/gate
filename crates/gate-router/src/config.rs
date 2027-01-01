@@ -625,7 +625,7 @@ impl Config {
 
     /// The patterns `builder`'s own `first` gives `repo`: its `builders` entry's `first`, routed or not, or the top-level
     /// `first` for `host`; `None` when that listing does not name the repo, and for a `hosts` entry, which lists none. A
-    /// command one of them matches ranks the builder before every other while its queue wait is zero; it never makes the
+    /// command one of them matches ranks the builder before every other while it has room for the run; it never makes the
     /// builder a candidate, which only `repos` does.
     #[must_use]
     pub fn first_patterns(&self, builder: &Builder, repo: &str) -> Option<&[Pattern]> {

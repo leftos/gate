@@ -10,7 +10,7 @@
 //! read ([`env`]), of the commands that stay on this PC ([`local`]), of the paths whose change keeps a run off a
 //! macOS builder ([`windows`]) of the folders the box's clear after an interrupted command spares ([`spare`]) and of the
 //! input globs a routed run sends ([`routing_file`]).
-//! The order a run tries the builders able to run it in is the earliest expected finish first ([`balance`]).
+//! The order a run tries the builders able to run it in is a builder with room first, then the earliest expected finish ([`balance`]).
 //!
 //! The crate is pure: it reads no file, runs no git or other process and reads no environment or clock. The decision
 //! asks the caller for each fact it needs through [`Facts`], and only at the rule that needs it, so it builds and tests

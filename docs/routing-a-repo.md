@@ -20,7 +20,7 @@ Every repo that runs heavy gates is in scope, and every heavy command family in 
 
   A reason that work can remove does not keep a family local. It is a blocker to book. Examples: a tool or SDK the builder lacks, a window or GL the desktop route can serve, a `--local` whose recorded reason shows a routing gap, an outputs list that would need to grow (a routed `dotnet build`'s own project bin needs no entry: it comes back with the repo's list). A command that writes tracked files (a generated cache, a data file, committed screenshots) needs no `outputs` entry either: tracked files come back by the sync-back, and an outputs glob over them only adds manifest cost. Its trial checks that the routed run writes the same bytes as a local one, since a tool that reads this PC's own installs (a config folder, a user profile) can write different ones on the builder.
 
-Coverage is judged from the journal's history of gated commands per repo, not from the commands guessed to matter. A light-slot run routes by the same entries, and stays here when it is provably faster here (its learned local p50 under 0.8 times the chosen builder's expected finish), so a repo's short light checks need an entry only when they should run on a builder.
+Coverage is judged from the journal's history of gated commands per repo, not from the commands guessed to matter. A light-slot run routes by the same entries, and stays here when it is provably faster here (its learned local p50 under 0.8 times the chosen builder's expected finish, plus the wait for a slot when every builder is full), so a repo's short light checks need an entry only when they should run on a builder.
 
 A caller never adds `--local` (`-Local`) to a gate unless that command has been tried routed and failed, or gate refused it as too long to run here and only this PC can run it. After a failed routed run it reruns locally only what failed and always reports the failure to the gate repo's inbox with the command, the gate's lines and the log path.
 
@@ -637,7 +637,9 @@ Blender is not on the builder's `PATH`: each builder holds its installs side by 
 - **The path.** Name an `[env]` variable the job's wrapper reads, `BLENDER_EXE = "blender"`, in place of a Windows path: the box sets it to the chosen install's executable (`blender.exe` on Windows, `Blender.app/Contents/MacOS/Blender` on the Mac), so one tracked wrapper runs on both. A PC path outside the worktree, as an install's is, passed with `--env` is not rewritten for the builder.
 - **The config.** Copy the PC's Blender config to each builder as the Builder setup steps say. A job run with `--factory-startup` reads none of it.
 - **The GPU.** A Mac job that wants the GPU lists `METAL` among its Cycles devices.
-- **Mac first.** List the job's pattern on both builders with `gate remote add repos <repo> "<pattern>" --builder <host>` (and the Windows builder's own `repos`), then rank the Mac first with `gate remote add first <repo> "<pattern>" --builder <host>`, `<host>` being the Mac's alias. A free Mac then takes the job ahead of a warmer or faster Windows builder, and Windows takes it when the Mac is down, full or lacks the pinned Blender. A Mac with no free slot ranks by score like any builder.
+- **Mac first.** List the job's pattern on both builders with `gate remote add repos <repo> "<pattern>" --builder <host>` (and the Windows builder's own `repos`), then rank the Mac first with `gate remote add first <repo> "<pattern>" --builder <host>`, `<host>` being the Mac's alias. A free Mac then takes the job ahead of a warmer or faster Windows builder, and Windows takes it when the Mac is down, full or lacks the pinned Blender.
+
+  A Mac with no free slot ranks like any full builder, after every builder with room.
 
 ## Build files that read back as zeros
 

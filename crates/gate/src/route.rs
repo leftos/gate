@@ -41,6 +41,7 @@ use crate::remote::inputs::{EXCLUDED, nested_folder, relative};
 use crate::remote::{self, git, siblings};
 use crate::resolve::{self, Environment, ResolvedRoot};
 use crate::slots::{BuilderPool, Survey, ThisGate};
+use crate::wait::PoolNow;
 use crate::{durations, wait, warm, worktree_record};
 use gate_inputs::names::PATH_DEPTH_LIMIT;
 use gate_state::{DurationStore, JournalEvent, v1};
@@ -1659,6 +1660,9 @@ pub(crate) struct FigureReader<'a> {
     /// The histories of `command` here and on every builder, as this reader's first read of the durations store found them,
     /// kept for every later ask of the decision; `None` when the store is missing, not current or cannot be read.
     store: OnceCell<Option<DurationStore>>,
+    /// Each builder's remote pool by the builder's alias, as the decision's read of the figures found it
+    /// ([`FigureReader::figures`]), which the line's wait is told from ([`FigureReader::line_wait`]); empty before it.
+    pools: RefCell<Vec<(String, PoolNow)>>,
 }
 
 impl<'a> FigureReader<'a> {
@@ -1694,6 +1698,7 @@ impl<'a> FigureReader<'a> {
             command: gate.journal_identity().ok().map(|identity| identity.command),
             critical: matches!(request.slot, Slot::Critical),
             store: OnceCell::new(),
+            pools: RefCell::new(Vec::new()),
         }
     }
 
@@ -1716,13 +1721,13 @@ impl<'a> FigureReader<'a> {
         }
     }
 
-    /// The figures of each of `builders`, in order, for the run of the worktree at `place`: the free slots
-    /// of each builder's remote pool on this PC and the wait for one, read now ([`wait::pools_now`], every pool probed
-    /// before the other gates' tickets and claims are read once for all of them, and [`wait::queue_wait`]), the run's
-    /// learned duration, cold gap and run count on it ([`durations::builder_durations`], from the decision's one read of the
-    /// store), and whether the worktree record of the run's work-folder key lists it among the builders holding a work
-    /// folder; none is listed when there is no record or it cannot be read. Each problem in reading the pools is kept
-    /// once among `notes`, for the log.
+    /// The figures of each of `builders`, in order, for the run of the worktree at `place`: the slots of
+    /// each builder's remote pool on this PC left for it, the free ones less the live tickets ahead ([`PoolNow::room`]), read
+    /// now ([`wait::pools_now`], every pool probed before the other gates' tickets and claims are read once for all of them)
+    /// and kept for the line's wait ([`FigureReader::line_wait`]), the run's learned duration, cold gap and run count
+    /// on it ([`durations::builder_durations`], from the decision's one read of the store), and whether the worktree
+    /// record of the run's work-folder key lists it among the builders holding a work folder; none is listed when there
+    /// is no record or it cannot be read. Each problem in reading the pools is kept once among `notes`, for the log.
     fn figures(&self, place: &Place, builders: &[&Builder], notes: &RefCell<Vec<String>>) -> Vec<BuilderFigures> {
         let aliases: Vec<&str> = builders.iter().map(|builder| builder.alias.as_str()).collect();
         let learned = self.learned(place, &aliases);
@@ -1733,20 +1738,35 @@ impl<'a> FigureReader<'a> {
         let pools: Vec<BuilderPool> = builders.iter().map(|builder| BuilderPool::of(builder)).collect();
         let now = wait::pools_now(self.root, &pools, &mut survey, &mut problems);
         notes.borrow_mut().extend(problems);
-        builders
+        let figures = builders
             .iter()
             .zip(learned)
-            .zip(now)
+            .zip(&now)
             .map(|((builder, learned), pool)| BuilderFigures {
-                free_slots: pool.free,
-                queue_wait: wait::queue_wait(&pool, learned.duration),
+                free_slots: pool.room(),
                 duration: learned.duration,
                 exact: learned.exact,
                 holds_folder: holding.contains(&builder.alias),
                 cold_gap: learned.cold_gap,
                 runs: learned.runs,
             })
-            .collect()
+            .collect();
+        *self.pools.borrow_mut() = builders.iter().map(|builder| builder.alias.clone()).zip(now).collect();
+        figures
+    }
+
+    /// The expected wait of the run in one line for the pools of `builders`, its learned duration `duration`
+    /// ([`wait::line_wait`]), from the pools as the decision's figures found them, so one decision judges one moment.
+    fn line_wait(&self, builders: &[&Builder], duration: Option<f64>) -> f64 {
+        let asked = |alias: &str| builders.iter().any(|builder| builder.alias == alias);
+        let pools: Vec<PoolNow> = self
+            .pools
+            .borrow()
+            .iter()
+            .filter(|(alias, _)| asked(alias))
+            .map(|(_, pool)| pool.clone())
+            .collect();
+        wait::line_wait(&pools, duration)
     }
 }
 
@@ -2659,6 +2679,15 @@ impl Facts for Machine<'_> {
         match &self.figures {
             Figures::Unread => None,
             Figures::Read(reader) => reader.local_p50(place),
+        }
+    }
+
+    /// The wait this PC expects of a line for `builders` ([`FigureReader::line_wait`]); 0 for any other machine, which reads
+    /// no figures, so no decision asks it.
+    fn line_wait(&self, builders: &[&Builder], duration: Option<f64>) -> f64 {
+        match &self.figures {
+            Figures::Unread => 0.0,
+            Figures::Read(reader) => reader.line_wait(builders, duration),
         }
     }
 }

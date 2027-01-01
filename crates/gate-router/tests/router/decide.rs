@@ -215,8 +215,8 @@ fn a_light_gate_routes_like_a_heavy_one_and_critical_or_none_ask_nothing() {
 #[test]
 fn a_light_gate_with_no_local_history_routes() {
     let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
-        .with_figures("win-2", figures(0.0, Some(100.0)))
-        .with_figures("win-3", figures(0.0, Some(50.0)));
+        .with_figures("win-2", figures(1, Some(100.0)))
+        .with_figures("win-3", figures(1, Some(50.0)));
     let run = routed(decide(&light(&words(&["dotnet", "build"])), &facts));
     assert_eq!(run.builder.alias, "win-3", "scored as a heavy run is");
     let entry = |alias: &str, tenths| BalancedEntry {
@@ -245,10 +245,10 @@ fn a_light_gate_with_a_local_p50_and_no_builder_duration_routes() {
         local_p50: Some(1.0),
         ..FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
     }
-    .with_figures("win-2", figures(0.0, None))
-    .with_figures("win-3", figures(0.0, None));
+    .with_figures("win-2", figures(1, None))
+    .with_figures("win-3", figures(1, None));
     let run = routed(decide(&light(&words(&["dotnet", "build"])), &facts));
-    assert_eq!(run.builder.alias, "win-2", "a queue wait alone is no proof, so the run routes");
+    assert_eq!(run.builder.alias, "win-2", "without a duration nothing is proven, so the run routes");
     assert_eq!(facts.local_p50_asked.get(), 1);
     assert_eq!(facts.figures_asked.get(), 1);
 }
@@ -294,7 +294,7 @@ fn a_light_command_matching_a_declared_local_pattern_runs_here_asking_no_local_p
         local_p50: Some(1.0),
         ..local_facts(&["dotnet test*"])
     }
-    .with_figures("builder-1", figures(0.0, Some(100.0)));
+    .with_figures("builder-1", figures(1, Some(100.0)));
     assert_eq!(
         local_line(&decide(&light(&words(&["dotnet", "test", "x"])), &facts)).as_deref(),
         Some("gate: not routed: .gate/local.toml keeps it here (dotnet test*)")
@@ -310,8 +310,8 @@ fn a_light_gate_proven_faster_here_stays_here_and_says_why() {
         local_p50: Some(9.0),
         ..FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
     }
-    .with_figures("win-2", figures(0.0, Some(14.0)))
-    .with_figures("win-3", figures(0.0, Some(20.0)));
+    .with_figures("win-2", figures(1, Some(14.0)))
+    .with_figures("win-3", figures(1, Some(20.0)));
     let command = words(&["dotnet", "build"]);
     let route = decide(&light(&command), &facts);
     assert_eq!(
@@ -343,7 +343,7 @@ fn a_light_gate_with_one_capable_builder_still_compares() {
         local_p50: Some(9.0),
         ..FakeFacts::with_config(routing_all())
     }
-    .with_figures("builder-1", figures(0.0, Some(14.0)));
+    .with_figures("builder-1", figures(1, Some(14.0)));
     let route = decide(&light(&command), &kept);
     assert_eq!(
         local_line(&route).as_deref(),
@@ -355,11 +355,112 @@ fn a_light_gate_with_one_capable_builder_still_compares() {
         local_p50: Some(12.0),
         ..FakeFacts::with_config(routing_all())
     }
-    .with_figures("builder-1", figures(0.0, Some(14.0)));
+    .with_figures("builder-1", figures(1, Some(14.0)));
     let run = routed(decide(&light(&command), &slower_here));
     assert_eq!(run.builder.alias, "builder-1", "12 s is not under 80% of 14 s");
     assert_eq!(run.balanced, None, "one builder alone is never balanced");
     assert_eq!(slower_here.figures_asked.get(), 1);
+}
+
+#[test]
+fn a_light_gate_with_a_builder_that_has_room_counts_no_wait() {
+    let facts_of = |p50: f64| {
+        FakeFacts {
+            local_p50: Some(p50),
+            line_wait: 100.0,
+            ..FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
+        }
+        .with_figures("win-2", figures(0, Some(5.0)))
+        .with_figures("win-3", figures(1, Some(10.0)))
+    };
+    let command = words(&["dotnet", "build"]);
+    let routes = facts_of(8.0);
+    assert_eq!(
+        routed(decide(&light(&command), &routes)).builder.alias,
+        "win-3",
+        "8 s is 80% of 10 s alone"
+    );
+    let stays = facts_of(7.9);
+    assert_eq!(decide(&light(&command), &stays), stays_faster_here(79, "win-3", 100));
+    for facts in [routes, stays] {
+        assert!(facts.line_wait_asked.borrow().is_empty(), "no wait is asked");
+    }
+}
+
+#[test]
+fn a_light_gate_with_every_builder_full_counts_the_one_wait_of_the_line() {
+    let facts_of = |p50: f64| {
+        FakeFacts {
+            local_p50: Some(p50),
+            line_wait: 5.0,
+            ..FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
+        }
+        .with_figures("win-2", figures(0, Some(20.0)))
+        .with_figures("win-3", figures(0, Some(10.0)))
+    };
+    let command = words(&["dotnet", "build"]);
+    let stays = facts_of(11.9);
+    assert_eq!(
+        decide(&light(&command), &stays),
+        stays_faster_here(119, "win-3", 150),
+        "11.9 s is under 80% of 10 s and the 5 s wait"
+    );
+    let routes = facts_of(12.0);
+    assert_eq!(
+        routed(decide(&light(&command), &routes)).builder.alias,
+        "win-3",
+        "12 s is 80% of the 15 s"
+    );
+    for facts in [stays, routes] {
+        assert_eq!(
+            *facts.line_wait_asked.borrow(),
+            [(words(&["win-2", "win-3"]), Some(10.0))],
+            "asked once of both, for the duration on the compared builder"
+        );
+    }
+}
+
+#[test]
+fn a_light_gate_steered_off_a_free_mac_asks_the_wait_of_the_builders_left() {
+    let facts = FakeFacts {
+        local_p50: Some(95.0),
+        line_wait: 30.0,
+        ..mac_best_win_3_next("dotnet test*", true)
+    };
+    assert_eq!(
+        decide(&light(&words(&["dotnet", "test", "tests/X"])), &facts),
+        stays_faster_here(950, "win-3", 1200),
+        "the Mac's free slot is none this run may take, so the 90 s and the 30 s wait are compared"
+    );
+    assert_eq!(*facts.line_wait_asked.borrow(), [(words(&["win-2", "win-3"]), Some(90.0))]);
+}
+
+#[test]
+fn a_light_gate_with_full_builders_and_no_duration_asks_no_wait() {
+    let facts = FakeFacts {
+        local_p50: Some(1.0),
+        line_wait: 100.0,
+        ..FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
+    }
+    .with_figures("win-2", figures(0, None))
+    .with_figures("win-3", figures(0, None));
+    assert_eq!(
+        routed(decide(&light(&words(&["dotnet", "build"])), &facts)).builder.alias,
+        "win-2",
+        "nothing to compare"
+    );
+    assert!(facts.line_wait_asked.borrow().is_empty(), "no wait is asked");
+}
+
+/// The route of a light gate proven faster here than on `builder`, each figure in tenths of a second.
+fn stays_faster_here(here_tenths: u64, builder: &str, there_tenths: u64) -> Route {
+    Route::Local {
+        reason: Some(LocalReason::FasterHere {
+            here_tenths,
+            builder: builder.to_owned(),
+            there_tenths,
+        }),
+    }
 }
 
 #[test]
@@ -399,7 +500,7 @@ fn a_light_pin_routes() {
         local_p50: Some(1.0),
         ..FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
     }
-    .with_figures("win-2", figures(0.0, Some(100.0)));
+    .with_figures("win-2", figures(1, Some(100.0)));
     let command = words(&["dotnet", "build"]);
     let inputs = Inputs {
         slot: Slot::Light,
@@ -1145,8 +1246,8 @@ fn a_covered_light_gate_its_uncovered_decision_finds_faster_here_says_nothing() 
         local_p50: Some(9.0),
         ..FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
     }
-    .with_figures("win-2", figures(0.0, Some(14.0)))
-    .with_figures("win-3", figures(0.0, Some(20.0)));
+    .with_figures("win-2", figures(1, Some(14.0)))
+    .with_figures("win-3", figures(1, Some(20.0)));
     let command = words(&["dotnet", "build"]);
     assert!(
         matches!(
@@ -5664,11 +5765,10 @@ fn a_single_builder_route_has_no_later_candidates() {
     assert!(run.later.is_empty(), "{:?}", later_aliases(&run));
 }
 
-/// Figures of a builder with `queue_wait` seconds to wait for a slot, its learned `duration` and a work folder held.
-pub(crate) fn figures(queue_wait: f64, duration: Option<f64>) -> BuilderFigures {
+/// Figures of a builder with `free_slots` left for the run, its learned `duration` and a work folder held.
+pub(crate) fn figures(free_slots: u32, duration: Option<f64>) -> BuilderFigures {
     BuilderFigures {
-        free_slots: u32::from(queue_wait <= 0.0),
-        queue_wait,
+        free_slots,
         duration,
         exact: duration.is_some(),
         holds_folder: true,
@@ -5684,8 +5784,8 @@ const TWO_WINDOWS: &str = r#"[{"host": "win-2", "os": "windows", "repos": {"yaat
 #[test]
 fn a_free_later_builder_is_picked_over_a_full_first_one() {
     let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
-        .with_figures("win-2", figures(60.0, None))
-        .with_figures("win-3", figures(0.0, None));
+        .with_figures("win-2", figures(0, None))
+        .with_figures("win-3", figures(1, None));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
     assert_eq!(run.builder.alias, "win-3", "the free builder starts first");
     assert_eq!(later_aliases(&run), ["win-2"]);
@@ -5694,8 +5794,8 @@ fn a_free_later_builder_is_picked_over_a_full_first_one() {
 #[test]
 fn a_faster_later_builder_is_picked() {
     let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
-        .with_figures("win-2", figures(0.0, Some(300.0)))
-        .with_figures("win-3", figures(0.0, Some(100.0)));
+        .with_figures("win-2", figures(1, Some(300.0)))
+        .with_figures("win-3", figures(1, Some(100.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
     assert_eq!(run.builder.alias, "win-3", "the faster builder finishes first");
 }
@@ -5706,9 +5806,9 @@ fn a_steered_off_best_builder_falls_to_the_next_best_score_not_the_next_in_file_
         {"host": "win-2", "os": "windows", "repos": {"yaat": ["dotnet test*"]}},
         {"host": "win-3", "os": "windows", "repos": {"yaat": ["dotnet test*"]}}]"#;
     let facts = windows_only_facts(r#"{"other": ["*"]}"#, builders, true)
-        .with_figures("mac-1", figures(0.0, Some(60.0)))
-        .with_figures("win-2", figures(120.0, Some(60.0)))
-        .with_figures("win-3", figures(30.0, Some(60.0)));
+        .with_figures("mac-1", figures(1, Some(60.0)))
+        .with_figures("win-2", figures(0, Some(180.0)))
+        .with_figures("win-3", figures(0, Some(90.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "test", "tests/X"])), &facts));
     assert_eq!(run.builder.alias, "win-3", "the Windows-only test leaves the Mac for the next best score");
     assert_eq!(later_aliases(&run), ["mac-1", "win-2"], "the walk goes on in score order");
@@ -5720,34 +5820,34 @@ fn the_later_candidates_follow_the_score_order() {
         {"host": "win-2", "os": "windows", "repos": {"yaat": ["*"]}},
         {"host": "win-3", "os": "windows", "repos": {"yaat": ["*"]}}]"#;
     let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, builders))
-        .with_figures("win-1", figures(60.0, None))
-        .with_figures("win-2", figures(30.0, None))
-        .with_figures("win-3", figures(0.0, None));
+        .with_figures("win-1", figures(0, Some(60.0)))
+        .with_figures("win-2", figures(0, Some(30.0)))
+        .with_figures("win-3", figures(1, None));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
     assert_eq!(run.builder.alias, "win-3");
     assert_eq!(
         later_aliases(&run),
         ["builder-1", "win-2", "win-1"],
-        "host ties with the pick and comes after it in file order; then the shorter wait first"
+        "host ties with the pick and comes after it in file order; then the full ones, the shorter duration first"
     );
 }
 
 /// `mac-1`, a macOS builder running `yaat`'s `dotnet` commands and first for them, under a `host` running them too.
 const MAC_FIRST: &str = r#"[{"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["dotnet *"]}, "first": {"yaat": ["dotnet *"]}}]"#;
 
-/// Figures of a builder holding no work folder, with `queue_wait` seconds to wait and its learned `duration`.
-fn cold_figures(queue_wait: f64, duration: Option<f64>) -> BuilderFigures {
+/// Figures of a builder holding no work folder, with `free_slots` left for the run and its learned `duration`.
+fn cold_figures(free_slots: u32, duration: Option<f64>) -> BuilderFigures {
     BuilderFigures {
         holds_folder: false,
-        ..figures(queue_wait, duration)
+        ..figures(free_slots, duration)
     }
 }
 
 #[test]
 fn a_free_first_builder_is_picked_over_a_warm_faster_one() {
     let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, MAC_FIRST))
-        .with_figures("mac-1", cold_figures(0.0, Some(300.0)))
-        .with_figures("builder-1", figures(0.0, Some(100.0)));
+        .with_figures("mac-1", cold_figures(1, Some(300.0)))
+        .with_figures("builder-1", figures(1, Some(100.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
     assert_eq!(run.builder.alias, "mac-1", "first and free beats 100 s warm against 600 s cold");
     assert_eq!(later_aliases(&run), ["builder-1"]);
@@ -5763,38 +5863,36 @@ fn a_free_first_builder_is_picked_over_a_warm_faster_one() {
 }
 
 #[test]
-fn a_waiting_first_builder_loses_to_a_free_faster_one() {
+fn a_full_first_builder_loses_to_a_free_faster_one() {
     let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, MAC_FIRST))
-        .with_figures("mac-1", figures(60.0, Some(100.0)))
-        .with_figures("builder-1", figures(0.0, Some(100.0)));
+        .with_figures("mac-1", figures(0, Some(100.0)))
+        .with_figures("builder-1", figures(1, Some(100.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
-    assert_eq!(run.builder.alias, "builder-1", "a first builder with a queue wait ranks by its score");
+    assert_eq!(run.builder.alias, "builder-1", "a full first builder ranks after one with room");
     assert_eq!(later_aliases(&run), ["mac-1"]);
 }
 
 #[test]
-fn a_full_first_builder_whose_wait_reads_zero_is_not_free() {
-    // A builder with no free slot is not free, even when its queue wait reads 0.
-    let full = BuilderFigures {
-        free_slots: 0,
-        ..figures(0.0, Some(300.0))
-    };
+fn a_full_slower_first_builder_loses_to_a_free_one() {
     let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, MAC_FIRST))
-        .with_figures("mac-1", full)
-        .with_figures("builder-1", figures(0.0, Some(100.0)));
+        .with_figures("mac-1", figures(0, Some(300.0)))
+        .with_figures("builder-1", figures(1, Some(100.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
-    assert_eq!(run.builder.alias, "builder-1", "a first builder with no free slot ranks by its score");
+    assert_eq!(
+        run.builder.alias, "builder-1",
+        "a first builder with no free slot ranks after one with room"
+    );
     assert_eq!(later_aliases(&run), ["mac-1"]);
 }
 
 #[test]
-fn a_waiting_first_builder_with_the_best_score_is_picked_by_its_score() {
+fn a_full_first_builder_with_the_best_score_gives_way_to_one_with_room() {
     let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, MAC_FIRST))
-        .with_figures("mac-1", figures(10.0, Some(30.0)))
-        .with_figures("builder-1", figures(0.0, Some(100.0)));
+        .with_figures("mac-1", figures(0, Some(30.0)))
+        .with_figures("builder-1", figures(1, Some(100.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
-    assert_eq!(run.builder.alias, "mac-1", "40 s against 100 s");
-    assert_eq!(later_aliases(&run), ["builder-1"]);
+    assert_eq!(run.builder.alias, "builder-1", "100 s with room against 30 s full");
+    assert_eq!(later_aliases(&run), ["mac-1"]);
 }
 
 #[test]
@@ -5828,9 +5926,9 @@ fn between_two_free_first_builders_the_score_decides() {
     let builders = r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": ["*"]}, "first": {"yaat": ["dotnet *"]}},
         {"host": "win-3", "os": "windows", "repos": {"yaat": ["*"]}, "first": {"yaat": ["dotnet *"]}}]"#;
     let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, builders))
-        .with_figures("win-2", figures(0.0, Some(300.0)))
-        .with_figures("win-3", figures(0.0, Some(100.0)))
-        .with_figures("builder-1", figures(0.0, Some(50.0)));
+        .with_figures("win-2", figures(1, Some(300.0)))
+        .with_figures("win-3", figures(1, Some(100.0)))
+        .with_figures("builder-1", figures(1, Some(50.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
     assert_eq!(run.builder.alias, "win-3", "the faster of the two first builders");
     assert_eq!(later_aliases(&run), ["win-2", "builder-1"], "the other first one, then the rest");
@@ -5859,8 +5957,8 @@ fn a_first_mac_is_still_steered_off_a_windows_only_test() {
     let builders = r#"[{"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["dotnet test*"]}, "first": {"yaat": ["dotnet test*"]}},
         {"host": "win-2", "os": "windows", "repos": {"yaat": ["dotnet test*"]}}]"#;
     let facts = windows_only_facts(r#"{"other": ["*"]}"#, builders, true)
-        .with_figures("mac-1", figures(0.0, Some(300.0)))
-        .with_figures("win-2", figures(0.0, Some(60.0)));
+        .with_figures("mac-1", figures(1, Some(300.0)))
+        .with_figures("win-2", figures(1, Some(60.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "test", "tests/X"])), &facts));
     assert_eq!(
         run.builder.alias, "win-2",
@@ -5878,9 +5976,9 @@ fn mac_best_win_3_next(builders_pattern: &str, windows_only: bool) -> FakeFacts 
             {{"host": "win-3", "os": "windows", "repos": {{"yaat": ["{builders_pattern}"]}}}}]"#
     );
     windows_only_facts(r#"{"other": ["*"]}"#, &builders, windows_only)
-        .with_figures("mac-1", figures(0.0, Some(60.0)))
-        .with_figures("win-2", figures(120.0, Some(60.0)))
-        .with_figures("win-3", figures(30.0, Some(60.0)))
+        .with_figures("mac-1", figures(1, Some(60.0)))
+        .with_figures("win-2", figures(0, Some(180.0)))
+        .with_figures("win-3", figures(0, Some(90.0)))
 }
 
 #[test]
@@ -5903,12 +6001,12 @@ fn a_spared_builder_the_steer_off_picks_is_not_said_spared() {
         {"host": "win-2", "os": "windows", "repos": {"yaat": ["dotnet *"]}}]"#;
     let last_two = BuilderFigures {
         free_slots: 2,
-        ..figures(0.0, Some(587.0))
+        ..figures(1, Some(587.0))
     };
     let roomy = BuilderFigures {
         free_slots: 6,
         holds_folder: false,
-        ..figures(0.0, Some(375.5))
+        ..figures(1, Some(375.5))
     };
     let facts = windows_only_facts(r#"{"other": ["*"]}"#, builders, false)
         .with_figures("mac-1", roomy)
@@ -5926,7 +6024,7 @@ fn a_spared_builder_the_steer_off_picks_is_not_said_spared() {
 pub(crate) fn roomy_figures(duration: Option<f64>) -> BuilderFigures {
     BuilderFigures {
         free_slots: 6,
-        ..figures(0.0, duration)
+        ..figures(1, duration)
     }
 }
 
@@ -6012,7 +6110,7 @@ fn a_routed_run_with_two_capable_builders_asks_their_figures_once() {
 #[test]
 fn a_single_capable_builder_is_not_scored() {
     // For a heavy run, or a light one with no local proof; a proven light run compares even one builder.
-    let facts = FakeFacts::with_config(routing_all()).with_figures("builder-1", figures(0.0, Some(14.0)));
+    let facts = FakeFacts::with_config(routing_all()).with_figures("builder-1", figures(1, Some(14.0)));
     assert_eq!(routed(decide(&heavy(&words(&["dotnet", "build"])), &facts)).builder.alias, "builder-1");
     assert_eq!(facts.figures_asked.get(), 0);
     assert_eq!(routed(decide(&light(&words(&["dotnet", "build"])), &facts)).builder.alias, "builder-1");
@@ -6051,8 +6149,8 @@ fn a_run_the_local_file_keeps_here_asks_no_figures() {
 #[test]
 fn a_run_pinned_with_builder_asks_no_figures() {
     let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
-        .with_figures("win-2", figures(60.0, None))
-        .with_figures("win-3", figures(0.0, None));
+        .with_figures("win-2", figures(0, None))
+        .with_figures("win-3", figures(1, None));
     let command = words(&["dotnet", "build"]);
     let run = routed(decide(&pinned_to(&command, "win-2"), &facts));
     assert_eq!(run.builder.alias, "win-2", "the pin is not scored");
@@ -6077,33 +6175,25 @@ fn with_durations(entries: Vec<BalancedEntry>) -> Balanced {
 }
 
 #[test]
-fn the_balanced_value_lists_the_pick_then_the_others_in_score_order() {
+fn the_balanced_value_lists_the_pick_then_the_others_in_rank_order() {
     let builders = r#"[{"host": "win-1", "os": "windows", "repos": {"yaat": ["*"]}},
         {"host": "win-2", "os": "windows", "repos": {"yaat": ["*"]}},
         {"host": "win-3", "os": "windows", "repos": {"yaat": ["*"]}}]"#;
-    let cold = BuilderFigures {
-        free_slots: 2,
-        queue_wait: 0.0,
-        duration: Some(100.0),
-        exact: true,
-        holds_folder: false,
-        cold_gap: None,
-        runs: 0,
-    };
     let facts = FakeFacts::with_config(with_builders(r#"{"yaat": ["dotnet *"]}"#, builders))
-        .with_figures("win-1", figures(0.0, Some(300.0)))
-        .with_figures("win-2", figures(60.0, Some(100.0)))
-        .with_figures("win-3", cold);
+        .with_figures("win-1", figures(1, Some(300.0)))
+        .with_figures("win-2", figures(0, Some(100.0)))
+        .with_figures("win-3", cold_figures(2, Some(100.0)));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
     assert_eq!(run.builder.alias, "builder-1", "host scores the median 100 s of the others");
     assert_eq!(
         run.balanced,
         Some(with_durations(vec![
             entry("builder-1", 1000, 1, false),
-            entry("win-2", 1600, 0, false),
             entry("win-3", 2000, 2, true),
             entry("win-1", 3000, 1, false),
-        ]))
+            entry("win-2", 1000, 0, false),
+        ])),
+        "the full one last, its score without a wait"
     );
 }
 
@@ -6111,12 +6201,12 @@ fn the_balanced_value_lists_the_pick_then_the_others_in_score_order() {
 fn a_balanced_value_marks_the_builder_spared_for_one_with_room() {
     let last_two = BuilderFigures {
         free_slots: 2,
-        ..figures(0.0, Some(587.0))
+        ..figures(1, Some(587.0))
     };
     let roomy = BuilderFigures {
         free_slots: 6,
         holds_folder: false,
-        ..figures(0.0, Some(375.5))
+        ..figures(1, Some(375.5))
     };
     let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
         .with_figures("win-2", last_two)
@@ -6136,16 +6226,16 @@ fn a_balanced_value_marks_the_builder_spared_for_one_with_room() {
 #[test]
 fn a_balanced_value_without_any_duration_says_so_once() {
     let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
-        .with_figures("win-2", figures(12.34, None))
-        .with_figures("win-3", figures(0.0, None));
+        .with_figures("win-2", figures(0, None))
+        .with_figures("win-3", figures(1, None));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
     assert_eq!(
         run.balanced,
         Some(Balanced {
-            entries: vec![entry("win-3", 0, 1, false), entry("win-2", 123, 0, false)],
+            entries: vec![entry("win-3", 0, 1, false), entry("win-2", 0, 0, false)],
             has_duration: false,
         }),
-        "the queue wait alone scores each, kept in whole tenths"
+        "each scores 0, the one with room ahead"
     );
 }
 
@@ -6161,7 +6251,7 @@ fn facts_that_read_no_figures_give_no_balanced_value() {
 
 #[test]
 fn a_single_capable_builder_gives_no_balanced_value() {
-    let facts = FakeFacts::with_config(routing_all()).with_figures("builder-1", figures(0.0, None));
+    let facts = FakeFacts::with_config(routing_all()).with_figures("builder-1", figures(1, None));
     let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &facts));
     assert_eq!(run.builder.alias, "builder-1");
     assert_eq!(run.balanced, None);
@@ -6170,8 +6260,8 @@ fn a_single_capable_builder_gives_no_balanced_value() {
 #[test]
 fn a_pinned_run_gives_no_balanced_value() {
     let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS))
-        .with_figures("win-2", figures(60.0, None))
-        .with_figures("win-3", figures(0.0, None));
+        .with_figures("win-2", figures(0, None))
+        .with_figures("win-3", figures(1, None));
     let run = routed(decide(&pinned_to(&words(&["dotnet", "build"]), "win-2"), &facts));
     assert_eq!(run.builder.alias, "win-2");
     assert_eq!(run.balanced, None);
@@ -6571,12 +6661,12 @@ fn os_row_b_windows_goes_to_the_best_windows_builder_in_the_usual_order() {
 
     let command = words(&["dotnet", "build"]);
     let facts = FakeFacts::with_config(config)
-        .with_figures("win-2", figures(60.0, None))
-        .with_figures("win-3", figures(0.0, None))
-        .with_figures("builder-1", figures(90.0, None));
+        .with_figures("win-2", figures(0, None))
+        .with_figures("win-3", figures(1, None))
+        .with_figures("builder-1", figures(0, None));
     let run = routed(decide(&on_os(&command, BuilderOs::Windows), &facts));
     assert_eq!(run.builder.alias, "win-3", "the free builder finishes first");
-    assert_eq!(later_aliases(&run), ["win-2", "builder-1"], "the others follow by score");
+    assert_eq!(later_aliases(&run), ["win-2", "builder-1"], "the full ones follow in file order");
     assert!(run.balanced.is_some(), "scored as the ordinary pick is");
 
     let first = with_builders(r#"{"yaat": ["dotnet *"]}, "first": {"yaat": ["dotnet build*"]}"#, TWO_WINDOWS);
@@ -7223,8 +7313,8 @@ fn faster_desktop_facts(declared: &[&str]) -> FakeFacts {
     };
     let rest = format!(r#""repos": {{"other": ["*"]}}, "builders": {TWO_WINDOWS}"#);
     desktop_run_facts(&rest, declared, base)
-        .with_figures("win-2", figures(0.0, Some(14.0)))
-        .with_figures("win-3", figures(0.0, Some(20.0)))
+        .with_figures("win-2", figures(1, Some(14.0)))
+        .with_figures("win-3", figures(1, Some(20.0)))
 }
 
 #[test]
@@ -7505,8 +7595,8 @@ fn a_light_gate_compares_with_the_builder_left_after_the_macos_steer_off() {
         local_p50: Some(9.0),
         ..windows_only_facts(r#"{"other": ["*"]}"#, MAC_THEN_WINDOWS_TEST, true)
     }
-    .with_figures("mac-1", figures(0.0, Some(10.0)))
-    .with_figures("win-2", figures(0.0, Some(60.0)));
+    .with_figures("mac-1", figures(1, Some(10.0)))
+    .with_figures("win-2", figures(1, Some(60.0)));
     let route = decide(&light(&words(&["dotnet", "test", "tests/X"])), &facts);
     assert_eq!(
         route,
