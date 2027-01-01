@@ -500,6 +500,15 @@ pub(crate) struct RunIdentity<'a> {
 }
 
 impl RunDurations {
+    /// The root of the git worktree that holds the run's folder, as its key has it ([`RunDurations::open`]); `None` outside
+    /// one.
+    pub(crate) fn worktree_root(&self) -> Option<&str> {
+        match &self.folder {
+            KeyPlace::InGit { worktree_root, .. } => Some(worktree_root),
+            KeyPlace::OutsideGit { .. } => None,
+        }
+    }
+
     /// The durations of a run in the state root `root`: its folder placed as the routing decision `placed` it when the
     /// decision asked git, else by one git call under the run's git limit, and by its path's shape when git does not
     /// place it.

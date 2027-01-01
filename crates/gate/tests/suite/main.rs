@@ -31,6 +31,7 @@ mod interrupt;
 mod journal;
 mod launch;
 mod launcher;
+mod local_build_record;
 mod nesting;
 mod orphan;
 mod pause;

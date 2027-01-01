@@ -18,6 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use crate::console::Console;
 use crate::prune_cmd::{GitAt, GitFault, Outcome, Outcomes, Scanned, git_run};
 use crate::remote::git::Git;
+use crate::remote::hold_records;
 use crate::resolve::ResolvedRoot;
 use crate::worktree_record;
 
@@ -208,6 +209,26 @@ fn file_removed(path: &Path, console: &mut Console) -> bool {
     }
 }
 
+/// Removes the files of `key` every builder shares ([`shared_files`]) under the state root `state`, in one hold of the
+/// worktree's records lock ([`hold_records`]), as every rewrite of the records among them is; a lock that is not had is
+/// said and removes none.
+fn shared_files_removed(state: &ResolvedRoot, key: &str, console: &mut Console) -> Removed {
+    let _records = match hold_records(&state.root, key) {
+        Ok(records) => records,
+        Err(line) => {
+            console.err(&format!("gate: prune: kept {key}: {}", line.strip_prefix("gate: ").unwrap_or(&line)));
+            return Removed::Failed;
+        }
+    };
+    let mut removed = Removed::Whole;
+    for path in shared_files(&state.path, key) {
+        if !file_removed(&path, console) {
+            removed = Removed::Failed;
+        }
+    }
+    removed
+}
+
 /// Removes the warm-up lock of the key of `scanned` first, then the shared files and the refs, and last the record,
 /// saying the key removed once it is gone.
 fn shared_removed(removal: &Removal<'_>, scanned: &Scanned, console: &mut Console) -> Removed {
@@ -216,13 +237,7 @@ fn shared_removed(removal: &Removal<'_>, scanned: &Scanned, console: &mut Consol
     if lock != Removed::Whole {
         return lock;
     }
-    let mut removed = Removed::Whole;
-    for path in shared_files(state, key) {
-        if !file_removed(&path, console) {
-            removed = Removed::Failed;
-        }
-    }
-    removed = removed.max(refs_removed(removal, scanned, console));
+    let removed = shared_files_removed(removal.state, key, console).max(refs_removed(removal, scanned, console));
     if removed != Removed::Whole {
         return removed;
     }

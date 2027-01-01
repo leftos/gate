@@ -1,10 +1,9 @@
 //! The work folder's key, its lanes, the desktop queue and the bounds of their waits.
 
-use std::fs::OpenOptions;
+use std::fs;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
-use std::{fs, io};
 
 use gate_args::RunRequest;
 use gate_router::{Declared, MOST_LANES, RemoteRun, lane_key};
@@ -22,7 +21,7 @@ use crate::worktree_record;
 use super::commit_stage::StageClock;
 use super::key_holder::{Holder, WarmSaid, holder_now, key_waiting, on_holder, past_bound_line, warm_up_holds};
 use super::remote_call::{CallParts, Remotely, call_of, routed_env, waits_its_ceiling, warmth_of};
-use super::{BRIEF_KEY_WAIT, HOLDER_GRACE, KEY_WAIT, KeyTake, Run, Untaken, unicode_words};
+use super::{BRIEF_KEY_WAIT, HOLDER_GRACE, KEY_WAIT, Run, Untaken, unicode_words};
 
 /// The figures a run runs under, which its claims, its watch, its remote call and its passed line read: its ceiling in
 /// whole seconds, and the usual p90 of the slot it took, which the hang hint reads, the local watch's or the remote
@@ -765,42 +764,17 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Appends one line to the key-waits test seam's file, when it is set, for a take of the work folder's key that
-    /// waits ([`KeyTake::Bounded`]); a file that cannot be written is said.
-    fn count_key_wait(&self, console: &mut Console) {
-        let Some(path) = self.request.test_seams.key_waits.as_deref() else {
-            return;
-        };
-        let appended = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut file| io::Write::write_all(&mut file, b"wait\n"));
-        if let Err(error) = appended {
-            console.err(&format!("gate: cannot write {}: {error}", path.display()));
-        }
-    }
-
-    /// Takes the lock of the work-folder key `folder` in slices, between which a Ctrl+C ends the take, for up to the
-    /// bound `wait` sets ([`KeyTake`]), which no drain marker holds off. The key-wait test seam sets every bound.
+    /// Takes the lock of the work-folder key `folder` in slices, between which a Ctrl+C ends the take, for up to
+    /// [`BRIEF_KEY_WAIT`], else the key-wait test seam's bound, which no drain marker holds off.
     ///
     /// # Errors
     ///
     /// Why the lock is not held ([`Untaken`]).
-    pub(super) fn try_folder_key(&self, folder: &str, wait: KeyTake, console: &mut Console) -> Result<OwnedMutexGuard, Untaken> {
+    pub(super) fn try_folder_key(&self, folder: &str, console: &mut Console) -> Result<OwnedMutexGuard, Untaken> {
         let name = self.root.root.object_name(KernelObject::Routed { hash: key_hash(folder) });
-        let unseamed = if wait == KeyTake::Brief { BRIEF_KEY_WAIT } else { KEY_WAIT };
-        let bound = self.request.test_seams.key_wait_ms.map_or(unseamed, Duration::from_millis);
+        let bound = self.request.test_seams.key_wait_ms.map_or(BRIEF_KEY_WAIT, Duration::from_millis);
         let begun = Instant::now();
-        if wait != KeyTake::Brief {
-            self.count_key_wait(console);
-        }
-        let mut reached = self
-            .request
-            .test_seams
-            .built_here_key_reached
-            .as_deref()
-            .filter(|_| wait == KeyTake::Brief);
+        let mut reached = self.request.test_seams.built_here_key_reached.as_deref();
         loop {
             // A wait that times out gives its handle up, so each slice waits on one of its own.
             let mutex = NamedMutex::open(&name).map_err(|error| Untaken::Failed(format!("cannot open the mutex {name}: {error}")))?;

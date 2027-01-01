@@ -49,7 +49,7 @@ mod install;
 pub(crate) mod launch;
 pub(crate) mod lfs;
 mod outputs;
-pub(crate) use outputs::from::vetoed_in;
+pub(crate) use outputs::from::{COMMAND, ELSEWHERE, PROJECT, TREE, build_kind, settings_of, touches, vetoed_in, words_hash};
 pub(crate) mod parity;
 pub(crate) mod payload;
 mod retry;

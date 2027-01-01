@@ -4,7 +4,7 @@
 use std::fs;
 use std::time::Duration;
 
-use gate_state::v1::{OutputsFrom, outputs_from_path, write_outputs_from};
+use gate_state::v1::{OutputsFrom, Unfinished, outputs_from_path, write_outputs_from};
 use gate_state::{KernelObject, StateRoot, key_hash};
 use gate_win32::{AcquireError, NamedMutex, OwnedMutexGuard};
 use serde_json::{Value, json};
@@ -392,17 +392,17 @@ const BUILD_A: [&str; 5] = [r".\dotnet.cmd", "build", r"A\A.csproj", "-c", "Rele
 const TEST_A: [&str; 5] = ["test", r"A\A.csproj", "-c", "Release", "--no-build"];
 
 /// Asserts that the `--no-build` test of A here drops its word for the unfinished install, and builds: it records A as
-/// built here, and so removes the record of the outputs.
-fn assert_builds_first(case: &Case) {
+/// built here, and gives the record of the outputs a new id, with no whole set and the unfinished installs `left` alone.
+fn assert_builds_first(case: &Case, left: &[Unfinished]) {
+    let before = outputs_from(case).expect("the killed run left a record");
     let tested = dotnet_here(case, "tested", &TEST_A);
 
     let said = format!("gate: dropped --no-build: an outputs install from {HOST} did not finish; building on a heavy slot");
     assert!(tested.stderr.lines().any(|line| line == said), "{tested:?}");
     assert!(built_here_record(case).exists(), "the words built: {tested:?}");
-    assert!(
-        !outputs_from_path(&case.root(), &base_key(case)).exists(),
-        "the build here clears it: {tested:?}"
-    );
+    let record = outputs_from(case).expect("the build here keeps the record");
+    assert_ne!(record.id, before.id, "{tested:?}");
+    assert_eq!((record.whole, record.mixed.as_slice()), (None, left), "{tested:?}");
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn a_no_build_run_here_builds_first_after_a_killed_install() {
     let case = two_projects_case("client-install-veto-local");
     killed_once_opened(&case, "killed", &BUILD_A);
 
-    assert_builds_first(&case);
+    assert_builds_first(&case, &[]);
 }
 
 #[test]
@@ -421,15 +421,18 @@ fn a_no_build_run_here_builds_first_after_an_install_killed_between_its_moves() 
     write(&case, "dotnet.cmd", &two_bins);
     killed_at(&case, "killed", "install-moved", &BUILD_A);
 
-    assert_builds_first(&case);
+    assert_builds_first(&case, &[]);
 }
 
+/// What a script built is not known, so the build of one project here leaves its entry.
 #[test]
 fn a_no_build_run_here_builds_first_after_a_script_s_killed_install() {
     let case = two_projects_case("client-install-veto-script");
     killed_once_opened(&case, "killed", &[r".\tool.exe", "write", r"bin\new.txt", "built"]);
+    let script = outputs_from(&case).expect("the killed run left a record").mixed;
+    assert_eq!(script.len(), 1, "{script:?}");
 
-    assert_builds_first(&case);
+    assert_builds_first(&case, &script);
 }
 
 /// The kill comes before the first move and leaves every file as it was, the PC's build among them, so the record of the
@@ -483,6 +486,7 @@ fn a_build_here_after_a_killed_install_leaves_no_build_its_word() {
     let case = two_projects_case("client-install-veto-built-since");
     killed_once_opened(&case, "killed", &BUILD_A);
     dotnet_here(&case, "built", &["build", r"A\A.csproj", "-c", "Release"]);
+    assert_eq!(recorded(&case), (None, Vec::new()), "the build here clears it");
 
     let tested = dotnet_here(&case, "tested", &TEST_A);
 

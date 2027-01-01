@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gate_router::{DECLARED_NO_OUTPUTS_LINE, DROPPED_NO_BUILD_LINE, DROPPED_UNSENT_LINE, NO_OUTPUTS_LINE, repo_name, work_folder_key};
+use gate_state::v1::{OutputsFromRead, outputs_from_read};
 use gate_state::{KernelObject, StateRoot, key_hash};
 use gate_win32::NamedMutex;
 use jiff::Timestamp;
@@ -3893,26 +3894,17 @@ fn a_project_build_adds_nothing_while_another_run_holds_the_work_folder_key() {
     assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{build:?}");
 }
 
-/// The key is let go while the build that just ended waits for it: a routed run held it as the build ended, so which
-/// build of the project is newer is not known, and the project is not added.
+/// A routed run held a later work folder of the worktree as the build ended, so which build of the project is newer is not
+/// known, and the project is not added.
 #[test]
-fn a_project_build_that_ends_while_a_routed_run_holds_the_key_adds_nothing_once_it_is_free() {
-    let case = project_case("routing-nothing-back-key-freed");
+fn a_project_build_that_ends_while_a_routed_run_holds_a_later_work_folder_adds_nothing() {
+    let case = project_case("routing-nothing-back-lane-held");
     let path = record_path(&case).expect("the case has a record");
-    let (_, name) = key_lock(&case);
-    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
-    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
+    let (key, _) = key_lock(&case);
+    let held = hold_folder_mutex(&case, &format!("{key}-2"));
 
-    let build = case.start(&run_words(
-        "build.log",
-        &["--local", LOCAL_REASON[0], LOCAL_REASON[1], "--test-lanes", "1"],
-        &[r".\dotnet.cmd", "build", "One", "-c", "Release"],
-    ));
-    build.wait_until("the wait for the key", || {
-        fs::read_to_string(case.folder().join("build.log")).is_ok_and(|text| text.contains(KEY_WAIT_TO_REMOVE))
-    });
+    let build = finish(case.gate(&run_words("build.log", &KEPT_HERE, &[r".\dotnet.cmd", "build", "One", "-c", "Release"])));
     drop(held);
-    let build = build.finish();
 
     assert_eq!(build.code, Some(0), "{build:?}");
     assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{build:?}");
@@ -3951,23 +3943,16 @@ fn solution_case(name: &str) -> Case {
     case
 }
 
-/// The key is let go while the solution build that just ended waits for it, the record written again first, as the
-/// routed run that held it would: the build leaves that record standing.
+/// A routed run that holds the work folder as the solution build ends may write the record anew: the build leaves it
+/// standing.
 #[test]
-fn a_solution_build_that_ends_while_a_routed_run_holds_the_key_keeps_the_record_the_run_wrote() {
-    let case = solution_case("routing-nothing-back-solution-key-freed");
-    let (_, name) = key_lock(&case);
-    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
-    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
+fn a_solution_build_that_ends_while_a_routed_run_holds_the_key_keeps_the_record() {
+    let case = solution_case("routing-nothing-back-solution-key-held");
+    let (key, _) = key_lock(&case);
+    let held = hold_folder_mutex(&case, &key);
 
-    let words = [&KEPT_HERE[..], &["--test-lanes", "1"]].concat();
-    let build = case.start(&run_words("build.log", &words, &SOLUTION_BUILD));
-    build.wait_until("the wait for the key", || {
-        fs::read_to_string(case.folder().join("build.log")).is_ok_and(|text| text.contains(KEY_WAIT_TO_REMOVE))
-    });
-    rewrite_record(&case, RELEASE_RECORD);
+    let build = finish(case.gate(&run_words("build.log", &SHORT_KEY_WAIT, &SOLUTION_BUILD)));
     drop(held);
-    let build = build.finish();
 
     assert_eq!(build.code, Some(0), "{build:?}");
     assert_eq!(nothing_back(&case).as_deref(), Some(RELEASE_RECORD), "{build:?}");
@@ -4142,9 +4127,7 @@ fn built_here_case(name: &str) -> Case {
 #[test]
 fn a_passing_local_build_records_its_project_as_built_here() {
     let case = built_here_case("routing-built-here-recorded");
-    let outputs_from = built_here_path(&case).with_extension("outputs-from");
-    fs::create_dir_all(outputs_from.parent().expect("the record has a folder")).expect("the record's folder can be made");
-    fs::write(&outputs_from, "builder").expect("the outputs-from record can be written");
+    let outputs_from = planted_outputs_from(&case);
 
     let project = finish(case.gate(&run_words(
         "project.log",
@@ -4152,7 +4135,7 @@ fn a_passing_local_build_records_its_project_as_built_here() {
         &[r".\dotnet.cmd", "build", r"One\One.csproj", "-c", "Release"],
     )));
     let after_project = built_here(&case);
-    let outputs_from_left = outputs_from.exists();
+    assert_new_id_alone(&outputs_from, &project);
     let unnamed = finish(case.gate(&run_words("unnamed.log", &KEPT_HERE, &[r".\dotnet.cmd", "build"])));
     let after_unnamed = built_here(&case);
     fs::write(case.folder().join("App.sln"), APP_SLN).expect("the solution can be written");
@@ -4171,7 +4154,6 @@ fn a_passing_local_build_records_its_project_as_built_here() {
         Some(r#"{"v":1,"projects":{"one":{"configuration":"Release","seq":1}}}"#),
         "{project:?}"
     );
-    assert!(!outputs_from_left, "a passing build here removes the outputs-from record: {project:?}");
     assert_eq!(
         after_unnamed, after_project,
         "a folder with no project or solution file records nothing: {unnamed:?}"
@@ -4204,36 +4186,41 @@ fn key_lock(case: &Case) -> (String, String) {
     (key, name)
 }
 
-/// The key stays held past the build's brief retry, so the build records nothing; it then waits for the key to remove
-/// the outputs-from record, which is still there until the case lets the key go.
-#[test]
-fn a_local_build_while_the_work_folder_key_is_held_records_nothing_and_removes_outputs_from_once_the_key_is_let_go() {
-    let case = built_here_case("routing-built-here-key-held");
-    fs::write(case.folder().join("App.sln"), APP_SLN).expect("the solution can be written");
-    let outputs_from = built_here_path(&case).with_extension("outputs-from");
+/// Plants the case worktree's outputs-from record as the bare alias an older gate writes; its path.
+fn planted_outputs_from(case: &Case) -> PathBuf {
+    let outputs_from = built_here_path(case).with_extension("outputs-from");
     fs::create_dir_all(outputs_from.parent().expect("the record has a folder")).expect("the record's folder can be made");
     fs::write(&outputs_from, "builder").expect("the outputs-from record can be written");
-    let (key, name) = key_lock(&case);
-    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
-    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
-    let line = format!("gate: built-here record not written: work folder {key} is held");
+    outputs_from
+}
 
-    let words = [&KEPT_HERE[..], &["--test-lanes", "1"]].concat();
-    let build = case.start(&run_words("build.log", &words, &[r".\dotnet.cmd", "build", "App.sln"]));
-    build.wait_until("the skipped write's line", || {
-        fs::read_to_string(case.folder().join("build.log")).is_ok_and(|text| text.contains(&line))
-    });
-    let left_while_held = outputs_from.exists();
+/// Asserts that the outputs-from record at `path` holds a new id alone, no whole set and no unfinished install, as the
+/// passing build here `outcome` leaves a bare alias.
+fn assert_new_id_alone(path: &Path, outcome: &Outcome) {
+    let read = outputs_from_read(path);
+    let moved = matches!(&read, OutputsFromRead::Record(record) if record.id.len() == 32 && record.whole.is_none() && record.mixed.is_empty());
+    assert!(moved, "{read:?}: {outcome:?}");
+}
+
+/// The key stays held past the build's brief retry, so the build records nothing but the outputs-from record's new id.
+#[test]
+fn a_local_build_while_the_work_folder_key_is_held_records_nothing_and_gives_outputs_from_a_new_id() {
+    let case = built_here_case("routing-built-here-key-held");
+    fs::write(case.folder().join("App.sln"), APP_SLN).expect("the solution can be written");
+    let outputs_from = planted_outputs_from(&case);
+    let (key, _) = key_lock(&case);
+    let held = hold_folder_mutex(&case, &key);
+
+    let build = finish(case.gate(&run_words("build.log", &SHORT_KEY_WAIT, &[r".\dotnet.cmd", "build", "App.sln"])));
+
+    assert_new_id_alone(&outputs_from, &build);
     drop(held);
-    let build = build.finish();
-
     assert_eq!(build.code, Some(0), "{build:?}");
     assert_eq!(built_here(&case), None, "{build:?}");
+    let line = format!("gate: built-here record not written: work folder {key} is held");
     let logged = log_text(&case, "build.log");
     assert!(logged.lines().any(|said| said.ends_with(&line)), "{logged}");
     assert!(!build.stderr.contains(&line), "said in the log only: {build:?}");
-    assert!(left_while_held, "removed only under the key: {build:?}");
-    assert!(!outputs_from.exists(), "removed once the key was let go: {build:?}");
 }
 
 /// A later work folder of the worktree held while its own is free, as a routed run in it holds it: the build records
@@ -4290,73 +4277,8 @@ fn a_local_build_records_its_project_once_a_brief_holder_lets_the_work_folder_ke
     assert!(!log_text(&case, "build.log").contains("built-here record not written"), "{build:?}");
 }
 
-/// The start of the line a passing build here says before it waits for the work folder's key to remove the
-/// outputs-from record.
-const KEY_WAIT_TO_REMOVE: &str = "gate: waiting for the work folder's key to remove ";
-
-/// Plants the case worktree's outputs-from record; its path.
-fn planted_outputs_from(case: &Case) -> PathBuf {
-    let outputs_from = built_here_path(case).with_extension("outputs-from");
-    fs::create_dir_all(outputs_from.parent().expect("the record has a folder")).expect("the record's folder can be made");
-    fs::write(&outputs_from, "builder").expect("the outputs-from record can be written");
-    outputs_from
-}
-
-/// The key stays held past both bounds, which the seam makes short, while a drain marker stands: the wait for the key
-/// still ends at its bound, and the outputs-from record is removed without the key.
 #[test]
-fn a_local_build_s_wait_for_a_held_key_ends_at_its_bound_with_a_drain_marker_standing_and_removes_outputs_from_without_it() {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    let case = built_here_case("routing-built-here-key-bound");
-    let outputs_from = planted_outputs_from(&case);
-    let marker = marker_folder(&case, None).join("1-0");
-    fs::create_dir_all(marker.parent().expect("the marker has a folder")).expect("the marker folder can be made");
-    let standing = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .share_mode(0)
-        .open(&marker)
-        .expect("the marker can be held");
-    let (_, name) = key_lock(&case);
-    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
-    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
-
-    let build = case.start(&run_words(
-        "build.log",
-        &["--local", LOCAL_REASON[0], LOCAL_REASON[1], "--test-key-wait-ms", "300"],
-        &[r".\dotnet.cmd", "build", r"One\One.csproj"],
-    ));
-    // A wait the marker holds off says so and goes on waiting: either line ends the case's wait.
-    build.wait_until("the wait for the key ending or being held off", || {
-        fs::read_to_string(case.folder().join("build.log"))
-            .is_ok_and(|text| text.contains("without the work folder's key") || text.contains(KEY_HELD_OFF))
-    });
-    let held_off = fs::read_to_string(case.folder().join("build.log")).is_ok_and(|text| text.contains(KEY_HELD_OFF));
-    drop(held);
-    drop(standing);
-    let build = build.finish();
-
-    assert!(!held_off, "the drain marker held the bound off: {build:?}");
-    let logged = log_text(&case, "build.log");
-    assert_eq!(build.code, Some(0), "{build:?}");
-    assert_eq!(built_here(&case), None, "{build:?}");
-    assert_eq!(logged.lines().filter(|line| line.contains(KEY_WAIT_TO_REMOVE)).count(), 1, "{logged}");
-    assert!(
-        logged
-            .lines()
-            .any(|line| line.contains("gate: removed ") && line.ends_with("outputs-from without the work folder's key: held for 300 ms")),
-        "{logged}"
-    );
-    assert!(!logged.contains(KEY_HELD_OFF), "{logged}");
-    assert!(!build.stderr.contains(KEY_WAIT_TO_REMOVE), "said in the log only: {build:?}");
-    assert!(!outputs_from.exists(), "{build:?}");
-}
-
-/// A local build whose work folder's key is held and with no outputs-from record to remove says nothing was removed.
-#[test]
-fn a_local_build_without_the_key_and_without_an_outputs_from_record_says_nothing_removed() {
+fn a_local_build_without_the_key_and_without_an_outputs_from_record_makes_none() {
     let case = built_here_case("routing-built-here-key-bound-nothing");
     let (key, name) = key_lock(&case);
     let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
@@ -4377,44 +4299,9 @@ fn a_local_build_without_the_key_and_without_an_outputs_from_record_says_nothing
             .any(|said| said.ends_with(&format!("gate: built-here record not written: work folder {key} is held"))),
         "{logged}"
     );
-    assert!(!logged.contains("gate: removed "), "{logged}");
-}
-
-/// One passing build of a project with an outputs-from record to remove and a standing nothing-back record waits for the
-/// held key once, for the removal alone: a routed run held the key as the build ended, so the project is not added.
-#[test]
-fn a_local_build_that_removes_outputs_from_and_adds_nothing_to_nothing_back_waits_for_the_held_key_once() {
-    let case = built_here_case("routing-built-here-key-once");
-    let outputs_from = planted_outputs_from(&case);
-    let record = built_here_path(&case).with_extension("nothing-back");
-    fs::write(&record, NOTHING_BACK_RECORD).expect("the nothing-back record can be written");
-    let (_, name) = key_lock(&case);
-    let mutex = NamedMutex::open(&name).expect("the key's mutex opens");
-    let held = mutex.acquire(Duration::from_secs(5)).expect("the key's mutex is free");
-    let waits = case.folder().join("key-waits");
-
-    let build = case.start(&run_words(
-        "build.log",
-        &["--local", LOCAL_REASON[0], LOCAL_REASON[1], "--test-key-waits", &shown(&waits)],
-        &[r".\dotnet.cmd", "build", r"One\One.csproj"],
-    ));
-    build.wait_until("the wait for the key", || {
-        fs::read_to_string(case.folder().join("build.log")).is_ok_and(|text| text.contains(KEY_WAIT_TO_REMOVE))
-    });
-    drop(held);
-    let build = build.finish();
-
-    let logged = log_text(&case, "build.log");
-    assert_eq!(build.code, Some(0), "{build:?}");
-    assert_eq!(logged.lines().filter(|line| line.contains(KEY_WAIT_TO_REMOVE)).count(), 1, "{logged}");
-    assert_eq!(
-        fs::read_to_string(&waits).ok().as_deref(),
-        Some("wait\n"),
-        "the key is waited for once: {logged}"
-    );
-    assert_eq!(fs::read_to_string(&record).ok().as_deref(), Some(NOTHING_BACK_RECORD), "{build:?}");
+    let outputs_from = built_here_path(&case).with_extension("outputs-from");
     assert!(!outputs_from.exists(), "{build:?}");
-    assert!(!logged.contains("without the work folder's key"), "{logged}");
+    assert!(!build.stderr.contains("outputs-from"), "nothing is said of it: {build:?}");
 }
 
 /// A routed `--no-build` run whose word the route drops builds on the builder, so it removes the record: the next

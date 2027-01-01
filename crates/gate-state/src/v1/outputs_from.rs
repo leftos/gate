@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{parse_strict, versioned_text};
-use crate::counts::write_replacing_once;
+use crate::counts::write_replacing;
 
 /// The most of the record that is read, 64 KiB: a longer file is unreadable.
 pub const OUTPUTS_FROM_LIMIT: u64 = 64 * 1024;
@@ -49,7 +49,7 @@ pub struct Unfinished {
     pub id: String,
     /// The alias of the builder whose outputs it was installing.
     pub host: String,
-    /// What its run built: `tree`, `project <key>` or `command <hash>`.
+    /// What its run built: `tree`, `project <key>`, `elsewhere <hash>` or `command <hash>`.
     pub build: String,
     /// The configuration, framework and runtime the run's words set, each left out when they set none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,31 +93,42 @@ pub fn outputs_from_read(path: &Path) -> OutputsFromRead {
     }
 }
 
-/// The bytes of the file at `path`, opened as itself; an error for one over [`OUTPUTS_FROM_LIMIT`], told by taking one
-/// byte past it.
+/// The bytes of the file at `path`, opened as itself; an error for one over [`OUTPUTS_FROM_LIMIT`].
 fn record_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, OPEN_REPARSE_POINT);
-    let mut bytes = Vec::new();
-    let read = options.open(path)?.take(OUTPUTS_FROM_LIMIT + 1).read_to_end(&mut bytes)?;
-    if u64::try_from(read).map_or(true, |read| read > OUTPUTS_FROM_LIMIT) {
+    let bytes = outputs_from_bytes(path)?;
+    if u64::try_from(bytes.len()).map_or(true, |read| read > OUTPUTS_FROM_LIMIT) {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     Ok(bytes)
 }
 
+/// The bytes of the record at `path` ([`super::outputs_from_path`]) whatever they say, a link or junction at its name opened
+/// as itself: at most one past [`OUTPUTS_FROM_LIMIT`], which tells a longer file.
+///
+/// # Errors
+///
+/// A file that is missing, or cannot be opened or read.
+pub fn outputs_from_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, OPEN_REPARSE_POINT);
+    let mut bytes = Vec::new();
+    options.open(path)?.take(OUTPUTS_FROM_LIMIT + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Writes `record` at `path` ([`super::outputs_from_path`]) whole or not at all, as [`super::write_nothing_back`] writes,
-/// but with one move over the record and no retry, since a routed run writes it on its way: the temp file beside it is
-/// made new, a link or junction standing at its name opened as itself rather than followed, then moved over any record
-/// there. A read and rewrite of the record is made under the worktree's records lock.
+/// its move over the record tried again while a reader holds it, as a build here whose write failed would leave a whole
+/// set named that it built over: the temp file beside it is made new, a link or junction standing at its name opened as
+/// itself rather than followed, then moved over any record there. A read and rewrite of the record is made under the
+/// worktree's records lock.
 ///
 /// # Errors
 ///
 /// A folder, temp file or move that fails.
 pub fn write_outputs_from(path: &Path, record: &OutputsFrom) -> io::Result<()> {
-    write_replacing_once(path, &versioned_text(record)?)
+    write_replacing(path, &versioned_text(record)?)
 }
 
 #[cfg(test)]

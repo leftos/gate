@@ -6,7 +6,9 @@
 
 use std::path::Path;
 
-use gate_router::{BuildSettings, BuildTarget, build_settings, dotnet_builds, is_usable_host, names_bin_folder, sdk_build_target, without_no_build};
+use gate_router::{
+    BuildSettings, BuildTarget, build_settings, builds_in_place, dotnet_builds, is_usable_host, names_bin_folder, sdk_build_target, without_no_build,
+};
 use gate_state::v1::{self, OutputsFrom, OutputsFromRead, Unfinished, Whole};
 
 use super::{Brought, Ran, Sent, clear_pending, pending};
@@ -17,12 +19,15 @@ use crate::remote::client::Attempt;
 use crate::remote::payload::run_nonce;
 use crate::remote::{RemoteCall, hold_records};
 
-/// The [`Unfinished::build`] of a build of the whole worktree.
-const TREE: &str = "tree";
-/// The start of the [`Unfinished::build`] of a build of one project, its key ([`named_project_key`]) after it.
-const PROJECT: &str = "project ";
-/// The start of the [`Unfinished::build`] of any other command, the hash of its folder and words after it.
-const COMMAND: &str = "command ";
+/// The [`Unfinished::build`] of a build of the whole worktree, in place.
+pub(crate) const TREE: &str = "tree";
+/// The start of the [`Unfinished::build`] of a build of one project, in place, its key ([`named_project_key`]) after it.
+pub(crate) const PROJECT: &str = "project ";
+/// The start of the [`Unfinished::build`] of a dotnet build that is not in place ([`builds_in_place`]), whose `bin` may be
+/// another folder than the one a build in place writes, the hash of its folder and words ([`words_hash`]) after it.
+pub(crate) const ELSEWHERE: &str = "elsewhere ";
+/// The start of the [`Unfinished::build`] of any other command, the same hash after it.
+pub(crate) const COMMAND: &str = "command ";
 
 /// What a run read of the record before it walked its outputs for the manifest.
 #[derive(Debug, PartialEq, Eq)]
@@ -198,7 +203,7 @@ pub(in crate::remote) fn whole_of(call: &RemoteCall<'_>) -> Whole {
 }
 
 /// The configuration, framework and runtime of the unfinished install `entry`'s run.
-pub(in crate::remote) fn settings_of(entry: &Unfinished) -> BuildSettings {
+pub(crate) fn settings_of(entry: &Unfinished) -> BuildSettings {
     BuildSettings {
         configuration: entry.configuration.clone(),
         framework: entry.framework.clone(),
@@ -230,7 +235,7 @@ pub(crate) fn vetoed_in(state: &Path, key: &str, configuration: Option<&str>) ->
 /// Whether the unfinished install `entry` may have left the bins of `configuration` half installed: unless both name a
 /// configuration and the two differ, ignoring letter case. What a command built is not known, so its entry always may.
 /// Framework, runtime and project are not compared, since a referenced project's bins are half installed too.
-fn touches(entry: &Unfinished, configuration: Option<&str>) -> bool {
+pub(crate) fn touches(entry: &Unfinished, configuration: Option<&str>) -> bool {
     let another = matches!(
         (&entry.configuration, configuration),
         (Some(named), Some(asked)) if named.to_lowercase() != asked.to_lowercase()
@@ -267,8 +272,8 @@ impl<'c> Claim<'c> {
     }
 
     /// Whether the run made the unfinished install `entry` good: under the same configuration, framework and runtime, it
-    /// ran the same command, which brings back what that one did, or it built the same project or the whole worktree under
-    /// globs that reach the bins that build writes ([`reaches_bin`]).
+    /// ran the same command, which brings back what that one did, or it made the same build, or the whole worktree's in
+    /// place, under globs that reach the bins that build writes ([`reaches_bin`]).
     fn covers(&self, entry: &Unfinished) -> bool {
         let same = self.build == entry.build;
         let same_command = same && entry.build.starts_with(COMMAND);
@@ -303,10 +308,14 @@ pub(in crate::remote) fn built_by(attempt: &Attempt<'_, '_>) -> String {
 }
 
 /// What a command of the words `given`, run in the folder `subfolder` of the worktree at `root`, builds, as
-/// [`Unfinished::build`] names it: `tree` for an SDK dotnet build of a solution, or of nothing named at the worktree's
-/// root; `project <key>` for any other dotnet build that names one project there; else `command <hash>`, the SHA-256 of
-/// the folder and the words, since the same words elsewhere build something else.
-fn build_kind(given: &[String], root: &Path, subfolder: &str) -> String {
+/// [`Unfinished::build`] names it: `elsewhere <hash>` for a dotnet build that is not in place ([`builds_in_place`]);
+/// `tree` for an SDK dotnet build of a solution, or of nothing named at the worktree's root; `project <key>` for any
+/// other dotnet build that names one project there; else `command <hash>`, either hash [`words_hash`]'s.
+pub(crate) fn build_kind(given: &[String], root: &Path, subfolder: &str) -> String {
+    let builds = dotnet_builds(given);
+    if builds && !builds_in_place(given) {
+        return format!("{ELSEWHERE}{}", words_hash(given, subfolder));
+    }
     let tree = match sdk_build_target(given) {
         Some(BuildTarget::Solution) => true,
         Some(BuildTarget::Unnamed) => subfolder.is_empty(),
@@ -315,15 +324,16 @@ fn build_kind(given: &[String], root: &Path, subfolder: &str) -> String {
     if tree {
         return TREE.to_owned();
     }
-    let project = dotnet_builds(given).then(|| named_project_key(given, root)).flatten();
-    project.map_or_else(|| command_kind(given, subfolder), |key| format!("{PROJECT}{key}"))
+    let project = builds.then(|| named_project_key(given, root)).flatten();
+    project.map_or_else(|| format!("{COMMAND}{}", words_hash(given, subfolder)), |key| format!("{PROJECT}{key}"))
 }
 
-/// The `command <hash>` of [`build_kind`].
-fn command_kind(given: &[String], subfolder: &str) -> String {
-    let text = format!("{subfolder}\0{}", given.join("\0"));
+/// The SHA-256 of a command's folder `subfolder` below the worktree's root, a `/` at its end aside, and its words `given`,
+/// since the same words elsewhere build something else: a routed run's folder ends without the `/` git ends it with.
+pub(crate) fn words_hash(given: &[String], subfolder: &str) -> String {
+    let text = format!("{}\0{}", subfolder.trim_end_matches('/'), given.join("\0"));
     match sha256_of(text.as_bytes()) {
-        Ok((hash, _)) => format!("{COMMAND}{hash}"),
+        Ok((hash, _)) => hash,
         Err(error) => unreachable!("text in memory cannot be read: {error}"),
     }
 }
@@ -603,8 +613,61 @@ mod tests {
         assert_eq!(hashed("tool.exe pack all", ""), tool, "the same words are the same build");
         assert_ne!(hashed("tool.exe pack one", ""), tool, "other words");
         assert_ne!(hashed("tool.exe pack all", "src/"), tool, "the same words in another folder");
+        assert_eq!(
+            hashed("tool.exe pack all", "src/"),
+            hashed("tool.exe pack all", "src"),
+            "one folder however it ends"
+        );
         hashed("dotnet build", "src/");
         hashed("dotnet build no-such-folder", "");
         hashed("dotnet test src/App.csproj --no-build", "");
+    }
+
+    #[test]
+    fn a_build_that_is_not_in_place_is_named_elsewhere_by_its_folder_and_words() {
+        let folder = std::env::current_dir().expect("the test has a working folder");
+        let kind = |text: &str, subfolder: &str| build_kind(&words(text), &folder, subfolder);
+        for text in [
+            "dotnet build App.sln -c Release -p:Configuration=Release",
+            "dotnet build App.sln -c Release -o out",
+            r"dotnet build src\App\App.csproj -c Release -o out",
+        ] {
+            let built = kind(text, "");
+            assert!(built.strip_prefix("elsewhere ").is_some_and(|hash| hash.len() == 64), "{text}: {built}");
+            assert_ne!(kind(text, "src"), built, "{text} in another folder");
+            assert_eq!(kind(text, "src/"), kind(text, "src"), "{text} in one folder however it ends");
+        }
+    }
+
+    /// Only under globs that reach a `bin` folder, and never by the build of one project.
+    #[test]
+    fn a_claim_covers_a_build_elsewhere_by_the_same_words_or_by_a_build_of_the_whole_tree_under_its_settings() {
+        let folder = std::env::current_dir().expect("the test has a working folder");
+        let (bins, out) = (globs(&["**/bin/**"]), globs(&["out/**"]));
+        let elsewhere = build_kind(&words("dotnet build App.sln -c Release -p:Configuration=Release"), &folder, "");
+        let other = build_kind(&words("dotnet build App.sln -c Release -o out"), &folder, "");
+        for (build, configuration, globs, covered) in [
+            (elsewhere.as_str(), "Release", &bins, true),
+            (&elsewhere, "Release", &out, false),
+            (&other, "Release", &bins, false),
+            ("tree", "Release", &bins, true),
+            ("tree", "Release", &out, false),
+            ("tree", "Debug", &bins, false),
+            ("project src/app", "Release", &bins, false),
+        ] {
+            assert_eq!(
+                claim(build, configuration, globs).covers(&unfinished(&elsewhere)),
+                covered,
+                "{build} -c {configuration} under {globs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_elsewhere_vetoes_its_own_configuration_alone() {
+        let read = OutputsFromRead::Record(record(vec![unfinished("elsewhere 00")]));
+
+        assert!(vetoed(&read, Some("release")).is_some(), "its own");
+        assert_eq!(vetoed(&read, Some("Debug")), None, "another");
     }
 }

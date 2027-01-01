@@ -87,8 +87,6 @@ pub(crate) enum ValueOption {
     #[cfg(feature = "test-seams")]
     BuiltHereKeyReached,
     #[cfg(feature = "test-seams")]
-    KeyWaits,
-    #[cfg(feature = "test-seams")]
     SampleTrace,
     #[cfg(feature = "test-seams")]
     PrekImage,
@@ -431,7 +429,6 @@ impl RunBuilder {
             | ValueOption::RestoreLimitMs
             | ValueOption::BesideClaimWait
             | ValueOption::BuiltHereKeyReached
-            | ValueOption::KeyWaits
             | ValueOption::SampleTrace
             | ValueOption::PrekImage
             | ValueOption::DotnetLimitMs
@@ -503,7 +500,6 @@ impl RunBuilder {
             ValueOption::RestoreLimitMs => seams.restore_limit_ms = Some(values::above_zero(spelled, value)?),
             ValueOption::BesideClaimWait => seams.beside_claim_wait = Some(PathBuf::from(value)),
             ValueOption::BuiltHereKeyReached => seams.built_here_key_reached = Some(PathBuf::from(value)),
-            ValueOption::KeyWaits => seams.key_waits = Some(PathBuf::from(value)),
             ValueOption::SampleTrace => seams.sample_trace = Some(PathBuf::from(value)),
             ValueOption::PrekImage => seams.prek_image = Some(value.to_owned()),
             ValueOption::DotnetLimitMs => seams.dotnet_limit_ms = Some(values::above_zero(spelled, value)?),

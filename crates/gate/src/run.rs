@@ -46,6 +46,7 @@ mod handover;
 mod key_holder;
 mod key_wait;
 mod launching;
+mod local_claim;
 mod no_build_record;
 mod program;
 mod prune_sweep;
@@ -106,23 +107,13 @@ const HINT_MIN_WALL: Duration = Duration::from_secs(10);
 /// How long a routed run waits for its worktree's work folder while another of its runs holds it, before it falls back
 /// here as `busy` ([`Run::take_key`]), but a run that waits its ceiling
 /// ([`waits_its_ceiling`](remote_call::waits_its_ceiling), [`key_limit`](key_wait::key_limit)).
-/// A light run waits past it, up to its remote budget in all, while no claim names the holder. It is also the bound of
-/// a finished local build's one waiting take of the key, which no drain marker holds off ([`KeyTake::Bounded`]).
+/// A light run waits past it, up to its remote budget in all, while no claim names the holder.
 const KEY_WAIT: Duration = Duration::from_secs(90);
 /// How long past its usual run time a work folder's holder may still be waited for at the key-wait bound ([`holder_ends_soon`](key_wait::holder_ends_soon)).
 const HOLDER_GRACE: Duration = Duration::from_secs(30);
-/// How long a passing build here retries the work folder's key to write its built-here record, as another write here
+/// How long a passing build here retries the work folder's key to settle its worktree's records, as another write here
 /// holds it for milliseconds ([`Run::try_folder_key`]).
 const BRIEF_KEY_WAIT: Duration = Duration::from_secs(2);
-
-/// How long [`Run::try_folder_key`] waits for the work folder's key.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyTake {
-    /// [`BRIEF_KEY_WAIT`], for a built-here write.
-    Brief,
-    /// [`KEY_WAIT`], bounded hard: a live drain marker does not hold it off.
-    Bounded,
-}
 
 /// Why [`Run::try_folder_key`] did not take the work folder's key.
 enum Untaken {
@@ -620,6 +611,8 @@ impl Run<'_> {
             Ok(planned) => planned,
             Err(ended) => return Some((ended, None)),
         };
+        // Once no routed attempt holds a key of this process, as its key is taken again by the thread that holds it.
+        let here = here.map(|here| self.with_outputs_noted(here, console));
         let stage = match route {
             Route::Stage(remote) => Some(remote.as_ref()),
             Route::Local { .. } | Route::Routed(_) | Route::Refused(_) => None,

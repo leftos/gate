@@ -512,8 +512,8 @@ pub struct TestSeams {
     /// (`--test-hold-wait-ms`).
     pub hold_wait_ms: Option<u64>,
     /// How long a routed run waits for its work folder's key, held by another run of the same worktree, before it falls
-    /// back with reason `busy`; also the bounds a passing build here takes the key with to write its built-here record:
-    /// its brief retry and its wait to remove the outputs-from record.
+    /// back with reason `busy`; also the bound of a passing build's brief retry of that key here, to settle its worktree's
+    /// records.
     pub key_wait_ms: Option<u64>,
     /// How many work folders a worktree's routed runs use on a builder at once, in place of three: a whole number from 1
     /// to 3, 1 keeping every routed run in the worktree's own.
@@ -535,9 +535,6 @@ pub struct TestSeams {
     /// The file a passing build here writes after the first slice of its brief take of the work folder's key times
     /// out, so a case holding the key lets it go only once the take is retrying.
     pub built_here_key_reached: Option<PathBuf>,
-    /// The file each wait of a build here for the work folder's key, bounded or held off by a drain marker, appends
-    /// one line to as it begins, so a case counts the waits a passing build makes.
-    pub key_waits: Option<PathBuf>,
     /// The file each sampling pass of the local watch appends one line to,
     /// `<at_ms> starved=<0|1> quiet_cpu_us=<n> paused_ms=<n>`: when the sample read the job's accounting, in milliseconds
     /// of the watch, whether it counted as starved (not progress, and the same thread of the command waited for a

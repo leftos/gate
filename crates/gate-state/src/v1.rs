@@ -28,7 +28,9 @@ mod outputs_from;
 
 pub use godot_built_here::{GodotBuiltHere, godot_built_here_path, read_godot_built_here, write_godot_built_here};
 pub use nothing_back::{NothingBackBuild, NothingBackRecord, nothing_back_record, nothing_back_text, write_nothing_back};
-pub use outputs_from::{OUTPUTS_FROM_LIMIT, OutputsFrom, OutputsFromRead, Unfinished, Whole, outputs_from_read, write_outputs_from};
+pub use outputs_from::{
+    OUTPUTS_FROM_LIMIT, OutputsFrom, OutputsFromRead, Unfinished, Whole, outputs_from_bytes, outputs_from_read, write_outputs_from,
+};
 
 /// The only format version this module reads and the one it writes, as `v`.
 const FORMAT_VERSION: u64 = 1;
@@ -265,8 +267,8 @@ pub fn built_here_text(record: &BuiltHereRecord) -> io::Result<String> {
     versioned_text(record)
 }
 
-/// Writes the built-here `record` at `path` ([`built_here_path`]) whole or not at all, as [`write_outputs_from`] writes:
-/// one move over the record and no retry, since a run writes it on its way.
+/// Writes the built-here `record` at `path` ([`built_here_path`]) whole or not at all, as [`write_outputs_from`] writes,
+/// but with one move over the record and no retry, since a run writes it on its way.
 ///
 /// # Errors
 ///

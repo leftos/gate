@@ -4303,12 +4303,14 @@ fn b_built_here_case(name: &str) -> Case {
     case
 }
 
-/// A build here through the gate removes the outputs-from record, so the next routed run asks for every output that
-/// differs (`OutputsFull`), and the builder still holds the output of B it built before B changed. A routed build of A
+/// A build here through the gate leaves the outputs-from record naming no whole set, so the next routed run asks for every
+/// output that differs (`OutputsFull`), and the builder still holds the output of B it built before B changed. A routed build of A
 /// alone does not write it, so the PC's newer one stays.
 #[test]
 fn a_routed_build_of_one_project_keeps_the_newer_output_a_build_here_made_of_another() {
     let case = b_built_here_case("client-outputs-newer-here");
+    let record = outputs_from(&case).expect("the build here keeps the record");
+    assert_eq!((record.whole, record.mixed), (None, Vec::new()));
     let tuned = Tuned {
         extra: &PC_SDKS_ANSWERING,
         ..Tuned::default()
