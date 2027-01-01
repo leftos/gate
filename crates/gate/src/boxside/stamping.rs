@@ -189,9 +189,9 @@ fn spawn_writer(lock: OutputLock, stopped: Arc<AtomicBool>, gone: ClientGone, ev
 fn event_line(event: JobEvent) -> String {
     let (at, text) = match event {
         JobEvent::Spawned { pid, ppid, image, at } => (stamp::local(at), stamp::spawn_text(pid, ppid, image.as_deref())),
-        JobEvent::Exited { pid, code, at, ran } => {
+        JobEvent::Exited { pid, code, at, ran, cpu } => {
             let ended = code.map_or(stamp::Ended::Unknown, |code| stamp::Ended::Code(i64::from(code)));
-            (at.map_or_else(stamp::now, stamp::local), stamp::exit_text(pid, ended, ran))
+            (at.map_or_else(stamp::now, stamp::local), stamp::exit_text(pid, ended, ran, cpu))
         }
         JobEvent::Missed { pid, why } => (stamp::now(), stamp::missed_text(pid, &why)),
         JobEvent::Left { pid } => (stamp::now(), stamp::left_text(pid)),

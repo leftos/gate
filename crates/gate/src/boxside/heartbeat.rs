@@ -236,7 +236,7 @@ impl CpuSource for JobCpu {
     fn job_cpu_ticks(&self) -> Result<u64, String> {
         self.job
             .accounting()
-            .map(|accounting| accounting.cpu)
+            .map(|accounting| accounting.cpu())
             .map_err(|error| format!("cannot read the CPU of job {}: {error}", self.job.name()))
     }
 

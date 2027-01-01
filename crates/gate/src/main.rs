@@ -46,6 +46,7 @@ mod orphan;
 )]
 mod outputs;
 mod pause;
+mod programs;
 mod prune_cmd;
 mod prune_stamp;
 mod push;

@@ -264,10 +264,11 @@ impl LineState {
 }
 
 /// The first `limit` lines of `reader` holding a failure marker in their unstamped text ([`unstamped`]; a plain line
-/// whole), numbered from 1, each kept as that text cut for printing; the scan stops once it has them. A `gat` line that
-/// starts a cross build ([`is_cross_step_start`]) turns the scan away from every later `out` or `err` line: a failed
-/// cross build keeps the command's status, so its own `error …` lines are not the run's, while the gate's own lines are
-/// still scanned.
+/// whole), numbered from 1, each kept as that text cut for printing; the scan stops once it has them. The gate's process
+/// lines ([`is_process_line`] under the `gat` tag) are numbered but never markers: what they name, a program's file, can
+/// hold any text. A `gat` line that starts a cross build ([`is_cross_step_start`]) turns the scan away from every later
+/// `out` or `err` line: a failed cross build keeps the command's status, so its own `error …` lines are not the run's,
+/// while the gate's own lines are still scanned.
 fn markers_in(reader: impl BufRead, limit: usize) -> io::Result<Vec<(usize, String)>> {
     let mut lines = LineReader::new(reader, SCAN_LINE_BYTES);
     let mut found = Vec::new();
@@ -280,6 +281,9 @@ fn markers_in(reader: impl BufRead, limit: usize) -> io::Result<Vec<(usize, Stri
         let line = String::from_utf8_lossy(&line);
         let parts = unstamped(&line);
         let gate_line = parts.tag == Some(Tag::Gat);
+        if gate_line && is_process_line(parts.text) {
+            continue;
+        }
         if gate_line && is_cross_step_start(parts.text) {
             in_cross_step = true;
         }
@@ -457,6 +461,28 @@ mod tests {
         assert!(matched("  No test projects were found."), "leading text");
         assert!(matched("NO TEST PROJECTS WERE FOUND."), "case is ignored");
         assert!(!matched("Found 3 test projects"), "a run that found test projects is not a failure");
+    }
+
+    #[test]
+    fn a_process_line_is_no_failure_marker() {
+        const STAMP: &str = "2026-10-22T09:31:38.120001-07:00";
+        let (programs, spawn) = (
+            "gate: cpu by program: error reporter.exe 4.0 s in 1",
+            "spawn pid=1 ppid=2 x error CS1234.exe",
+        );
+        let text = format!(
+            "{STAMP} gat {spawn}\n\
+             {STAMP} gat {programs}\n\
+             {STAMP} out {spawn}\n\
+             {STAMP} out {programs}\n\
+             {STAMP} gat gate: cannot read the file: error 5\n"
+        );
+
+        assert_eq!(
+            markers(&text),
+            numbered(&[(3, spawn), (4, programs), (5, "gate: cannot read the file: error 5")]),
+            "the gate's process lines count as lines, never as markers"
+        );
     }
 
     #[test]

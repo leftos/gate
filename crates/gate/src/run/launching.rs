@@ -21,8 +21,10 @@ use crate::journal;
 use crate::late::{Late, LateOf};
 use crate::load::When;
 use crate::log_writer::LogWriter;
+use crate::programs::Programs;
 use crate::slots::Takes;
 use crate::stall_capture;
+use crate::trace;
 use crate::watch::{self, CeilingReading, Start, Watched, Watcher, Watching};
 
 use super::ending::{Ender, Started, Stopper, end_leftovers, interrupted, kill, records_after};
@@ -35,14 +37,18 @@ use super::{CONTROL_C_EXIT, Ended, NOT_STARTED, Outcome, Pass, Passing, Run, STO
 /// job's hang guard bounds it).
 const EVENTS_WAIT: Duration = Duration::from_secs(2);
 
-/// Starts the thread that writes each of `events` to `writer` as a process line, until the job drops its sender.
-fn spawn_consumer(writer: Arc<LogWriter>, events: Receiver<JobEvent>) -> io::Result<JoinHandle<()>> {
+/// Starts the thread that writes each of `events` to `writer` as a process line, until the job drops its sender, then
+/// gives their tally by program.
+fn spawn_consumer(writer: Arc<LogWriter>, events: Receiver<JobEvent>) -> io::Result<JoinHandle<Programs>> {
     thread::Builder::new().name("job-events".to_owned()).spawn(move || {
+        let mut programs = Programs::default();
         for event in events {
+            programs.add(&event);
             let mut line = event_line(event);
             line.push('\n');
             writer.command(line.as_bytes());
         }
+        programs
     })
 }
 
@@ -51,9 +57,9 @@ fn spawn_consumer(writer: Arc<LogWriter>, events: Receiver<JobEvent>) -> io::Res
 fn event_line(event: JobEvent) -> String {
     let (at, text) = match event {
         JobEvent::Spawned { pid, ppid, image, at } => (stamp::local(at), stamp::spawn_text(pid, ppid, image.as_deref())),
-        JobEvent::Exited { pid, code, at, ran } => {
+        JobEvent::Exited { pid, code, at, ran, cpu } => {
             let ended = code.map_or(stamp::Ended::Unknown, |code| stamp::Ended::Code(i64::from(code)));
-            (at.map_or_else(stamp::now, stamp::local), stamp::exit_text(pid, ended, ran))
+            (at.map_or_else(stamp::now, stamp::local), stamp::exit_text(pid, ended, ran, cpu))
         }
         JobEvent::Missed { pid, why } => (stamp::now(), stamp::missed_text(pid, &why)),
         JobEvent::Left { pid } => (stamp::now(), stamp::left_text(pid)),
@@ -139,8 +145,9 @@ impl Run<'_> {
     /// Ends what writes the command's lines to the log, then seals it: the readers get [`DRAIN`] to reach the end of
     /// their pipes, longer while one is only behind; the job's members still running get [`EVENTS_WAIT`] to end, so
     /// their exit lines are written (`job`, `None` once the job is gone), and those a kill took off the job but which
-    /// have not run their end yet are noted and waited for until they end; the consumer is joined. After the seal no
-    /// line of the command and no process line reaches the log. Nothing is waited for twice.
+    /// have not run their end yet are noted and waited for until they end; the consumer is joined, its tally by
+    /// program kept in [`Run::programs`]. After the seal no line of the command and no process line reaches the log.
+    /// Nothing is waited for twice.
     pub(super) fn end_streams(&mut self, job: Option<&Job>, console: &mut Console) {
         if let Some(Streams { forwarders, consumer }) = self.streams.take() {
             if let Some(forwarders) = forwarders
@@ -161,8 +168,9 @@ impl Run<'_> {
                     ));
                 });
             }
-            if consumer.join().is_err() {
-                console.err("gate: the thread writing the job's process lines failed");
+            match consumer.join() {
+                Ok(programs) => self.programs = programs,
+                Err(_) => console.err("gate: the thread writing the job's process lines failed"),
             }
         }
         if let Some(writer) = &self.writer {
@@ -417,6 +425,7 @@ impl Run<'_> {
         self.log_load(When::End, Some(started.job), console);
         let exited = self.check_commit(outcome.exited, console);
         let timing = self.without_nested_cores(outcome.timing, console);
+        self.say_cpu(started.job, console);
         let passing = Passing {
             pass: Pass::Here(timing),
             ceiling: started.figures.ceiling,
@@ -429,6 +438,27 @@ impl Run<'_> {
             },
             Err(problem) => self.gate_failed(&problem, Some(started), console),
         }
+    }
+
+    /// Writes to the log alone, as its last lines before the verdict, the CPU by program and the CPU and processes of
+    /// `job`, the ended command's, and puts the latter in the run's trace. The accounting is read once, so the log and the
+    /// journal say the same; one that cannot be read leaves out the total line and the trace's figures.
+    fn say_cpu(&mut self, job: &Job, console: &mut Console) {
+        if let Some(line) = self.programs.text() {
+            console.note(&line);
+        }
+        let Ok(accounting) = job.accounting() else {
+            return;
+        };
+        self.trace.cpu_seconds = Some(trace::ticks_as_seconds(accounting.cpu()));
+        self.trace.cpu_user_seconds = Some(trace::ticks_as_seconds(accounting.user));
+        self.trace.cpu_system_seconds = Some(trace::ticks_as_seconds(accounting.system));
+        self.trace.processes = Some(accounting.total_processes);
+        console.note(&stamp::cpu_text(
+            accounting.user_time(),
+            accounting.system_time(),
+            accounting.total_processes,
+        ));
     }
 
     /// `timing` with its cores dropped when a gate under this run took a slot of its own during it, whose CPU the job

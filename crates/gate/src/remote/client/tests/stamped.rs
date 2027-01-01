@@ -236,7 +236,7 @@ fn an_unstamped_cross_build_line_on_a_cross_build_run_still_ends_1() {
 fn a_run_call_that_hears_only_process_lines_marks_no_progress() {
     let at = stamp::now();
     let spawn = stamp::stamped(&at, Tag::Gat, &stamp::spawn_text(7, Some(3), Some("tool.exe")));
-    let exit = stamp::stamped(&at, Tag::Gat, &stamp::exit_text(7, stamp::Ended::Code(0), None));
+    let exit = stamp::stamped(&at, Tag::Gat, &stamp::exit_text(7, stamp::Ended::Code(0), None, None));
     let said = stamp::stamped(&at, Tag::Err, "said there");
     let shared = Shared::new();
     shared.progress.last_byte.store(UNMARKED, Ordering::Relaxed);

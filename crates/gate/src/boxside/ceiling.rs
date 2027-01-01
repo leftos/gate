@@ -301,7 +301,7 @@ impl<'a> Ceiling<'a> {
         if matches!(self.sampler, Sampler::Failing) {
             return Err(io::Error::other(SAMPLER_FAIL));
         }
-        let job_cpu = Ticks(self.job.accounting()?.cpu);
+        let job_cpu = Ticks(self.job.accounting()?.cpu());
         let at = self.started.elapsed();
         let system = match &mut self.sampler {
             Sampler::Synthetic(synthetic) => synthetic.next(at, job_cpu),
@@ -339,9 +339,9 @@ fn processors(failures: &mut Vec<String>) -> usize {
 fn first_read(sampler: &Sampler, job: &Job) -> io::Result<(SystemTimes, Ticks)> {
     match sampler {
         Sampler::Failing => Err(io::Error::other(SAMPLER_FAIL)),
-        Sampler::Synthetic(synthetic) => Ok((synthetic.times, Ticks(job.accounting()?.cpu))),
+        Sampler::Synthetic(synthetic) => Ok((synthetic.times, Ticks(job.accounting()?.cpu()))),
         Sampler::Machine => {
-            let job_cpu = Ticks(job.accounting()?.cpu);
+            let job_cpu = Ticks(job.accounting()?.cpu());
             Ok((crate::watch::system_times()?, job_cpu))
         }
     }

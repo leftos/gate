@@ -248,6 +248,15 @@ fn a_stall_kill_ends_a_child_in_a_job_of_its_own() {
         lines.iter().any(|line| line.starts_with(&ended)),
         "the log has the child's {ended:?} line: {lines:#?}"
     );
+    let log = fs::read_to_string(&log_path).expect("the log was written");
+    let texts: Vec<&str> = log.lines().map(|line| gate_wire::stamp::unstamped(line).text).collect();
+    let verdict = texts.iter().position(|text| text.starts_with("gate: FAILED (status 124)"));
+    let verdict = verdict.expect("the log has the verdict line");
+    let total = Regex::new(r"^gate: cpu \d+\.\d s \(user \d+\.\d s, system \d+\.\d s\), \d+ process(?:es)?$").expect("the pattern is valid");
+    assert!(
+        total.is_match(texts[verdict - 1]),
+        "a killed run's CPU total stands right before its verdict: {texts:#?}"
+    );
 }
 
 /// The longest the case waits for the attach breakpoint, for a debug event, or for its release.

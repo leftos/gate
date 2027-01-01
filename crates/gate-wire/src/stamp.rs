@@ -1,6 +1,7 @@
 //! The stamped line of a run's log: `<stamp> <tag> <text>`, where the stamp is the local time to the microsecond with
 //! its numeric UTC offset (`2026-10-22T09:31:38.120001-07:00`) and the tag says whose line it is (`out`, `err`, `gat`);
-//! and the texts of the lines that say a process joined or left the command's job, which are worded here alone.
+//! and the texts of the lines that say a process joined or left the command's job, and what CPU its processes used, which
+//! are worded here alone.
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, Zoned};
@@ -163,12 +164,13 @@ pub fn spawn_text(pid: u32, ppid: Option<u32>, image: Option<&str>) -> String {
 /// The most characters of an image a spawn line shows, its `…` included.
 pub const IMAGE_CHARACTERS: usize = 260;
 
-/// `exit pid=<pid> code=<code> ran=<seconds>s`: the process `pid` left the command's job as `ended` says, `ran` after
-/// it was created. A signal is written `signal=<n>` in place of the code, and an unknown end `code=?`. A code at or
-/// above `0x80000000`, as a Windows status is, is written in decimal followed by its hex, ` (0xC0000005)`. `ran` has
-/// six fraction digits, truncated, and is `ran=?` when unknown.
+/// `exit pid=<pid> code=<code> ran=<seconds>s cpu=<seconds>s`: the process `pid` left the command's job as `ended`
+/// says, `ran` after it was created, having used `cpu` of user and kernel time itself. A signal is written `signal=<n>`
+/// in place of the code, and an unknown end `code=?`. A code at or above `0x80000000`, as a Windows status is, is
+/// written in decimal followed by its hex, ` (0xC0000005)`. `ran` and `cpu` have six fraction digits, truncated; an
+/// unknown `ran` is `ran=?`, and an unknown `cpu` is left out.
 #[must_use]
-pub fn exit_text(pid: u32, ended: Ended, ran: Option<SignedDuration>) -> String {
+pub fn exit_text(pid: u32, ended: Ended, ran: Option<SignedDuration>, cpu: Option<SignedDuration>) -> String {
     let end = match ended {
         Ended::Code(code) if (0x8000_0000..=0xFFFF_FFFF).contains(&code) => format!("code={code} (0x{code:08X})"),
         Ended::Code(code) => format!("code={code}"),
@@ -176,7 +178,8 @@ pub fn exit_text(pid: u32, ended: Ended, ran: Option<SignedDuration>) -> String 
         Ended::Unknown => "code=?".to_owned(),
     };
     let ran = ran.map_or_else(|| "?".to_owned(), seconds);
-    format!("exit pid={pid} {end} ran={ran}")
+    let cpu = cpu.map_or_default(|cpu| format!(" cpu={}", seconds(cpu)));
+    format!("exit pid={pid} {end} ran={ran}{cpu}")
 }
 
 /// `spawn pid=<pid> missed (<why>)`: the process `pid` joined the command's job, but nothing more of it could be read.
@@ -206,13 +209,56 @@ pub fn stopped_text(why: &str) -> String {
     format!("process lines stopped: {why}")
 }
 
-/// Whether `text` is one of the process lines above: it starts `spawn pid=`, `exit pid=`, `left pid=`, `gate pid=` or
-/// `process lines stopped:`.
+/// `gate: cpu <total> s (user <user> s, system <system> s), <processes> processes`: the CPU the `processes` the
+/// command's job ever held used, `user` and `system` time and their sum, each rounded on its own to one decimal, so the
+/// shown parts may miss the shown total by a tenth.
+#[must_use]
+pub fn cpu_text(user: SignedDuration, system: SignedDuration, processes: u32) -> String {
+    let noun = if processes == 1 { "process" } else { "processes" };
+    format!(
+        "gate: cpu {} s (user {} s, system {} s), {processes} {noun}",
+        tenths(user.saturating_add(system)),
+        tenths(user),
+        tenths(system)
+    )
+}
+
+/// What the processes of one program used ([`programs_text`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramCpu<'a> {
+    /// Its file name, `?` for the processes whose program could not be read.
+    pub name: &'a str,
+    /// The user and kernel time its processes used.
+    pub cpu: SignedDuration,
+    /// How many processes ran it.
+    pub processes: u32,
+}
+
+/// `gate: cpu by program: <name> <cpu> s in <processes>, …`: what each of `programs` used, in their order, in seconds
+/// to one decimal, and in how many processes.
+#[must_use]
+pub fn programs_text(programs: &[ProgramCpu<'_>]) -> String {
+    let said: Vec<String> = programs
+        .iter()
+        .map(|program| format!("{} {} s in {}", program.name, tenths(program.cpu), program.processes))
+        .collect();
+    format!("gate: cpu by program: {}", said.join(", "))
+}
+
+/// Whether `text` is one of the process lines above: it starts `spawn pid=`, `exit pid=`, `left pid=`, `gate pid=`,
+/// `process lines stopped:` or `gate: cpu `.
 #[must_use]
 pub fn is_process_line(text: &str) -> bool {
-    ["spawn pid=", "exit pid=", "left pid=", "gate pid=", "process lines stopped:"]
-        .iter()
-        .any(|start| text.starts_with(start))
+    [
+        "spawn pid=",
+        "exit pid=",
+        "left pid=",
+        "gate pid=",
+        "process lines stopped:",
+        "gate: cpu ",
+    ]
+    .iter()
+    .any(|start| text.starts_with(start))
 }
 
 /// `value` as a line writes it, `?` for `None`.
@@ -227,6 +273,11 @@ fn seconds(duration: SignedDuration) -> String {
     format!("{sign}{}.{:06}s", whole.as_secs(), whole.subsec_micros())
 }
 
+/// `duration` in seconds to one decimal, a midpoint to the even tenth, as a release rounds its own.
+fn tenths(duration: SignedDuration) -> String {
+    format!("{:.1}", (duration.as_secs_f64() * 10.0).round_ties_even() / 10.0)
+}
+
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test's fixed time that cannot be built must fail loudly")]
 mod tests {
@@ -235,7 +286,10 @@ mod tests {
     use jiff::{SignedDuration, Zoned};
     use proptest::prelude::*;
 
-    use super::{Ended, Tag, Unstamped, exit_text, is_process_line, left_text, missed_text, root_text, spawn_text, stamped, stopped_text, unstamped};
+    use super::{
+        Ended, ProgramCpu, Tag, Unstamped, cpu_text, exit_text, is_process_line, left_text, missed_text, programs_text, root_text, spawn_text,
+        stamped, stopped_text, unstamped,
+    };
 
     /// 2026-10-22 09:31:38.000042 at the offset of `seconds` east of UTC.
     fn at_offset(seconds: i32) -> Zoned {
@@ -388,21 +442,65 @@ mod tests {
     fn an_exit_says_its_code_signal_or_unknown_and_its_run_time() {
         let ran = SignedDuration::new(2, 414_126_999);
 
-        assert_eq!(exit_text(5200, Ended::Code(0), Some(ran)), "exit pid=5200 code=0 ran=2.414126s");
+        assert_eq!(exit_text(5200, Ended::Code(0), Some(ran), None), "exit pid=5200 code=0 ran=2.414126s");
         assert_eq!(
-            exit_text(5200, Ended::Signal(9), Some(SignedDuration::from_micros(42))),
+            exit_text(5200, Ended::Code(0), Some(ran), Some(SignedDuration::new(1, 234_567_900))),
+            "exit pid=5200 code=0 ran=2.414126s cpu=1.234567s"
+        );
+        assert_eq!(
+            exit_text(5200, Ended::Unknown, None, Some(SignedDuration::ZERO)),
+            "exit pid=5200 code=? ran=? cpu=0.000000s"
+        );
+        assert_eq!(
+            exit_text(5200, Ended::Signal(9), Some(SignedDuration::from_micros(42)), None),
             "exit pid=5200 signal=9 ran=0.000042s"
         );
-        assert_eq!(exit_text(5200, Ended::Unknown, None), "exit pid=5200 code=? ran=?");
+        assert_eq!(exit_text(5200, Ended::Unknown, None, None), "exit pid=5200 code=? ran=?");
         assert_eq!(
-            exit_text(5200, Ended::Code(0xC000_0005), Some(ran)),
+            exit_text(5200, Ended::Code(0xC000_0005), Some(ran), None),
             "exit pid=5200 code=3221225477 (0xC0000005) ran=2.414126s"
         );
-        assert_eq!(exit_text(5200, Ended::Code(0x7FFF_FFFF), None), "exit pid=5200 code=2147483647 ran=?");
         assert_eq!(
-            exit_text(5200, Ended::Code(-1), Some(SignedDuration::from_micros(-1_500_000))),
+            exit_text(5200, Ended::Code(0x7FFF_FFFF), None, None),
+            "exit pid=5200 code=2147483647 ran=?"
+        );
+        assert_eq!(
+            exit_text(5200, Ended::Code(-1), Some(SignedDuration::from_micros(-1_500_000)), None),
             "exit pid=5200 code=-1 ran=-1.500000s"
         );
+    }
+
+    #[test]
+    fn the_cpu_line_says_the_total_its_parts_and_the_process_count() {
+        assert_eq!(
+            cpu_text(SignedDuration::from_millis(38_020), SignedDuration::from_millis(3_260), 37),
+            "gate: cpu 41.3 s (user 38.0 s, system 3.3 s), 37 processes"
+        );
+        // Each part is rounded on its own, and the total from their exact sum.
+        assert_eq!(
+            cpu_text(SignedDuration::from_millis(140), SignedDuration::from_millis(140), 1),
+            "gate: cpu 0.3 s (user 0.1 s, system 0.1 s), 1 process"
+        );
+    }
+
+    #[test]
+    fn the_programs_line_names_each_with_its_seconds_and_count() {
+        let compiler = ProgramCpu {
+            name: "cl.exe",
+            cpu: SignedDuration::from_millis(34_480),
+            processes: 12,
+        };
+        let linker = ProgramCpu {
+            name: "link.exe",
+            cpu: SignedDuration::from_millis(3_210),
+            processes: 1,
+        };
+
+        assert_eq!(
+            programs_text(&[compiler, linker]),
+            "gate: cpu by program: cl.exe 34.5 s in 12, link.exe 3.2 s in 1"
+        );
+        assert_eq!(programs_text(&[linker]), "gate: cpu by program: link.exe 3.2 s in 1");
     }
 
     #[test]
@@ -425,14 +523,28 @@ mod tests {
         for text in [
             spawn_text(1, Some(2), Some("a.exe")),
             missed_text(1, "why"),
-            exit_text(1, Ended::Code(0), None),
+            exit_text(1, Ended::Code(0), None, None),
             left_text(1),
             root_text(1, None),
             stopped_text("why"),
+            cpu_text(SignedDuration::ZERO, SignedDuration::ZERO, 1),
+            programs_text(&[ProgramCpu {
+                name: "a.exe",
+                cpu: SignedDuration::ZERO,
+                processes: 1,
+            }]),
         ] {
             assert!(is_process_line(&text), "{text}");
         }
-        for text in ["spawned pid=1", "exit code=0", "", "gate: passed in 4 s", " spawn pid=1"] {
+        for text in [
+            "spawned pid=1",
+            "exit code=0",
+            "",
+            "gate: passed in 4 s",
+            " spawn pid=1",
+            "gate: cannot",
+            "cpu 3 s",
+        ] {
             assert!(!is_process_line(text), "{text}");
         }
     }

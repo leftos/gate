@@ -79,13 +79,40 @@ type Key = (u32, Timestamp);
 /// What a job has used and holds: its CPU time, its live processes and every process it has held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accounting {
-    /// The user and kernel time of every process that has ever been in the job, those that have exited and those in
-    /// the jobs nested inside it included, in 100 ns ticks.
-    pub cpu: u64,
+    /// The user time of every process that has ever been in the job, those that have exited and those in the jobs nested
+    /// inside it included, in 100 ns ticks.
+    pub user: u64,
+    /// The kernel time of the same processes, in 100 ns ticks.
+    pub system: u64,
     /// The processes in the job now.
     pub active_processes: u32,
     /// The processes that have ever been in the job, those that have exited included (`TotalProcesses`).
     pub total_processes: u32,
+}
+
+impl Accounting {
+    /// The user and kernel time of every process that has ever been in the job, in 100 ns ticks.
+    #[must_use]
+    pub fn cpu(&self) -> u64 {
+        self.user + self.system
+    }
+
+    /// [`Accounting::user`] as a duration.
+    #[must_use]
+    pub fn user_time(&self) -> SignedDuration {
+        duration_of(self.user)
+    }
+
+    /// [`Accounting::system`] as a duration.
+    #[must_use]
+    pub fn system_time(&self) -> SignedDuration {
+        duration_of(self.system)
+    }
+}
+
+/// `ticks` of 100 ns as a duration.
+fn duration_of(ticks: u64) -> SignedDuration {
+    SignedDuration::from_nanos_i128(i128::from(ticks) * 100)
 }
 
 /// A member a job remembers that has ended ([`Job::departed`]).
@@ -123,8 +150,8 @@ pub enum JobEvent {
         /// Its kernel create time.
         at: Timestamp,
     },
-    /// The member `pid` ended: its exit code, its kernel exit time `at` and its run time `ran`, exit less create; each
-    /// `None` when its end could not be read.
+    /// The member `pid` ended: its exit code, its kernel exit time `at`, its run time `ran`, exit less create, and the
+    /// `cpu` it used; each `None` when its end could not be read, and `cpu` also when its times could not.
     Exited {
         /// Its pid.
         pid: u32,
@@ -134,6 +161,9 @@ pub enum JobEvent {
         at: Option<Timestamp>,
         /// Its exit time less its create time.
         ran: Option<SignedDuration>,
+        /// The user and kernel time it used itself, as read once its exit time was set: it can miss the last clock ticks
+        /// its end took.
+        cpu: Option<SignedDuration>,
     },
     /// The process `pid` joined the job, but it is no member the job remembers, for the reason `why`, in words.
     Missed {
@@ -999,7 +1029,7 @@ impl Remembered {
             },
         );
         if let Until::Ended(exit) = member.until {
-            tell(events, exited(&member, code, exit));
+            tell(events, exited(&member, code, exit, span));
         }
         let key = member.key();
         let traced = {
@@ -1073,6 +1103,7 @@ impl Remembered {
                             code: None,
                             at: None,
                             ran: None,
+                            cpu: None,
                         },
                     );
                     traces.forget(member.key());
@@ -1080,14 +1111,15 @@ impl Remembered {
                     return false;
                 }
             };
-            // An exited process's times are final: read once more, they are its last, and one whose times carry no
-            // exit ends at the moment its signalled handle was read.
+            // An exited process's exit time is final, but its CPU can still grow by the ticks its last thread takes until
+            // the handle is signalled, which this read may miss. One whose times carry no exit ends at the moment its
+            // signalled handle was read.
             let mut span = span_of(process).ok();
             if let (Some(span), Some(ticks)) = (&mut span, by_handle) {
                 span.exited = Some(ticks);
             }
             traces.ended(member.key(), span);
-            tell(events, exited(member, code, exit));
+            tell(events, exited(member, code, exit, span));
             member.until = Until::Ended(exit);
             true
         });
@@ -1149,13 +1181,14 @@ fn tell(events: Option<&Sender<JobEvent>>, event: JobEvent) {
     }
 }
 
-/// The [`JobEvent::Exited`] of `member`, which exited at `exit` with `code`.
-fn exited<H>(member: &Member<H>, code: Option<u32>, exit: Timestamp) -> JobEvent {
+/// The [`JobEvent::Exited`] of `member`, which exited at `exit` with `code`, its last times `span` when they were read.
+fn exited<H>(member: &Member<H>, code: Option<u32>, exit: Timestamp, span: Option<ProcessSpan>) -> JobEvent {
     JobEvent::Exited {
         pid: member.pid,
         code,
         at: Some(exit),
         ran: Some(exit.duration_since(member.start)),
+        cpu: span.map(|span| duration_of(span.cpu)),
     }
 }
 
@@ -1628,8 +1661,8 @@ fn listed_ids(mut query: impl FnMut(&mut [usize], u32) -> Result<(), u32>) -> io
     )))
 }
 
-/// The accounting of the job behind `job`: the user and kernel time of every process ever in it, and the processes it
-/// holds now. A handle without `JOB_OBJECT_QUERY` access gets the system's error.
+/// The accounting of the job behind `job`: the user and the kernel time of every process ever in it, and the processes
+/// it holds now. A handle without `JOB_OBJECT_QUERY` access gets the system's error.
 pub(crate) fn accounting(job: &OwnedHandle) -> io::Result<Accounting> {
     let mut information = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     let length = u32::try_from(size_of_val(&information)).map_err(io::Error::other)?;
@@ -1648,9 +1681,10 @@ pub(crate) fn accounting(job: &OwnedHandle) -> io::Result<Accounting> {
         return Err(io::Error::last_os_error());
     }
     let user = u64::try_from(information.TotalUserTime).map_err(io::Error::other)?;
-    let kernel = u64::try_from(information.TotalKernelTime).map_err(io::Error::other)?;
+    let system = u64::try_from(information.TotalKernelTime).map_err(io::Error::other)?;
     Ok(Accounting {
-        cpu: user + kernel,
+        user,
+        system,
         active_processes: information.ActiveProcesses,
         total_processes: information.TotalProcesses,
     })

@@ -1089,6 +1089,65 @@ fn a_stamped_build_failed_line_fails_a_run_that_exited_0_and_is_named() {
     assert!(marker.is_match(&outcome.stdout), "the marker line is shown as its text: {outcome:?}");
 }
 
+/// The pattern of the log line with a run's CPU total, its process count captured.
+const CPU_TOTAL: &str = r"^gate: cpu \d+\.\d s \(user \d+\.\d s, system \d+\.\d s\), (\d+) process(?:es)?$";
+
+#[test]
+fn a_log_ends_with_the_run_s_cpu_by_program_and_total_before_its_verdict() {
+    let case = Case::new("a_log_ends_with_the_run_s_cpu_by_program_and_total_before_its_verdict");
+    let (go, proceed) = (case.folder().join("go"), case.folder().join("proceed"));
+    let (go_text, proceed_text) = (shown(&go), shown(&proceed));
+    let command = [FAKE_TOOL, "spawn-wait", &go_text, "wait", &proceed_text, "exit", "0"];
+
+    let running = case.start(&run_words("out.log", &[], &command));
+    // Both processes are let go only once the gate has seen the child start, so each has an exit line with its CPU.
+    running.wait_until("the gate's spawn line of the child", || {
+        let child: Option<u32> = log_text(&case)
+            .lines()
+            .find_map(|line| line.strip_prefix("spawned "))
+            .and_then(|pid| pid.parse().ok());
+        child.is_some_and(|child| spawn_of(&process_lines(&log_path(&case)), child).is_some())
+    });
+    fs::write(&go, "").expect("the go file can be written");
+    fs::write(&proceed, "").expect("the proceed file can be written");
+    let outcome = running.finish();
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    let lines = raw_lines(&case);
+    let texts: Vec<&str> = lines.iter().map(|line| gate_wire::stamp::unstamped(line).text).collect();
+    let verdict = texts.iter().position(|text| text.starts_with("gate: passed in "));
+    let verdict = verdict.expect("the log has the verdict line");
+    let programs = regex::Regex::new(r"^gate: cpu by program: .*\bfake-tool\.exe \d+\.\d s in 2(?:,|$)").expect("the pattern is valid");
+    assert!(programs.is_match(texts[verdict - 2]), "the command and its child by name: {texts:#?}");
+    let total = regex::Regex::new(CPU_TOTAL).expect("the pattern is valid").captures(texts[verdict - 1]);
+    let total = total.expect("the total stands right before the verdict");
+    let processes: u32 = total[1].parse().expect("the count is a number");
+    assert!(processes >= 2, "the command and its child: {texts:#?}");
+    for said in [&outcome.stdout, &outcome.stderr] {
+        assert!(!said.contains("gate: cpu"), "the console shows neither line: {outcome:?}");
+    }
+}
+
+#[test]
+fn a_failed_run_s_tail_passes_over_its_cpu_lines() {
+    let case = Case::new("a_failed_run_s_tail_passes_over_its_cpu_lines");
+
+    let outcome = case.run(&run_words("out.log", &[], &[FAKE_TOOL, "out", "first", "out", "last", "exit", "1"]));
+
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+    assert_eq!(
+        outcome.stdout.lines().last(),
+        Some("last"),
+        "the command's last line ends the tail: {outcome:?}"
+    );
+    let total = regex::Regex::new(CPU_TOTAL).expect("the pattern is valid");
+    let lines = raw_lines(&case);
+    assert!(
+        lines.iter().any(|line| total.is_match(gate_wire::stamp::unstamped(line).text)),
+        "the log has the total: {lines:#?}"
+    );
+}
+
 #[test]
 fn a_spawned_child_has_spawn_and_exit_lines_naming_its_parent() {
     let case = Case::new("a_spawned_child_has_spawn_and_exit_lines_naming_its_parent");

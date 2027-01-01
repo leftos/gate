@@ -128,7 +128,7 @@ pub enum JournalEvent {
         /// The run's facts, or `None` when the gate ended before its command had a verdict.
         facts: Option<RunFacts>,
         /// Where the run's time went, written after the verdict and before `cold`; an empty trace writes nothing.
-        trace: RunTrace,
+        trace: Box<RunTrace>,
         /// Whether the run was routed to a work tree the builder's preflight found new, so its ceiling was raised:
         /// written as `cold: true`, after the trace, and left out when false.
         cold: bool,
@@ -508,6 +508,10 @@ pub struct RunFacts {
 pub struct RunTrace {
     /// The user and kernel CPU every process of the command's job used, in seconds (`cpuSeconds`, one decimal).
     pub cpu_seconds: Option<f64>,
+    /// The user part of that CPU, in seconds (`cpuUserSeconds`, one decimal).
+    pub cpu_user_seconds: Option<f64>,
+    /// The kernel part of that CPU, in seconds (`cpuSystemSeconds`, one decimal).
+    pub cpu_system_seconds: Option<f64>,
     /// The processes the job ever held (`processes`).
     pub processes: Option<u32>,
     /// The most processes the job held at one sample (`peakProcesses`).
@@ -770,11 +774,17 @@ fn insert_text(line: &mut Map<String, Value>, key: &str, value: Option<&str>) {
 /// The bytes of one MiB.
 const MIB: u64 = 1024 * 1024;
 
-/// Inserts the fields of `trace` a release has: `cpuSeconds`, `processes`, `peakProcesses`, `peakCommitMiB`,
-/// `priority`, `loadFreeShare`, `children` and `phases`, in that order.
+/// Inserts the fields of `trace` a release has: `cpuSeconds`, `cpuUserSeconds`, `cpuSystemSeconds`, `processes`,
+/// `peakProcesses`, `peakCommitMiB`, `priority`, `loadFreeShare`, `children` and `phases`, in that order.
 fn insert_trace(line: &mut Map<String, Value>, trace: &RunTrace) {
     if let Some(cpu) = trace.cpu_seconds {
         line.insert("cpuSeconds".to_owned(), tenths(cpu));
+    }
+    if let Some(user) = trace.cpu_user_seconds {
+        line.insert("cpuUserSeconds".to_owned(), tenths(user));
+    }
+    if let Some(system) = trace.cpu_system_seconds {
+        line.insert("cpuSystemSeconds".to_owned(), tenths(system));
     }
     if let Some(processes) = trace.processes {
         line.insert("processes".to_owned(), Value::from(processes));

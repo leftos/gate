@@ -2,7 +2,7 @@ use std::io;
 use std::sync::{Arc, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use proc_table::win32::OwnedHandle;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
 use super::{
     DRAIN_WAIT_MS, Departure, ERROR_MORE_DATA, FINISH_FLOOR, FINISH_KEY, Hold, JOBOBJECT_BASIC_PROCESS_ID_LIST, Job, JobEvent, Joined, Member,
     Message, Missed, Opened, Remembered, Settled, Unread, Until, assign_to, copy_of, drain_loop, drain_turn, duplicate, duplicate_query, holds,
-    image_name, kept, listed_ids, member, open_any, remembered_as, settled, start_of_process, take_message, trouble,
+    image_name, kept, listed_ids, member, open_any, read_member, remembered_as, settled, span_of, start_of_process, take_message, trouble,
 };
 use crate::{EnvironmentBlock, Launch, LaunchOutput, Running, Suspended, own_handle, start_and_exit_of, system_directory, timestamp_of, wait_millis};
 
@@ -792,6 +792,69 @@ fn a_member_s_exit_carries_its_code_its_exit_time_and_its_run_time() {
     assert!(exited >= spawned, "{mine:?}");
     assert_eq!(ran, Some(exited.duration_since(spawned)), "exit less create");
     assert!(!ran.expect("the run time is read").is_negative(), "{mine:?}");
+}
+
+/// A command that burns long enough that the clock-tick sampling of CPU time cannot miss all of it.
+const BURNING: &str = "for /l %i in (1,1,300000) do @rem";
+
+/// The CPU the one exit of `pid` among `events` says.
+fn exit_cpu_of(events: &[JobEvent], pid: u32) -> Option<SignedDuration> {
+    let exits: Vec<Option<SignedDuration>> = events
+        .iter()
+        .filter_map(|event| match event {
+            JobEvent::Exited { pid: of, cpu, .. } if *of == pid => Some(*cpu),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exits.len(), 1, "one exit of {pid}: {events:?}");
+    exits[0]
+}
+
+/// Asserts that `cpu`, which an exit event said of the ended `process`, is above zero and no more than the process's
+/// final times, read now, after its handle was signalled: the event's read may miss the last ticks of its end.
+fn assert_cpu_of(process: &Running, cpu: Option<SignedDuration>) {
+    let cpu = cpu.expect("the exit says its CPU");
+    let last = final_cpu_of(process);
+    assert!(cpu.is_positive() && cpu <= last, "{cpu:?} is above zero and at most the final {last:?}");
+}
+
+/// The CPU the ended `process` used, read from its own handle.
+fn final_cpu_of(process: &Running) -> SignedDuration {
+    let span = span_of(&process.process).expect("the ended process's times are read");
+    SignedDuration::from_micros(i64::try_from(span.cpu / 10).expect("a test's CPU is small"))
+        + SignedDuration::from_nanos(i64::try_from(span.cpu % 10 * 100).expect("under a microsecond"))
+}
+
+#[test]
+fn a_member_s_exit_says_the_cpu_it_used() {
+    let (job, events) = telling_job();
+    let ended = started(&job, BURNING);
+    assert_eq!(ended.wait(HANG_GUARD).expect("the wait answers"), Some(0), "the member ended");
+
+    job.finish_events(HANG_GUARD, |_| {});
+    let cpu = exit_cpu_of(&all_events(&events), ended.pid());
+
+    assert_cpu_of(&ended, cpu);
+}
+
+#[test]
+fn a_member_that_ended_before_it_was_added_says_its_cpu_too() {
+    let job = Job::anonymous_kill_on_close().expect("the job is created");
+    let ended = started(&job, BURNING);
+    assert_eq!(ended.wait(HANG_GUARD).expect("the wait answers"), Some(0), "the member ended");
+    let handle = duplicate_query(&ended.process).expect("the member's handle is copied");
+    let (member, joined) = read_member(ended.pid(), Opened::Held(handle), Timestamp::UNIX_EPOCH).expect("the ended member's times are read");
+    assert!(matches!(member.until, Until::Ended(_)), "it had ended as it was read");
+    let (sent, events) = mpsc::channel();
+    let mut remembered = Remembered {
+        events: Some(sent),
+        ..Remembered::default()
+    };
+
+    remembered.add(member, joined);
+
+    let cpu = exit_cpu_of(&events.try_iter().collect::<Vec<_>>(), ended.pid());
+    assert_cpu_of(&ended, cpu);
 }
 
 #[test]

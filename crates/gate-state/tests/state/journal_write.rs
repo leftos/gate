@@ -162,7 +162,7 @@ fn release(facts: Option<RunFacts>) -> JournalEvent {
         held_seconds: 0.105,
         status: Some(0),
         facts,
-        trace: RunTrace::default(),
+        trace: Box::new(RunTrace::default()),
         cold: false,
         path: None,
         routing: None,
@@ -419,7 +419,7 @@ fn a_routed_release_line_puts_the_tailscale_path_after_cold() {
         held_seconds: 12.558,
         status: Some(0),
         facts: None,
-        trace: RunTrace::default(),
+        trace: Box::new(RunTrace::default()),
         cold: true,
         path: path.map(str::to_owned),
         routing: None,
@@ -476,7 +476,7 @@ fn a_routed_release_line_puts_the_remote_fields_after_the_verdict() {
             free_cores: None,
             verdict: Verdict::Passed,
         }),
-        trace: RunTrace::default(),
+        trace: Box::new(RunTrace::default()),
         cold,
         path: None,
         routing: None,
@@ -919,7 +919,7 @@ fn release_routed(routing: RoutingFacts) -> JournalEvent {
         held_seconds: 0.105,
         status: Some(0),
         facts: None,
-        trace: RunTrace::default(),
+        trace: Box::new(RunTrace::default()),
         cold: false,
         path: None,
         routing: Some(Box::new(routing)),
@@ -1234,7 +1234,7 @@ fn seconds_round_to_three_decimals() {
                 free_cores: None,
                 verdict: Verdict::Failed,
             }),
-            trace: RunTrace::default(),
+            trace: Box::new(RunTrace::default()),
             cold: false,
             path: None,
             routing: None,
@@ -1326,6 +1326,8 @@ fn release_without_cores_omits_them() {
 pub fn full_trace() -> RunTrace {
     RunTrace {
         cpu_seconds: Some(41.26),
+        cpu_user_seconds: Some(38.02),
+        cpu_system_seconds: Some(3.24),
         processes: Some(37),
         peak_processes: Some(9),
         // 1536 MiB and a little over a half of one.
@@ -1367,7 +1369,7 @@ fn a_release_s_trace_is_written_after_the_verdict_and_before_cold() {
         held_seconds: 0.105,
         status: Some(0),
         facts: Some(facts),
-        trace: full_trace(),
+        trace: Box::new(full_trace()),
         cold: true,
         path: None,
         routing: None,
@@ -1384,6 +1386,8 @@ fn a_release_s_trace_is_written_after_the_verdict_and_before_cold() {
             "adjustedSeconds",
             "verdict",
             "cpuSeconds",
+            "cpuUserSeconds",
+            "cpuSystemSeconds",
             "processes",
             "peakProcesses",
             "peakCommitMiB",
@@ -1398,13 +1402,24 @@ fn a_release_s_trace_is_written_after_the_verdict_and_before_cold() {
     assert_eq!(
         (
             &line["cpuSeconds"],
+            &line["cpuUserSeconds"],
+            &line["cpuSystemSeconds"],
             &line["processes"],
             &line["peakProcesses"],
             &line["peakCommitMiB"],
             &line["priority"],
             &line["loadFreeShare"]
         ),
-        (&json!(41.3), &json!(37), &json!(9), &json!(1537), &json!("belowNormal"), &json!(0.73))
+        (
+            &json!(41.3),
+            &json!(38.0),
+            &json!(3.2),
+            &json!(37),
+            &json!(9),
+            &json!(1537),
+            &json!("belowNormal"),
+            &json!(0.73)
+        )
     );
     assert_eq!(
         line["children"],
@@ -1443,6 +1458,8 @@ fn an_empty_trace_writes_none_of_its_fields() {
 
     let trace_keys = [
         "cpuSeconds",
+        "cpuUserSeconds",
+        "cpuSystemSeconds",
         "processes",
         "peakProcesses",
         "peakCommitMiB",

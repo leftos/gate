@@ -207,7 +207,11 @@ The word "fail" alone matches none of them. A passing suite whose tests print an
 
 A search of a log therefore never anchors at the line start: `rg ' gat gate: (STALLED|TIMED OUT|BACKSTOP)' <log>` finds the kill lines, and `rg ' (out|err) ' <log>` shows only the command's own output ([design.md, Log and tail](https://github.com/leftos/gate/blob/main/docs/design.md#log-and-tail)).
 
-The process lines are `gate pid= ppid=`, `spawn pid= ppid= <image>` and `exit pid= code= ran=`, one for each process of the command. Standard error is interleaved in the log where it happened, so there is no `<log>.err` file. The console output carries no stamps and no process lines.
+The process lines are `gate pid= ppid=`, `spawn pid= ppid= <image>` and `exit pid= code= ran=`, for the processes of the command: on Windows each one, while on a macOS builder one shorter than its 10 ms look, or one that leaves the process group, can be missing, and another Unix lists only the command itself. Standard error is interleaved in the log where it happened, so there is no `<log>.err` file. The console output carries no stamps and no process lines.
+
+**CPU figures are in the log alone.** A run on this PC ends its log, before the verdict, with `gate: cpu by program: cl.exe 34.5 s in 12, link.exe 3.2 s in 1` (the programs that used the most) and `gate: cpu 41.3 s (user 38.0 s, system 3.3 s), 37 processes`. A Windows exit line also gives that process's own `cpu=`.
+
+Use them to compare two versions of a suite. Run the two side by side, since CPU time moves with load too, and read the process count as the steadier figure.
 
 The hint lines, said before the verdict, each ask for an action:
 

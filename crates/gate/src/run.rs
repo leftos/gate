@@ -29,6 +29,7 @@ use crate::late::LateSlot;
 use crate::log::Log;
 use crate::log_writer::LogWriter;
 use crate::nesting::Nesting;
+use crate::programs::Programs;
 use crate::remote::{RemoteClient, Split};
 use crate::resolve::{Environment, ResolvedRoot};
 use crate::route;
@@ -237,6 +238,7 @@ pub(crate) fn run(request: &RunRequest, log: &Path, root: &ResolvedRoot, started
         trace: RunTrace::default(),
         writer: None,
         streams: None,
+        programs: Programs::default(),
         rerouted_for: None,
         lane: None,
         may_reroute: false,
@@ -401,13 +403,17 @@ struct Run<'a> {
     /// again.
     tail_from: u64,
     /// Where the run's time went, which its `release` line says: what the watch of a command run here found
-    /// ([`Watcher::trace`](crate::watch::Watcher::trace)), or the parts of a routed run the client timed; empty for a run that reached neither.
+    /// ([`Watcher::trace`](crate::watch::Watcher::trace)) and what its job used ([`Run::say_cpu`]), or the parts of a
+    /// routed run the client timed; empty for a run that reached neither.
     trace: RunTrace,
     /// The log's writer from the run here's start ([`Run::here`]) until the run closes it ([`Run::close_log`]).
     writer: Option<Arc<LogWriter>>,
     /// The readers of the started command's output and the consumer of its job's process events, until the run's end
     /// ends them ([`Run::end_streams`]).
     streams: Option<Streams>,
+    /// What each program of the started command used, tallied from its job's process events once the run's end has ended
+    /// them ([`Run::end_streams`]); empty until then.
+    programs: Programs,
     /// The critical request whose barrier sent this light run to a builder, from its route on; `None` for every other
     /// run.
     rerouted_for: Option<u32>,
@@ -465,10 +471,10 @@ fn say(lines: Vec<Said>, console: &mut Console) {
 }
 
 /// What writes a started command's lines to its log: the readers of its two pipes, once started, and the thread that
-/// turns its job's events into process lines.
+/// turns its job's events into process lines and, once they end, gives their tally by program.
 struct Streams {
     forwarders: Option<Forwarders>,
-    consumer: JoinHandle<()>,
+    consumer: JoinHandle<Programs>,
 }
 
 /// Says the lines of the slot just taken, for its `estimate`: the expected-time line, then the raised-ceiling line when

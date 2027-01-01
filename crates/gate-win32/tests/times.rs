@@ -68,7 +68,7 @@ fn accounting_keeps_the_cpu_of_a_member_that_exited() {
     let dir = case_dir("accounting");
     let job = Job::create(&format!(r"Local\gate-win32-test-{}-accounting", std::process::id())).expect("the job is created");
     let before = job.accounting().expect("an empty job's accounting is read");
-    assert_eq!((before.cpu, before.active_processes), (0, 0), "an empty job has used nothing");
+    assert_eq!((before.cpu(), before.active_processes), (0, 0), "an empty job has used nothing");
 
     // A loop long enough that the clock-tick sampling of CPU time cannot miss all of it.
     let running = launch(&dir, "cmd /d /c for /l %i in (1,1,300000) do @rem")
@@ -85,7 +85,8 @@ fn accounting_keeps_the_cpu_of_a_member_that_exited() {
     assert_eq!(code, 0);
 
     let after = accounting_without_members(&job);
-    assert!(after.cpu > 0, "the CPU of the member that exited still counts: {after:?}");
+    assert!(after.cpu() > 0, "the CPU of the member that exited still counts: {after:?}");
+    assert_eq!(after.user + after.system, after.cpu(), "{after:?}");
 }
 
 #[test]

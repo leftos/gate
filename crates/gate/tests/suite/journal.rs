@@ -239,6 +239,10 @@ fn a_release_says_where_the_run_s_time_went() {
 
     let cpu = release["cpuSeconds"].as_f64().expect("the release has the job's CPU");
     assert!(cpu >= 1.9, "the job's CPU counts the child's {BURNED} core-seconds: {release}");
+    let user = release["cpuUserSeconds"].as_f64().expect("the release has the user part");
+    let system = release["cpuSystemSeconds"].as_f64().expect("the release has the system part");
+    // Each of the three is rounded to a tenth on its own.
+    assert!((user + system - cpu).abs() < 0.11, "the parts make the total: {release}");
     let processes = release["processes"].as_u64().expect("the release counts the job's processes");
     assert!(processes >= 2, "the command and its child: {release}");
     assert!(release["peakProcesses"].as_u64().is_some_and(|peak| peak >= 1), "{release}");

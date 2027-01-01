@@ -629,7 +629,7 @@ impl<'a> Watcher<'a> {
             reading,
         } = run;
         let system = system_times()?;
-        let job_cpu = Ticks(job.accounting()?.cpu);
+        let job_cpu = Ticks(job.accounting()?.cpu());
         let config = config(request, ceiling);
         let wsl = config.wsl;
         let vm_cpu = if wsl { VmReader::new(gate_win32::wsl_vm_cpu).baseline() } else { None };
@@ -682,15 +682,17 @@ impl<'a> Watcher<'a> {
         })
     }
 
-    /// Where the run's time went, read now: the job's CPU and the processes it ever held (both left out when its
-    /// accounting cannot be read), the most it held at one sample, the most memory it had committed at once (left out
-    /// when it cannot be read), the class the command started in, the machine's mean free share once an unpaused sample
-    /// counted one, and the processes the job remembers that are worth naming ([`trace::children`]).
+    /// Where the run's time went, read now: the most processes the job held at one sample, the most memory it had
+    /// committed at once (left out when it cannot be read), the class the command started in, the machine's mean free
+    /// share once an unpaused sample counted one, and the processes the job remembers that are worth naming
+    /// ([`trace::children`]). The job's CPU and the processes it ever held are left out: the run's end reads them, after
+    /// what the command left running has ended.
     pub(crate) fn trace(&self) -> RunTrace {
-        let accounting = self.job.accounting().ok();
         RunTrace {
-            cpu_seconds: accounting.map(|accounting| trace::ticks_as_seconds(accounting.cpu)),
-            processes: accounting.map(|accounting| accounting.total_processes),
+            cpu_seconds: None,
+            cpu_user_seconds: None,
+            cpu_system_seconds: None,
+            processes: None,
             peak_processes: self.peak,
             peak_commit_bytes: self.job.peak_commit().ok(),
             priority: self.priority.map(priority_name),
@@ -854,7 +856,7 @@ impl<'a> Watcher<'a> {
     /// The job's total CPU now, and that of the processes outside the job the last sample counted that still run
     /// ([`escaped_cpu`]); only the job's accounting failing fails the read.
     fn final_read(&self) -> io::Result<(Ticks, EscapedCpu)> {
-        let job_cpu = Ticks(self.job.accounting()?.cpu);
+        let job_cpu = Ticks(self.job.accounting()?.cpu());
         let escaped = escaped_cpu(&self.counted_escaped, gate_win32::process_times);
         Ok((job_cpu, escaped))
     }
@@ -1133,7 +1135,7 @@ impl<'a> Watcher<'a> {
         let waiting = self.waiting(&reads, console);
         let system = system_times()?;
         let accounting = self.job.accounting()?;
-        let job_cpu = Ticks(accounting.cpu);
+        let job_cpu = Ticks(accounting.cpu());
         let at = self.started.elapsed();
         let active = accounting.active_processes;
         self.peak = Some(self.peak.map_or(active, |peak| peak.max(active)));

@@ -296,7 +296,7 @@ impl Run<'_> {
             held_seconds,
             status: ended.map(|ended| ended.status),
             facts,
-            trace: std::mem::take(&mut self.trace),
+            trace: Box::new(std::mem::take(&mut self.trace)),
             cold: self.cold,
             path: self.tailscale_path(console),
             routing,

@@ -198,7 +198,7 @@ impl ProcessLines {
             return;
         };
         let text = match status {
-            Some(status) => stamp::exit_text(pid, ended_of(*status), Some(Timestamp::now().duration_since(start))),
+            Some(status) => stamp::exit_text(pid, ended_of(*status), Some(Timestamp::now().duration_since(start)), None),
             None => stamp::left_text(pid),
         };
         self.say(GAT, &text);
@@ -412,7 +412,7 @@ mod mac {
             if !matches!(known.watching, Watching::Missed | Watching::Exited)
                 && let Ok(shown) = u32::try_from(pid)
             {
-                self.lines.say(GAT, &stamp::exit_text(shown, Ended::Unknown, None));
+                self.lines.say(GAT, &stamp::exit_text(shown, Ended::Unknown, None, None));
             }
         }
 
@@ -486,7 +486,7 @@ mod mac {
             let ran = known.start.map(|start| Timestamp::now().duration_since(start));
             let status = i32::try_from(event.data).ok();
             self.lines
-                .say(GAT, &stamp::exit_text(shown, status.map_or(Ended::Unknown, ended_of), ran));
+                .say(GAT, &stamp::exit_text(shown, status.map_or(Ended::Unknown, ended_of), ran, None));
         }
 
         /// The group's watch is over: each process gone from the last listing said exited, its end unknown, and each
