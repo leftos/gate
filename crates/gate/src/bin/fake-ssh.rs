@@ -33,7 +33,7 @@
 //! which takes macOS's `mv -fh` as `mv -fT`; in `tools`, `cc`; `cargo`, which logs `GATE_BUILD_ID=<id>` and its words as
 //! a line of `<builder>/cargo.args` and the `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER` and `RUSTFLAGS` it was given, each
 //! in brackets and `unset` for one it was not, and its working folder, as a line of `<builder>/cargo.env`, writes
-//! `<target dir>/release/gate-box`, a script saying `gate 0.1.0+<id>`, and names it on a JSON artifact line; and
+//! `<target dir>/release/gate-box`, a script saying `gate <the package version>+<id>`, and names it on a JSON artifact line; and
 //! `login-shell`, the call's `SHELL`, which runs
 //! its command with `tools` first on `PATH`. `lock-busy` runs a macOS call as `ok` does with its `lockf` answering 75,
 //! busy; `cargo-fail` runs it with its `cargo` failing with 101; `cargo-bound` with its `cargo` exiting 142, the status
@@ -56,8 +56,7 @@
 //! the folder named as the host, the word before the line, in the folder the variable `GATE_FAKE_SSH_BUILDERS` names,
 //! made when missing, fed this process's standard input, which it reads whole first and keeps as `<steps file>.input`;
 //! its standard streams are otherwise this process's, and it exits with its status;
-//! `ok-low-byte` does as `ok`, then exits with only the low byte of the call's status, as Windows OpenSSH passes on a
-//! box's exit;
+//! `ok-low-byte` does as `ok`, then exits with only the low byte of the call's status, as Windows OpenSSH passes on a box's exit;
 //! `hold <path>` waits until the path exists, then does as `ok`; `fed-hold <path>` reads its standard input whole and
 //! keeps it as `<steps file>.input`, then waits until the path exists, then runs the call as `ok` does, fed what it
 //! read, so the call's input has all been sent before the call does anything; `version <v>` does as `ok` with the gate's standard
@@ -148,7 +147,7 @@ exit 0
 "#;
 /// The stand-in `cc`.
 const CC: &str = "#!/bin/sh\nexit 0\n";
-/// The stand-in `cargo`, `@ARGS@` the file it logs its calls to and `@ENV@` the one it logs their wrappers and flags to.
+/// The stand-in `cargo`: it logs calls to `@ARGS@` and their wrappers and flags to `@ENV@`; its built box says `@VERSION@`.
 const CARGO: &str = r#"#!/bin/sh
 printf '%s\n' "GATE_BUILD_ID=${GATE_BUILD_ID-} $*" >>'@ARGS@'
 printf 'RUSTC_WRAPPER=[%s] RUSTC_WORKSPACE_WRAPPER=[%s] RUSTFLAGS=[%s] PWD=[%s]\n' "${RUSTC_WRAPPER-unset}" \
@@ -160,7 +159,7 @@ while [ "$#" -gt 0 ]; do if [ "$1" = --target-dir ]; then target=$2; fi; shift; 
 [ -n "$target" ] || { echo 'stand-in cargo: no --target-dir' >&2; exit 2; }
 mkdir -p "$target/release" || exit 2
 exe=$target/release/gate-box
-printf '#!/bin/sh\necho "gate 0.1.0+%s"\n' "$GATE_BUILD_ID" >"$exe" || exit 2
+printf '#!/bin/sh\necho "gate @VERSION@+%s"\n' "$GATE_BUILD_ID" >"$exe" || exit 2
 printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"gate-box"},"executable":"%s","fresh":false}\n' "$exe"
 printf '{"reason":"build-finished","success":true}\n'
 "#;
@@ -979,7 +978,8 @@ impl<'a> BoxCall<'a> {
         let tools_word = msys(&tools);
         let cargo = CARGO
             .replace("@ARGS@", &msys(&builder.join("cargo.args")))
-            .replace("@ENV@", &msys(&builder.join("cargo.env")));
+            .replace("@ENV@", &msys(&builder.join("cargo.env")))
+            .replace("@VERSION@", env!("CARGO_PKG_VERSION"));
         let after_tools = if set(NO_CARGO) {
             let git = git_folders()?.first().map(|folder| msys(folder)).ok_or("no git.exe on PATH")?;
             format!("/usr/bin:'{git}'")

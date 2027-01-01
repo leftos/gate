@@ -1128,7 +1128,7 @@ const VERSION_VARIABLE: &str = "GATE_FAKE_SSH_VERSION";
 const MAC_CALLS: [&str; 3] = ["mac-prepare", "git-receive-pack", "mac-build"];
 
 /// A macOS case: its folder, the commit its repo holds, which `source.json` names, and the version its installed gate
-/// says, `0.1.0+<the commit's first 12 digits>`.
+/// says, `<the package version>+<the commit's first 12 digits>`.
 struct MacCase {
     case: Case,
     commit: String,
@@ -1168,7 +1168,7 @@ fn mac_case(name: &str, routing: &Value) -> MacCase {
     git(&case, &["-C", "repo", "commit", "--quiet", "-m", "built"]);
     let commit = git(&case, &["-C", "repo", "rev-parse", "HEAD"]);
     route(&case, routing);
-    let version = format!("0.1.0+{}", &commit[..12]);
+    let version = format!("{}+{}", env!("CARGO_PKG_VERSION"), &commit[..12]);
     let mac = MacCase { case, commit, version };
     mac.write_source(mac.id(), false);
     mac
@@ -1672,7 +1672,7 @@ fn commit_again(mac: &mut MacCase, text: &str) {
     fs::write(mac.case.folder().join("repo").join("file.txt"), text).expect("the repo's file can be changed");
     git(&mac.case, &["-C", "repo", "commit", "--quiet", "-am", "again"]);
     mac.commit = git(&mac.case, &["-C", "repo", "rev-parse", "HEAD"]);
-    mac.version = format!("0.1.0+{}", &mac.commit[..12]);
+    mac.version = format!("{}+{}", env!("CARGO_PKG_VERSION"), &mac.commit[..12]);
     mac.write_source(mac.id(), false);
 }
 

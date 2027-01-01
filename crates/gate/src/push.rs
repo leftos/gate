@@ -2448,7 +2448,7 @@ mod tests {
     #[test]
     fn a_mac_build_line_carries_only_checked_words() {
         let id = &COMMIT[..12];
-        let version = format!("0.1.0+{id}");
+        let version = format!("{}+{id}", env!("CARGO_PKG_VERSION"));
         assert_eq!(
             mac_build_line("/r", COMMIT, id, &version),
             Ok(format!("/bin/sh -s -- build /r {COMMIT} {id} {version}"))
@@ -2469,7 +2469,7 @@ mod tests {
         }
         for bad in [&COMMIT[..11], "123456789abc", "0123456789AB", "0123456789ab-dirty.12345678", ""] {
             assert!(
-                mac_build_line("/r", COMMIT, bad, &format!("0.1.0+{bad}")).is_err(),
+                mac_build_line("/r", COMMIT, bad, &format!("{}+{bad}", env!("CARGO_PKG_VERSION"))).is_err(),
                 "the id {bad:?} is refused"
             );
         }
