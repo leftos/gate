@@ -1,5 +1,6 @@
 //! The start decision, the queue and release lines, and the reroute of a held-back light gate.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
@@ -277,6 +278,16 @@ impl Run<'_> {
     fn trial_builder(&self) -> Option<String> {
         let balanced = self.routing.balanced.as_ref()?;
         balanced.entries.iter().find(|entry| entry.trial).map(|entry| entry.alias.clone())
+    }
+
+    /// Ends the trial the decision sent the run on ([`Balanced::end_trial`](gate_router::balance::Balanced::end_trial)) when its
+    /// builder is not among those `tried`: a run that took another builder's slot first learnt nothing of that one, so no
+    /// trial is counted there.
+    pub(super) fn end_untried_trial(&mut self, tried: &HashSet<String>) {
+        let untried = self.trial_builder().is_some_and(|trial| !tried.contains(&trial));
+        if untried && let Some(balanced) = &mut self.routing.balanced {
+            balanced.end_trial();
+        }
     }
 
     /// Journals the run's `release` line of `slots`, held `held_seconds`, with how the run `ended` and the run's remote

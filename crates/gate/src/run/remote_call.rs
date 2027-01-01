@@ -25,7 +25,7 @@ use crate::remote::{self, LaneCall, RemoteCall, RemoteOutcome, git};
 use crate::resolve::ResolvedRoot;
 use crate::route;
 use crate::slots::{self, BuilderPool, Pool, Taken};
-use crate::wait::{self, Host, PoolNow};
+use crate::wait::{self, Host};
 use crate::warm;
 use crate::worktree_record;
 
@@ -249,6 +249,8 @@ pub(super) struct Walk {
     tried: HashSet<String>,
     /// The runs of builders built for a several-pool wait or passed over for a free slot and not tried yet.
     built: Vec<RemoteRun>,
+    /// Whether a wait took the slot of another builder than the one the run was on ([`Run::take_over`]).
+    passed_over: bool,
     /// The run of the builder the walk is on; `None` for the routed run's first builder.
     current: Option<Box<RemoteRun>>,
     /// The aliases of the builders a `replaced` refusal had the run try once more, each at most once.
@@ -335,6 +337,7 @@ impl Walk {
             session: remote::payload::run_nonce(),
             tried: HashSet::new(),
             built: Vec::new(),
+            passed_over: false,
             current: None,
             replaced: HashSet::new(),
             figures: None,
@@ -530,7 +533,6 @@ impl<'r> Run<'r> {
         // Nothing is held until an attempt takes a remote slot: a pinned run that ends before then counts no time held,
         // and a run that falls back here sets it again at its local take.
         hold.took = None;
-        let pinned = self.request.builder.is_some();
         if let Err(why) = self.client.ready() {
             return (
                 self.fell_back(remote, FallbackReason::Client, &RemoteOutcome::not_started(why), console),
@@ -543,7 +545,16 @@ impl<'r> Run<'r> {
             Err(remotely) => return (remotely, None),
         };
         self.godot_seen = self.seen_godot_marks(remote, in_lane.is_some(), console);
-        let remote = in_lane.as_ref().unwrap_or(remote);
+        let ended = self.walk_builders(in_lane.as_ref().unwrap_or(remote), &mut walk, hold, console);
+        if walk.passed_over {
+            self.end_untried_trial(&walk.tried);
+        }
+        ended
+    }
+
+    /// The attempts of [`Run::try_builders`] on the builders of the routed run `remote` the `walk` comes to, its locks held.
+    fn walk_builders(&mut self, remote: &RemoteRun, walk: &mut Walk, hold: &mut Hold, console: &mut Console) -> (Remotely, Option<FallbackReason>) {
+        let pinned = self.request.builder.is_some();
         loop {
             // Before each attempt, whose builder may plan another drop, so a run killed on the builder leaves its
             // entries cleared. A record that cannot be removed, or a `built` list that
@@ -558,7 +569,7 @@ impl<'r> Run<'r> {
                 );
             }
             let begun = Instant::now();
-            let refusal = match self.attempt_once_more(remote, &mut walk, hold, console) {
+            let refusal = match self.attempt_once_more(remote, walk, hold, console) {
                 Attempt::Done(remotely) => return (remotely, None),
                 Attempt::Refused(refusal) => refusal,
             };
@@ -589,7 +600,7 @@ impl<'r> Run<'r> {
                 return (self.pin_ended(reason, &outcome, said.as_deref(), NotHere::Pinned, console), Some(reason));
             }
             let reason = refusal.reason;
-            match self.after_refusal(remote, current, refusal, (&mut walk, hold), console) {
+            match self.after_refusal(remote, current, refusal, (walk, hold), console) {
                 Ok(next) => walk.current = Some(next),
                 Err(remotely) => return (remotely, Some(walk.counted(reason))),
             }
@@ -1024,10 +1035,10 @@ impl<'r> Run<'r> {
     /// One builder's attempt of the routed run `first`, on the builder the `walk` goes to now: takes a remote slot into
     /// `hold`, waiting only for what is left of the run's remote budget ([`wait::remote_budget`]) after the time its
     /// earlier attempts waited, which this wait adds to but for its time beside a hold ([`Run::hold_limit`]),
-    /// then calls the client ([`Run::call_builder`]). When that
-    /// builder's pool has no room as the run queues, the wait lists every untried capable builder's pool at once
+    /// then calls the client ([`Run::call_builder`]). The wait
+    /// lists every untried capable builder's pool beside that one's, whatever room either has
     /// ([`Run::listed_runs`]), building their runs before the budget's clock starts, and the run goes to whichever
-    /// builder's slot frees first ([`Run::take_over`]). A builder a critical run of this PC holds is not queued for, and a
+    /// builder's slot it takes first ([`Run::take_over`]). A builder a critical run of this PC holds is not queued for, and a
     /// wait left once one holds every listed builder starts again ([`Run::past_hold`]). A full pool is a refusal; a
     /// several-pool wait that ran out leaves
     /// every builder it listed tried. A Ctrl+C ends the run here, with the remote slot released: one raised before the
@@ -1108,7 +1119,8 @@ impl<'r> Run<'r> {
             let begun = Instant::now();
             let pool = Pool::Remote(BuilderPool::of(&walk.current.as_deref().unwrap_or(first).builder));
             let also: Vec<&RemoteRun> = listed.iter().collect();
-            let taken = self.take_listed((pool, &also), since, &mut bounds, &mut hold.taken, console);
+            let standings = &walk.current.as_deref().unwrap_or(first).standings;
+            let taken = self.take_listed((pool, &also, standings), since, &mut bounds, &mut hold.taken, console);
             walk.count_take(begun.elapsed(), &bounds);
             match taken {
                 Ok((taking, taken)) => return Ok((taking, taken, listed)),
@@ -1142,6 +1154,7 @@ impl<'r> Run<'r> {
     /// The line saying which of the two cannot be cleared, so the attempt is not sent.
     fn take_over(&self, first: &RemoteRun, walk: &mut Walk, (mut listed, taken): (Vec<RemoteRun>, usize)) -> Result<(), String> {
         if let Some(index) = taken.checked_sub(1) {
+            walk.passed_over = true;
             let run = listed.remove(index);
             if let Some(passed) = walk.current.replace(Box::new(run)) {
                 walk.built.push(*passed);
@@ -1156,63 +1169,35 @@ impl<'r> Run<'r> {
         self.clear_built_here(run)
     }
 
-    /// The other capable builders a several-pool wait of this attempt lists after the builder the `walk` goes to, in
-    /// rank order, each one's run built: none for a pinned run, a light run a critical request sent here, a run with
-    /// nothing left of its remote budget `left`, and none when the pool of the builder it goes to, or of any of them,
-    /// has room as the run queues, probed now: more free slots than live tickets ahead in it ([`PoolNow::has_room`]); but
-    /// while a hold stands for the builder it goes to, whose waiters fill its pool, one with room is listed all the same. The
-    /// pool of a builder a critical run of this PC holds counts as having none, and is listed too, but for a run that holds a
-    /// builder itself, which lets a turn pass once that marker is gone ([`wait::HOLD_TURN`]) and would take a slot before it.
-    /// The run then queues on the builder it goes to alone. The decision ranked the builders as they stood then, one with
-    /// room first, so a full pick beside a builder with room means the pools changed since; the run waits on its pick alone
-    /// all the same. The runs built stay built for the walk, none counted tried. The candidates are every untried builder of
-    /// the routed run `first` that builds ([`Run::untried_runs`]). `None` when a Ctrl+C ended the walk as they were built.
-    fn listed_runs(&mut self, first: &RemoteRun, walk: &mut Walk, left: Duration, console: &mut Console) -> Option<Vec<RemoteRun>> {
+    /// The other capable builders the wait of this attempt lists after the builder the `walk` goes to, in rank order, each
+    /// one's run built: every untried builder of the routed run `first` that builds ([`Run::untried_runs`]), whatever room
+    /// its pool or the pool of the builder it goes to has, as the run waits in one line for them all and each pass of the
+    /// wait chooses among the slots left then; none for a pinned run, a light run a critical request sent here and a run with
+    /// nothing left of its remote budget `left`. The pool of a builder a critical run of this PC holds is listed too: the
+    /// wait passes it over until the hold ends, and does not count the time. But a run that holds a builder itself lets a
+    /// turn pass once that marker is gone ([`wait::HOLD_TURN`]) and would take a slot before it, so it
+    /// lists no such pool. The runs built stay built for the walk, none counted tried. `None` when a Ctrl+C ended the walk as
+    /// they were built.
+    fn listed_runs(&self, first: &RemoteRun, walk: &mut Walk, left: Duration, console: &mut Console) -> Option<Vec<RemoteRun>> {
         if left.is_zero() || self.request.builder.is_some() || self.rerouted_for.is_some() {
             return Some(Vec::new());
         }
-        let current = BuilderPool::of(&walk.current.as_deref().unwrap_or(first).builder);
-        if wait::pools_now(self.root, &[current], &mut self.survey, console)[0].has_room() {
-            return Some(Vec::new());
+        let runs = self.untried_runs(first, walk, console)?;
+        if !self.request.holds_builder() {
+            return Some(runs);
         }
-        let mut runs = self.untried_runs(first, walk, console)?;
-        // The pool of a builder a critical run of this PC holds has no room now, whatever its slots say. It is listed all the
-        // same: the wait passes it over until the hold ends, and does not count the time.
         let mut said = drain::ProbeSaid::default();
-        let mut unmeasured = |run: &RemoteRun| drain::measuring_now(&self.root.path, run.builder.id.as_deref(), console, &mut said).is_none();
-        if self.request.holds_builder() {
-            let (free, held) = runs.into_iter().partition(&mut unmeasured);
-            walk.built.extend::<Vec<RemoteRun>>(held);
-            runs = free;
-        }
-        let pools: Vec<BuilderPool> = runs
-            .iter()
-            .filter(|run| unmeasured(run))
-            .map(|run| BuilderPool::of(&run.builder))
-            .collect();
-        let goes = walk.current.as_deref().unwrap_or(first);
-        if self.queues_alone(goes, &pools, console) {
-            walk.built.extend(runs);
-            return Some(Vec::new());
-        }
-        Some(runs)
-    }
-
-    /// Whether the run queues for the full pool of the builder of `goes` alone, though it may take a slot of any of `pools`:
-    /// one of those has room, and no hold stands for that builder. The decision that chose `goes` put a builder with room
-    /// first, so the pools changed since.
-    fn queues_alone(&mut self, goes: &RemoteRun, pools: &[BuilderPool], console: &mut Console) -> bool {
-        let id = goes.builder.id.as_deref();
-        if pools.is_empty() || drain::hold_stood(&self.root.path, id, console, &mut drain::ProbeSaid::default()) {
-            return false;
-        }
-        wait::pools_now(self.root, pools, &mut self.survey, console).iter().any(PoolNow::has_room)
+        let unmeasured = |run: &RemoteRun| drain::measuring_now(&self.root.path, run.builder.id.as_deref(), console, &mut said).is_none();
+        let (free, held): (Vec<RemoteRun>, Vec<RemoteRun>) = runs.into_iter().partition(unmeasured);
+        walk.built.extend(held);
+        Some(free)
     }
 
     /// The run of every builder of the routed run `first` the `walk` has not tried, other than the one it goes to, in
-    /// score order: `first` itself, then its later candidates, each taken from those built before or built now
-    /// ([`Run::build_candidate`]); one skipped as it is built counts as tried. `None` when a Ctrl+C was raised before a
-    /// candidate is looked at, or by the time its build returned, built or skipped, which ends the walk.
+    /// score order: `first` itself, then its later candidates, each taken from those built before or built now, before the
+    /// run queues ([`Run::build_candidate`]); one skipped as it is built, for a reason the log alone notes, counts as tried.
+    /// `None` when a Ctrl+C was raised before a candidate is looked at, or by the time its build returned, built or skipped,
+    /// which ends the walk.
     fn untried_runs(&self, first: &RemoteRun, walk: &mut Walk, console: &mut Console) -> Option<Vec<RemoteRun>> {
         let Some(decision) = self.would.as_ref() else {
             return Some(Vec::new());

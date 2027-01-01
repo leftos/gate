@@ -9,6 +9,7 @@ mod edit;
 mod godot;
 mod key;
 mod like;
+mod pass_order;
 mod pre_restore;
 mod rewrite;
 mod routing_file;

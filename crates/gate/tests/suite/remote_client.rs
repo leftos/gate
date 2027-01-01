@@ -17586,14 +17586,19 @@ fn a_pinned_desktop_run_refused_replaced_is_retried_once_on_its_builder() {
     assert_eq!(own[2]["reason"], "replaced", "{own:#?}");
 }
 
-/// The first builder's call spoils the routing file, so the next builder's run cannot be built as the walk reaches it.
+/// The routing file is spoiled while the run waits in this PC's desktop queue, its decision made and no next builder's
+/// run built yet.
 #[test]
 fn a_desktop_run_whose_next_builder_cannot_be_built_fails_and_never_runs_here() {
     let case = desktop_case("client-desktop-next-unbuilt", true);
     let routing = case.local_app_data().join("gate").join("remote.json");
-    let spoil = format!("record {}", shown(&routing));
-
-    let (pid, outcome, marker) = run_marking(&case, &[&spoil, "refuse busy"]);
+    let held = hold_desktop_queue(&case);
+    let (running, marker) = start_marking(&case, "out.log", &["refuse busy"], &["--test-key-wait-ms", "600000"], "3600");
+    let pid = running.id();
+    running.wait_for_stderr(DESKTOP_QUEUED);
+    fs::write(&routing, "no JSON").expect("the routing file can be spoiled");
+    drop(held);
+    let outcome = running.finish();
 
     assert!(!outcome.stderr.contains("; trying "), "no other builder is tried: {outcome:?}");
     assert_desktop_ended(&case, (pid, &outcome, &marker), "gate: remote ", &[]);

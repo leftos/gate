@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use gate_router::balance::{Balanced, BalancedEntry, BuilderFigures};
+use gate_router::balance::{Balanced, BalancedEntry, BuilderFigures, PassFigures, Standing, Standings};
 use gate_router::desktop::{DesktopDeclaration, DesktopMode};
 use gate_router::windows::WindowsChange;
 use gate_router::{
@@ -187,6 +187,7 @@ fn the_control_command_routes_from_the_root() {
             cross_build_blocked: None,
             bins_withheld: false,
             pre_restore: None,
+            standings: Standings::default(),
         }
     );
     assert_eq!(run.lines(), Vec::<&str>::new());
@@ -6222,6 +6223,75 @@ fn a_balanced_value_marks_the_builder_spared_for_one_with_room() {
         ..entry("win-2", 5870, 2, false)
     };
     assert_eq!(run.balanced, Some(with_durations(vec![entry("win-3", 7510, 6, true), spared])));
+}
+
+/// The standing [`RemoteRun::standings`] holds for the builder `alias`, scored from `figures`.
+fn standing(alias: &str, first: bool, figures: BuilderFigures) -> Standing {
+    Standing {
+        alias: alias.to_owned(),
+        figures,
+        first,
+    }
+}
+
+#[test]
+fn a_run_keeps_the_figures_and_first_flags_of_every_builder_scored_and_the_trial() {
+    let builders = r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": ["*"]}, "first": {"yaat": ["dotnet *"]}},
+        {"host": "win-3", "os": "windows", "repos": {"yaat": ["*"]}}]"#;
+    let (full, unknown) = (figures(0, Some(300.0)), roomy_figures(None));
+    let facts = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, builders))
+        .with_figures("win-2", full)
+        .with_figures("win-3", unknown);
+    let command = words(&["dotnet", "build"]);
+    let run = routed(decide(&heavy(&command), &facts));
+    assert_eq!(
+        run.standings,
+        Standings {
+            builders: vec![standing("win-2", true, full), standing("win-3", false, unknown)],
+            trial: Some("win-3".to_owned()),
+        }
+    );
+    let trial = PassFigures {
+        figures: unknown,
+        first: false,
+        trial: true,
+    };
+    assert_eq!(run.standings.of("win-3"), trial);
+    assert_eq!(run.standings.of("mac-9"), PassFigures::ALIKE, "a builder not scored");
+    let later = later_of(&run, 0, &command, &facts).expect("win-2 can be tried");
+    assert_eq!(later.standings, Standings::default(), "a later candidate's run read no figures");
+}
+
+#[test]
+fn a_steered_off_trial_is_no_trial_in_the_standings() {
+    let builders = r#"[{"host": "win-2", "os": "windows", "repos": {"yaat": ["dotnet *"]}},
+        {"host": "mac-1", "os": "macos", "root": "/m", "repos": {"yaat": ["dotnet *"]}}]"#;
+    let (mac, win) = (roomy_figures(None), roomy_figures(Some(587.0)));
+    let facts = windows_only_facts(r#"{"other": ["*"]}"#, builders, false)
+        .with_figures("mac-1", mac)
+        .with_figures("win-2", win);
+    let run = routed(decide(&heavy(&words(&["dotnet", "build", r"src\Duel.sln"])), &facts));
+    assert_eq!(
+        run.standings,
+        Standings {
+            builders: vec![standing("win-2", false, win), standing("mac-1", false, mac)],
+            trial: None,
+        }
+    );
+}
+
+#[test]
+fn a_run_with_one_builder_or_no_figures_keeps_no_standings() {
+    let one = FakeFacts {
+        local_p50: Some(100.0),
+        ..FakeFacts::with_config(routing_all())
+    }
+    .with_figures("builder-1", figures(1, Some(14.0)));
+    let run = routed(decide(&light(&words(&["dotnet", "build"])), &one));
+    assert_eq!(run.standings, Standings::default(), "one builder, its figures read for the local p50");
+    let unread = FakeFacts::with_config(with_builders(r#"{"other": ["*"]}"#, TWO_WINDOWS));
+    let run = routed(decide(&heavy(&words(&["dotnet", "build"])), &unread));
+    assert_eq!(run.standings, Standings::default(), "no figures read");
 }
 
 #[test]

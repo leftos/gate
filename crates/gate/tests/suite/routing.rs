@@ -6907,25 +6907,31 @@ fn full_pools_on_both_builders_share_one_remote_wait() {
 }
 
 #[test]
-fn a_skipped_candidate_is_noted_in_the_log_after_the_refusing_attempt_s_lines() {
-    let case = two_builder_case("routing-skipped-noted");
-    // The Mac's attempt writes over the routing file, so host is no longer one the run can be built for.
+fn a_candidate_built_before_the_queue_is_tried_though_the_routing_file_changed_since() {
+    let case = two_builder_case("routing-built-before");
+    // The Mac's attempt writes over the routing file, which a run built for host only now would no longer list it in.
     let routing = case.local_app_data().join("gate").join("remote.json");
     let spoil = format!("record {}", shown(&routing));
-    let steps = shown(&stub(&case, &["on mac-1", "out attempt line", &spoil, "refuse version"]));
+    let steps = shown(&stub(
+        &case,
+        &[
+            "on mac-1",
+            "out attempt line",
+            &spoil,
+            "refuse version",
+            "on builder",
+            "out ran there",
+            "status 0",
+        ],
+    ));
     let outcome = finish(case.gate(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "ran here"])));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert!(outcome.stdout.contains("ran here"), "{outcome:?}");
-    assert!(has_line(&outcome.stderr, "gate: remote mac-1 version; running here"), "{outcome:?}");
-    assert!(!outcome.stderr.contains("not trying"), "the skip is for the log alone: {outcome:?}");
+    assert!(outcome.stdout.contains("ran there"), "{outcome:?}");
+    assert!(has_line(&outcome.stderr, "gate: remote mac-1 version; trying builder"), "{outcome:?}");
     let log = log_texts(&case.folder().join("out.log"));
-    assert_in_order(
-        &log,
-        &["attempt line", "gate: not trying builder: ", "gate: remote mac-1 version; running here"],
-    );
-    let note = format!("gate: not trying builder: ignored {}: repos is missing", routing.display());
-    assert!(has_line(&log, &note), "the reason alone, after the builder: {log}");
+    assert_in_order(&log, &["attempt line", "gate: remote mac-1 version; trying builder"]);
+    assert!(!log.contains("not trying"), "nothing was skipped: {log}");
 }
 
 #[test]
@@ -6933,7 +6939,7 @@ fn a_ctrl_c_as_the_next_builder_is_built_ends_the_run_without_saying_where_it_go
     let case = two_builder_case("routing-ctrl-c-walk");
     let call = case.folder().join("call.json");
     let record = format!("record {}", shown(&call));
-    let steps = shown(&stub(&case, &["on mac-1", "refuse version", "on builder", &record, "status 0"]));
+    let steps = shown(&stub(&case, &[&record, "status 0"]));
     let running = case.start(&routed_words(
         "out.log",
         &steps,
@@ -6943,23 +6949,16 @@ fn a_ctrl_c_as_the_next_builder_is_built_ends_the_run_without_saying_where_it_go
     let pid = running.id();
     let outcome = running.finish();
 
+    // Both builders have room, and `host` is built before the run queues for either.
     assert_eq!(outcome.code, Some(CONTROL_C_EXIT), "{outcome:?}");
     assert!(!outcome.stderr.contains("trying"), "{outcome:?}");
     assert!(!outcome.stderr.contains("running here"), "{outcome:?}");
-    assert_in_order(
-        &outcome.stderr,
-        &["gate: remote mac-1 version\n", "gate: interrupted before the command started"],
-    );
+    assert!(has_line(&outcome.stderr, "gate: interrupted before the command started"), "{outcome:?}");
     assert!(!outcome.stdout.contains("ran here"), "{outcome:?}");
-    assert!(!call.exists(), "host was never called");
+    assert!(!call.exists(), "no builder was called");
     let own = own(&case, pid);
-    assert_eq!(names(&own), ["queue", "take", "fallback", "release"], "{own:#?}");
-    assert_eq!(hosts(&own), [Some(MAC), Some(MAC), Some(MAC), None], "{own:#?}");
-    assert_eq!(
-        own[3]["heldSeconds"].as_f64(),
-        Some(0.0),
-        "the release holds no slot, the Mac's ended with its fallback: {own:#?}"
-    );
+    assert_eq!(names(&own), ["queue", "release"], "{own:#?}");
+    assert_eq!(own[1]["heldSeconds"].as_f64(), Some(0.0), "the release holds no slot: {own:#?}");
 
     // With both builders full, a Ctrl+C as `host` is built for the several-pool wait ends the walk before it queues.
     let (mac_go, host_go) = (case.folder().join("mac-go"), case.folder().join("host-go"));
@@ -6990,36 +6989,24 @@ fn a_ctrl_c_as_the_next_builder_is_built_ends_the_run_without_saying_where_it_go
 #[test]
 fn a_run_going_on_to_the_next_builder_says_the_refusing_attempt_s_lines_first() {
     let case = two_builder_case("routing-next-order");
-    let folder = declarations_holding(&case, &[]);
-    name_declarations(&case, &folder);
-    let go = case.folder().join("go");
-    let wait_go = format!("wait {}", shown(&go));
     let steps = shown(&stub(
         &case,
         &[
             "on mac-1",
             "err attempt line",
-            &wait_go,
             "refuse version",
             "on builder",
             "err host line",
             "status 0",
         ],
     ));
-    let running = case.start(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "hi"]));
-    running.wait_for_journal_event("take");
-    // The route has read the declarations by the Mac's take, so host's build is the first read to find this file.
-    let local = folder.join("local.toml");
-    fs::write(&local, "patterns = ['*matches nothing*']\n").expect("the local file can be written");
-    let_go(&go);
-    let outcome = running.finish();
+    let outcome = finish(case.gate(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "hi"])));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     let trying = "gate: remote mac-1 version; trying builder";
     assert_in_order(&outcome.stderr, &["attempt line", trying, "host line"]);
     let log = log_texts(&case.folder().join("out.log"));
-    let read = format!("gate: .gate/local.toml read from {}", local.display());
-    assert_in_order(&log, &["attempt line", &read, trying]);
+    assert_in_order(&log, &["attempt line", trying]);
 }
 
 #[test]
@@ -7909,7 +7896,7 @@ pub(crate) fn balance_case(name: &str) -> Case {
 }
 
 /// The builder each `take` line of the gate `pid` names, in order.
-fn took_on(case: &Case, pid: u32) -> Vec<String> {
+pub(crate) fn took_on(case: &Case, pid: u32) -> Vec<String> {
     own(case, pid)
         .iter()
         .filter(|event| event["event"] == "take")

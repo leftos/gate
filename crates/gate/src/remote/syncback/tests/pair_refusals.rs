@@ -267,6 +267,7 @@ fn a_pair_missing_a_sibling_snapshot_applies_nothing() {
         bins_withheld: false,
         declared: gate_router::Declared::No,
         pre_restore: None,
+        standings: gate_router::balance::Standings::default(),
     };
     let state = StateRoot::new(r"C:\gate-sync-back-tests", None);
     let mut call = call_in(&root, &case.log, &state);

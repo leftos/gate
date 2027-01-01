@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gate_args::RunRequest;
+use gate_router::balance::{PassFigures, pass_order};
 use gate_state::v1::{self, Claim, ClaimKind, Counts, Ticket, TicketKind};
 use gate_state::{Estimate, KernelObject, PoolId, SHORT_RUN_SLOT, SlotKind, StateRoot, beside_allowance, has_short_run_slot, known_short};
 use gate_win32::{Interrupt, NamedEvent, OwnedMutexGuard, mutex_exists};
@@ -343,11 +344,9 @@ pub(crate) struct Wait<'a> {
     hold_left: Option<Duration>,
     /// The time of the wait beside a hold; none without a [`Wait::hold_left`].
     uncounted: Uncounted,
-    /// What the marker probes of this wait have said.
-    said_marker: drain::ProbeSaid,
     /// The pools a remote wait waits on ([`Wait::queue_listed`]): its own `pool` first, then any other listed pool in
-    /// score order, each with the place a take of that pool names; empty for a local wait.
-    listed: Vec<(BuilderPool, String)>,
+    /// score order; empty for a local wait.
+    listed: Vec<ListedPool>,
 }
 
 /// The critical request ahead of a waiting gate that holds it back: the earliest one ahead, or, for a light gate capped
@@ -388,6 +387,34 @@ pub(crate) struct Arrival<'g> {
     pub expected: Option<&'g Map<String, Value>>,
 }
 
+/// Another builder's pool a remote wait lists beside its own ([`Wait::queue_listed`]).
+#[derive(Clone, Copy)]
+pub(crate) struct AlsoListed<'l> {
+    pub pool: BuilderPool,
+    /// The builder's alias, which the wait's lines name.
+    pub alias: &'l str,
+    /// What each pass ranks the builder by.
+    pub ranks: PassFigures,
+}
+
+/// One pool a remote wait waits on ([`Wait::listed`]).
+struct ListedPool {
+    pool: BuilderPool,
+    /// The place a take of the pool names.
+    place: String,
+    /// What each pass ranks the builder by, but for the slots left, which the pass counts.
+    ranks: PassFigures,
+    /// What the wait's probes of this builder's markers have said.
+    said_marker: drain::ProbeSaid,
+}
+
+impl ListedPool {
+    /// The id of the pool's builder, `None` for `host`.
+    fn id(&self) -> Option<String> {
+        self.pool.id.map(|id| id.to_string())
+    }
+}
+
 /// How a wait ended.
 pub(crate) enum Waited {
     /// A slot was taken, of the wait's pool, or of a remote wait's listed pool `pool`, counted from 0 in the order
@@ -414,17 +441,18 @@ impl<'a> Wait<'a> {
     /// pool is remote ([`Wait::listed`]). A raised interrupt of `host` ends the wait; so does the limit of a remote
     /// pool's wait ([`remote_budget`]).
     pub(crate) fn queue(root: &'a ResolvedRoot, pool: Pool, arrival: Arrival<'_>, host: Host, console: &mut Console) -> Wait<'a> {
-        Wait::queue_listed(root, (pool, &[]), arrival, host, console)
+        Wait::queue_listed(root, (pool, PassFigures::ALIKE, &[]), arrival, host, console)
     }
 
     /// Queues the arriving gate for a slot of `pool` ([`Wait::queue`]); a remote pool's wait lists that pool, and with
-    /// `also` the other capable builders' pools in score order after it, each with its builder's alias, for whichever
-    /// of them frees a slot first: one ticket listing them all (`alsoPools`), one wake event, one queued instant and
-    /// one limit, its lines naming every listed builder. Without the remote pool's builder alias the wait lists `pool`
+    /// `also` the other capable builders' pools in score order after it, whether or not one has room, for a slot of
+    /// whichever is free first: one ticket listing them all (`alsoPools`), one wake event, one queued instant and
+    /// one limit, its lines naming every listed builder. Each pass ranks them again, `pool`'s builder by `ranks` and every
+    /// other by its own ([`Wait::remote_pass`]). Without the remote pool's builder alias the wait lists `pool`
     /// alone; a local wait lists none. With no other pool listed its ticket is the one-pool wait's, byte for byte.
     pub(crate) fn queue_listed(
         root: &'a ResolvedRoot,
-        (pool, also): (Pool, &[(BuilderPool, &str)]),
+        (pool, ranks, also): (Pool, PassFigures, &[AlsoListed<'_>]),
         arrival: Arrival<'_>,
         host: Host,
         console: &mut Console,
@@ -438,12 +466,18 @@ impl<'a> Wait<'a> {
             expected,
             ..
         } = arrival;
-        let listed: Vec<(BuilderPool, String)> = match (pool, builder) {
-            (Pool::Remote(first), Some(builder)) => std::iter::once((first, builder))
-                .chain(also.iter().copied())
-                .map(|(listed, alias)| (listed, format!("remote slot on {alias}")))
+        let listing = |pool, place, ranks| ListedPool {
+            pool,
+            place,
+            ranks,
+            said_marker: drain::ProbeSaid::default(),
+        };
+        let on = |alias: &str| format!("remote slot on {alias}");
+        let listed: Vec<ListedPool> = match (pool, builder) {
+            (Pool::Remote(first), Some(builder)) => std::iter::once(listing(first, on(builder), ranks))
+                .chain(also.iter().map(|other| listing(other.pool, on(other.alias), other.ranks)))
                 .collect(),
-            (Pool::Remote(first), None) => vec![(first, format!("{} slot", pool.name()))],
+            (Pool::Remote(first), None) => vec![listing(first, format!("{} slot", pool.name()), ranks)],
             (Pool::Local(_), _) => Vec::new(),
         };
         let ticket = Ticket {
@@ -458,7 +492,7 @@ impl<'a> Wait<'a> {
             remote: pool.is_remote().then_some(true),
             pool: pool.remote_id().map(|id| id.to_string()),
             // The ticket lists exactly the other pools this wait tries; none without its builder's alias.
-            also_pools: listed.iter().skip(1).map(|(listed, _)| pool_name(*listed)).collect(),
+            also_pools: listed.iter().skip(1).map(|listed| pool_name(listed.pool)).collect(),
             pinned: request.builder.is_some().then_some(true),
             reason: request.reason.clone(),
             expected: expected.cloned(),
@@ -468,7 +502,7 @@ impl<'a> Wait<'a> {
         let pause = Pause::of(&root.path, under, gate);
         let place = match (pool, builder) {
             (Pool::Remote(_), Some(builder)) if !also.is_empty() => {
-                let aliases: Vec<&str> = std::iter::once(builder).chain(also.iter().map(|(_, alias)| *alias)).collect();
+                let aliases: Vec<&str> = std::iter::once(builder).chain(also.iter().map(|other| other.alias)).collect();
                 format!("remote slot on {}", aliases.join(" or "))
             }
             (Pool::Remote(_), Some(builder)) => format!("remote slot on {builder}"),
@@ -499,7 +533,6 @@ impl<'a> Wait<'a> {
             held_off: false,
             hold_left: None,
             uncounted: Uncounted::default(),
-            said_marker: drain::ProbeSaid::default(),
             listed,
         }
     }
@@ -679,9 +712,10 @@ impl<'a> Wait<'a> {
     }
 
     /// One pass of a remote wait, which never sleeps: reads the tickets, and the claims' holders only when a ticket is
-    /// ahead in a listed pool, once, then tries the listed pools in score order, each when fewer live tickets in it are
-    /// ahead of the gate than it has free slots ([`may_take`]), and ends on the first slot taken, so it never takes a
-    /// second; says the gate waits the first time no listed pool has a free slot. A wait that keeps a spare probes all
+    /// ahead in a listed pool, once, then probes every listed pool and tries them in the order of [`Wait::tried_order`],
+    /// ending on the first slot taken, so it never takes a second; says the gate waits the first time no listed pool has a
+    /// free slot. A builder's last slots so go to this gate only when no roomier builder worth them had one on this same
+    /// pass: they are never held back from it. A wait that keeps a spare probes all
     /// of the pool it took from with that slot held ([`spare_left`]), and lets the slot go on untaken when none stays
     /// free. No critical request holds a remote wait back, but a pool whose builder a critical run of this PC holds is
     /// passed over, and the wait ends ([`Waited::Held`]) once every listed one is.
@@ -700,40 +734,53 @@ impl<'a> Wait<'a> {
         } else {
             HashSet::new()
         };
-        let mut probes = Vec::with_capacity(pools.len());
-        for (index, listed) in indexes.into_iter().zip(&pools) {
-            let pool = Pool::Remote(*listed);
-            let ahead = unheld_ahead(&others, pool, self.order, &holders);
-            let probe = (ahead != 0).then(|| probe_pool(&self.root.root, pool, 0..listed.slots, survey, console));
-            let may_try = probe.as_ref().is_none_or(|probe| may_take(ahead, slots_where(probe, false), None));
-            if let Some(taken) = self.try_remote_pool(*listed, may_try, survey, console) {
-                return Some(Waited::Taken { taken, pool: index });
+        let ahead = |pool: &BuilderPool| unheld_ahead(&others, Pool::Remote(*pool), self.order, &holders);
+        let ahead: Vec<usize> = pools.iter().map(ahead).collect();
+        let probes: Vec<Probe> = pools
+            .iter()
+            .map(|listed| probe_pool(&self.root.root, Pool::Remote(*listed), 0..listed.slots, survey, console))
+            .collect();
+        for at in self.tried_order(&indexes, &probes, &ahead) {
+            if let Some(taken) = self.try_remote_pool(pools[at], survey, console) {
+                return Some(Waited::Taken { taken, pool: indexes[at] });
             }
-            probes.push(probe);
         }
         if !self.said_waiting && self.limit != Some(Duration::ZERO) {
-            let probes: Vec<Probe> = pools
-                .iter()
-                .zip(probes)
-                .map(|(listed, probe)| probe.unwrap_or_else(|| probe_pool(&self.root.root, Pool::Remote(*listed), 0..listed.slots, survey, console)))
-                .collect();
             self.say_remote_waiting(&pools, &probes, survey, console);
         }
         self.pass_ended(self.waiter.queued.elapsed(), console)
     }
 
-    /// The listed pools whose builders no critical run of this PC holds, in score order, each with its index in
+    /// The pools of a pass the gate may take a slot of, in the order it tries them ([`pass_order`]), each counted among
+    /// the pass's pools, whose places in [`Wait::listed`] are `indexes`, by the slots left for the gate in each: those
+    /// its probe of `probes` found free less the live tickets `ahead` of the gate there. One with no slot left is tried,
+    /// after those with room, only when nobody is ahead in it, as a dead gate's slot may read busy.
+    fn tried_order(&self, indexes: &[usize], probes: &[Probe], ahead: &[usize]) -> Vec<usize> {
+        let left: Vec<usize> = probes
+            .iter()
+            .zip(ahead)
+            .map(|(probe, ahead)| slots_where(probe, false).saturating_sub(*ahead))
+            .collect();
+        let mut ranks: Vec<PassFigures> = indexes.iter().map(|index| self.listed[*index].ranks).collect();
+        for (ranks, left) in ranks.iter_mut().zip(&left) {
+            ranks.figures.free_slots = u32::try_from(*left).unwrap_or(u32::MAX);
+        }
+        let mut order = pass_order(&ranks);
+        order.retain(|at| left[*at] > 0 || ahead[*at] == 0);
+        order
+    }
+
+    /// The listed pools whose builders no critical run of this PC holds, in the order listed, each with its index in
     /// [`Wait::listed`]. Measuring markers alone say it: a waiter's own marker outlives the hold by a moment, in which the
     /// run would leave the queue only to come back.
     fn unheld_pools(&mut self, console: &mut Console) -> (Vec<usize>, Vec<BuilderPool>) {
-        let (state, said) = (&self.root.path, &mut self.said_marker);
-        let pools = self.listed.iter().map(|(listed, _)| *listed).enumerate();
-        pools
-            .filter(|(_, listed)| {
-                let id = listed.id.map(|id| id.to_string());
-                drain::measuring_now(state, id.as_deref(), console, said).is_none()
-            })
-            .unzip()
+        let state = &self.root.path;
+        let unheld = self.listed.iter_mut().enumerate().filter_map(|(index, listed)| {
+            let id = listed.id();
+            let held = drain::measuring_now(state, id.as_deref(), console, &mut listed.said_marker).is_some();
+            (!held).then_some((index, listed.pool))
+        });
+        unheld.unzip()
     }
 
     /// Looks, `waited` into the wait, whether a hold stands for a listed builder, for a wait whose limit does not count it
@@ -742,10 +789,10 @@ impl<'a> Wait<'a> {
         if self.hold_left.is_none() {
             return;
         }
-        let (state, said) = (&self.root.path, &mut self.said_marker);
-        let stands = self.listed.iter().any(|(listed, _)| {
-            let id = listed.id.map(|id| id.to_string());
-            drain::hold_stood(state, id.as_deref(), console, said)
+        let state = &self.root.path;
+        let stands = self.listed.iter_mut().any(|listed| {
+            let id = listed.id();
+            drain::hold_stood(state, id.as_deref(), console, &mut listed.said_marker)
         });
         self.uncounted.look(waited, stands);
     }
@@ -757,14 +804,11 @@ impl<'a> Wait<'a> {
         Some(left.saturating_sub(self.uncounted.time))
     }
 
-    /// Tries the remote pool `listed` when `may_try` allows it, returning the slot taken. A wait that keeps a spare
+    /// Tries the remote pool `listed`, returning the slot taken. A wait that keeps a spare
     /// gets the slot only when a probe of every slot with it held finds another free ([`spare_left`]), and otherwise
     /// lets the slot go untaken, deleting the claim of an abandoned slot as a takeover would. `None` when no slot is
     /// taken.
-    fn try_remote_pool(&mut self, listed: BuilderPool, may_try: bool, survey: &mut Survey, console: &mut Console) -> Option<Taken> {
-        if !may_try {
-            return None;
-        }
+    fn try_remote_pool(&mut self, listed: BuilderPool, survey: &mut Survey, console: &mut Console) -> Option<Taken> {
         let pool = Pool::Remote(listed);
         let taken = slots::try_pool(self.root, pool, 0..listed.slots, survey, console)?;
         // The slot just taken reads busy in this probe, so a spare is another slot free beside it.
@@ -823,7 +867,7 @@ impl<'a> Wait<'a> {
     /// listed pool and the earliest first-frees estimate when a probe of each finds every slot busy, else `seconds`
     /// alone.
     fn remote_heartbeat_figures(&self, seconds: String, survey: &mut Survey, console: &mut Console) -> String {
-        let pools: Vec<BuilderPool> = self.listed.iter().map(|(listed, _)| *listed).collect();
+        let pools: Vec<BuilderPool> = self.listed.iter().map(|listed| listed.pool).collect();
         let probes: Vec<Probe> = pools
             .iter()
             .map(|listed| probe_pool(&self.root.root, Pool::Remote(*listed), 0..listed.slots, survey, console))
@@ -843,15 +887,18 @@ impl<'a> Wait<'a> {
         self.waiter.poll
     }
 
-    /// The line this wait's take says once the slot comes, `Some` only when the wait said its waiting line: the place
-    /// that line named for the pool at `pool` in [`Wait::listed`], else this wait's own place for a local wait, and how
-    /// long the gate waited for it ([`took_line`]). A gate that took its slot at once says none.
+    /// The line this wait's take says once the slot comes: the place of the pool at `pool` in [`Wait::listed`], else this
+    /// wait's own place for a local wait, and, when the wait said its waiting line, how long the gate waited for it
+    /// ([`took_line`]). A gate that took its slot at once says none, but for one of another builder than the first listed.
     pub(crate) fn took_line(&self, pool: usize, waited: f64) -> Option<String> {
         let place = match self.listed.get(pool) {
-            Some((_, place)) => place.clone(),
+            Some(listed) => listed.place.clone(),
             None => self.place.clone(),
         };
-        self.said_waiting.then(|| took_line(&place, waited))
+        if self.said_waiting {
+            return Some(took_line(&place, waited));
+        }
+        (pool > 0).then(|| format!("gate: took a {place}"))
     }
 
     /// The lines the take of `taken` says when the gate's run started for being known to be short, by its `estimate`:
@@ -887,11 +934,12 @@ impl<'a> Wait<'a> {
         }
         let counted = self.uncounted.counted(waited);
         let limit = self.limit.filter(|limit| counted >= *limit)?;
-        let builders: Vec<Option<String>> = self.listed.iter().map(|(listed, _)| listed.id.map(|id| id.to_string())).collect();
+        let state = &self.root.path;
         self.held_off = !limit.is_zero()
-            && builders
-                .iter()
-                .any(|builder| drain::marker_stood(&self.root.path, builder.as_deref(), console, &mut self.said_marker));
+            && self.listed.iter_mut().any(|listed| {
+                let id = listed.id();
+                drain::marker_stood(state, id.as_deref(), console, &mut listed.said_marker)
+            });
         (!self.held_off).then_some(Waited::TimedOut)
     }
 
@@ -1848,6 +1896,10 @@ pub(crate) fn processors(console: &mut Console) -> usize {
     )
 }
 
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "a wait the test cannot set up must fail the test loudly")]
+mod pass_tests;
+
 /// What the unit tests of a wait over a real state root share: a scratch root, a request of this test process, and a
 /// slot held by another thread, as another gate holds one.
 #[cfg(test)]
@@ -2022,8 +2074,8 @@ mod tests {
     use jiff::{SignedDuration, Timestamp};
     use serde_json::{Map, Value, json};
 
-    use super::PoolNow;
     use super::scratch::{Holder, Scratch, holding, request};
+    use super::{AlsoListed, PassFigures, PoolNow};
     use super::{
         Arrival, Barrier, Beside, Host, LendFacts, Wait, Waited, Which, barrier, beside_cap, beside_of, beside_place, beside_room, first_heartbeat,
         held_back, holder_eta, kept_ahead, lends, licensing, light_barrier, line_wait, may_take, passed_line, pool_eta, probe_pool, queued_ahead,
@@ -2403,7 +2455,13 @@ mod tests {
             slots: 1,
             id: Some(PoolId::parse("0a1b2c3d").expect("8 lower-case hex digits are a pool id")),
         };
-        let mut wait = Wait::queue_listed(&scratch.root, (Pool::Remote(mac), &[(win, "win-1")]), arrival, host, &mut console);
+        let mut wait = Wait::queue_listed(
+            &scratch.root,
+            (Pool::Remote(mac), PassFigures::ALIKE, &[also("win-1", win)]),
+            arrival,
+            host,
+            &mut console,
+        );
 
         let Some(Waited::Taken { taken, pool }) = wait.pass(&mut survey, &mut console) else {
             unreachable!("a pass with every listed pool free takes a slot")
@@ -2475,6 +2533,15 @@ mod tests {
         );
         drop(holder);
         waiting.end(&mut console);
+    }
+
+    /// The pool `pool` of the builder `alias`, nothing known of it, as a wait lists it beside its own.
+    fn also(alias: &str, pool: BuilderPool) -> AlsoListed<'_> {
+        AlsoListed {
+            pool,
+            alias,
+            ranks: PassFigures::ALIKE,
+        }
     }
 
     /// How `wait` goes on after a look and the end of a pass `minutes` into it, its pool still full.
@@ -2583,7 +2650,13 @@ mod tests {
             slots: 2,
             id: Some(PoolId::parse("0a1b2c3d").expect("8 lower-case hex digits are a pool id")),
         };
-        let mut wait = Wait::queue_listed(&scratch.root, (Pool::Remote(mac), &[(win, "win-1")]), arrival, host, &mut console);
+        let mut wait = Wait::queue_listed(
+            &scratch.root,
+            (Pool::Remote(mac), PassFigures::ALIKE, &[also("win-1", win)]),
+            arrival,
+            host,
+            &mut console,
+        );
         wait.keep_spare();
 
         let Some(Waited::Taken { taken, pool }) = wait.pass(&mut survey, &mut console) else {

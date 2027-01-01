@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use gate_args::RunRequest;
 use gate_router::RemoteRun;
+use gate_router::balance::{PassFigures, Standings};
 use gate_state::{Estimate, FallbackReason, JournalEvent, RemoteTag};
 use gate_win32::{Job, OwnedMutexGuard};
 use jiff::Timestamp;
@@ -24,7 +25,7 @@ use crate::nesting::Nesting;
 use crate::remote::RemoteOutcome;
 use crate::resolve::ResolvedRoot;
 use crate::slots::{self, BuilderPool, ClaimOf, Pool, Survey, Taken, ThisGate};
-use crate::wait::{Arrival, UnderParent, Wait, Waited};
+use crate::wait::{AlsoListed, Arrival, UnderParent, Wait, Waited};
 
 use super::commit_stage::StageClock;
 use super::key_wait::Figures;
@@ -222,24 +223,24 @@ impl Run<'_> {
             left,
             ..TakeBounds::default()
         };
-        match self.take_listed((pool, &[]), since, &mut bounds, held, console) {
+        match self.take_listed((pool, &[], &Standings::default()), since, &mut bounds, held, console) {
             Ok((taking, _)) => taking,
             Err(_) => unreachable!("only a remote wait leaves a held builder"),
         }
     }
 
-    /// [`Run::take`] of a slot of `pool`, or, with `also` the other listed builders' pools in score order each with its
-    /// alias, of whichever listed pool frees a slot first ([`Wait::queue_listed`]), and the index in that wait's listed
-    /// pools of the one it took, 0 for `pool`. The ticket is deleted straight after the take; then everything of the
-    /// take follows the builder taken: the run's remote tag names it, and its estimate, re-read for it, gives the
-    /// claim's `expected`, the ceiling and the expected-time line.
+    /// [`Run::take`] of a slot of `pool`, or, with `also` the runs of the other listed builders in score order, of
+    /// whichever listed pool has one first ([`Wait::queue_listed`]), each pass ranking them by the decision's `standings`,
+    /// and the index in that wait's listed pools of the one it took, 0 for `pool`. The ticket is deleted
+    /// straight after the take; then everything of the take follows the builder taken: the run's remote tag names it, and its
+    /// estimate, re-read for it, gives the claim's `expected`, the ceiling and the expected-time line.
     ///
     /// # Errors
     ///
     /// Why the run left the wait for a hold ([`LeftHeld`]), the ticket deleted and the waiters woken.
     pub(super) fn take_listed(
         &mut self,
-        (pool, also): (Pool, &[&RemoteRun]),
+        (pool, also, standings): (Pool, &[&RemoteRun], &Standings),
         since: Option<Instant>,
         bounds: &mut TakeBounds,
         held: &mut Option<Taken>,
@@ -258,11 +259,16 @@ impl Run<'_> {
             under: self.under_parent(),
             expected: expected.as_ref(),
         };
-        let others: Vec<(BuilderPool, &str)> = also
+        let others: Vec<AlsoListed<'_>> = also
             .iter()
-            .map(|run| (BuilderPool::of(&run.builder), run.builder.alias.as_str()))
+            .map(|run| AlsoListed {
+                pool: BuilderPool::of(&run.builder),
+                alias: &run.builder.alias,
+                ranks: standings.of(&run.builder.alias),
+            })
             .collect();
-        let mut wait = Wait::queue_listed(self.root, (pool, &others), arrival, self.host, console);
+        let ranks = self.tag.as_ref().map_or(PassFigures::ALIKE, |tag| standings.of(&tag.host));
+        let mut wait = Wait::queue_listed(self.root, (pool, ranks, &others), arrival, self.host, console);
         self.limit_wait(&mut wait, bounds);
         // Only a light run its start decision kept here may be sent to a builder by a critical request; one that routed
         // and fell back here is never rerouted ([`Run::may_reroute`]).

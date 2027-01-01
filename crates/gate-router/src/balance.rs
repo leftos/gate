@@ -6,6 +6,7 @@
 //! with no other builder, or, before either of those two, a builder without a learned duration beside one that has it going
 //! first as a trial until it has one or [`TRIAL_RUNS`] runs are counted there, a caller able to leave builders out of the
 //! trial and the spare;
+//! the same order taken again on each pass of the run's wait, from the slots left then ([`pass_order`]);
 //! and the compare that keeps a light run here when its learned local p50 is under [`FASTER_HERE_SHARE`] of the expected
 //! finish of the builder it would go to and the wait for a slot, made from figures of this very command ([`faster_here`]).
 
@@ -38,6 +39,71 @@ pub const ALIKE: BuilderFigures = BuilderFigures {
     cold_gap: None,
     runs: 0,
 };
+
+/// What a pass of a run's wait ranks one builder by ([`pass_order`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PassFigures {
+    /// The decision's figures of the builder, [`BuilderFigures::free_slots`] being those left for the run on this pass.
+    pub figures: BuilderFigures,
+    /// Whether the builder is first for the command.
+    pub first: bool,
+    /// Whether the decision sent the run to the builder as a trial ([`Rank::trial`]).
+    pub trial: bool,
+}
+
+impl PassFigures {
+    /// A builder nothing is known of ([`ALIKE`]): among such builders the slots left, then the listed order, decide.
+    pub const ALIKE: PassFigures = PassFigures {
+        figures: ALIKE,
+        first: false,
+        trial: false,
+    };
+}
+
+/// One builder a decision scored ([`Standings`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Standing {
+    /// The builder's alias.
+    pub alias: String,
+    /// The figures it was scored from.
+    pub figures: BuilderFigures,
+    /// Whether it is first for the command.
+    pub first: bool,
+}
+
+/// What a decision scored its builders from, kept for the passes of the run's wait for a slot, which rank them again by
+/// the slots left then ([`pass_order`]); empty for a decision that scored fewer than two or read no figures.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Standings {
+    /// Every builder scored, in the order its figures were asked.
+    pub builders: Vec<Standing>,
+    /// The alias of the builder the run goes to as a trial, if it does.
+    pub trial: Option<String>,
+}
+
+impl Standings {
+    /// What a pass ranks the builder `alias` by; [`PassFigures::ALIKE`] for one the decision did not score.
+    #[must_use]
+    pub fn of(&self, alias: &str) -> PassFigures {
+        let scored = self.builders.iter().find(|builder| builder.alias == alias);
+        scored.map_or(PassFigures::ALIKE, |builder| PassFigures {
+            figures: builder.figures,
+            first: builder.first,
+            trial: self.trial.as_deref() == Some(alias),
+        })
+    }
+}
+
+/// The indexes of the listed `pools` in the order a pass of a run's wait tries them, by the rule the decision ranks its
+/// builders by ([`ranked_with_first`]), but that no pass makes a new trial: the decision's one goes to the front while its
+/// builder has more than [`SPARE_SLOTS`] slots left and no first builder has room.
+#[must_use]
+pub fn pass_order(pools: &[PassFigures]) -> Vec<usize> {
+    let figures: Vec<BuilderFigures> = pools.iter().map(|pool| pool.figures).collect();
+    let first: Vec<bool> = pools.iter().map(|pool| pool.first).collect();
+    let trial = |index: usize| pools[index].trial && figures[index].free_slots > SPARE_SLOTS;
+    placed(&figures, &finishes(&figures).0, &first, trial, |_| false).indexes
+}
 
 /// The indexes of `figures`, best first: a builder with room ([`BuilderFigures::free_slots`] above 0) before every full
 /// one, then by expected finish, the duration plus, for a builder that holds no work folder for the worktree, its learned
@@ -128,16 +194,13 @@ pub(crate) fn ranked_without(figures: &[BuilderFigures], first: &[bool], left_ou
             .all(|builder| builder.duration.is_none_or(usable) && builder.cold_gap.is_none_or(usable)),
         "every duration and cold gap is non-negative and finite: {figures:?}"
     );
-    let known: Vec<f64> = figures.iter().filter_map(|builder| builder.duration).collect();
-    let fill = median(known);
-    let scores: Vec<f64> = figures.iter().map(|builder| expected_finish(builder, fill)).collect();
-    let free_first = |index: usize| first.get(index).copied().unwrap_or(false) && figures[index].free_slots > 0;
-    let mut indexes = sorted(figures, &scores, free_first);
-    let trial = trial_first(&mut indexes, figures, free_first, out);
-    let spared = match trial {
-        Some(_) => None,
-        None => spare_last_slots(&mut indexes, figures, &scores, free_first, out),
+    let (scores, fill) = finishes(figures);
+    let due = |index: usize| {
+        let builder = &figures[index];
+        let unlearned = fill.is_some() && builder.duration.is_none() && builder.runs < TRIAL_RUNS;
+        unlearned && builder.free_slots > SPARE_SLOTS && builder.holds_folder && !out(index)
     };
+    let Placed { indexes, trial, spared } = placed(figures, &scores, first, due, out);
     let all_exact = fill.is_some() && figures.iter().all(|builder| builder.duration.is_none() || builder.exact);
     let exact = |index: usize| match figures[index].duration {
         Some(_) => figures[index].exact,
@@ -159,6 +222,37 @@ pub(crate) fn ranked_without(figures: &[BuilderFigures], first: &[bool], left_ou
     }
 }
 
+/// Each builder's expected finish, a builder without a duration scored with the median of the others', and that median,
+/// `None` when no builder has a duration.
+fn finishes(figures: &[BuilderFigures]) -> (Vec<f64>, Option<f64>) {
+    let fill = median(figures.iter().filter_map(|builder| builder.duration).collect());
+    (figures.iter().map(|builder| expected_finish(builder, fill)).collect(), fill)
+}
+
+/// The builders of some figures in the order a run tries them ([`placed`]).
+struct Placed {
+    /// Their indexes, best first.
+    indexes: Vec<usize>,
+    /// The one put first as a trial.
+    trial: Option<usize>,
+    /// The one passed over to spare its last free slots.
+    spared: Option<usize>,
+}
+
+/// The one rule a decision and every pass of its run's wait order the builders by: `figures` sorted by their `scores`
+/// and the flags `first` ([`sorted`]), then the best one due a trial (`due`) at the front ([`trial_first`]), else the top
+/// one's last slots spared ([`spare_last_slots`]), no builder `left_out` taking part in the spare.
+fn placed(figures: &[BuilderFigures], scores: &[f64], first: &[bool], due: impl Fn(usize) -> bool, left_out: impl Fn(usize) -> bool) -> Placed {
+    let free_first = |index: usize| first.get(index).copied().unwrap_or(false) && figures[index].free_slots > 0;
+    let mut indexes = sorted(figures, scores, free_first);
+    let trial = trial_first(&mut indexes, free_first, due);
+    let spared = match trial {
+        Some(_) => None,
+        None => spare_last_slots(&mut indexes, figures, scores, free_first, left_out),
+    };
+    Placed { indexes, trial, spared }
+}
+
 /// The indexes of `figures` sorted best first: a free first builder (`free_first`), then a builder with room before a full
 /// one, then the lower of `scores`, then a held work folder, then the given order.
 fn sorted(figures: &[BuilderFigures], scores: &[f64], free_first: impl Fn(usize) -> bool) -> Vec<usize> {
@@ -173,25 +267,14 @@ fn sorted(figures: &[BuilderFigures], scores: &[f64], free_first: impl Fn(usize)
     indexes
 }
 
-/// Moves to the front of the sorted `indexes` the first builder due a trial, whatever its score, every other index keeping
-/// its place in order: one without a duration while another has one, with more than [`SPARE_SLOTS`] free slots, a held
-/// work folder and fewer than [`TRIAL_RUNS`] counted runs, and not left out (`left_out`). Its index, also when it was at
-/// the front already; `None`, the order left as sorted, when no builder is due one or any is a free first builder
-/// (`free_first`), left out or not.
-fn trial_first(
-    indexes: &mut Vec<usize>,
-    figures: &[BuilderFigures],
-    free_first: impl Fn(usize) -> bool,
-    left_out: impl Fn(usize) -> bool,
-) -> Option<usize> {
-    let learned = figures.iter().any(|builder| builder.duration.is_some());
-    if !learned || indexes.iter().any(|&index| free_first(index)) {
+/// Moves to the front of the sorted `indexes` the first builder `due` a trial, whatever its score, every other index
+/// keeping its place in order. Its index, also when it was at the front already; `None`, the order left as sorted, when no
+/// builder is due one or any is a free first builder (`free_first`).
+fn trial_first(indexes: &mut Vec<usize>, free_first: impl Fn(usize) -> bool, due: impl Fn(usize) -> bool) -> Option<usize> {
+    if indexes.iter().any(|&index| free_first(index)) {
         return None;
     }
-    let due = |builder: &BuilderFigures| {
-        builder.duration.is_none() && builder.free_slots > SPARE_SLOTS && builder.holds_folder && builder.runs < TRIAL_RUNS
-    };
-    let position = indexes.iter().position(|&index| !left_out(index) && due(&figures[index]))?;
+    let position = indexes.iter().position(|&index| due(index))?;
     let trial = indexes.remove(position);
     indexes.insert(0, trial);
     Some(trial)

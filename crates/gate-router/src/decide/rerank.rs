@@ -2,7 +2,7 @@
 //! which of them a light run's learned local p50 is compared with.
 
 use super::{Builder, BuilderOs, Scored, Scores, pick};
-use crate::balance::{self, Balanced, BalancedEntry, BuilderFigures, Ranking};
+use crate::balance::{self, Balanced, BalancedEntry, BuilderFigures, Ranking, Standing, Standings};
 
 /// The builders of `ranking` as a decision tells them ([`Balanced`]), in its order, `aliases` and `figures` being those
 /// its indexes count.
@@ -22,6 +22,16 @@ pub(super) fn balanced_of(aliases: &[String], figures: &[BuilderFigures], rankin
     Balanced {
         entries,
         has_duration: ranking.has_duration,
+    }
+}
+
+/// What the passes of a run's wait rank the builders of `scores` by, the trial being the one the run's `balanced` value tells.
+pub(super) fn standings_of(balanced: &Balanced, scores: Scores) -> Standings {
+    let Scores { aliases, figures, first, .. } = scores;
+    let builders = aliases.into_iter().zip(figures).zip(first);
+    Standings {
+        builders: builders.map(|((alias, figures), first)| Standing { alias, figures, first }).collect(),
+        trial: balanced.entries.iter().find(|entry| entry.trial).map(|entry| entry.alias.clone()),
     }
 }
 

@@ -134,6 +134,7 @@ mod tests {
             bins_withheld: false,
             declared: gate_router::Declared::No,
             pre_restore: None,
+            standings: gate_router::balance::Standings::default(),
         }
     }
 

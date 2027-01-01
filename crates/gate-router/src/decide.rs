@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::balance::{self, Balanced, BuilderFigures};
+use crate::balance::{self, Balanced, BuilderFigures, Standings};
 use crate::config::{Builder, BuilderOs, CARGO_OUTPUTS, Config, ConfigProblem, DEFAULT_OUTPUTS, FolderGlob, UserToolKind, ignored_line};
 use crate::desktop::{DesktopDeclaration, DesktopMode};
 use crate::escape::escaped;
@@ -659,7 +659,7 @@ pub enum SiblingFolder {
 }
 
 /// Where the command runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Route {
     /// Here, with the line to say when there is one.
     Local { reason: Option<LocalReason> },
@@ -1102,7 +1102,7 @@ pub enum Declared {
 }
 
 /// A command routed to the builder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is an independent fact of the route that a caller reads by name; no two form a state machine"
@@ -1204,8 +1204,8 @@ pub struct RemoteRun {
     /// listing the repo, then `host`, a builder first for the command with a free slot or a trial ahead, then those
     /// with room before the full ones, each in score order, the top builder's last free slots spared for a builder with
     /// room ([`balance::ranked_with_first`]), a held work folder and then file order breaking ties, minus the builder
-    /// this run goes to, each one a pattern of whose own list the command matched, held by its alias alone. A caller
-    /// that falls back builds a candidate's run when it tries it ([`later_run`]); nothing is built here.
+    /// this run goes to, each one a pattern of whose own list the command matched, held by its alias alone. The run
+    /// builds each candidate's run before it queues for a slot ([`later_run`]); the decision itself builds none.
     pub later: Vec<LaterCandidate>,
     /// Every builder the decision scored, when it scored two or more from figures the facts read
     /// ([`Facts::builder_figures`], [`balance::ranked_with_first`]): the builder this run goes to first, then every other
@@ -1215,6 +1215,9 @@ pub struct RemoteRun {
     /// command only one builder may run, a decision whose facts read no figures (a light run's reroute by a critical
     /// request, `gate warm`), and a later candidate's run ([`later_run`]).
     pub balanced: Option<Balanced>,
+    /// What the decision scored those builders from ([`RemoteRun::balanced`]) and which is on trial, for the passes of the
+    /// run's wait to rank them by again; empty for a run whose decision read no figures.
+    pub standings: Standings,
     /// The cross build the macOS builder runs after the passing command, so its outputs come back built for Windows:
     /// set only for a direct `dotnet build`, or `dotnet test` without `--no-build`, of a repo the builder's entry
     /// cross-builds ([`Config::cross_build_rid`]) with outputs to bring back and no `onlyReports`
@@ -1560,10 +1563,10 @@ fn commit_stage(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Opti
     let words = stage_words();
     let windows = windows_builders(config, &repo_name(&place.checkout));
     let candidates = windows.into_iter().map(Candidate::plain).collect();
-    let Scored { order, balanced, .. } = scored(candidates, &place, &words, facts, None);
-    let (builder, _) = order.first()?.clone();
-    let later = later_candidates(&order, &builder);
-    let balanced = balanced.map(|balanced| picked_first(balanced, &builder));
+    let ranked = scored(candidates, &place, &words, facts, None);
+    let (builder, _) = ranked.order.first()?.clone();
+    let later = later_candidates(&ranked.order, &builder);
+    let (balanced, standings) = told(ranked, &builder);
     let mut run = match stage_run(config, place, builder, facts) {
         Ok(run) => run,
         Err(why) => {
@@ -1572,7 +1575,7 @@ fn commit_stage(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Opti
         }
     };
     run.later = later;
-    run.balanced = balanced;
+    (run.balanced, run.standings) = (balanced, standings);
     Some(run)
 }
 
@@ -1651,6 +1654,7 @@ fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts)
         source_revision: None,
         later: Vec::new(),
         balanced: None,
+        standings: Standings::default(),
         cross_build: None,
         cross_build_blocked: None,
         bins_withheld: false,
@@ -1758,6 +1762,8 @@ struct Matched {
     later: Vec<LaterCandidate>,
     /// The scored builders, the pick first ([`RemoteRun::balanced`]).
     balanced: Option<Balanced>,
+    /// What they were scored from ([`RemoteRun::standings`]).
+    standings: Standings,
     /// What the built-here record says of the command, carried from the pick ([`Opened::built_here`]).
     built_here: BuiltHere,
 }
@@ -2480,7 +2486,7 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
         let unix = slashed(&builder, &opened, words, &drives, facts);
         let (builder, pattern, unix) = steer_off_backslashes(&ranked.order, (builder, pattern, unix))?;
         let (ranked, (builder, pattern)) = rerank::after_steer_off(ranked, picked_os, (builder, pattern));
-        let (later, balanced) = finish_pick(ranked, local_p50, &builder, facts)?;
+        let (later, (balanced, standings)) = finish_pick(ranked, local_p50, &builder, facts)?;
         let kept = Kept {
             builder,
             pattern,
@@ -2490,7 +2496,7 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
         };
         let mut matched = built(config, opened, sent, kept, facts)?;
         matched.later = later;
-        matched.balanced = balanced;
+        (matched.balanced, matched.standings) = (balanced, standings);
         Ok(matched)
     };
     picked().map_err(|here| Unrouted::kept(desktop_run, here))
@@ -2499,18 +2505,13 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
 /// The steps every pick ends with once its builder is final ([`matched`]): a light run proven faster here than on
 /// `builder` stays here saying so ([`proven_faster_here`]), compared only now so a builder a steer-off turned away
 /// never sets the finish a light run must beat; else the builders after it in the order `ranked` puts them
-/// ([`later_candidates`]) and the scored builders with it first ([`picked_first`]).
-fn finish_pick(
-    ranked: Scored,
-    local_p50: Option<f64>,
-    builder: &Builder,
-    facts: &dyn Facts,
-) -> Result<(Vec<LaterCandidate>, Option<Balanced>), Here> {
+/// ([`later_candidates`]) and what the run tells and keeps of the scored builders ([`told`]).
+fn finish_pick(ranked: Scored, local_p50: Option<f64>, builder: &Builder, facts: &dyn Facts) -> Result<(Vec<LaterCandidate>, Told), Here> {
     if let Some(reason) = proven_faster_here(local_p50, &ranked, builder, facts) {
         return Err(Some(reason));
     }
     let later = later_candidates(&ranked.order, builder);
-    Ok((later, ranked.balanced.map(|balanced| picked_first(balanced, builder))))
+    Ok((later, told(ranked, builder)))
 }
 
 /// A builder the pipeline kept for the command, once its steer-off rules let it run it.
@@ -2545,6 +2546,7 @@ fn built(config: &Config, mut opened: Opened, sent: Rewritten, kept: Kept, facts
         desktop,
         later: Vec::new(),
         balanced: None,
+        standings: Standings::default(),
         built_here,
     })
 }
@@ -3315,10 +3317,10 @@ fn opened_and_sent(
     Ok((opened, drives, sent))
 }
 
-/// The routed run on the later `candidate` of a run its first builder sent back ([`RemoteRun::later`]), built when the
-/// caller tries it, through the pick's pipeline with the candidate in place of the pick: the decision's `inputs` and
-/// `facts` asked again, the candidate's builder and the first of its patterns that matches taken from the routing file
-/// as it reads now, the worktree's `.gate/local.toml` checked as the first pick's is ([`check_local`]), then the
+/// The routed run on the later `candidate` of a run ([`RemoteRun::later`]), built before the run queues for a slot,
+/// through the pick's pipeline with the candidate in place of the pick: the decision's `inputs` and `facts` asked
+/// again, the candidate's builder and the first of its patterns that matches taken from the routing file as it reads
+/// then, the worktree's `.gate/local.toml` checked as the first pick's is ([`check_local`]), then the
 /// builder kept unless a macOS one's steer-off rule would move a pick off it ([`steer_off_macos`],
 /// [`steer_off_backslashes`]), then built and ended as the first pick's run is ([`built`], [`ended`]), with its own
 /// words, outputs, send plan and desktop flag, and no later candidates of its own.
@@ -3586,12 +3588,12 @@ fn picked_by_os(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result
     }
     let proven = proven_hidden(&config, inputs, (&opened, &sent), facts)?;
     let candidates = candidates(&config, &opened.repo, &sent.words, of_os);
-    let Scored { order, balanced, .. } = scored(candidates, &opened.place, &sent.words, facts, None);
-    let (builder, pattern) = pick(&order, |_| true).ok_or_else(no_candidate)?;
+    let ranked = scored(candidates, &opened.place, &sent.words, facts, None);
+    let (builder, pattern) = pick(&ranked.order, |_| true).ok_or_else(no_candidate)?;
     let chosen = (builder.clone(), pattern);
     let mut run = kept_run(&config, (opened, drives, sent), chosen, (inputs.words, proven), facts).map_err(|unkept| cannot(unkept_why(unkept)))?;
-    run.later = later_candidates(&order, &builder);
-    run.balanced = balanced.map(|balanced| picked_first(balanced, &builder));
+    run.later = later_candidates(&ranked.order, &builder);
+    (run.balanced, run.standings) = told(ranked, &builder);
     critical_windowless(inputs, run)
 }
 
@@ -4577,6 +4579,20 @@ fn line_wait(order: &[(Builder, String)], scores: &Scores, compared: usize, fact
     facts.line_wait(&builders, scores.figures[compared].duration)
 }
 
+/// What a routed run tells of the builders its decision scored, and what its wait ranks them by ([`told`]).
+type Told = (Option<Balanced>, Standings);
+
+/// What the run that goes to `chosen` tells of the builders `ranked` scored ([`picked_first`]), and what its wait ranks them
+/// by ([`rerank::standings_of`]); nothing of fewer than two builders, or of none scored.
+fn told(ranked: Scored, chosen: &Builder) -> Told {
+    let balanced = ranked.balanced.map(|balanced| picked_first(balanced, chosen));
+    let standings = match (&balanced, ranked.scores) {
+        (Some(balanced), Some(scores)) => rerank::standings_of(balanced, scores),
+        _ => Standings::default(),
+    };
+    (balanced, standings)
+}
+
 /// The scored builders as the run that goes to `chosen` tells them ([`RemoteRun::balanced`]): the chosen builder first,
 /// then every other in rank order. The chosen builder is never said spared ([`balance::BalancedEntry::spared`]), as the run
 /// takes its slot after all, and no other is said a trial ([`balance::BalancedEntry::trial`]), as a run tries nothing on a builder
@@ -5069,6 +5085,7 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         desktop,
         later,
         balanced,
+        standings,
         built_here,
         ..
     } = matched;
@@ -5147,6 +5164,7 @@ fn remote_run(config: &Config, matched: Matched, subfolder: String, given: &[Str
         source_revision,
         later,
         balanced,
+        standings,
         cross_build,
         cross_build_blocked,
         bins_withheld,

@@ -44,6 +44,7 @@ mod remote_inputs;
 mod remote_lfs;
 mod request;
 mod routing;
+mod shared_line;
 mod slots;
 mod ssh_guard;
 mod stall;
