@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use gate_state::{Behind, BuilderHold, BuilderPool, DashboardState, HeldBackRun, RemotePool, v1};
+use serde_json::Value;
 
 use crate::support::{HEAVY_GATE, Machine, START, remote_claim, ts};
 
@@ -78,6 +79,7 @@ fn hold(pid: u32, since: &str) -> BuilderHold {
         repo: Some("app".to_owned()),
         command: Some("cargo bench".to_owned()),
         admitted: None,
+        still_going: None,
     }
 }
 
@@ -302,4 +304,154 @@ fn no_marker_is_read_for_the_powershell_gate_or_under_a_prefix() {
         let mac = builder(&state, MAC);
         assert_eq!((&mac.hold, mac.held_back.len(), &mac.box_slots), (&None, 0, &None));
     }
+}
+
+/// A regular file where the measuring markers' folder of `id`'s builder stands, and the folder's path.
+fn unlistable(machine: &Machine, id: Option<&str>) -> PathBuf {
+    let folder = v1::measuring_marker_dir(&machine.v1_root(), id);
+    fs::create_dir_all(folder.parent().expect("the folder has a parent")).expect("the parent can be made");
+    fs::write(&folder, "").expect("a file can stand in the folder's place");
+    folder
+}
+
+#[test]
+fn a_marker_folder_that_cannot_be_listed_is_said_on_its_pool() {
+    let machine = machine("a_marker_folder_that_cannot_be_listed_is_said_on_its_pool");
+    let on_host = unlistable(&machine, None);
+    let on_mac = unlistable(&machine, Some(MAC));
+
+    let state = machine.state();
+
+    for (problem, folder) in [(&host(&state).problem, on_host), (&builder(&state, MAC).problem, on_mac)] {
+        let problem = problem.as_deref().expect("the pool says its folder cannot be listed");
+        let start = format!("cannot list the markers in {}: ", folder.display());
+        assert!(problem.starts_with(&start), "{problem}");
+    }
+}
+
+#[test]
+fn a_marker_that_cannot_be_judged_is_said_and_is_no_hold() {
+    let machine = machine("a_marker_that_cannot_be_judged_is_said_and_is_no_hold");
+    let marker = v1::measuring_marker_dir(&machine.v1_root(), None).join(format!("500-{SESSION}"));
+    fs::create_dir_all(&marker).expect("a folder can stand under a marker's name");
+
+    let state = machine.state();
+
+    assert_eq!(host(&state).hold, None);
+    let problem = host(&state).problem.as_deref().expect("the pool says the marker cannot be judged");
+    let start = format!("cannot tell whether a run holds the marker {}: ", marker.display());
+    assert!(problem.starts_with(&start), "{problem}");
+}
+
+#[test]
+fn a_missing_marker_folder_is_no_problem() {
+    let machine = machine("a_missing_marker_folder_is_no_problem");
+    let state = machine.state();
+    assert_eq!(host(&state).problem, None);
+    assert_eq!(builder(&state, MAC).problem, None);
+}
+
+#[test]
+fn a_marker_problem_follows_the_pool_s_own() {
+    let machine = machine("a_marker_problem_follows_the_pool_s_own");
+    machine.write_v1_claim(&format!("gate-remote-{UNNAMED}-slot-0.json"), &remote_claim(800, 0).to_string());
+    let folder = unlistable(&machine, Some(UNNAMED));
+
+    let state = machine.state();
+
+    let problem = builder(&state, UNNAMED)
+        .problem
+        .as_deref()
+        .expect("the pool no entry names has a problem");
+    let start = format!(
+        "no builders or hosts entry has pool id {UNNAMED}; cannot list the markers in {}: ",
+        folder.display()
+    );
+    assert!(problem.starts_with(&start), "{problem}");
+}
+
+/// The measured run's hold as JSON says `stillGoing`, over a cache of `record`.
+fn still_going(machine: &Machine, record: &v1::BoxSlotsRecord) -> Value {
+    v1::write_box_slots(&v1::box_slots_path(&machine.v1_root(), None), record).expect("the cache can be written");
+    let hold = host(&machine.state()).hold.clone().expect("the marker is live");
+    serde_json::to_value(hold).expect("a hold serialises")["stillGoing"].clone()
+}
+
+/// A session of another run, which is no critical one.
+fn other_session(slot: usize) -> v1::BoxSlotHolder {
+    v1::BoxSlotHolder::Session {
+        slot,
+        session: OTHER_SESSION.to_owned(),
+        pc: "PC-2".to_owned(),
+        repo: "app".to_owned(),
+        command: "cargo build".to_owned(),
+        taken: EARLY.to_owned(),
+        critical: false,
+        admitted: None,
+    }
+}
+
+#[test]
+fn a_hold_that_waits_says_how_many_claims_are_still_held() {
+    let machine = machine("a_hold_that_waits_says_how_many_claims_are_still_held");
+    let _marker = measuring(&machine, None, 500, EARLY);
+    let mut record = cache(SESSION, true, None);
+    record.holders.extend([
+        other_session(1),
+        other_session(2),
+        v1::BoxSlotHolder::Hold {
+            slot: 3,
+            holder: "bench".to_owned(),
+            ceiling: 600,
+            builder_pid: 42,
+            started: EARLY.to_owned(),
+        },
+    ]);
+    record.unreadable = 1;
+    record.more = 2;
+
+    assert_eq!(still_going(&machine, &record), 6);
+}
+
+#[test]
+fn a_hold_with_nothing_left_before_it_says_none_are() {
+    let machine = machine("a_hold_with_nothing_left_before_it_says_none_are");
+    let _marker = measuring(&machine, None, 500, EARLY);
+    assert_eq!(still_going(&machine, &cache(SESSION, true, None)), 0);
+}
+
+#[test]
+fn an_admitted_hold_and_one_the_cache_does_not_show_say_no_count() {
+    let machine = machine("an_admitted_hold_and_one_the_cache_does_not_show_say_no_count");
+    let _marker = measuring(&machine, None, 500, EARLY);
+    let unread = serde_json::to_value(host(&machine.state()).hold.clone().expect("the marker is live")).expect("a hold serialises");
+    assert_eq!(unread.get("stillGoing"), Some(&Value::Null), "no cache");
+
+    let rows = [
+        ("admitted", cache(SESSION, true, Some(LATE))),
+        ("another session", cache(OTHER_SESSION, true, None)),
+        ("no critical holder", cache(SESSION, false, None)),
+    ];
+    for (label, record) in rows {
+        assert_eq!(still_going(&machine, &record), Value::Null, "{label}");
+    }
+}
+
+#[test]
+fn the_problems_of_a_builder_s_marker_folders_are_said_in_order() {
+    let machine = machine("the_problems_of_a_builder_s_marker_folders_are_said_in_order");
+    let root = machine.v1_root();
+    for pid in [500, 501] {
+        let marker = v1::measuring_marker_dir(&root, None).join(format!("{pid}-{SESSION}"));
+        fs::create_dir_all(marker).expect("a folder can stand under a marker's name");
+    }
+    let hold_wait = v1::hold_wait_marker_dir(&root, None);
+    fs::create_dir_all(hold_wait.parent().expect("the folder has a parent")).expect("the parent can be made");
+    fs::write(&hold_wait, "").expect("a file can stand in the folder's place");
+
+    let state = machine.state();
+
+    let problem = host(&state).problem.as_deref().expect("the pool says what it cannot read");
+    assert!(problem.starts_with("cannot tell whether a run holds the marker "), "{problem}");
+    assert!(problem.contains(" (and 1 more); cannot list the markers in "), "{problem}");
 }

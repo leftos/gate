@@ -169,11 +169,12 @@ pub struct HistoryRun {
     /// fallback brings it back. Serialized as `notRouted`, absent for `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_routed: Option<String>,
-    /// The reason of each attempt on a builder that sent the run back, in journal order, in the words of
-    /// [`HistoryRun::fallback`], whatever the run did after; its release's list when that is longer, as it is
-    /// once a roll dropped some of the run's `fallback` lines. Serialized as `fellBack`, absent when empty.
+    /// Each attempt on a builder that sent the run back, in journal order, whatever the run did after. When the release's
+    /// list is longer than the `fallback` lines read, as it is once a roll dropped some of them, it gives the entries:
+    /// the leading ones name no builder and the lines read keep theirs where the list ends as they do, and none names a
+    /// builder where it does not. Serialized as `fellBack`, absent when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub fell_back: Vec<String>,
+    pub fell_back: Vec<FellBack>,
     /// How the routing decision scored the builders, the release line's `balanced` as it has it; absent for `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balanced: Option<Value>,
@@ -181,6 +182,18 @@ pub struct HistoryRun {
     /// `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phases: Option<Map<String, Value>>,
+}
+
+/// One attempt on a builder that sent a run back.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FellBack {
+    /// Why the attempt sent the run back, in the words of [`HistoryRun::fallback`].
+    pub reason: String,
+    /// The builder the attempt was on, as its `fallback` line names it; `None`, and left out of the JSON, for one known
+    /// from the release alone and for a line that names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// The remote slot a routed run held before it fell back to run here: the `take` of its remote attempt, and when the
@@ -318,8 +331,8 @@ struct Run {
     /// Why the run was kept on this PC: the first `queue` line's that names it, else the release's. Kept while the run is
     /// remote, when its row leaves it out.
     not_routed: Option<String>,
-    /// The reason of each `fallback` line read, or the release's list when that is longer.
-    fell_back: Vec<String>,
+    /// Each `fallback` line read, or the release's list when that is longer, as [`HistoryRun::fell_back`] says.
+    fell_back: Vec<FellBack>,
     /// The release line's scored builders.
     balanced: Option<Value>,
     /// The release line's phase times.
@@ -767,10 +780,8 @@ impl Run {
     /// fallbacks when that is longer than the one read from the run's `fallback` lines.
     fn note_released_routing(&mut self, line: &Line) {
         self.note_not_routed(line);
-        let listed: Vec<String> = names(&line.fell_back).collect();
-        if listed.len() > self.fell_back.len() {
-            self.fell_back = listed;
-        }
+        let listed = names(&line.fell_back).collect();
+        self.fell_back = with_released(std::mem::take(&mut self.fell_back), listed);
         self.balanced.clone_from(&line.balanced);
         self.phases = line.phases.as_object().cloned();
     }
@@ -832,8 +843,12 @@ impl Run {
                 self.started = None;
                 self.waited_seconds = None;
                 self.remote_take = kept;
-                self.fallback = Some(line.reason.clone().unwrap_or_else(|| "unknown".to_owned()));
-                self.fell_back.extend(self.fallback.clone());
+                let reason = line.reason.clone().unwrap_or_else(|| "unknown".to_owned());
+                self.fell_back.push(FellBack {
+                    reason: reason.clone(),
+                    host: line.host.clone(),
+                });
+                self.fallback = Some(reason);
             }
             _ => {
                 self.waited_seconds = line.waited_seconds;
@@ -1049,6 +1064,22 @@ pub(crate) fn nearest_rank(sorted: &[f64], percent: usize) -> Option<f64> {
 /// element that is not a string, adds nothing.
 fn names(value: &Value) -> impl Iterator<Item = String> + '_ {
     value.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned)
+}
+
+/// A run's fallbacks once its release's reasons, `listed`, are known beside those `read` from its `fallback` lines:
+/// `read` unless `listed` is longer. The lines a roll drops are the oldest, so where `listed` ends as `read` does its
+/// leading reasons join `read`, naming no builder; where it does not, `listed` stands alone.
+fn with_released(read: Vec<FellBack>, mut listed: Vec<String>) -> Vec<FellBack> {
+    if listed.len() <= read.len() {
+        return read;
+    }
+    let head = listed.len() - read.len();
+    let mut kept = Vec::new();
+    if listed[head..].iter().eq(read.iter().map(|attempt| &attempt.reason)) {
+        listed.truncate(head);
+        kept = read;
+    }
+    listed.into_iter().map(|reason| FellBack { reason, host: None }).chain(kept).collect()
 }
 
 /// The number at the end of the first slot name, such as 0 for `Local\gate-light-slot-0`.

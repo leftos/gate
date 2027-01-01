@@ -229,9 +229,10 @@ fn hold_and_held_back_keys_follow_their_order() {
         repo: None,
         command: None,
         admitted: None,
+        still_going: None,
     };
     let hold = serde_json::to_value(hold).expect("a hold serialises");
-    assert_eq!(keys(&hold), ["pid", "since", "repo", "command", "admitted"]);
+    assert_eq!(keys(&hold), ["pid", "since", "repo", "command", "admitted", "stillGoing"]);
     for (behind, text) in [(Behind::Hold, "hold"), (Behind::Drain, "drain")] {
         let run = HeldBackRun {
             pid: 501,

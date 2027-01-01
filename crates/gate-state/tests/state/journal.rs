@@ -2776,19 +2776,20 @@ fn a_run_two_builders_refused_lists_both_reasons() {
     let running = history_with("a_run_two_builders_refused_running", &lines, |_, _| true);
     let run = &running.runs[0];
     assert_eq!((run.state, run.fallback.as_deref()), (RunState::Running, None));
-    assert_eq!(run.fell_back, ["full", "unknown"], "a later remote line clears neither");
+    let both = json!([{"reason": "full", "host": HOST}, {"reason": "unknown", "host": HOST}]);
+    assert_eq!(said_fell_back(run), both, "a later remote line clears neither");
 
     let release = with_fields(&gate.release(&ago(20), 30.0, json!(0)), &json!({"fellBack": ["full", "busy"]}));
     lines.push(release.clone());
     let released = history_of("a_run_two_builders_refused_released", &lines);
-    assert_eq!(released.runs[0].fell_back, ["full", "unknown"], "the run's own lines stand");
+    assert_eq!(said_fell_back(&released.runs[0]), both, "the run's own lines stand");
     let row = serde_json::to_value(&released.runs[0]).expect("a run serialises");
-    assert_eq!(row.get("fellBack"), Some(&json!(["full", "unknown"])));
+    assert_eq!(row.get("fellBack"), Some(&both));
 
     let rolled = history_of("a_run_two_builders_refused_rolled", &[release]);
     assert_eq!(
-        rolled.runs[0].fell_back,
-        ["full", "busy"],
+        said_fell_back(&rolled.runs[0]),
+        json!([{"reason": "full"}, {"reason": "busy"}]),
         "the release line's list when the fallback lines are gone"
     );
 
@@ -2835,8 +2836,8 @@ fn a_routing_fact_of_another_type_keeps_the_run() {
         let run = &history.runs[0];
         assert_eq!(run.held_seconds, Some(30.0), "{odd}");
         assert_eq!(run.not_routed.as_deref(), odd.as_str(), "{odd}");
-        let fell_back: &[&str] = if odd.is_array() { &["busy"] } else { &[] };
-        assert_eq!(run.fell_back, fell_back, "{odd}");
+        let fell_back = if odd.is_array() { json!([{"reason": "busy"}]) } else { json!([]) };
+        assert_eq!(said_fell_back(run), fell_back, "{odd}");
         assert_eq!(run.balanced.as_ref(), Some(&odd).filter(|odd| !odd.is_null()), "{odd}");
         assert_eq!(run.phases.as_ref(), odd.as_object(), "{odd}");
     }
@@ -2870,15 +2871,19 @@ fn a_run_sent_to_a_builder_after_it_was_kept_here_says_no_not_routed() {
         (run.state, run.remote, run.not_routed.as_deref()),
         (RunState::Ok, false, Some("faster here"))
     );
-    assert_eq!(run.fell_back, ["busy"]);
+    assert_eq!(said_fell_back(run), json!([{"reason": "busy", "host": HOST}]));
 }
 
 #[test]
 fn a_release_that_names_more_fallbacks_than_the_journal_holds_gives_the_list() {
     let gate = Gate::new(1, START, COMMAND);
     let rows = [
-        ("partly rolled", json!(["full", "busy"]), vec!["full", "busy"]),
-        ("not an array", json!("full, busy"), vec!["busy"]),
+        (
+            "partly rolled",
+            json!(["full", "busy"]),
+            json!([{"reason": "full"}, {"reason": "busy", "host": HOST}]),
+        ),
+        ("not an array", json!("full, busy"), json!([{"reason": "busy", "host": HOST}])),
     ];
     for (label, listed, expected) in rows {
         let lines = [
@@ -2887,6 +2892,53 @@ fn a_release_that_names_more_fallbacks_than_the_journal_holds_gives_the_list() {
             with_fields(&gate.release(&ago(20), 30.0, json!(0)), &json!({"fellBack": listed})),
         ];
         let history = history_of("a_release_that_names_more_fallbacks", &lines);
-        assert_eq!(history.runs[0].fell_back, expected, "{label}");
+        assert_eq!(said_fell_back(&history.runs[0]), expected, "{label}");
     }
+}
+
+/// A row's fallbacks as the state serialises them.
+fn said_fell_back(run: &HistoryRun) -> Value {
+    serde_json::to_value(&run.fell_back).expect("the list serialises")
+}
+
+#[test]
+fn a_history_row_names_the_builder_of_each_fallback() {
+    let gate = Gate::new(1, START, COMMAND);
+    let on = |line: String, host: &str| with_fields(&line, &json!({"host": host}));
+    let lines = [
+        gate.remote_queue(&ago(30)),
+        on(gate.fallback(&ago(29), Some("full")), "a"),
+        gate.remote_queue(&ago(29)),
+        gate.remote_take(&ago(28), 0),
+        on(gate.fallback(&ago(27), Some("busy")), "b"),
+    ];
+    let history = history_with("a_history_row_names_the_builder_of_each_fallback", &lines, |_, _| true);
+    let row = serde_json::to_value(&history.runs[0]).expect("a run serialises");
+    assert_eq!(row["fellBack"], json!([{"reason": "full", "host": "a"}, {"reason": "busy", "host": "b"}]));
+}
+
+#[test]
+fn fallbacks_known_from_the_release_alone_name_no_builder() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [
+        gate.fallback(&ago(29), Some("busy")),
+        gate.take(&ago(28), 0.5),
+        with_fields(&gate.release(&ago(20), 30.0, json!(0)), &json!({"fellBack": ["full", "busy"]})),
+    ];
+    let history = history_of("fallbacks_known_from_the_release_alone_name_no_builder", &lines);
+    let row = serde_json::to_value(&history.runs[0]).expect("a run serialises");
+    assert_eq!(row["fellBack"], json!([{"reason": "full"}, {"reason": "busy", "host": HOST}]));
+}
+
+#[test]
+fn a_release_list_that_does_not_end_as_the_lines_read_names_no_builder() {
+    let gate = Gate::new(1, START, COMMAND);
+    let lines = [
+        gate.fallback(&ago(29), Some("busy")),
+        gate.take(&ago(28), 0.5),
+        with_fields(&gate.release(&ago(20), 30.0, json!(0)), &json!({"fellBack": ["full", "parity"]})),
+    ];
+    let history = history_of("a_release_list_that_does_not_end_as_the_lines_read", &lines);
+    let row = serde_json::to_value(&history.runs[0]).expect("a run serialises");
+    assert_eq!(row["fellBack"], json!([{"reason": "full"}, {"reason": "parity"}]));
 }

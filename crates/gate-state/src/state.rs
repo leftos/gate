@@ -14,7 +14,7 @@ use crate::claims::{
     ticket_started_by, ticks_in_range, ticks_of,
 };
 use crate::counts::{PoolCount, pool_count, read_counts_file, state_counts_path};
-use crate::holds::{Holds, PoolHolds};
+use crate::holds::{Holds, PoolHolds, pool_problem};
 use crate::model::{
     BuilderPool, CoveredRun, CriticalState, CwdReader, DashboardState, Generation, MutexProbe, PoolState, QueueTicket, RemotePool, SlotKind, SlotRow,
     SlotState, StateInputs, Waiting,
@@ -463,10 +463,15 @@ impl Machine<'_> {
             count: 0,
             problem: Some(format!("no remote.json at {}", path.display())),
         });
-        let PoolHolds { hold, held_back, box_slots } = self.holds.of(None);
+        let PoolHolds {
+            hold,
+            held_back,
+            box_slots,
+            problem: markers,
+        } = self.holds.of(None);
         Some(RemotePool {
             count,
-            problem,
+            problem: pool_problem(problem, markers),
             slots: self.slot_rows(&prefix, count, claimed),
             hold,
             held_back,
@@ -500,9 +505,14 @@ impl Machine<'_> {
                 .problem
                 .clone()
                 .unwrap_or_else(|| format!("no builders or hosts entry has pool id {id}"));
-            let PoolHolds { hold, held_back, box_slots } = self.holds.of(Some(&id));
+            let PoolHolds {
+                hold,
+                held_back,
+                box_slots,
+                problem: markers,
+            } = self.holds.of(Some(&id));
             pools.push(BuilderPool {
-                problem: Some(problem),
+                problem: pool_problem(Some(problem), markers),
                 slots: self.slot_rows(&prefix, 0, indexes),
                 id,
                 name: None,
@@ -522,7 +532,12 @@ impl Machine<'_> {
     fn builder_pool(&self, inputs: &StateInputs, setting: &BuilderSetting, claimed: BTreeSet<u32>) -> BuilderPool {
         let id = builder_id(&setting.alias);
         let prefix = format!("{}gate-remote-{id}-slot-", inputs.slot_prefix);
-        let PoolHolds { hold, held_back, box_slots } = self.holds.of(Some(&id));
+        let PoolHolds {
+            hold,
+            held_back,
+            box_slots,
+            problem,
+        } = self.holds.of(Some(&id));
         BuilderPool {
             slots: self.slot_rows(&prefix, setting.count, claimed),
             id,
@@ -530,7 +545,7 @@ impl Machine<'_> {
             host: Some(setting.alias.clone()),
             os: setting.os.map(str::to_owned),
             count: setting.count,
-            problem: setting.problem.clone(),
+            problem: pool_problem(setting.problem.clone(), problem),
             routed: setting.routed,
             hold,
             held_back,

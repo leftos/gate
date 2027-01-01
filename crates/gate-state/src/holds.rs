@@ -3,6 +3,7 @@
 //! builder's own slots. It is a reader: it makes, writes and deletes nothing.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
@@ -38,6 +39,8 @@ pub(crate) struct PoolHolds {
     pub held_back: Vec<HeldBackRun>,
     /// The builder's own slots.
     pub box_slots: Option<BoxSlotsRecord>,
+    /// What of the measuring, hold-wait and drain markers could not be read, in that order.
+    pub problem: Option<String>,
 }
 
 /// Where the builders' markers and caches are read from, and what a waiting run's row is filled from.
@@ -66,25 +69,33 @@ impl<'a> Holds<'a> {
             return PoolHolds::default();
         };
         let box_slots = fs::read(v1::box_slots_path(root, id)).ok().and_then(|bytes| v1::box_slots(&bytes).ok());
+        let (hold, measuring) = hold(&v1::measuring_marker_dir(root, id), box_slots.as_ref());
+        let (held_back, waiting) = self.held_back(root, id);
+        let problems: Vec<String> = measuring.into_iter().chain(waiting).collect();
         PoolHolds {
-            hold: hold(&v1::measuring_marker_dir(root, id), box_slots.as_ref()),
-            held_back: self.held_back(root, id),
+            hold,
+            held_back,
             box_slots,
+            problem: (!problems.is_empty()).then(|| problems.join("; ")),
         }
     }
 
-    /// The runs whose hold-wait or drain marker for the builder `id` is live, oldest marker first, then by pid.
-    fn held_back(&self, root: &Path, id: Option<&str>) -> Vec<HeldBackRun> {
+    /// The runs whose hold-wait or drain marker for the builder `id` is live, oldest marker first, then by pid, and the
+    /// problem of each of the two folders that has one.
+    fn held_back(&self, root: &Path, id: Option<&str>) -> (Vec<HeldBackRun>, Vec<String>) {
         let folders = [
             (Behind::Hold, v1::hold_wait_marker_dir(root, id)),
             (Behind::Drain, v1::drain_marker_dir(root, id)),
         ];
-        let mut waiting: Vec<(Behind, Marker)> = folders
-            .into_iter()
-            .flat_map(|(behind, folder)| live_markers(&folder).into_iter().map(move |marker| (behind, marker)))
-            .collect();
+        let mut waiting: Vec<(Behind, Marker)> = Vec::new();
+        let mut problems = Vec::new();
+        for (behind, folder) in folders {
+            let (markers, problem) = live_markers(&folder);
+            waiting.extend(markers.into_iter().map(|marker| (behind, marker)));
+            problems.extend(problem);
+        }
         waiting.sort_by(|(_, a), (_, b)| a.age_order().cmp(&b.age_order()));
-        waiting
+        let rows = waiting
             .into_iter()
             .map(|(behind, marker)| HeldBackRun {
                 pid: marker.pid,
@@ -93,7 +104,8 @@ impl<'a> Holds<'a> {
                 cwd: self.cwds.current_dir(marker.pid),
                 command_line: self.processes.get(marker.pid).and_then(|process| process.command_line.clone()),
             })
-            .collect()
+            .collect();
+        (rows, problems)
     }
 }
 
@@ -109,18 +121,21 @@ struct Marker {
 }
 
 impl Marker {
-    /// The marker at `path`, or `None` for a file whose name is no marker's and for a marker no run holds.
-    fn live(path: PathBuf) -> Option<Self> {
-        let (pid, session) = marker_name(path.file_name()?.to_str()?)?;
-        if !is_held(&path) {
-            return None;
+    /// The marker at `path`, or `None` for a file whose name is no marker's and for a marker no run holds; an error when
+    /// whether a run holds it cannot be told.
+    fn live(path: PathBuf) -> io::Result<Option<Self>> {
+        let Some((pid, session)) = path.file_name().and_then(|name| name.to_str()).and_then(marker_name) else {
+            return Ok(None);
+        };
+        if !is_held(&path)? {
+            return Ok(None);
         }
-        Some(Self {
+        Ok(Some(Self {
             pid,
             session: session.to_owned(),
             since: last_write(&path),
             path,
-        })
+        }))
     }
 
     /// The marker's place among others: the oldest first, one of unknown age last, then by pid.
@@ -129,41 +144,92 @@ impl Marker {
     }
 }
 
-/// The hold of the oldest live measuring marker in `folder`, `admitted` when the builder's box slots cache `box_slots`
-/// says its session got the builder.
-fn hold(folder: &Path, box_slots: Option<&BoxSlotsRecord>) -> Option<BuilderHold> {
-    let marker = live_markers(folder).into_iter().min_by(|a, b| a.age_order().cmp(&b.age_order()))?;
-    let run = marker_run(&marker.path);
-    let said = |key: &str| run.get(key).and_then(Value::as_str).map(str::to_owned);
-    Some(BuilderHold {
-        pid: marker.pid,
-        repo: said("repo"),
-        command: said("command"),
-        admitted: box_slots.and_then(|slots| admitted(slots, &marker.session)),
-        since: marker.since,
-    })
+/// The hold of the oldest live measuring marker in `folder`, `admitted` or `still_going` as the builder's box slots cache
+/// `box_slots` says of its session, and the folder's problem.
+fn hold(folder: &Path, box_slots: Option<&BoxSlotsRecord>) -> (Option<BuilderHold>, Option<String>) {
+    let (markers, problem) = live_markers(folder);
+    let hold = markers.into_iter().min_by(|a, b| a.age_order().cmp(&b.age_order())).map(|marker| {
+        let run = marker_run(&marker.path);
+        let said = |key: &str| run.get(key).and_then(Value::as_str).map(str::to_owned);
+        let (admitted, still_going) = box_slots.map_or((None, None), |slots| standing(slots, &marker.session));
+        BuilderHold {
+            pid: marker.pid,
+            repo: said("repo"),
+            command: said("command"),
+            admitted,
+            still_going,
+            since: marker.since,
+        }
+    });
+    (hold, problem)
 }
 
-/// When the critical run of `session` got the builder, as its box slots cache says; `None` when the cache has no critical
-/// holder of that session or the run still waits for the builder.
-fn admitted(box_slots: &BoxSlotsRecord, session: &str) -> Option<String> {
-    box_slots.holders.iter().find_map(|holder| match holder {
+/// Where the critical run of `session` stands, as its builder's box slots cache says: when it got the builder, or, while
+/// it still waits for it, how many claims of other runs the builder held. Neither when the cache has no critical holder of
+/// that session.
+fn standing(box_slots: &BoxSlotsRecord, session: &str) -> (Option<String>, Option<u32>) {
+    let own = box_slots.holders.iter().find_map(|holder| match holder {
         BoxSlotHolder::Session {
             session: held_by,
             critical: true,
             admitted,
             ..
-        } if held_by == session => admitted.clone(),
+        } if held_by == session => Some(admitted),
         _ => None,
+    });
+    match own {
+        None => (None, None),
+        Some(Some(admitted)) => (Some(admitted.clone()), None),
+        Some(None) => {
+            let others = (box_slots.holders.len() - 1)
+                .saturating_add(box_slots.unreadable)
+                .saturating_add(box_slots.more);
+            (None, Some(u32::try_from(others).unwrap_or(u32::MAX)))
+        }
+    }
+}
+
+/// The live markers in `folder`, in no order, and what of the folder could not be read: none and no problem for a folder
+/// that is not there. A marker that cannot be judged is not counted as live.
+fn live_markers(folder: &Path) -> (Vec<Marker>, Option<String>) {
+    let cannot_list = |error: io::Error| format!("cannot list the markers in {}: {error}", folder.display());
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (Vec::new(), None),
+        Err(error) => return (Vec::new(), Some(cannot_list(error))),
+    };
+    let mut markers = Vec::new();
+    let mut problems = Vec::new();
+    for entry in entries {
+        match entry.map_err(cannot_list).and_then(|entry| judged(&entry.path())) {
+            Ok(marker) => markers.extend(marker),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    (markers, one_problem(problems))
+}
+
+/// [`Marker::live`] for the entry at `path`, its error as the problem that names the marker.
+fn judged(path: &Path) -> Result<Option<Marker>, String> {
+    Marker::live(path.to_owned()).map_err(|error| format!("cannot tell whether a run holds the marker {}: {error}", path.display()))
+}
+
+/// The first of `problems`, saying how many more there were; `None` for none.
+fn one_problem(problems: Vec<String>) -> Option<String> {
+    let mut problems = problems.into_iter();
+    let first = problems.next()?;
+    Some(match problems.count() {
+        0 => first,
+        more => format!("{first} (and {more} more)"),
     })
 }
 
-/// The live markers in `folder`, in no order; none when the folder is missing or cannot be listed.
-fn live_markers(folder: &Path) -> Vec<Marker> {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    entries.flatten().filter_map(|entry| Marker::live(entry.path())).collect()
+/// A pool's problem: its `own` text, then what its markers' reading says.
+pub(crate) fn pool_problem(own: Option<String>, markers: Option<String>) -> Option<String> {
+    match (own, markers) {
+        (Some(own), Some(markers)) => Some(format!("{own}; {markers}")),
+        (own, markers) => own.or(markers),
+    }
 }
 
 /// The pid and the session of a marker's name, `<pid>-<session>`; `None` for any other name.
@@ -191,23 +257,29 @@ fn last_write(path: &Path) -> Option<String> {
 }
 
 /// Whether a run holds the marker at `path` open: an open for reading and writing, which no holder shares, fails with a
-/// sharing or lock violation. A file that opens is dead, and any other failure says nothing of a holder. The open shares
-/// everything, deleting included, so a gate that removes the dead marker meanwhile still can.
+/// sharing or lock violation. A file that opens is dead, as is one that is gone; any other failure is returned, since it
+/// says nothing of a holder. The open shares everything, deleting included, so a gate that removes the dead marker
+/// meanwhile still can.
 #[cfg(windows)]
-fn is_held(path: &Path) -> bool {
+fn is_held(path: &Path) -> io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt as _;
-    let refused = fs::OpenOptions::new()
+    let opened = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(OPEN_REPARSE_POINT)
-        .open(path)
-        .err();
-    matches!(refused.and_then(|error| error.raw_os_error()), Some(SHARING_VIOLATION | LOCK_VIOLATION))
+        .open(path);
+    match opened {
+        Ok(_) => Ok(false),
+        Err(error) if matches!(error.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// No marker is live off Windows, where no gate holds one.
 #[cfg(not(windows))]
-fn is_held(_path: &Path) -> bool {
-    false
+#[expect(clippy::unnecessary_wraps, reason = "the signature is the Windows one's, which can fail")]
+fn is_held(_path: &Path) -> io::Result<bool> {
+    Ok(false)
 }

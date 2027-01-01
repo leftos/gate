@@ -367,7 +367,8 @@ pub struct RemotePool {
     /// The slots gates may take: `remote.json`'s `slots` (1 when the key is missing), or 0 when the file is absent or
     /// ignored.
     pub count: u32,
-    /// Why `remote.json` was ignored, or that it is absent while a remote claim file exists; `None` otherwise.
+    /// Why `remote.json` was ignored, or that it is absent while a remote claim file exists, then what of the builder's
+    /// markers could not be read, `; ` between the two; `None` when there is neither.
     pub problem: Option<String>,
     /// The slots `0..count`, plus any slot past the count that has a claim file. A gate waiting for one shows only as its
     /// ticket in the queue.
@@ -398,7 +399,8 @@ pub struct BuilderPool {
     /// The slots gates may take: the entry's `slots`, or 0 for an entry of a file the gate refuses and for a pooled claim
     /// no entry names.
     pub count: u32,
-    /// Why the gate refuses `remote.json`, on an entry of a refused one, or the pool id no entry names; `None` otherwise.
+    /// Why the gate refuses `remote.json`, on an entry of a refused one, or the pool id no entry names, then what of the
+    /// builder's markers could not be read, `; ` between the two; `None` when there is neither.
     pub problem: Option<String>,
     /// Whether a pick may send a run to the builder: `false` for a `hosts` entry, which only a run pinned to it reaches,
     /// and for a pooled claim no entry names.
@@ -431,6 +433,9 @@ pub struct BuilderHold {
     /// When the builder became the run's own, the builder's own text from the box slots cache; `None` while the run waits
     /// for the work still going there, or when the cache does not hold the run.
     pub admitted: Option<String>,
+    /// The slot claims of other runs the builder still held when its box slots cache was read, while this hold waits for
+    /// them; `None` once it is admitted or when the cache does not show it waiting.
+    pub still_going: Option<u32>,
 }
 
 /// A live run waiting behind a builder's hold or drain, from the marker it holds for the whole wait.

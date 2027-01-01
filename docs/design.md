@@ -1672,15 +1672,23 @@ The environment carries more names: `GATE_SLOT_HELD`, the slot marker, `GATE_COM
 
   The entries come from `gate-router`'s own reader of `remote.json` ([remote.json](#remotejson)), so the dashboard lists the pools the gate routes to; `id` is `gate_router::builder_id` of the alias and `routed` is `Config::builder_routed`. `slots` rows are the ordinary slot rows, a claim past `count` an extra row, and a busy builder slot's pid is a dashboard holder as `host`'s remote slots are. `remote` stays `host`'s pool.
 
-  `remote` and each `builders` entry carry three keys after `slots`, always present. `hold` is null, or `{pid, since, repo, command, admitted}` of the [measuring run](GLOSSARY.md) of this PC that holds that builder, read from its measuring marker ([Files](#files)); with several live markers the oldest is the hold, then the lowest pid.
+  `remote` and each `builders` entry carry three keys after `slots`, always present. `hold` is null, or `{pid, since, repo, command, admitted, stillGoing}` of the [measuring run](GLOSSARY.md) of this PC that holds that builder, read from its measuring marker ([Files](#files)); with several live markers the oldest is the hold, then the lowest pid.
 
   `since` is the marker's last write, and `repo` and `command` are null when its text does not parse. `admitted` is the `admitted` of the box slots cache's critical session holder of the marker's session, else null.
+
+  `stillGoing`, while that holder has no `admitted`, counts the other slot claims the builder held when the cache was read: the other holders plus `unreadable` and `more`, so a `gate box hold` job and another PC's run count, and a desktop hold, which takes no slot claim, does not. It is null once the run is admitted and when the cache has no critical holder of that session. Its age is that of the pool's `boxSlots.at`.
 
   `heldBack` lists the live runs of this PC waiting behind a hold or a drain of that builder, each `{pid, behind, since, cwd, commandLine}` with `behind` `hold` or `drain`, from their hold-wait and drain markers, ordered by `since`, then pid; a pid the process table lacks keeps its row with `cwd` and `commandLine` null. A run behind a drain may hold a remote slot as well, so it can stand in `slots` and in `heldBack`.
 
   `boxSlots` is null, or the [box slots cache](#builder-side-slots) record; a missing or unreadable file is null.
 
-  A marker is live when an open for reading and writing that shares everything fails with a sharing or lock violation. The read makes, writes and deletes no file. For the `PowerShell` generation, and under a test slot prefix, no marker or cache is read: `hold` null, `heldBack` `[]`, `boxSlots` null. Off Windows no marker is live.
+  A marker is live when an open for reading and writing that shares everything fails with a sharing or lock violation. The read makes, writes and deletes no file.
+
+  A marker folder that is not there holds no marker and says nothing. One that cannot be listed gives the pool the problem `cannot list the markers in {folder}: {error}`, and a marker that cannot be judged (its open fails with anything but those two violations or a not-found error) gives it `cannot tell whether a run holds the marker {path}: {error}`; such a marker counts as no hold and no held back run.
+
+  Each folder says one problem, the first with ` (and {n} more)` for the rest. They follow the pool's own `problem` text, if it has one, joined by `; `, in the order measuring, hold-wait, drain.
+
+  For the `PowerShell` generation, and under a test slot prefix, no marker or cache is read: `hold` null, `heldBack` `[]`, `boxSlots` null. Off Windows no marker is live.
 
   A file `gate-router` refuses still lists each `builders` entry that has a string `host`, and each `hosts` string that holds a claim, once per pool id, with `count` 0, its claims as extra rows and the refusal text as `problem`; a pooled claim no entry names then carries the refusal text too.
 
@@ -2031,7 +2039,9 @@ It carries `criticalPid` when the run's latest remote line names one ([Routing](
 
 After `criticalPid` come four routing facts, each omitted when there is nothing to show. `notRouted`, why the run was kept on this PC, is carried only while the run is not remote: the first `queue` line that names one, else the `release` line's. A run kept here that a critical request then sent to a builder carries none; one that fell back here again carries it.
 
-`fellBack` lists the `reason` of each `fallback` line in journal order, `unknown` for one that names none, so a live run has it too; no later remote line clears it. The `release` line's list is taken instead when it is longer than the one read from the `fallback` lines, as when some of those rolled out of the journal.
+`fellBack` lists each `fallback` line in journal order as `{reason, host}`, so a live run has it too; no later remote line clears it. `reason` is the line's, `unknown` for one that names none, and `host` is the builder the line names, left out for a line that names none. A `full` fallback after a wait on several builders' pools is one line, whose `host` is one of the builders that stayed full.
+
+The `release` line's list of reasons is taken when it is longer than the one read from the `fallback` lines, as when some of those rolled out of the journal. Where it ends with the reasons read, its leading entries have no `host` and the lines read keep theirs; otherwise no entry has one.
 
 `balanced` and `phases` are the `release` line's own JSON, `balanced` whatever it holds and `phases` when it is an object. A routing field of another type than expected leaves the run without it and drops no line.
 

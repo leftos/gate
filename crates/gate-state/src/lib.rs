@@ -53,7 +53,7 @@ pub use durations::{
     Beside, DurationKey, DurationStore, Estimate, KEY_VERSION, KeyHistory, KeyInputs, KeyPlace, NormalizedCommand, RunMarks, Sample, duration_key,
     is_counted, missed_trial, normalize_for_durations, place_by_shape,
 };
-pub use journal::{CommandSummary, History, HistoryRun, JournalCache, ReadWindow, RemoteTake, RunState, normalize_command, split_words};
+pub use journal::{CommandSummary, FellBack, History, HistoryRun, JournalCache, ReadWindow, RemoteTake, RunState, normalize_command, split_words};
 pub use journal_writer::{
     Appended, FallbackReason, FellBackMissing, HeavyLight, Held, JOURNAL_CAP_BYTES, JOURNAL_FILE, JOURNAL_WAIT, JournalEvent, JournalIdentity,
     JournalLock, JournalNote, LockError, LowDiskFacts, LowDiskPrune, MachineSnapshot, MissingNeed, OtherClaim, ROLLED_JOURNAL_FILE, RemoteTag,
