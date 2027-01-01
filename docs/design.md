@@ -2679,15 +2679,17 @@ All kept, with each knob's default unchanged:
 
   A quiet command is therefore killed up to one sample period after its window, plus the read time of the last progress sample and of the latest sample, never before; the PowerShell gate measures to the check and can kill earlier. The ceiling and the backstop read the check's own time.
 
-  A starved command is not a quiet one (GATE-1092). A sample is starved when the same thread (same thread id, of the same process by pid and create time) of a job member, or of a recorded escaped process, is waiting for a processor (state Ready, Standby, Transition or DeferredReady, `proc_table::system_list::is_runnable`) at this sample and at the previous one, and the sample is not progress; one system process list is read per sample.
+  A starved command is not a quiet one (GATE-1092). A sample is starved when some thread of a job member, or of a recorded escaped process, is waiting for a processor (state Ready, Standby, Transition or DeferredReady, `proc_table::system_list::is_runnable`) at this sample, one was at the previous sample, not necessarily the same thread, and the sample is not progress; one system process list is read per sample.
 
-  The first sample of a watch is never starved. A starved busy thread, waiting at every sample, counts; a hung process's brief timer wakes, caught waiting once, do not, and a hung process whose one timer thread is caught waiting twice running runs to its timeout instead of the stall window.
+  The first sample of a watch is never starved. A starved busy thread, waiting at every sample, counts, as do starved threads that hand work to each other and so take turns waiting. A hung process's brief timer wake, caught waiting once, does not count.
+
+  A hung process's timer wakes caught at two samples running count as starved for that interval, so a hung command with several timer threads on a full machine lives until the load drops, or the ceiling or the backstop ends it.
 
   A starved sample stops the stall clock, without resetting it, from the later of the previous sample's `began` and the last progress to this sample's `began`. Quiet time is judged on that `began` timeline, so a command starved at every sample accrues no quiet time, even while the watcher's own reads are slow. Progress resets the starved total.
 
   Job members and recorded escaped processes are matched to the system's process list by pid and create time, so a reused pid lends nothing. An escaped process whose CPU cannot be read still has its threads checked.
 
-  So a healthy command that Windows gives next to no processor is not judged stalled: a BelowNormal thread behind busier work gets about 0.3% of a core from the starvation boost, under the 1% floor. Idle, I/O-blocked and suspended commands have no thread waiting twice running and still stall; a command starved for good is ended by the ceiling or the backstop.
+  So a healthy command that Windows gives next to no processor is not judged stalled: a BelowNormal thread behind busier work gets about 0.3% of a core from the starvation boost, under the 1% floor. Idle, I/O-blocked and suspended commands, with no thread waiting for a processor at two samples running, still stall; a command starved for good is ended by the ceiling or the backstop.
 
   The floor, the free share, the load clock, the WSL rule and the box side are unchanged. A process in a job nested in the command's (Godot_console.exe starts Godot in one) is a member of the command's job, so its CPU counts and a kill ends it.
 
@@ -7849,9 +7851,11 @@ A Rust integration suite drives the built `gate.exe` through its CLI and reads o
 
   `--test-built-here-key-reached <file>` (on `gate run` only) makes a passing build here write `<file>` once, after the first slice of its brief take of the work folder's key times out, so a case holding the key lets it go only once the take is retrying.
 
-  `--test-sample-trace <file>` (on `gate run` only) makes each sampling pass of the local watch append one line `<at_ms> starved=<0|1> quiet_cpu_us=<n> paused_ms=<n>` to `<file>`: the sample's `at` stamp in milliseconds of the watch, whether the sample was starved, the command's CPU since the last progress in microseconds, and the wall time booked as paused so far in milliseconds, so a case waits on samples, not on time.
+  `--test-sample-trace <file>` (on `gate run` only) makes each sampling pass of the local watch append one line `<at_ms> starved=<0|1> quiet_cpu_us=<n> quiet_ms=<n> paused_ms=<n>` to `<file>`: the sample's `at` stamp in milliseconds of the watch, whether the sample was starved, the command's CPU since the last progress in microseconds, the quiet time the stall would judge (starved and held intervals left out) in milliseconds, and the wall time booked as paused so far in milliseconds.
 
-  A pass by wall time alone, once the sampler has failed, is stamped at its own end and has `starved=- quiet_cpu_us=-`. A file that cannot be written is said once per sample: `gate: cannot write <path>: <error>`. `--test-print-request` does not show it.
+  A case so waits on samples, not on time.
+
+  A pass by wall time alone, once the sampler has failed, is stamped at its own end and has `starved=- quiet_cpu_us=- quiet_ms=-`. A file that cannot be written is said once per sample: `gate: cannot write <path>: <error>`. `--test-print-request` does not show it.
 
   `--test-prek-image <name>` (on `gate run` only) sets the image name the gate treats as prek, in place of `prek.exe`, for the job's own prek, another prek running on this PC and the prek whose log a stall capture copies; each of the suite's prek cases uses a name of its own, so a prek of another case or of this PC is invisible to it.
 

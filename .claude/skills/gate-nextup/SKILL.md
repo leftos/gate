@@ -161,6 +161,10 @@ A nested hard CPU cap was seen to let no thread wait twice running under load, s
 
 Starvation's signature in a stall capture or a sample trace: the job's CPU still rising but under the floor, the machine at its free floor, and the command's threads `Ready`. A starved BelowNormal thread gets only Windows' starvation boost, about 0.3% of a core. A process in a nested job object (Godot_console.exe's, for one) is a member of the command's job: its CPU counts and a kill ends it.
 
+To stage starvation by handover, pin two threads that signal each other beside a normal-priority burner on one processor; only the command needs pinning. A rig started under a gate inherits BelowNormal, so start the inner gate at Normal, or its own samples starve.
+
+A stall case judges the quiet time from the sample trace's `quiet_ms`, never from a short window: on a loaded builder any blocked file call crosses a 2 s one.
+
 To starve one thread, drive the real `gate_win32` type from a scratch crate under `.tmp/` with an empty `[workspace]` table and `SuspendThread` the thread found by its name (`GetThreadDescription`, e.g. `job-memory`); GATE-812 was found that way.
 
 A stall case whose first output byte opens the window (`--test-stall-from-output`) must not need a later step inside the window: make the line the case reads the first byte, or write a pid with the silent `pid-to` step. To starve a stand-in without changing the job's process count, put a stand-in that implements the steps the case uses, with a delay, in place of `fake-tool.exe`, rather than a wrapper that runs the real one as a child.

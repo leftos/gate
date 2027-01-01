@@ -78,12 +78,12 @@ pub struct ThreadKey {
     pub tid: usize,
 }
 
-/// Whether a sample whose waiting threads are `now`, after one whose waiting threads were `previous`, is starved: the
-/// same thread waited for a processor at both. A starved busy thread waits at every sample; a hung process's brief
-/// timer wake, caught waiting once, is no starvation. A sample with no sample before it, or either side unread, is not
-/// starved.
+/// Whether a sample whose waiting threads are `now`, after one whose waiting threads were `previous`, is starved: some
+/// thread of the command waited for a processor at each, not necessarily the same one. Starved threads that hand work
+/// to each other take turns waiting; a hung process's brief timer wake, caught waiting once, is no starvation. A sample
+/// with no sample before it, or either side unread, is not starved.
 fn starved(previous: Option<&BTreeSet<ThreadKey>>, now: Option<&BTreeSet<ThreadKey>>) -> bool {
-    previous.zip(now).is_some_and(|(previous, now)| !previous.is_disjoint(now))
+    previous.zip(now).is_some_and(|(previous, now)| !previous.is_empty() && !now.is_empty())
 }
 
 /// The state of one watched command: the load-adjusted seconds it has accrued, the seconds it spent paused, where the
@@ -216,9 +216,9 @@ impl Watch {
     /// progress reached 1% of one core over the stall window, a pid appeared in the job that the last sample did not
     /// have or a process outside it the last sample did not have, the WSL VM passed its floor, the job holds a nested
     /// gate, or the run is paused. Only the pause stops the clock; a nested gate's time is counted as any other. A sample
-    /// that is not progress but is starved ([`starved`]: the same thread waited for a processor at it and at the sample
-    /// before) stops the stall clock, without resetting it, from the last sample's begin stamp to its own, clamped to the
-    /// last progress: the command was starved, not idle. A sample's `prek_waiting` is no progress either, and stops the
+    /// that is not progress but is starved ([`starved`]: a thread of the command waited for a processor at it and one at
+    /// the sample before) stops the stall clock, without resetting it, from the last sample's begin stamp to its own,
+    /// clamped to the last progress: the command was starved, not idle. A sample's `prek_waiting` is no progress either, and stops the
     /// stall clock the same way, as held time: the run's prek waits on prek's store lock, which another run holds. An
     /// interval that is both starved and held counts once, as held.
     pub fn sample(&mut self, sample: &Sample) {
@@ -295,8 +295,8 @@ impl Watch {
         self.config.stall.as_nanos() / FLOOR_NANOS_PER_TICK
     }
 
-    /// Whether the last sample counted as starved: it was not progress, and the same thread of the command waited for
-    /// a processor at it and at the sample before. `false` before the first sample.
+    /// Whether the last sample counted as starved: it was not progress, and a thread of the command waited for a
+    /// processor at it and one at the sample before. `false` before the first sample.
     #[must_use]
     pub fn last_sample_starved(&self) -> bool {
         self.threads.last_starved
@@ -1261,16 +1261,20 @@ mod tests {
     }
 
     #[test]
-    fn two_different_threads_each_waiting_once_do_not_stop_it() {
+    fn a_starved_command_whose_threads_hand_their_work_to_each_other_is_no_stall() {
+        // Two starved threads that wait for each other: whichever has the work waits for a processor, so some thread
+        // waits at every sample, and here never the same one twice running. A 1 s window.
         let mut watch = watching(config(1000, 5000));
-        watch.sample(&tick(1000, 0, 0, &[10], false));
-        watch.sample(&waiting(tick(1500, 0, 0, &[10], false), &[1]));
-        watch.sample(&waiting(tick(3500, 0, 0, &[10], false), &[2]));
-        assert!(
-            matches!(watch.kill_check(Duration::from_millis(3500)), Some(Kill::Stalled { quiet, .. }) if quiet == Duration::from_millis(2500)),
-            "thread 1 waited at one sample and thread 2 at the next: neither was starved"
-        );
-        assert!(!watch.last_sample_starved(), "the sample did not count as starved");
+        watch.sample(&waiting(tick(1000, 0, 0, &[10], false), &[1]));
+        for second in 2..=11_u64 {
+            let holder = if second % 2 == 0 { 2 } else { 1 };
+            watch.sample(&waiting(tick(second * 1000, 0, 0, &[10], false), &[holder]));
+            let kill = watch.kill_check(Duration::from_millis(second * 1000));
+            assert!(
+                kill.is_none(),
+                "a thread waited for a processor at every sample through second {second}: {kill:?}"
+            );
+        }
     }
 
     #[test]

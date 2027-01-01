@@ -923,19 +923,25 @@ impl<'a> Watcher<'a> {
     }
 
     /// Appends the line of the pass the watch has just taken at `at` to the sample-trace test seam's file, when it is set:
-    /// `<at_ms> starved=<0|1> quiet_cpu_us=<n> paused_ms=<n>`, whether the sample counted as starved
-    /// ([`Watch::last_sample_starved`]), the command's CPU since the last progress in microseconds, and the wall time the
-    /// watch has booked as paused so far ([`Watch::paused_time`]), this pass's stretch included, in milliseconds. A pass by
-    /// wall time alone measured neither of the first two and has `-` for both. A file that cannot be written is said.
+    /// `<at_ms> starved=<0|1> quiet_cpu_us=<n> quiet_ms=<n> paused_ms=<n>`, whether the sample counted as starved
+    /// ([`Watch::last_sample_starved`]), the command's CPU since the last progress in microseconds, the quiet time the
+    /// stall would judge, the starved and held intervals left out ([`Watch::quiet_time`]), in milliseconds, and the wall
+    /// time the watch has booked as paused so far ([`Watch::paused_time`]), this pass's stretch included, in
+    /// milliseconds. A pass by wall time alone measured none of the first three and has `-` for each. A file that cannot
+    /// be written is said.
     fn trace_pass(&self, console: &mut Console, at: Duration) {
         let Some(path) = self.sample_trace.as_deref() else {
             return;
         };
         let measured = if self.sampler_works {
             let starved = u8::from(self.watch.last_sample_starved());
-            format!("starved={starved} quiet_cpu_us={}", self.watch.quiet_cpu().as_micros())
+            let quiet_cpu = self.watch.quiet_cpu().as_micros();
+            format!(
+                "starved={starved} quiet_cpu_us={quiet_cpu} quiet_ms={}",
+                self.watch.quiet_time(at).as_millis()
+            )
         } else {
-            "starved=- quiet_cpu_us=-".to_owned()
+            "starved=- quiet_cpu_us=- quiet_ms=-".to_owned()
         };
         let line = format!("{} {measured} paused_ms={}\n", at.as_millis(), self.watch.paused_time().as_millis());
         let appended = OpenOptions::new()

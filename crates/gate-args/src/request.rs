@@ -536,12 +536,13 @@ pub struct TestSeams {
     /// out, so a case holding the key lets it go only once the take is retrying.
     pub built_here_key_reached: Option<PathBuf>,
     /// The file each sampling pass of the local watch appends one line to,
-    /// `<at_ms> starved=<0|1> quiet_cpu_us=<n> paused_ms=<n>`: when the sample read the job's accounting, in milliseconds
-    /// of the watch, whether it counted as starved (not progress, and the same thread of the command waited for a
-    /// processor at it and at the sample before), the command's CPU since the last progress in microseconds, and the wall
-    /// time booked as paused so far, this pass's stretch included, in milliseconds, so a case waits on samples, not on
-    /// time. A pass by wall time alone, once the sampler has failed, is stamped at its own end and has `-` for
-    /// `starved` and `quiet_cpu_us`, which it did not measure.
+    /// `<at_ms> starved=<0|1> quiet_cpu_us=<n> quiet_ms=<n> paused_ms=<n>`: when the sample read the job's accounting, in
+    /// milliseconds of the watch, whether it counted as starved (not progress, and a thread of the command waited for a
+    /// processor at it and one at the sample before), the command's CPU since the last progress in microseconds, the
+    /// quiet time the stall would judge (the starved and held intervals left out) in milliseconds, and the wall time
+    /// booked as paused so far, this pass's stretch included, in milliseconds, so a case waits on samples, not on time.
+    /// A pass by wall time alone, once the sampler has failed, is stamped at its own end and has `-` for `starved`,
+    /// `quiet_cpu_us` and `quiet_ms`, which it did not measure.
     pub sample_trace: Option<PathBuf>,
     /// The image name the gate treats as prek, in place of `prek.exe`, for the job's own prek, another prek running on
     /// this PC, and the prek whose log a stall capture copies.

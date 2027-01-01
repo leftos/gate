@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 
 use crate::harness::pin_to_one_core_at_normal;
 use crate::support::{
-    CORE_SECOND, Case, Escapee, FAKE_TOOL, UNTIL_KILLED, assert_in_order, copy_tool, cpu_ticks, exit_of, log_texts, process_lines, release,
+    CORE_SECOND, Case, Escapee, FAKE_TOOL, Running, UNTIL_KILLED, assert_in_order, copy_tool, cpu_ticks, exit_of, log_texts, process_lines, release,
     run_words, said_pid, shown, start, tool, wait_until, wait_until_closed,
 };
 
@@ -381,17 +381,19 @@ fn a_stall_kill_writes_the_exit_line_of_a_child_in_a_job_of_its_own_that_ends_la
 }
 
 /// One line of a sample trace: when the sample read the job's accounting, in milliseconds of the watch, whether it
-/// counted as starved, and the command's CPU since the last progress, in microseconds.
+/// counted as starved, the command's CPU since the last progress, in microseconds, and the quiet time the stall would
+/// judge after it, in milliseconds.
 #[derive(Debug)]
 struct Traced {
     at_ms: u128,
     starved: bool,
     quiet_cpu_us: u128,
+    quiet_ms: u128,
 }
 
 /// The samples the trace at `trace` holds so far, each whole line of
-/// `<at_ms> starved=<0|1> quiet_cpu_us=<n> paused_ms=<n>`, its `paused_ms` not read; a line still being written, and one of a
-/// pass by wall time alone, which has `-` for both figures, is left out.
+/// `<at_ms> starved=<0|1> quiet_cpu_us=<n> quiet_ms=<n> paused_ms=<n>`, its `paused_ms` not read; a line still being written,
+/// and one of a pass by wall time alone, which has `-` for the figures it did not measure, is left out.
 fn traced(trace: &Path) -> Vec<Traced> {
     let text = fs::read_to_string(trace).unwrap_or_default();
     text.split_inclusive('\n')
@@ -404,10 +406,12 @@ fn traced(trace: &Path) -> Vec<Traced> {
                 _ => return None,
             };
             let quiet_cpu_us = words.next()?.strip_prefix("quiet_cpu_us=")?.parse().ok()?;
+            let quiet_ms = words.next()?.strip_prefix("quiet_ms=")?.parse().ok()?;
             Some(Traced {
                 at_ms,
                 starved,
                 quiet_cpu_us,
+                quiet_ms,
             })
         })
         .collect()
@@ -477,49 +481,102 @@ impl Drop for Peer {
     }
 }
 
-#[test]
+/// The samples that found the command held off its core which the busier-thread case waits for.
+const HELD_OFF_SAMPLES: usize = 5;
+
+/// The samples in all after which the busier-thread case stops waiting for its held-off ones: a minute of
+/// one-second samples on an idle machine, so a rule that finds none starved fails on what it traced, not as hung.
+const SAMPLES_AT_MOST: usize = 60;
+
+/// Whether `sample`, the one after `before`, found the command held off its core: it counted as starved, and the
+/// command used under half the time between the two as CPU. A starved sample alone is no proof, since the gate itself
+/// pre-empts the command on that core as it looks, so a command that runs freely reads as waiting too.
+fn held_off(before: &Traced, sample: &Traced) -> bool {
+    let used_us = sample.quiet_cpu_us.saturating_sub(before.quiet_cpu_us);
+    let between_ms = sample.at_ms.saturating_sub(before.at_ms);
+    sample.starved && used_us < between_ms * 500
+}
+
+/// The samples among `samples` that found the command held off its core ([`held_off`]); the first has none before it,
+/// so it never counts.
+fn held_off_count(samples: &[Traced]) -> usize {
+    samples.windows(2).filter(|pair| held_off(&pair[0], &pair[1])).count()
+}
+
+/// Returns once the trace at `trace` of `running` holds [`HELD_OFF_SAMPLES`] held-off samples, or [`SAMPLES_AT_MOST`]
+/// samples in all. A wait that fails is said again with the trace read so far, the evidence of which samples counted as
+/// starved, and with the stall capture of `case` when there is one.
 #[expect(clippy::panic, reason = "a wait that failed is said again with the trace read so far")]
+fn wait_for_held_off_samples(running: &Running, case: &Case, trace: &Path) {
+    let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        running.wait_until("enough held-off samples, or enough samples in all", || {
+            let samples = traced(trace);
+            held_off_count(&samples) >= HELD_OFF_SAMPLES || samples.len() >= SAMPLES_AT_MOST
+        });
+    }));
+    let Err(payload) = waited else {
+        return;
+    };
+    let said = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_default();
+    let traced_so_far = fs::read_to_string(trace).unwrap_or_default();
+    let capture = fs::read_to_string(case.folder().join("out.log.stall.txt")).unwrap_or_default();
+    panic!("{said}\ntrace so far:\n{traced_so_far}\nstall capture:\n{capture}");
+}
+
+#[test]
 fn a_command_starved_by_a_busier_thread_on_its_core_is_not_stalled() {
     let case = Case::new("a_command_starved_by_a_busier_thread_on_its_core_is_not_stalled");
-    // GATE-1092: the command is held off its processor by a normal-priority thread on the only core it may use, so the
-    // same thread waits for a processor sample after sample whatever the machine's load, getting only the starvation
-    // boost (about 0.3% of a core), under the floor. It is starved, not idle: three stall windows of such samples are
-    // no stall. The wait is on the samples the gate traces, never on time, and fails at once when the gate ends; a gate
-    // that never sampled fills no trace and the case fails as hung.
+    // GATE-1092: the command is held off its processor by a normal-priority thread on the only core it may use, the
+    // burner, and on a loaded machine by other work on that core too; either is starvation. So it waits for a processor
+    // sample after sample. It is starved, not idle: starved samples add nothing to the quiet
+    // time. That is judged from the samples the gate traces, never from a window: the stall's is an hour, which no run
+    // reaches. A starved sample alone is no proof, since the gate itself pre-empts the command on that core as it
+    // looks, so the case waits for samples that also found it using little CPU ([`held_off`]). The wait is on those
+    // samples, never on time, and fails at once when the gate ends; a gate that never sampled fills no trace and the
+    // case fails as hung. The sample period is a second: looks ten times a second would hold the command off the core by
+    // themselves.
     pin_to_one_core_at_normal();
     let stop = case.folder().join("stop");
     let trace = case.folder().join("trace.txt");
     let trace_word = shown(&trace);
-    let seams = ["--test-stall-ms", "2000", "--test-sample-ms", "100", "--test-sample-trace", &trace_word];
+    let seams = [
+        "--test-stall-ms",
+        "3600000",
+        "--test-sample-ms",
+        "1000",
+        "--test-sample-trace",
+        &trace_word,
+    ];
     let stop_word = shown(&stop);
     let _burner = Burner::start(&stop);
     let command = [FAKE_TOOL, "burn", &stop_word];
 
     let running = case.start(&run_words("out.log", &seams, &command));
-    // A wait that fails is said again with the trace read so far, the evidence of which samples counted as starved.
-    let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        running.wait_until("a starved sample three stall windows in", || {
-            traced(&trace).iter().any(|sample| sample.starved && sample.at_ms >= 6000)
-        });
-    }));
-    if let Err(payload) = waited {
-        let said = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
-            .unwrap_or_default();
-        panic!("{said}\ntrace so far:\n{}", fs::read_to_string(&trace).unwrap_or_default());
-    }
+    wait_for_held_off_samples(&running, &case, &trace);
+    assert!(
+        held_off_count(&traced(&trace)) >= HELD_OFF_SAMPLES,
+        "under {HELD_OFF_SAMPLES} held-off samples; trace:\n{}",
+        fs::read_to_string(&trace).unwrap_or_default()
+    );
     fs::write(&stop, "").expect("the stop file can be written");
     let outcome = running.finish();
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(!outcome.stderr.contains("gate: STALLED"), "{outcome:?}");
     assert_eq!(release(&case)["verdict"], "passed", "{outcome:?}");
-    // The floor of a 2 s window is 20 ms of CPU: every sample that stopped the stall clock found the command under it.
     let samples = traced(&trace);
-    let over: Vec<&Traced> = samples.iter().filter(|sample| sample.starved && sample.quiet_cpu_us >= 20_000).collect();
-    assert!(over.is_empty(), "starved samples over the floor: {over:?}; every sample: {samples:?}");
+    let grew: Vec<&[Traced]> = samples
+        .windows(2)
+        .filter(|pair| pair[1].starved && pair[1].quiet_ms > pair[0].quiet_ms)
+        .collect();
+    assert!(
+        grew.is_empty(),
+        "starved samples that added to the quiet time: {grew:?}; every sample: {samples:?}"
+    );
 }
 
 /// The line a stalled ssh command says right after its STALLED line. A copy of the gate's own constant on purpose: it
