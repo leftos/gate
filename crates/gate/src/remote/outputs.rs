@@ -45,6 +45,7 @@ use crate::outputs::manifest::{MANIFEST_LIMIT, Manifest, build_manifest_with};
 use crate::outputs::walk::{Found, Stamp, in_context, stamp_of, walk};
 
 pub(super) mod from;
+pub(super) mod rewalk;
 
 /// Why a manifest line longer than [`MANIFEST_LIMIT`] is not sent.
 const PAST_THE_CAP: &str = "it is larger than the box takes (64 MiB)";
@@ -447,12 +448,12 @@ fn turned_reason(status: i64, synced: &Synced) -> Option<&'static str> {
 /// Why a single repository's passing run that its sync-back turned to 1 brings no outputs back.
 const REMOTE_CHANGES_NOT_APPLIED: &str = "the remote changes were not applied";
 
-/// What a passing run that carried `sent` and whose box packed nothing leaves of the worktree's records, unless the route
+/// What a passing run that carried `sent`, its manifest `files`, and whose box packed nothing leaves of the worktree's records, unless the route
 /// withheld its outputs, when it touches none. A run with output globs claims the whole set and its marker is removed
 /// ([`from::claim`]), unless the route withheld its bins ([`from::may_claim`]); a failure-only run claims none, and only
 /// the marker it wrote itself goes ([`from::unmark`]). The outputs step ran whatever became of the claim, so the
 /// fetch cap's count in a row ends with it ([`uncapped`]).
-fn nothing_packed(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>) {
+fn nothing_packed(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, files: &Manifest) {
     if attempt.call.outputs_withheld {
         return;
     }
@@ -460,7 +461,7 @@ fn nothing_packed(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>) {
     if sent.globs.is_empty() {
         from::unmark(attempt, marker);
     } else if from::may_claim(attempt.call) {
-        from::claim(attempt, marker);
+        from::claim(attempt, marker, files);
     }
     uncapped(attempt);
 }
@@ -503,7 +504,7 @@ fn step_end(attempt: &mut Attempt<'_, '_>, sent: &Sent<'_>, ran: &Ran<'_>, synce
             return fetched(attempt, &kept, ran, synced);
         }
         (Ok(files), Some(Brought::Nothing)) => {
-            nothing_packed(attempt, sent);
+            nothing_packed(attempt, sent, files);
             return (synced, holds_outputs(files, sent.globs));
         }
     };
@@ -2733,6 +2734,7 @@ mod tests {
         use crate::remote::payload::Location;
         use crate::remote::syncback::Synced;
         use crate::remote::transport::{Local, Profile};
+        use crate::remote::worktree_lock::tests::{held_elsewhere, lock_name};
         use crate::remote::{LaneCall, RemoteCall, Warmth};
 
         /// A state root no run here reads: every call names its own state folder for what it touches.
@@ -3074,15 +3076,19 @@ mod tests {
             assert!(mixed, "an unfinished install beside it");
         }
 
-        /// The record's id moves when anything else changes the worktree's outputs, so a run that finds another id than the
-        /// one it read before its manifest claims nothing, and its marker makes the next run full.
-        #[test]
-        fn a_run_the_box_packed_nothing_for_claims_nothing_once_the_record_s_id_moved() {
-            let (root, state, log) = worktree("record-moved");
+        /// What the run of the case `name`, whose box packed nothing, leaves once the record's id moved in its call, another
+        /// having added an output or not as `added` says, while another run holds the worktree or not as `held` says: whether
+        /// the record it finds there stands as it is, and whether the marker stays.
+        fn left_once_the_id_moved(name: &str, added: bool, held: bool) -> (bool, bool) {
+            let (root, state, log) = worktree(name);
             let globs = ["**/bin/**".to_owned()];
             let record = planted(&state, "builder", KEY, Vec::new());
+            let bin = root.join("bin");
             let root = root.to_string_lossy().into_owned();
-            let call = on(&crate::test_support::HOST, &root, &globs, &state, &log);
+            let call = RemoteCall {
+                root_id: crate::route::root_id(&root).expect("the worktree's id is read"),
+                ..on(&crate::test_support::HOST, &root, &globs, &state, &log)
+            };
             let transport = nowhere();
             let mut attempt = attempt_of(&call, &transport);
             let sent = sent(&mut attempt).expect("the manifest is built");
@@ -3093,16 +3099,41 @@ mod tests {
                 mixed: Vec::new(),
             };
             v1::write_outputs_from(&record, &moved).expect("the record can be written");
+            if added {
+                fs::create_dir_all(&bin).expect("the folder can be made");
+                fs::write(bin.join("other.dll"), "another's").expect("the file can be written");
+            }
+            let other = held.then(|| held_elsewhere(&lock_name(&STATE, &root)));
 
             let end = packed_nothing(&mut attempt, &sent);
 
+            if let Some((release, holder)) = other {
+                release.send(()).expect("the other run is still there");
+                holder.join().expect("the other run ends");
+            }
             assert!(matches!(end, End::Status(0)), "{end:?}");
+            let said = fs::read_to_string(&log).unwrap_or_default();
+            assert!(!said.contains("waiting"), "{name}: no wait is said: {said}");
+            let stands = v1::outputs_from_read(&record) == v1::OutputsFromRead::Record(moved);
+            (stands, v1::outputs_pending_path(&state, KEY).is_file())
+        }
+
+        /// The record's id moves when anything else changes the worktree's outputs, so a run that finds another id than the
+        /// one it read before its manifest claims the set only where its outputs are as they were and no other run holds the
+        /// worktree; else it claims nothing, and its marker makes the next run full.
+        #[test]
+        fn a_run_the_box_packed_nothing_for_claims_once_the_record_s_id_moved_only_where_no_output_changed() {
             assert_eq!(
-                v1::outputs_from_read(&record),
-                v1::OutputsFromRead::Record(moved),
-                "the other's record stands"
+                left_once_the_id_moved("record-moved-added", true, false),
+                (true, true),
+                "another added one"
             );
-            assert!(v1::outputs_pending_path(&state, KEY).is_file(), "the marker stays");
+            assert_eq!(left_once_the_id_moved("record-moved", false, false), (false, false), "none changed");
+            assert_eq!(
+                left_once_the_id_moved("record-moved-held", false, true),
+                (true, true),
+                "the worktree is not free"
+            );
         }
 
         /// A run with failure output globs alone claims no whole set, so its box packing nothing clears only the marker the run

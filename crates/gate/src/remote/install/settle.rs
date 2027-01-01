@@ -3,6 +3,8 @@
 //! worktree's nothing-back record, that record and the pending marker are written in one hold of the records lock
 //! ([`settle`]). A gate killed between the two leaves a record that trusts none of the files it moved.
 
+use std::collections::HashMap;
+
 use gate_inputs::archive::Item;
 use gate_router::{build_settings, dotnet_builds, is_dotnet, names_bin_folder};
 use gate_state::v1::{self, OutputsFrom, OutputsFromRead, Unfinished};
@@ -10,6 +12,7 @@ use gate_state::v1::{self, OutputsFrom, OutputsFromRead, Unfinished};
 use super::{Fetched, Installed, Kind, Unmet};
 use crate::no_build::remove_built_here;
 use crate::remote::client::Attempt;
+use crate::remote::outputs::rewalk::{self, Own};
 use crate::remote::outputs::{Bringing, Cause, from};
 use crate::remote::payload::run_nonce;
 use crate::remote::worktree_lock::Locked;
@@ -33,16 +36,20 @@ pub(super) struct Outcome {
     refused: bool,
     /// Whether every move ended and no member under a `bin` folder was left out for a reason that makes it incomplete.
     bins_whole: bool,
+    /// The members it moved into place or left there as they were, by their paths' simple uppercase, each with what it must
+    /// still be when the outputs are walked again.
+    own: HashMap<String, Own>,
 }
 
 impl Outcome {
-    /// The outcome of an install whose every move ended.
-    pub(super) fn of(installed: &Installed) -> Outcome {
+    /// The outcome of an install whose every move ended, its members in place `own`.
+    pub(super) fn of(installed: &Installed, own: HashMap<String, Own>) -> Outcome {
         let left_out = |(path, skip): &(String, super::Skip)| skip.keeps_marker() && names_bin_folder(path);
         Outcome {
             complete: installed.complete(),
             refused: false,
             bins_whole: !installed.skipped.iter().any(left_out),
+            own,
         }
     }
 
@@ -52,6 +59,7 @@ impl Outcome {
             complete: false,
             refused: matches!(unmet, Unmet::Refused(refused) if refused.kind == Kind::Deterministic),
             bins_whole: false,
+            own: HashMap::new(),
         }
     }
 }
@@ -136,32 +144,58 @@ fn add(mixed: &mut Vec<Unfinished>, entry: Unfinished) {
 /// - The record of the worktree's outputs ([`Settling::settled`]).
 /// - The pending marker, removed where [`Settling::clears_marker`] says so.
 ///
+/// Before that hold, an install that would claim the whole set but for a change of the outputs made since the run read them
+/// walks them again ([`Settling::walked`]), under the worktree's lock alone, as the walk hashes.
+///
 /// What fails is said. An install that never had the worktree's lock moved nothing and leaves the nothing-back record to
 /// the run's end.
 pub(super) fn settle(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>, outcome: &Outcome, opened: Option<&Opened>, locks: Vec<Locked>) {
     if locks.is_empty() && !outcome.refused {
         return;
     }
+    let mut settling = Settling {
+        fetched,
+        outcome,
+        opened,
+        clean_at: None,
+    };
+    if !locks.is_empty() {
+        settling.clean_at = settling.walked(attempt);
+    }
     // A park that hung is said, so its case fails.
     #[cfg(feature = "test-seams")]
     if let Err(why) = attempt.park_at("install-claiming") {
         attempt.say(format!("gate: {why}"));
     }
-    let settling = Settling { fetched, outcome, opened };
     for line in settling.written(attempt, !locks.is_empty()) {
         attempt.say(line);
     }
     drop(locks);
 }
 
-/// An install as [`settle`] judges it: what it fetched, how it ended, and what its opening wrote, if it was opened.
+/// An install as [`settle`] judges it: what it fetched, how it ended, what its opening wrote, if it was opened, and the
+/// record's id under which a second walk found the outputs changed by nothing but the install, if one did.
 struct Settling<'s, 'f> {
     fetched: &'s Fetched<'f>,
     outcome: &'s Outcome,
     opened: Option<&'s Opened>,
+    clean_at: Option<String>,
 }
 
 impl Settling<'_, '_> {
+    /// Walks the outputs once more for an install that would claim the whole set ([`Settling::claims`]) where the record had
+    /// another id than the one the run read before the install opened it, or finds one now for an install that opened
+    /// nothing: the record's id as the walk began, when the install's own files are as it left them and no other differs from the
+    /// run's manifest ([`rewalk::unchanged`]). The caller holds the worktree's lock.
+    fn walked(&self, attempt: &mut Attempt<'_, '_>) -> Option<String> {
+        if self.opened.is_some_and(|opened| opened.unmoved) || !self.claims(attempt.call) {
+            return None;
+        }
+        let id = from::moved_to(attempt)?;
+        let stands = self.opened.is_none_or(|opened| opened.id == id);
+        (stands && rewalk::unchanged(attempt, self.fetched.manifest, &self.outcome.own)).then_some(id)
+    }
+
     /// Writes what [`settle`] writes, the nothing-back record only for an install that `held` the worktree's lock: the
     /// lines saying what failed.
     fn written(&self, attempt: &Attempt<'_, '_>, held: bool) -> Vec<String> {
@@ -196,11 +230,12 @@ impl Settling<'_, '_> {
             || from::is_the_one_read(attempt, &record.id),
             |opened| opened.unmoved && opened.id == record.id,
         );
-        let settled = self.settled(attempt, record.clone(), (unmoved, nothing_back));
+        let claims = (unmoved || self.clean_at.as_ref() == Some(&record.id)) && self.claims(call);
+        let settled = self.settled(attempt, record.clone(), (unmoved, claims, nothing_back));
         if settled != record {
             from::written(&path, &settled)?;
         }
-        if self.clears_marker(attempt, &settled, unmoved) {
+        if self.clears_marker(attempt, &settled, (unmoved, claims)) {
             from::cleared(self.fetched.marker)
         } else {
             Ok(())
@@ -208,23 +243,21 @@ impl Settling<'_, '_> {
     }
 
     /// `record` once the install is settled, `unmoved` saying whether nothing but the install changed the outputs since the
-    /// run read them, and `nothing_back` whether the run's build was written into the nothing-back record. The install's own
-    /// unfinished entry goes when it was, as the record says the same, or when every bin came back ([`Outcome::bins_whole`]). Only while
-    /// unmoved is a whole set named: the run's own claim ([`from::claimed_over`]), or the one that stood before the
-    /// install, put back for a complete one after a send that landed, whose builder built nothing.
-    fn settled(&self, attempt: &Attempt<'_, '_>, mut record: OutputsFrom, (unmoved, nothing_back): (bool, bool)) -> OutputsFrom {
+    /// run read them, `claims` whether the run claims the whole set, and `nothing_back` whether the run's build was written
+    /// into the nothing-back record. The install's own unfinished entry goes when it was, as the record says the same, or when
+    /// every bin came back ([`Outcome::bins_whole`]). A whole set is named by the run's own claim
+    /// ([`from::claimed_over`]), or only while unmoved as the one that stood before the install, put back for a complete one
+    /// after a send that landed, whose builder built nothing.
+    fn settled(&self, attempt: &Attempt<'_, '_>, mut record: OutputsFrom, (unmoved, claims, nothing_back): (bool, bool, bool)) -> OutputsFrom {
         if let Some(opened) = self.opened
             && (nothing_back || self.outcome.bins_whole)
         {
             record.mixed.retain(|entry| entry.id != opened.id);
         }
-        if !unmoved {
-            return record;
-        }
-        if self.claims(attempt.call) {
+        if claims {
             return from::claimed_over(attempt.call, record);
         }
-        if self.puts_back(attempt) {
+        if unmoved && self.puts_back(attempt) {
             record.whole = Some(from::whole_of(attempt.call));
         }
         record
@@ -248,14 +281,15 @@ impl Settling<'_, '_> {
         self.fetched.globs.is_empty() && self.outcome.complete && !self.fetched.names_skipped
     }
 
-    /// Whether the pending marker goes, the record left as `settled`: with the run's claim, on a passing run's refusal a
+    /// Whether the pending marker goes, the record left as `settled`, `unmoved` and `claims` as [`Settling::settled`] has
+    /// them: with the run's claim, on a passing run's refusal a
     /// refetch would repeat where the whole set is the run's own ([`from::is_own`]) and the route withheld none of its files
     /// ([`from::may_claim`]), and for a run with failure output globs alone, which never claims, once a failed command's files
     /// all came back, where the run wrote the marker itself ([`from::may_unmark`]). A command that was cut short keeps it.
-    fn clears_marker(&self, attempt: &Attempt<'_, '_>, settled: &OutputsFrom, unmoved: bool) -> bool {
+    fn clears_marker(&self, attempt: &Attempt<'_, '_>, settled: &OutputsFrom, (unmoved, claims): (bool, bool)) -> bool {
         match self.fetched.bringing() {
             Bringing::Outputs if self.outcome.refused => from::may_claim(attempt.call) && from::is_own(attempt.call, settled),
-            Bringing::Outputs => unmoved && self.claims(attempt.call),
+            Bringing::Outputs => claims,
             Bringing::Reports(_, Cause::Failed) => self.brought_failure_files() && from::may_unmark(attempt, unmoved),
             Bringing::Reports(..) => false,
         }
@@ -266,6 +300,7 @@ impl Settling<'_, '_> {
 #[cfg(all(test, feature = "test-seams"))]
 #[expect(clippy::expect_used, reason = "a test that cannot make its files must fail loudly")]
 mod tests {
+    use std::collections::HashMap;
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
@@ -523,6 +558,13 @@ mod tests {
         v1::write_outputs_from(path, &record).expect("the record can be written");
     }
 
+    /// Another's change of the outputs ([`moved_on`]) that added a file under a `bin` folder of the worktree.
+    fn moved_on_adding(path: &Path) {
+        moved_on(path);
+        let folder = path.ancestors().nth(3).expect("the record lies in the case's state folder");
+        put(&folder.join("root"), "bin/other.dll", b"another's");
+    }
+
     /// The install moves nothing when its opening cannot be written, here for a folder at the record's name: the command's
     /// status and the marker stand, and the nothing-back record says the build is not here.
     #[test]
@@ -695,6 +737,10 @@ mod tests {
             meanwhile: moved_on,
             ..Case::of(TOOL, both)
         };
+        let raced_added = Case {
+            meanwhile: moved_on_adding,
+            ..Case::of(TOOL, both)
+        };
         let over_debug = Case {
             standing: Some("Debug"),
             ..short(BUILD)
@@ -706,7 +752,8 @@ mod tests {
             ("build-short-debug", over_debug, false, false),
             ("tool-failed", failed(TOOL), false, false),
             ("build-failed", failed(BUILD), false, false),
-            ("tool-raced", raced, false, false),
+            ("tool-raced", raced, false, true),
+            ("tool-raced-added", raced_added, false, false),
             // Last, as the interrupt it raises stands for the rest of the test's process.
             ("tool-interrupted", interrupted, true, false),
         ] {
@@ -970,6 +1017,7 @@ mod tests {
             complete: false,
             refused: false,
             bins_whole: false,
+            own: HashMap::new(),
         };
         let worktree = lock_name(&state, &root_text);
         let (ready, is_ready) = mpsc::channel();

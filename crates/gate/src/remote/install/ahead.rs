@@ -109,6 +109,7 @@ pub(super) fn remembered(path: &Path, root: &Path, mut record: InstalledRecord, 
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "a test that cannot make its files must fail loudly")]
 mod tests {
+    use std::collections::HashMap;
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
@@ -133,7 +134,7 @@ mod tests {
         let stage = folder.join("stage");
         let stamped = stamp_ahead(&stage, items, an_hour_ago());
         save_ahead(&path, InstalledRecord::load(&path), &stamped, MANIFEST_LIMIT);
-        let (_, ended) = moved((&stage, root), stamped, manifest, |done| done < 1);
+        let (_, ended) = moved((&stage, root), stamped, manifest, &HashMap::new(), |done| done < 1);
         assert_eq!(ended, Err(Unmoved::Interrupted { done: 1 }));
         path
     }
@@ -195,7 +196,7 @@ mod tests {
         let record = save_ahead(&path, None, &stamped, MANIFEST_LIMIT);
         assert!(record.has_moving(), "{record:?}");
 
-        let (moves, ended) = moved((&stage, &root), stamped, &manifest, |_| true);
+        let (moves, ended) = moved((&stage, &root), stamped, &manifest, &HashMap::new(), |_| true);
         drop(held);
         remembered(&path, &root, record, &moves.moved);
 

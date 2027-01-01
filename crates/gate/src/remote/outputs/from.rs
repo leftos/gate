@@ -11,10 +11,11 @@ use gate_router::{
 };
 use gate_state::v1::{self, OutputsFrom, OutputsFromRead, Unfinished, Whole};
 
-use super::{Brought, Ran, Sent, clear_pending, pending};
+use super::{Brought, Ran, Sent, clear_pending, pending, rewalk};
 use crate::no_build::{UNKNOWN_HOST, named_project_key};
 use crate::outputs::glob::Globs;
 use crate::outputs::hash::sha256_of;
+use crate::outputs::manifest::Manifest;
 use crate::remote::client::Attempt;
 use crate::remote::payload::run_nonce;
 use crate::remote::{RemoteCall, hold_records};
@@ -97,6 +98,17 @@ pub(in crate::remote) fn is_the_one_read(attempt: &Attempt<'_, '_>, id: &str) ->
     attempt.outputs_read.as_ref().is_some_and(|read| read.id == id)
 }
 
+/// The record's id now, where it is not the one `attempt`'s run read before its manifest: something else changed the
+/// outputs, or may have. `None` also for a run that could not read the record, and where no record of the format stands. No
+/// lock is taken: a claim under the id is made only where the record still has it under the records lock.
+pub(in crate::remote) fn moved_to(attempt: &Attempt<'_, '_>) -> Option<String> {
+    let read = attempt.outputs_read.as_ref()?;
+    match v1::outputs_from_read(&v1::outputs_from_path(attempt.call.state_dir, attempt.call.base_key())) {
+        OutputsFromRead::Record(record) if record.id != read.id => Some(record.id),
+        _ => None,
+    }
+}
+
 /// Whether the record `attempt`'s run read before its manifest named a whole set of its own.
 pub(in crate::remote) fn was_whole(attempt: &Attempt<'_, '_>) -> bool {
     attempt.outputs_read.as_ref().is_some_and(|read| read.was_mine)
@@ -128,27 +140,37 @@ pub(in crate::remote) fn may_claim(call: &RemoteCall<'_>) -> bool {
 /// Claims that `attempt`'s run brought the worktree's outputs back whole, for a run that did: in one hold of the records
 /// lock, and only while the record's id is the one the run read before its manifest ([`at_manifest`]), the record names
 /// the run's builder and work folder, loses the unfinished installs the run made good ([`Claim::covers`]), and the
-/// pending marker at `marker` is removed. A record that moved, or that the run could not read, is left with the marker,
-/// so the next run is full, and so is one that cannot be written, which is said, as is a marker that cannot be removed.
-pub(super) fn claim(attempt: &mut Attempt<'_, '_>, marker: Option<&Path>) {
+/// pending marker at `marker` is removed. A record that moved is claimed under the id it has now where a second walk finds
+/// the outputs as the run's `manifest` has them ([`rewalk::claimable`]). Any other that moved, or that the run could not
+/// read, is left with the marker, so the next run is full, and so is one that cannot be written, which is said, as is a
+/// marker that cannot be removed.
+pub(super) fn claim(attempt: &mut Attempt<'_, '_>, marker: Option<&Path>, manifest: &Manifest) {
     let Some(read) = &attempt.outputs_read else {
         return;
     };
-    if let Err(line) = claimed(attempt.call, &read.id, marker) {
+    let ended = match claimed(attempt.call, &read.id, marker) {
+        Ok(false) => match rewalk::claimable(attempt, manifest) {
+            Some((id, _worktree)) => claimed(attempt.call, &id, marker).map(drop),
+            None => Ok(()),
+        },
+        ended => ended.map(drop),
+    };
+    if let Err(line) = ended {
         attempt.say(line);
     }
 }
 
-/// The claim [`claim`] makes for `call`'s run, which read the id `id`; else the line saying what failed.
-fn claimed(call: &RemoteCall<'_>, id: &str, marker: Option<&Path>) -> Result<(), String> {
+/// The claim [`claim`] makes for `call`'s run under the id `id`, and whether the record had it; else the line saying what
+/// failed.
+fn claimed(call: &RemoteCall<'_>, id: &str, marker: Option<&Path>) -> Result<bool, String> {
     let _records = hold_records(call.state, call.base_key())?;
     let path = v1::outputs_from_path(call.state_dir, call.base_key());
     match v1::outputs_from_read(&path) {
         OutputsFromRead::Record(record) if record.id == id => {
             written(&path, &claimed_over(call, record))?;
-            cleared(marker)
+            cleared(marker).map(|()| true)
         }
-        _ => Ok(()),
+        _ => Ok(false),
     }
 }
 

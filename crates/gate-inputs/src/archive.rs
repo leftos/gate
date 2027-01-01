@@ -198,17 +198,16 @@ pub fn copy_mismatch(entry: &Entry, size: u64, sha256: &str) -> UnpackError {
     .into()
 }
 
-/// The refusal of the copy `entry`, which no PC file still holds, naming each file `tried` and why it was passed over
-/// (`said_tried`).
+/// The refusal of the copy `entry`, which no PC file still holds ([`UnpackError::Lost`]), naming each file `tried` and why
+/// it was passed over (`said_tried`).
 #[must_use]
 pub fn no_pc_file(entry: &Entry, tried: &[(&str, String)]) -> UnpackError {
-    refused(format!(
+    UnpackError::Lost(refused(format!(
         "no PC file still holds the content of {}, SHA-256 {}{}",
         escaped(&entry.path),
         entry.sha256,
         said_tried(tried)
-    ))
-    .into()
+    )))
 }
 
 /// What a refusal of a copy says of the PC files `tried`, each path with why it was passed over: the first
@@ -702,6 +701,9 @@ pub enum UnpackError {
     /// The stream could not be read: an I/O fault, a bad frame or one cut short, a limit it passed as it was read, or a
     /// member that does not match the archive's own list.
     Fault(io::Error),
+    /// A copy the archive lists is of a content no file of the unpacker's own holds any more ([`no_pc_file`]), which a
+    /// refetch may clear.
+    Lost(io::Error),
 }
 
 impl UnpackError {
@@ -709,6 +711,12 @@ impl UnpackError {
     #[must_use]
     pub fn members(&self) -> bool {
         matches!(self, UnpackError::Members(_))
+    }
+
+    /// Whether a copy the archive lists is of a content no file of the unpacker's own holds any more.
+    #[must_use]
+    pub fn lost(&self) -> bool {
+        matches!(self, UnpackError::Lost(_))
     }
 
     /// Whether this is the fault `kind` names, for a caller that tells one fault from another.
@@ -724,6 +732,7 @@ impl UnpackError {
         match self {
             UnpackError::Members(_) => UnpackError::Members(refused(said)),
             UnpackError::Fault(error) => UnpackError::Fault(io::Error::new(error.kind(), said)),
+            UnpackError::Lost(_) => UnpackError::Lost(refused(said)),
         }
     }
 }
@@ -731,7 +740,7 @@ impl UnpackError {
 impl std::fmt::Display for UnpackError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UnpackError::Members(error) | UnpackError::Fault(error) => write!(formatter, "{error}"),
+            UnpackError::Members(error) | UnpackError::Fault(error) | UnpackError::Lost(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -751,6 +760,7 @@ fn member_refused(reason: String) -> UnpackError {
 #[expect(clippy::expect_used, reason = "a test that cannot make its archives must fail loudly")]
 pub(crate) mod tests {
     use std::io::{self, Read, Write};
+    use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::Value;
@@ -758,7 +768,7 @@ pub(crate) mod tests {
 
     use super::{
         CopyFrom, Entry, Item, LIST_LIMIT, LIST_NAME, LONG_NAME_LIMIT, Limits, MEMBER_LIMIT, Place, UnpackError, extract, list_json, member_path,
-        read_list, read_members,
+        no_pc_file, read_list, read_members, refused,
     };
     use crate::hash::sha256_of;
     use crate::manifest::{Held, HeldBy, Manifest, Stamp, Wrote};
@@ -770,6 +780,23 @@ pub(crate) mod tests {
     /// The limits of `bytes` bytes and the archive's own file limit.
     pub(crate) fn within(bytes: u64) -> Limits {
         Limits { bytes, files: MEMBER_LIMIT }
+    }
+
+    /// A lost copy is told from every other refusal, also once the folder it was unpacked into could not be removed.
+    #[test]
+    fn a_copy_no_file_holds_any_more_is_told_from_any_other_refusal() {
+        let entry = Entry {
+            path: "a.dll".to_owned(),
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+        let removal = || io::Error::other("in use");
+        let lost = || no_pc_file(&entry, &[]);
+        assert!(lost().lost() && !lost().members());
+        assert!(lost().with_removal(Path::new("stage"), &removal()).lost());
+
+        let fault = || UnpackError::from(refused("cut short".to_owned()));
+        assert!(!fault().lost() && !fault().with_removal(Path::new("stage"), &removal()).lost());
     }
 
     /// A [`Place`] that reads only the first byte of each member, as a writer that stopped short would.

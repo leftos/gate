@@ -2,7 +2,8 @@
 //! every member's path and hash and makes each copy the archive lists from its member, or from a PC file holding its
 //! bytes, checked by hashing them as they are copied; each member then checked against the run's output globs, against
 //! the PC's manifest (a file it held must still have its size and last write, one it lacked must still be missing, else
-//! the PC's file must already hold the member's bytes, which leaves it in place; a file that records a root is left in
+//! the PC's file must already hold the member's bytes, which leaves it in place, or be one another install put there,
+//! which gives way to a later snapshot's and is kept over an earlier one's ([`merge`]); a file that records a root is left in
 //! place whenever a PC writer changed or made it, and one a PC writer deleted counts as unchanged; every member failing
 //! this is named; and one that records a root and reads as the install would rewrite the member is in place whatever the
 //! times say), and one that counts as tracked (its git index, a submodule or a nested repository holds it) unless a
@@ -42,10 +43,12 @@ use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, 
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 use self::ahead::{Ahead, Stamped, remembered, save_ahead, stamp_ahead};
+use self::merge::{Merge, Merged, lost, own_of};
 use self::settle::{Opened, Outcome, open, settle};
 use super::RemoteCall;
 use super::client::{Attempt, End};
 use super::git::{Git, GitError};
+use super::outputs::rewalk::Own;
 use super::outputs::{self, Archive, Bringing, Cause, Narrowed, Polled};
 use super::syncback::is_routing_file;
 use crate::outputs::archive::{Entry, PcFiles, UnpackError, below, check_folder, unpack};
@@ -58,6 +61,7 @@ use crate::outputs::walk::{Stamp, in_context, stamp_of};
 use crate::route::is_run_log;
 
 mod ahead;
+mod merge;
 pub(super) mod rewrite;
 mod settle;
 
@@ -189,6 +193,8 @@ enum Skip {
     RoutingDeclaration,
     /// The run did not write it and the PC's file is newer than the box's ([`newer_here`]).
     NewerHere,
+    /// Another install put the PC's file there since the run's manifest, from a later snapshot ([`merge`]).
+    LaterRun,
 }
 
 impl Skip {
@@ -202,17 +208,19 @@ impl Skip {
             Skip::OwnLog => "is this run's own log".to_owned(),
             Skip::RoutingDeclaration => "is the repo's routing declaration".to_owned(),
             Skip::NewerHere => "is newer here than the builder's copy".to_owned(),
+            Skip::LaterRun => "was brought back by a later run".to_owned(),
         }
     }
 
     /// Whether this skip keeps the pending marker and makes the install incomplete, so a later run asks for every output
     /// again: a file git tracks, or one in use or read-only, differs from the PC's next run, and a PC file kept as newer
     /// than the box's is not what the builder holds and may be built from an edit undone since, so no record may count it
-    /// as brought back. A file the install cannot rewrite, this run's own log or the repo's routing declaration is skipped
+    /// as brought back, nor one a later run brought back, which this run's builder does not hold either. A file the install
+    /// cannot rewrite, this run's own log or the repo's routing declaration is skipped
     /// the same way on every run, so it needs no full send and does not stop an install counting whole.
     fn keeps_marker(self) -> bool {
         match self {
-            Skip::Tracked | Skip::InUse | Skip::NewerHere => true,
+            Skip::Tracked | Skip::InUse | Skip::NewerHere | Skip::LaterRun => true,
             Skip::Unrewritable(_) | Skip::OwnLog | Skip::RoutingDeclaration => false,
         }
     }
@@ -235,8 +243,9 @@ enum Unmet {
     Interrupted { done: usize, total: usize },
     /// Why the outputs were not brought back.
     Refused(Refused),
-    /// Why the worktree's lock could not be had, before anything of the PC's was read, or why the install could not be
-    /// opened in the record of the worktree's outputs ([`open`]), before any file was moved.
+    /// Why the worktree's lock could not be had, before anything of the PC's was read, why the install could not be opened
+    /// in the record of the worktree's outputs ([`open`]), or which content a copy lists no PC file holds since something
+    /// else changed those outputs ([`staged_items`]): each before any file was moved.
     Unlocked(String),
 }
 
@@ -353,7 +362,8 @@ pub(super) fn pc_spelling(root: &str) -> io::Result<PathBuf> {
 /// ([`settle`]), so no other run's install, snapshot, send or sync-back of the worktree runs beside it; the unpack into
 /// the stage folder comes before. An install that cannot have the lock, as when another run held it for
 /// [`INSTALL_LOCK_WAIT`], brings nothing back, says why, and leaves the command's status and the pending marker, and so
-/// does one that cannot be opened in the record of the worktree's outputs before its first move ([`open`]).
+/// does one that cannot be opened in the record of the worktree's outputs before its first move ([`open`]), and one whose
+/// archive lists a copy of a PC file another install replaced since the manifest.
 pub(super) fn installed(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>) -> (End, bool) {
     let started = Instant::now();
     let ended = installing(attempt, fetched, INSTALL_LOCK_WAIT);
@@ -372,15 +382,16 @@ fn installing(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>, limit: Durat
     });
     let mut locks = Vec::new();
     let mut opened = None;
-    let ended = staged_items(attempt, fetched, &staged).and_then(|unpacked| {
+    let mut own = HashMap::new();
+    let ended = staged_items(attempt, fetched, &staged, limit).and_then(|unpacked| {
         locks = attempt.main_held(limit).map_err(unlocked)?;
-        install(attempt, fetched, unpacked, &mut opened)
+        install(attempt, fetched, unpacked, &mut opened, &mut own)
     });
     let (end, lines, outcome) = match ended {
         Ok((done, started)) => {
             cached(&hashes_path(attempt), &done, started);
             let lines = said(bringing, &done, fetched.started.elapsed().as_secs_f64(), fetched.pulled.as_secs_f64());
-            (End::Status(0), lines, Outcome::of(&done))
+            (End::Status(0), lines, Outcome::of(&done, own))
         }
         Err(unmet) => {
             let outcome = Outcome::unmet(&unmet);
@@ -416,7 +427,8 @@ fn unlocked(end: End) -> Unmet {
 /// each reason of a refusal, and for a Ctrl+C one count of the files installed before it, `0 of {total}` when it moved
 /// none, so the install's start line always has an end. A refusal whose every reason is a PC file changed during the run
 /// ([`Kind::PcChanged`]) ends a passing run's outputs 0, its reasons followed by [`PC_CHANGES_KEPT`]; every other one
-/// ends the run 1. An install that could not have the worktree's lock says why and ends 0, the command's status standing.
+/// ends the run 1. An install stopped before its first move for another run ([`Unmet::Unlocked`]) says why and ends 0, the
+/// command's status standing.
 fn ending(bringing: Bringing, unmet: Unmet) -> (End, Vec<String>) {
     match unmet {
         Unmet::Interrupted { done, total } => {
@@ -446,13 +458,15 @@ struct Staged {
 
 /// Unpacks the archive `fetched` holds into the stage folder, marking `staged` once the unpack ended having made the folder
 /// ([`stage_made`]); else why not. The one part of the install made without the worktree's lock: a PC file it copies from
-/// is checked against its hash as it is copied.
-fn staged_items(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>) -> Result<Staged, Unmet> {
+/// is checked against its hash as it is copied. A copy whose content no PC file holds any more ends the install as
+/// [`lost`] says, the worktree's lock waited for up to `limit`.
+fn staged_items(attempt: &mut Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<bool>, limit: Duration) -> Result<Staged, Unmet> {
     let path = fetched.archive.path();
     let name = path
         .file_name()
         .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
-    let unopened = |error: &UnpackError| unpack_refused(format!("the outputs archive {name} cannot be opened: {error}"), error.members());
+    let why = |error: &UnpackError| format!("the outputs archive {name} cannot be opened: {error}");
+    let unopened = |error: &UnpackError| unpack_refused(why(error), error.members());
     let file = File::open(path).map_err(|error| unopened(&error.into()))?;
     let compressed = file.metadata().map_err(|error| unopened(&error.into()))?.len();
     let root = pc_spelling(attempt.call.root).map_err(|error| transient(in_context(Path::new(attempt.call.root), &error).to_string()))?;
@@ -464,13 +478,12 @@ fn staged_items(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<
     };
     let unpacking = unpacked(file, &fetched.stage, attempt.outputs_budget, &pc, &stopped);
     staged.set(stage_made(&unpacking));
-    let items = unpacking.map_err(|error| {
-        if stopped.get() {
-            Unmet::Interrupted { done: 0, total: 0 }
-        } else {
-            unopened(&error)
-        }
-    })?;
+    let items = match unpacking {
+        Ok(items) => items,
+        Err(_) if stopped.get() => return Err(Unmet::Interrupted { done: 0, total: 0 }),
+        Err(error) if error.lost() => return Err(lost(attempt, limit, why(&error))),
+        Err(error) => return Err(unopened(&error)),
+    };
     Ok(Staged { items, compressed, root })
 }
 
@@ -480,9 +493,17 @@ fn staged_items(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, staged: &Cell<
 /// in the worktree's installed record ([`save_ahead`]), between the two leaving in `opened` what it wrote to the record of
 /// the worktree's outputs ([`open`]), whatever its own end, then moves them, and writes each it moved, whether or not the
 /// moves ended whole, to that record ([`remembered`]), which it read before, its moving files taken
-/// ([`InstalledRecord::resolve`]), to tell which PC files are newer ([`newer_here`]); and it returns what it installed
-/// and the file time its moves began, which the hash cache keeps their hashes against ([`cached`]).
-fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged, opened: &mut Option<Opened>) -> Result<(Installed, u64), Unmet> {
+/// ([`InstalledRecord::resolve`]), to tell which PC files another install put there since the manifest ([`Merge`]) and which
+/// are newer ([`newer_here`]); and it returns what it installed and the file time its moves began, which the hash cache keeps
+/// their hashes against ([`cached`]). `own` is then what each member it moved or found in place must still be when the
+/// outputs are walked again ([`own_of`]).
+fn install(
+    attempt: &Attempt<'_, '_>,
+    fetched: &Fetched<'_>,
+    unpacked: Staged,
+    opened: &mut Option<Opened>,
+    own: &mut HashMap<String, Own>,
+) -> Result<(Installed, u64), Unmet> {
     let Staged { items, compressed, root } = unpacked;
     let all;
     let globs = if let Some((reports, _, _)) = fetched.reports {
@@ -493,17 +514,26 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged, o
     };
     let log = super::inputs::relative(Path::new(attempt.call.root), attempt.call.log);
     let (items, mut skipped) = never_written(items, log.as_deref());
-    let checks = checked(&root, &items, globs, fetched.manifest).map_err(Unmet::Refused)?;
-    let in_place: HashSet<&str> = checks.in_place.iter().map(String::as_str).collect();
-    let items: Vec<Item> = items.into_iter().filter(|item| !in_place.contains(item.entry.path.as_str())).collect();
-    let trees = trees_of(fetched, &root)?;
-    let items = not_yet_rewritten((&fetched.stage, &root), items, &trees);
     let record_path = v1::outputs_installed_path(attempt.call.state_dir, attempt.call.base_key());
     let mut record = InstalledRecord::load(&record_path);
     if let Some(record) = &mut record {
         record.resolve(&root);
     }
-    let items = newer_here((&fetched.stage, &root), items, fetched.manifest, record.as_ref(), &mut skipped)?;
+    let merge = Merge::new(&fetched.stage, record.as_ref(), fetched.snapshot);
+    let checks = checked(&root, &items, globs, fetched.manifest, |item, now| merge.of(item, now)).map_err(Unmet::Refused)?;
+    skipped.extend(checks.kept.iter().cloned());
+    let in_place = checks.in_place.iter().map(|(entry, _)| entry.path.as_str());
+    let stays: HashSet<&str> = in_place.chain(checks.kept.iter().map(|(path, _)| path.as_str())).collect();
+    let items: Vec<Item> = items.into_iter().filter(|item| !stays.contains(item.entry.path.as_str())).collect();
+    let trees = trees_of(fetched, &root)?;
+    let recording = items.iter().map(|item| item.entry.clone()).filter(|entry| records_a_root(&entry.path));
+    let mut already: Vec<Entry> = recording.collect();
+    let items = not_yet_rewritten((&fetched.stage, &root), items, &trees);
+    already.retain(|entry| !items.iter().any(|item| item.entry.path == entry.path));
+    // An accepted member was judged against the PC's file as it is now; the manifest tells only of the others.
+    let (accepted, items): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|item| checks.accepted.contains_key(&item.entry.path));
+    let mut items = newer_here((&fetched.stage, &root), items, fetched.manifest, record.as_ref(), &mut skipped)?;
+    items.extend(accepted);
     skipped.extend(skips(attempt, &root, &items, &checks.in_use)?);
     let skipped_paths: HashSet<&str> = skipped.iter().map(|(path, _)| path.as_str()).collect();
     let items: Vec<Item> = items
@@ -522,9 +552,17 @@ fn install(attempt: &Attempt<'_, '_>, fetched: &Fetched<'_>, unpacked: Staged, o
     let record = save_ahead(&record_path, record, &stamped, MANIFEST_LIMIT);
     // The file time the moves begin at, from which the racy rule keeps the hash of a file written long enough before.
     let started = file_time_now();
-    let (moves, ended) = moved((&fetched.stage, &root), stamped, fetched.manifest, |done| goes_on(attempt, done, raise));
+    let (moves, ended) = moved((&fetched.stage, &root), stamped, fetched.manifest, &checks.accepted, |done| {
+        goes_on(attempt, done, raise)
+    });
     remembered(&record_path, &root, record, &moves.moved);
     ended.map_err(|unmoved| stopped(unmoved, total))?;
+    let found = checks.in_place.iter().chain(&moves.in_place).map(|(entry, now)| (entry, Some(*now)));
+    // The checks found each of these as the manifest holds it.
+    let already = already
+        .iter()
+        .map(|entry| (entry, fetched.manifest.get(&entry.path).map(|held| held.stamp)));
+    *own = own_of(found.chain(already).chain(moves.moved.iter().map(|file| (&file.entry, file.stamp))));
     skipped.extend(moves.in_use.into_iter().map(|path| (path, Skip::InUse)));
     let moved = moves.moved;
     Ok((
@@ -882,25 +920,26 @@ fn uncounted_start_line(bringing: Bringing) -> String {
     format!("gate: installing {}", bringing.pulled())
 }
 
-/// The one line naming the files of `skipped` the install kept as newer here than the builder's ([`Skip::NewerHere`]):
-/// the first in archive order, and how many more; none when it kept none.
-fn kept_line(skipped: &[(String, Skip)]) -> Option<String> {
-    let mut kept = skipped.iter().filter(|(_, skip)| *skip == Skip::NewerHere).map(|(path, _)| path);
-    let first = escaped(kept.next()?);
-    Some(match kept.count() {
-        0 => format!("gate: outputs: kept {first}, newer here than the builder's copy"),
-        more => format!("gate: outputs: kept {first} and {more} more, newer here than the builder's copies"),
+/// The one line naming the files of `skipped` the install kept for the reason `kept`, as newer here than the builder's
+/// ([`Skip::NewerHere`]) or a later run's ([`Skip::LaterRun`]): the first in archive order, and how many more, then why, in
+/// `one`'s words or `many`'s; none when it kept none.
+fn kept_line(skipped: &[(String, Skip)], kept: Skip, [one, many]: [&str; 2]) -> Option<String> {
+    let mut paths = skipped.iter().filter(|(_, skip)| *skip == kept).map(|(path, _)| path);
+    let first = escaped(paths.next()?);
+    Some(match paths.count() {
+        0 => format!("gate: outputs: kept {first}, {one}"),
+        more => format!("gate: outputs: kept {first} and {more} more, {many}"),
     })
 }
 
 /// The lines an install of what `bringing` names that put `installed` into the worktree says, `seconds` after its fetch
 /// started, the fetch alone having taken `pulled`: one for each file it skipped, saying why, but one for all it kept as
-/// newer here ([`kept_line`]), then the success line.
+/// newer here and one for all it kept as a later run's ([`kept_line`]), then the success line.
 fn said(bringing: Bringing, installed: &Installed, seconds: f64, pulled: f64) -> Vec<String> {
     let mut lines: Vec<String> = installed
         .skipped
         .iter()
-        .filter(|(_, skip)| *skip != Skip::NewerHere)
+        .filter(|(_, skip)| !matches!(skip, Skip::NewerHere | Skip::LaterRun))
         .map(|(path, skip)| {
             format!(
                 "gate: {} not fully brought back: {}",
@@ -909,7 +948,9 @@ fn said(bringing: Bringing, installed: &Installed, seconds: f64, pulled: f64) ->
             )
         })
         .collect();
-    lines.extend(kept_line(&installed.skipped));
+    let newer = ["newer here than the builder's copy", "newer here than the builder's copies"];
+    lines.extend(kept_line(&installed.skipped, Skip::NewerHere, newer));
+    lines.extend(kept_line(&installed.skipped, Skip::LaterRun, ["brought back by a later run"; 2]));
     lines.push(success_line(bringing, installed, seconds, pulled));
     lines
 }
@@ -980,8 +1021,14 @@ struct Checked {
     /// The members whose PC file is as the manifest holds it but not replaceable ([`writable`]), which the install skips.
     in_use: Vec<String>,
     /// The members whose PC file changed during the run to the member's own bytes, or that record a root and whose PC
-    /// file changed during the run at all ([`Pc::InPlace`]), which the install neither moves nor says.
-    in_place: Vec<String>,
+    /// file changed during the run at all ([`Pc::InPlace`]), which the install neither moves nor says, each with the stamp
+    /// its PC file had.
+    in_place: Vec<(Entry, Stamp)>,
+    /// The members that go in over a file another install put there since the manifest ([`Merged::Accepted`]), each with the
+    /// stamp that file had.
+    accepted: HashMap<String, Stamp>,
+    /// The members another install's file is kept over ([`Merged::Kept`]), which the install skips, each with why.
+    kept: Vec<(String, Skip)>,
 }
 
 /// Whether each of `entries`, to be installed below the worktree `root`, may be: every one under `globs`, then every
@@ -990,9 +1037,16 @@ struct Checked {
 /// ([`Refused::deterministic`]); the PC's own worktree decides the rest. Every member whose PC file changed otherwise,
 /// was deleted during the run, is not a file or cannot be read is collected, in archive order, and all are refused
 /// together ([`Refused::changed`]), of the kind [`Kind::PcChanged`] when every one of them is a PC file that changed
-/// during the run and [`Kind::Transient`] when one was deleted, is not a file or cannot be read.
+/// during the run and [`Kind::Transient`] when one was deleted, is not a file or cannot be read. `merge` is asked of each
+/// whose PC file changed, given the stamp that file has now: one another install put there ([`Merged`]) refuses nothing.
 /// What the checks found ([`Checked`]).
-fn checked(root: &Path, entries: &[impl Member], globs: &Globs, manifest: &Manifest) -> Result<Checked, Refused> {
+fn checked<M: Member>(
+    root: &Path,
+    entries: &[M],
+    globs: &Globs,
+    manifest: &Manifest,
+    merge: impl Fn(&M, Stamp) -> Result<Option<Merged>, String>,
+) -> Result<Checked, Refused> {
     if let Some(outside) = entries.iter().map(Member::entry).find(|entry| !globs.matches(&entry.path)) {
         return Err(Refused::deterministic(format!(
             "the archive member {} is not under the output globs",
@@ -1002,20 +1056,20 @@ fn checked(root: &Path, entries: &[impl Member], globs: &Globs, manifest: &Manif
     let mut checks = Checked::default();
     let mut found = Vec::new();
     let mut kind = Kind::PcChanged;
-    for entry in entries.iter().map(Member::entry) {
-        match pc_file(root, entry, manifest) {
-            Ok(Pc::AsHeld) if !writable(root, entry) => checks.in_use.push(entry.path.clone()),
-            Ok(Pc::AsHeld) => {}
-            Ok(Pc::InPlace) => checks.in_place.push(entry.path.clone()),
-            Ok(Pc::Changed) => found.push(format!("{} changed during the run", entry.path)),
-            Ok(Pc::Deleted) => {
-                kind = Kind::Transient;
-                found.push(format!("{} was deleted during the run", entry.path));
+    for member in entries {
+        let entry = member.entry();
+        let judged = pc_file(root, entry, manifest.get(&entry.path).map(|held| held.stamp)).and_then(|pc| match pc {
+            Pc::Changed(now) => merge(member, now).map(|merged| (pc, merged)),
+            _ => Ok((pc, None)),
+        });
+        let noted = judged
+            .map_err(|why| (why, Kind::Transient))
+            .and_then(|judged| checks.noted(root, entry, judged));
+        if let Err((why, of)) = noted {
+            if of != Kind::PcChanged {
+                kind = of;
             }
-            Err(why) => {
-                kind = Kind::Transient;
-                found.push(why);
-            }
+            found.push(why);
         }
     }
     if found.is_empty() {
@@ -1025,7 +1079,8 @@ fn checked(root: &Path, entries: &[impl Member], globs: &Globs, manifest: &Manif
     }
 }
 
-/// What the PC's file of a member is, set against the manifest the run sent.
+/// What the PC's file of a member is, set against the manifest the run sent, or against the file another install put there
+/// that the checks accepted the member over ([`Merged::Accepted`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pc {
     /// As the manifest holds it: one it holds still has its size and last write, one it lacks is still missing. So is
@@ -1034,18 +1089,19 @@ enum Pc {
     AsHeld,
     /// Changed during the run, but to the member's own bytes ([`holds_the_member`]): the member is already in place. So is
     /// a member that records a root ([`records_a_root`]) whose PC file a PC writer changed or made during the run: that
-    /// file already records the PC's roots, and the PC's file is kept.
-    InPlace,
-    /// Changed during the run otherwise.
-    Changed,
+    /// file already records the PC's roots, and the PC's file, of this stamp, is kept.
+    InPlace(Stamp),
+    /// Changed during the run otherwise, to a file of this stamp.
+    Changed(Stamp),
     /// The manifest held it and the PC deleted it during the run, as a clean does.
     Deleted,
 }
 
-/// What the PC's file of `entry` below `root` is against `manifest` ([`Pc`]); else why it cannot be told, which names a
-/// folder in the file's place as not a file. Every one of these depends on the PC's own worktree, whose next run may find
+/// What the PC's file of `entry` below `root` is against the stamp `held`, `None` for a file that was not there ([`Pc`]);
+/// else why it cannot be told, which names a folder in the file's place as not a file. Every one of these depends
+/// on the PC's own worktree, whose next run may find
 /// it otherwise, so each refuses as one a refetch may clear ([`Refused::transient`]).
-fn pc_file(root: &Path, entry: &Entry, manifest: &Manifest) -> Result<Pc, String> {
+fn pc_file(root: &Path, entry: &Entry, held: Option<Stamp>) -> Result<Pc, String> {
     let target = below(root, &entry.path);
     let now = match fs::metadata(&target) {
         Ok(metadata) if !metadata.is_file() => return Err(format!("{} is not a file", entry.path)),
@@ -1053,14 +1109,14 @@ fn pc_file(root: &Path, entry: &Entry, manifest: &Manifest) -> Result<Pc, String
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(in_context(&target, &error).to_string()),
     };
-    Ok(match (manifest.get(&entry.path), now) {
-        (Some(held), Some(stamp)) if held.stamp == stamp => Pc::AsHeld,
+    Ok(match (held, now) {
+        (Some(held), Some(stamp)) if held == stamp => Pc::AsHeld,
         (None, None) => Pc::AsHeld,
         (Some(_), None) if records_a_root(&entry.path) => Pc::AsHeld,
         (Some(_), None) => Pc::Deleted,
-        (_, Some(_)) if records_a_root(&entry.path) => Pc::InPlace,
-        (_, Some(stamp)) if holds_the_member(&target, entry, stamp.size) => Pc::InPlace,
-        _ => Pc::Changed,
+        (_, Some(stamp)) if records_a_root(&entry.path) => Pc::InPlace(stamp),
+        (_, Some(stamp)) if holds_the_member(&target, entry, stamp.size) => Pc::InPlace(stamp),
+        (_, Some(stamp)) => Pc::Changed(stamp),
     })
 }
 
@@ -1322,6 +1378,8 @@ struct Moves {
     /// The paths of the members, any of them, whose PC file something held open against the move ([`Placed::InUse`]),
     /// which the install skips as in use ([`Skip::InUse`]).
     in_use: Vec<String>,
+    /// Each member left in place ([`Placed::InPlace`]), with the stamp its PC file had.
+    in_place: Vec<(Entry, Stamp)>,
 }
 
 /// Moves each of `stamped`'s items from `stage` into place below `root`, as [`move_one`] does against `manifest`, asking
@@ -1329,22 +1387,26 @@ struct Moves {
 /// failed, the files handled before it counted and left in place. Each folder on the way is made and checked once for
 /// the set of moves. Each file has the last write [`stamp_ahead`] set on it. A member whose PC file changed after the
 /// checks ([`Placed::Changed`]) ends them as [`Unmoved::PcChanged`] when none was moved yet, and as the failure naming
-/// it otherwise. What the moves did ([`Moves`]), whether or not they ended whole, and why they stopped when they did not;
-/// a member left in place ([`Placed::InPlace`]) is in neither list.
+/// it otherwise. A member of `accepted` is held against its stamp there in place of the manifest's, as the checks accepted it
+/// over that file ([`Merged::Accepted`]). What the moves did ([`Moves`]), whether or not they ended whole, and why they stopped when they did not;
+/// a member left in place ([`Placed::InPlace`]) is in a list of its own.
 fn moved(
     (stage, root): (&Path, &Path),
     stamped: Vec<Stamped<'_>>,
     manifest: &Manifest,
+    accepted: &HashMap<String, Stamp>,
     go_on: impl FnMut(usize) -> bool,
 ) -> (Moves, Result<(), Unmoved>) {
     let mut moves = Moves {
         moved: Vec::with_capacity(stamped.len()),
         in_use: Vec::new(),
+        in_place: Vec::new(),
     };
     let mut moving = Moving {
         stage,
         root,
         manifest,
+        accepted,
         checked: HashSet::new(),
     };
     let ended = move_each(&mut moving, stamped, &mut moves, go_on);
@@ -1367,7 +1429,7 @@ fn move_each(moving: &mut Moving<'_>, stamped: Vec<Stamped<'_>>, moves: &mut Mov
                 stamp,
                 builder,
             }),
-            Placed::InPlace => {}
+            Placed::InPlace(now) => moves.in_place.push((entry.clone(), now)),
             Placed::InUse => moves.in_use.push(entry.path.clone()),
             Placed::Changed if moves.moved.is_empty() => {
                 return Err(Unmoved::PcChanged(format!("{} changed during the run", entry.path)));
@@ -1392,8 +1454,8 @@ enum Placed {
     /// failed, and the box's own last write of it, as a Windows file time.
     Moved { stamp: Option<Stamp>, builder: u64 },
     /// Left as it was: the PC's file changed during the run to the member's own bytes, or it records a root and changed
-    /// during the run at all ([`Pc::InPlace`]).
-    InPlace,
+    /// during the run at all ([`Pc::InPlace`]); with that file's stamp.
+    InPlace(Stamp),
     /// Not moved: something holds its PC file open against the rename ([`held_open`], [`held_against_replacing`]),
     /// whatever the member.
     InUse,
@@ -1402,12 +1464,13 @@ enum Placed {
 }
 
 /// The moves' shared state: the stage folder and the worktree root the files move between, the PC's manifest they
-/// are checked against, and the folders they have made or found and checked, each once
+/// are checked against, the stamps of the files accepted members go in over, and the folders they have made or found and checked, each once
 /// for the set of moves.
 struct Moving<'a> {
     stage: &'a Path,
     root: &'a Path,
     manifest: &'a Manifest,
+    accepted: &'a HashMap<String, Stamp>,
     checked: HashSet<PathBuf>,
 }
 
@@ -1443,15 +1506,18 @@ impl Moving<'_> {
         }
     }
 
-    /// What the PC's file of `entry` below the worktree root is against the manifest ([`Pc`]), as the moves act on
-    /// it: `Ok(None)` when it is as the manifest holds it, so the file is renamed into place; else the [`Placed`] it
-    /// ends as; or why it cannot be read, or that the PC deleted it during the run. The moves read it once before a
-    /// file's first rename and once more when a folder the file was in went missing ([`Moving::retry_missing_folders`]).
+    /// What the PC's file of `entry` below the worktree root is against the manifest, or for an accepted member against the
+    /// file it was accepted over ([`Pc`]), as the moves act on it: `Ok(None)` when it is as that holds it, so the
+    /// file is renamed into place; else the [`Placed`] it ends as; or why it cannot be read, or that the PC deleted it
+    /// during the run. The moves read it once before a file's first rename and once more when a folder the
+    /// file was in went missing ([`Moving::retry_missing_folders`]).
     fn checked(&self, entry: &Entry) -> io::Result<Option<Placed>> {
-        match pc_file(self.root, entry, self.manifest).map_err(io::Error::other)? {
+        let accepted = self.accepted.get(&entry.path).copied();
+        let held = accepted.or_else(|| self.manifest.get(&entry.path).map(|held| held.stamp));
+        match pc_file(self.root, entry, held).map_err(io::Error::other)? {
             Pc::AsHeld => Ok(None),
-            Pc::InPlace => Ok(Some(Placed::InPlace)),
-            Pc::Changed => Ok(Some(Placed::Changed)),
+            Pc::InPlace(now) => Ok(Some(Placed::InPlace(now))),
+            Pc::Changed(_) => Ok(Some(Placed::Changed)),
             Pc::Deleted => Err(io::Error::other(format!("{} was deleted during the run", entry.path))),
         }
     }
@@ -1606,7 +1672,7 @@ fn cached(path: &Path, installed: &Installed, started: u64) {
 #[expect(clippy::expect_used, reason = "a test that cannot make its files must fail loudly")]
 mod tests {
     use std::cell::Cell;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::fs::{self, File};
     use std::io::{self, Read, Write};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -1622,8 +1688,8 @@ mod tests {
     use super::stamp_ahead;
     use super::{
         Bringing, Checked, Index, Installed, Kind as RefusalKind, Moved, Moves, Moving, Placed, Refused, Skip, TICKS_PER_SECOND, Unmet, Unmoved,
-        Unrewritable, cached, checked, ending, install_start_line, never_written, newer_here, reasons, rewritten, said, stage_made, success_line,
-        tracked, unmet_of, unpacked,
+        Unrewritable, cached, ending, install_start_line, never_written, newer_here, reasons, rewritten, said, stage_made, success_line, tracked,
+        unmet_of, unpacked,
     };
     use crate::boxside::outputs::OUTPUTS_BUDGET;
     use crate::outputs::archive::{Entry, PcFiles, UnpackError, pack};
@@ -1643,6 +1709,11 @@ mod tests {
     const KEPT_AS_THE_PC_HAS_THEM: &str =
         "gate: the command passed; none of its outputs were brought back, since the PC changed the files named above during the run";
 
+    /// What the checks of `entries` find where no other install put a file ([`super::checked`]).
+    fn checked(root: &Path, entries: &[Entry], globs: &Globs, manifest: &Manifest) -> Result<Checked, Refused> {
+        super::checked(root, entries, globs, manifest, |_, _| Ok(None))
+    }
+
     /// What the moves of `items` did when they ended whole ([`super::moved`]); else why they stopped.
     fn moved(
         folders: (&Path, &Path),
@@ -1652,7 +1723,7 @@ mod tests {
         go_on: impl FnMut(usize) -> bool,
     ) -> Result<Moves, Unmoved> {
         let stamped = stamp_ahead(folders.0, items, snapshot);
-        let (moves, ended) = super::moved(folders, stamped, manifest, go_on);
+        let (moves, ended) = super::moved(folders, stamped, manifest, &HashMap::new(), go_on);
         ended.map(|()| moves)
     }
 
@@ -1960,6 +2031,7 @@ mod tests {
         let held_only = Checked {
             in_use: vec!["bin/held.dll".to_owned()],
             in_place: Vec::new(),
+            ..Checked::default()
         };
         assert_eq!(skipped, Ok(held_only), "only the held file is skipped");
         assert_eq!(checked(&root, &entries, &bin_globs(), &manifest), Ok(Checked::default()), "released");
@@ -2578,6 +2650,7 @@ mod tests {
             stage: &stage,
             root: &root,
             manifest: &manifest,
+            accepted: &HashMap::new(),
             checked: HashSet::new(),
         };
 
@@ -2605,6 +2678,7 @@ mod tests {
             stage: &stage,
             root: &root,
             manifest: &manifest,
+            accepted: &HashMap::new(),
             checked: HashSet::new(),
         };
 
@@ -4293,7 +4367,8 @@ mod tests {
         let same = checked(&root, &[member("bin/same.dll", b"box")], &bin_globs(), &manifest);
         let in_place = Checked {
             in_use: Vec::new(),
-            in_place: vec!["bin/same.dll".to_owned()],
+            in_place: vec![(member("bin/same.dll", b"box"), stamp(&root.join("bin").join("same.dll")))],
+            ..Checked::default()
         };
         assert_eq!(same, Ok(in_place));
     }
@@ -4308,7 +4383,8 @@ mod tests {
 
         let in_place = Checked {
             in_use: Vec::new(),
-            in_place: vec!["bin/absent.dll".to_owned()],
+            in_place: vec![(member("bin/absent.dll", b"box"), stamp(&root.join("bin").join("absent.dll")))],
+            ..Checked::default()
         };
         assert_eq!(checks, Ok(in_place));
     }
@@ -4329,7 +4405,8 @@ mod tests {
 
         let kept = Checked {
             in_use: Vec::new(),
-            in_place: vec![path.to_owned()],
+            in_place: vec![(member(path, b"the builder's roots"), stamp(&super::below(&root, path)))],
+            ..Checked::default()
         };
         assert_eq!(checks, Ok(kept));
     }
@@ -5000,7 +5077,7 @@ mod tests {
 
     /// The archive the box packs of every file below `source` against the PC's `manifest`, each file hashed before the
     /// pack: a content an earlier file or the manifest holds is listed as a copy.
-    fn deduplicated(source: &Path, manifest: &Manifest) -> Vec<u8> {
+    pub(super) fn deduplicated(source: &Path, manifest: &Manifest) -> Vec<u8> {
         let found = walk(source, &Globs::new(&["**".to_owned()]).expect("a glob")).expect("the walk");
         let chosen: Vec<Chosen<'_>> = found
             .iter()

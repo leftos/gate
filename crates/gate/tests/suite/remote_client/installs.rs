@@ -15,7 +15,7 @@ use crate::remote_client::{
     outputs_from, park_reached, pending_marker, plant_outputs_from, sent_build_case, two_projects_case, worktree_text, worktree_waiting,
     wrapped_dotnet, write, write_remote_json,
 };
-use crate::support::{Case, Go, assert_in_order, calls, finish, shown, ssh_steps, start};
+use crate::support::{Case, Go, Outcome, Running, assert_in_order, calls, finish, shown, ssh_steps, start};
 
 /// Two runs whose `--no-build` was dropped, in two work folders of one worktree, each bring two data files back. Both are
 /// past their snapshots before either installs, so the one line of a wait for the worktree is the second's install's.
@@ -117,20 +117,21 @@ fn hold_records(case: &Case) -> OwnedMutexGuard {
     records_lock(case).acquire_owned(HANG_GUARD).expect("the records lock is free")
 }
 
-/// Another run or a build here changes the worktree's outputs while a run is in its call, which the record's new id says:
-/// the run, whose box packs nothing, claims no whole set over that record and leaves its marker for the next run.
-#[test]
-fn a_run_that_packs_nothing_claims_nothing_once_the_record_moved_during_its_call() {
-    let case = outputs_case("client-claim-moved", &BIN);
+/// A run whose box packs nothing, in whose call another changes the record of the worktree's outputs and, for `added`,
+/// adds that output file: its outcome, and the other's record.
+fn packs_nothing_once_the_record_moved(case: &Case, added: Option<&str>) -> (Outcome, OutputsFrom) {
     let go = Go(case.folder().join("ssh").join("go"));
-    let (run, _) = held_run(&case, "first", &go);
+    let (run, _) = held_run(case, "first", &go);
     let moved = OutputsFrom {
         id: "1".repeat(32),
         whole: None,
         mixed: Vec::new(),
     };
-    let records = hold_records(&case);
-    write_outputs_from(&outputs_from_path(&case.root(), &base_key(&case)), &moved).expect("the record can be written");
+    if let Some(added) = added {
+        write(case, added, "another's");
+    }
+    let records = hold_records(case);
+    write_outputs_from(&outputs_from_path(&case.root(), &base_key(case)), &moved).expect("the record can be written");
     drop(records);
     fs::write(go.path(), "").expect("the go file can be made");
 
@@ -138,8 +139,33 @@ fn a_run_that_packs_nothing_claims_nothing_once_the_record_moved_during_its_call
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(outcome.stderr.contains("gate-remote-outputs: 0"), "{outcome:?}");
+    (outcome, moved)
+}
+
+/// Another run or a build here adds an output while a run is in its call, and gives the record a new id: the run, whose box
+/// packs nothing, claims no whole set over that record and leaves its marker for the next run.
+#[test]
+fn a_run_that_packs_nothing_claims_nothing_once_another_added_an_output_during_its_call() {
+    let case = outputs_case("client-claim-moved", &BIN);
+
+    let (outcome, moved) = packs_nothing_once_the_record_moved(&case, Some(r"bin\other.txt"));
+
     assert_eq!(outputs_from(&case), Some(moved), "the other's record stands: {outcome:?}");
     assert!(pending_marker(&case).exists(), "the next run asks for every output: {outcome:?}");
+}
+
+/// The record's id alone is no change of an output: a run whose box packs nothing finds every output as its manifest had it
+/// and claims the whole set under that id.
+#[test]
+fn a_run_that_packs_nothing_claims_the_outputs_it_finds_unchanged_once_the_record_moved() {
+    let case = outputs_case("client-claim-moved-clean", &BIN);
+
+    let (outcome, moved) = packs_nothing_once_the_record_moved(&case, None);
+
+    let record = outputs_from(&case).expect("the record stands");
+    assert_eq!(record.id, moved.id, "{outcome:?}");
+    assert_eq!(record.whole.map(|whole| whole.folder), Some(base_key(&case)), "{outcome:?}");
+    assert!(!pending_marker(&case).exists(), "the claim clears the marker: {outcome:?}");
 }
 
 /// The routed run of `command` in `case`, logging to `{name}.log`, killed once its install is opened, before its first
@@ -270,6 +296,186 @@ fn an_install_claims_nothing_once_another_installed_during_its_call() {
     assert_eq!(worktree_text(&case, r"bin\new.txt"), "built", "{base:?}");
     assert_eq!(recorded(&case), (None, Vec::new()), "{base:?}\n{later:?}");
     assert!(pending_marker(&case).exists(), "the next run asks for every output: {base:?}");
+}
+
+/// A run of `case` logging to `{name}.log` whose dropped `--no-build` gives it a work folder of its own, whose command makes
+/// the `writes` and whose run call holds until the case writes `go`: started, and seen at its run call, which is past its
+/// snapshot.
+fn held_data_run(case: &Case, name: &str, go: &Go, writes: &[&str]) -> Running {
+    let steps = ssh_steps(case, name, &["ok", &format!("hold {}", shown(go.path())), "ok"]);
+    let tuned = Tuned {
+        extra: &PATIENT,
+        ..Tuned::default()
+    };
+    let command = wrapped_dotnet(writes, &NO_BUILD_RELEASE_TEST);
+    let run = start(client_gate_tuned(case, &format!("{name}.log"), &steps, &tuned, &command));
+    run.wait_until("the held run's run call", || calls(&steps).len() == 2);
+    run
+}
+
+/// Two runs held at once in `case`, the `earlier` past its snapshot before the `later` starts, both writing `.tmp/x.jsonl`
+/// with their own name as its text, and the earlier a file of its own: each with the go file that lets it install.
+fn two_runs_of_one_file(case: &Case) -> [(Running, Go); 2] {
+    let [earlier_go, later_go] = ["earlier", "later"].map(|name| Go(case.folder().join("ssh").join(format!("go-{name}"))));
+    let writes = ["write", r".tmp\x.jsonl", "earlier", "write", r".tmp\own.jsonl", "own"];
+    let earlier = held_data_run(case, "earlier", &earlier_go, &writes);
+    let later = held_data_run(case, "later", &later_go, &["write", r".tmp\x.jsonl", "later"]);
+    [(earlier, earlier_go), (later, later_go)]
+}
+
+/// The outcome of `run`, let install by its `go`.
+fn installed((run, go): (Running, Go)) -> Outcome {
+    fs::write(go.path(), "").expect("the go file can be made");
+    run.finish()
+}
+
+#[test]
+fn a_later_snapshot_s_file_replaces_the_one_an_earlier_run_installed_during_its_call() {
+    let case = data_glob_case("client-installs-later-last");
+    let [earlier, later] = two_runs_of_one_file(&case);
+
+    let earlier = installed(earlier);
+    assert_eq!(worktree_text(&case, r".tmp\x.jsonl"), "earlier", "{earlier:?}");
+    let later = installed(later);
+
+    assert_eq!((earlier.code, later.code), (Some(0), Some(0)), "{earlier:?}\n{later:?}");
+    assert_eq!(worktree_text(&case, r".tmp\x.jsonl"), "later", "{later:?}");
+}
+
+#[test]
+fn a_later_snapshot_s_file_stays_when_an_earlier_run_installs_after_it() {
+    let case = data_glob_case("client-installs-earlier-last");
+    let [earlier, later] = two_runs_of_one_file(&case);
+
+    let later = installed(later);
+    assert_eq!(worktree_text(&case, r".tmp\x.jsonl"), "later", "{later:?}");
+    let earlier = installed(earlier);
+
+    assert_eq!((earlier.code, later.code), (Some(0), Some(0)), "{earlier:?}\n{later:?}");
+    assert_eq!(worktree_text(&case, r".tmp\x.jsonl"), "later", "{earlier:?}");
+    assert!(
+        earlier.stderr.contains("gate: outputs: kept .tmp/x.jsonl, brought back by a later run\n"),
+        "the kept file is said: {earlier:?}"
+    );
+    assert_eq!(worktree_text(&case, r".tmp\own.jsonl"), "own", "{earlier:?}");
+}
+
+/// The installed record names the file, yet its stamp is no install's: the edit is the PC's own.
+#[test]
+fn a_file_edited_here_since_another_install_put_it_there_refuses_the_install() {
+    let case = data_glob_case("client-installs-edited");
+    let [earlier, later] = two_runs_of_one_file(&case);
+
+    let later = installed(later);
+    write(&case, r".tmp\x.jsonl", "edited here");
+    let earlier = installed(earlier);
+
+    assert_eq!((earlier.code, later.code), (Some(0), Some(0)), "{earlier:?}\n{later:?}");
+    assert!(earlier.stderr.contains(".tmp/x.jsonl changed during the run"), "{earlier:?}");
+    assert_eq!(worktree_text(&case, r".tmp\x.jsonl"), "edited here", "{earlier:?}");
+    assert!(!case.folder().join(r".tmp\own.jsonl").exists(), "nothing was brought back: {earlier:?}");
+}
+
+/// A [`data_glob_case`] whose bin glob reaches the worktree's own `bin` folder alone: the stand-in builder's work folders lie
+/// in the case's worktree, where `**/bin/**` reaches the bins it builds.
+fn own_bin_case(name: &str) -> Case {
+    let case = data_glob_case(name);
+    let repo = gate_router::repo_name(&case.folder().file_name().expect("the case folder has a name").to_string_lossy());
+    let outputs = ["bin/**", ".tmp/*.jsonl"];
+    let routing = json!({ "host": HOST, "slots": 2, "repos": { &repo: ["*tool*", "*dotnet*"] }, "outputs": { &repo: outputs } });
+    write_remote_json(&case, &routing.to_string());
+    case
+}
+
+/// Writes `case`'s record of the outputs as another leaves it, under the id of `digit` repeated, which it returns.
+fn moved_by_another(case: &Case, digit: &str) -> OutputsFrom {
+    let moved = OutputsFrom {
+        id: digit.repeat(32),
+        whole: None,
+        mixed: Vec::new(),
+    };
+    let _records = hold_records(case);
+    write_outputs_from(&outputs_from_path(&case.root(), &base_key(case)), &moved).expect("the record can be written");
+    moved
+}
+
+/// The run of `command` in `case`, in whose call another gave the record a new id, its install parked at `point`, and the
+/// file that lets it go on.
+fn raced_install_at(case: &Case, point: &str, command: &[&str]) -> (Running, Go) {
+    let (go, park) = (Go(case.folder().join("ssh").join("go")), Go(case.folder().join("ssh").join("park")));
+    let parked = format!("{point}:{}", shown(park.path()));
+    let steps = ssh_steps(case, "ssh", &["ok", &format!("hold {}", shown(go.path())), "ok"]);
+    let tuned = Tuned {
+        extra: &[&PATIENT[..], &["--test-remote-park", &parked]].concat(),
+        ..Tuned::default()
+    };
+    let run = start(client_gate_tuned(case, "out.log", &steps, &tuned, command));
+    run.wait_until("the run call", || calls(&steps).len() == 2);
+    moved_by_another(case, "1");
+    fs::write(go.path(), "").expect("the go file can be made");
+    run.wait_until("the parked install", || park_reached(&park).exists());
+    (run, park)
+}
+
+/// A build here overwrites a file the install has already moved, before the second walk: the file is the run's by its path
+/// and not by its content, so the run claims nothing.
+#[test]
+fn an_install_claims_nothing_once_a_build_here_overwrote_a_file_it_moved() {
+    let case = own_bin_case("client-install-own-overwritten");
+    let command = [r".\tool.exe", "write", r"bin\a.txt", "theirs", "write", r"bin\b.txt", "theirs"];
+
+    let parked = raced_install_at(&case, "install-moved", &command);
+    assert_eq!(worktree_text(&case, r"bin\a.txt"), "theirs", "the first file is moved");
+    write(&case, r"bin\a.txt", "built here");
+    let outcome = installed(parked);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(worktree_text(&case, r"bin\a.txt"), "built here", "{outcome:?}");
+    assert_eq!(recorded(&case).0, None, "{outcome:?}");
+    assert!(pending_marker(&case).exists(), "the next run asks for every output: {outcome:?}");
+}
+
+/// The second walk was clean under the install's own id, and a build here ends between it and the claim: its record stands.
+#[test]
+fn an_install_s_clean_walk_claims_nothing_over_a_record_written_after_it() {
+    let case = own_bin_case("client-install-claim-walked");
+
+    let parked = raced_install_at(&case, "install-claiming", &[r".\tool.exe", "write", r"bin\new.txt", "built"]);
+    let moved = moved_by_another(&case, "2");
+    let outcome = installed(parked);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(outputs_from(&case), Some(moved), "the other's record stands: {outcome:?}");
+    assert!(pending_marker(&case).exists(), "the next run asks for every output: {outcome:?}");
+}
+
+/// Another run installs, during a run's call, a file the run brings back with the same bytes: nothing else differs, so the
+/// run's install claims the whole set and clears the marker.
+#[test]
+fn an_install_claims_the_whole_set_once_another_left_the_same_bytes_during_its_call() {
+    let case = own_bin_case("client-install-claim-same");
+    let go = Go(case.folder().join("ssh").join("go"));
+    let base_steps = ssh_steps(&case, "base", &["ok", &format!("hold {}", shown(go.path())), "ok"]);
+    let tuned = Tuned {
+        extra: &PATIENT,
+        ..Tuned::default()
+    };
+    let same = ["write", r".tmp\x.jsonl", "same"];
+    let builds = [&[r".\tool.exe", "write", r"bin\new.txt", "built"][..], &same].concat();
+    let base = start(client_gate_tuned(&case, "base.log", &base_steps, &tuned, &builds));
+    base.wait_until("the base run's run call", || calls(&base_steps).len() == 2);
+    let later_steps = ssh_steps(&case, "later", &["ok"; 4]);
+    let data = wrapped_dotnet(&same, &NO_BUILD_RELEASE_TEST);
+
+    let later = finish(client_gate_tuned(&case, "later.log", &later_steps, &tuned, &data));
+    assert_eq!(worktree_text(&case, r".tmp\x.jsonl"), "same", "{later:?}");
+    fs::write(go.path(), "").expect("the go file can be made");
+    let base = base.finish();
+
+    assert_eq!((base.code, later.code), (Some(0), Some(0)), "{base:?}\n{later:?}");
+    assert_eq!(worktree_text(&case, r"bin\new.txt"), "built", "{base:?}");
+    assert_eq!(recorded(&case), (Some(base_key(&case)), Vec::new()), "{base:?}\n{later:?}");
+    assert!(!pending_marker(&case).exists(), "the claim clears the marker: {base:?}");
 }
 
 /// Another's record, written just before the install takes the records lock to settle its own, stands: the install claims

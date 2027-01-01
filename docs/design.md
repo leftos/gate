@@ -1211,6 +1211,7 @@ The lines of a run that starts its command:
 - A routed run that finds the worktree lock held by another run, before its snapshots, its send of the PC's build, its sync-back or its outputs install, says once per wait `gate: remote waiting for the worktree <name>: another run holds it`, so a send of the PC's build, which takes the lock twice, can say it a second time before its pack ([Routing](#routing), The worktree lock).
 - A send of the PC's build that cannot have the worktree lock within the lock wait says, in the log, `gate: remote build not sent: another run held the worktree <name> for more than <n> s`, then the dropped line.
 - An outputs install that cannot have the worktree lock in 30 minutes says `gate: remote outputs not brought back: another run held the worktree <name> for more than 1800 s` and keeps the command's status ([Routing](#routing), Outputs install).
+- A run that walks the outputs again before its claim and cannot says `gate: the worktree's outputs could not be checked again: <why>` and claims nothing ([Routing](#routing), The claim).
 - A passing local build that would add a project to the nothing-back record and adds nothing, on stderr: `gate: cannot add to <path>: <why>`, `<why>` being `held for <n> ms` when the worktree's own work folder's key was held, and `a routed run was in flight, so which build is newer is not known` when a later work folder's was, or an install the build did not note may have left its bins half installed ([Routing](#routing), A build here and the outputs-from record).
 
   The record is left as it was, and the line is said only when the record would have taken the project ([Routing](#routing)).
@@ -1693,7 +1694,7 @@ The desktop queue (`KernelObject::DesktopQueue`) is one mutex for the whole PC, 
 
 Every routed run takes it for its main root and each carried sibling before its snapshots and lets it go after its last read of a worktree's files, before the preflight; a sync-back takes it again once its back commits are fetched, for each worktree it will write.
 
-A send of the PC's build takes it for the main root from its veto check until its files are hashed, and again while it packs them, and an outputs install from its checks to its records. Each take waits for another run's hold ([Routing](#routing), The worktree lock).
+A send of the PC's build takes it for the main root from its veto check until its files are hashed, and again while it packs them, and an outputs install from its checks to its records. Each of these takes waits for another run's hold ([Routing](#routing), The worktree lock). A run whose box packed nothing takes it only when it is free at once, to walk the outputs again before its claim.
 
 The environment carries more names: `GATE_SLOT_HELD`, the slot marker, `GATE_COMMIT_SLOT`, a commit run's own marker, `GATE_LOCAL_PARENT`, a `--local` gate's reason, `GATE_STAGE_HEAD` and `GATE_STAGE_TREE`, a passed commit stage's checked `HEAD` and tree, and `GATE_CEILING_FILE`, the ceiling reading ([Critical drain and nesting](#critical-drain-and-nesting), [Command launching](#command-launching), Environment).
 
@@ -4608,7 +4609,15 @@ A command that names none of those, whose first positional word is a folder that
 
     Those arrive marked `unwritten`, and the install keeps the PC's copy of one that is newer (A newer file here, below).
 
-    **The claim.** A run claims that it brought the worktree's outputs back whole by writing `whole` as its builder, work folder and `list`, dropping the `mixed` entries it covers and removing the pending marker, in one hold of the records lock, and only while `id` is still the one it read (an install: the one its open wrote, replacing that one). A moved `id`, or a record that cannot be written (said), leaves the marker.
+    **The claim.** A run claims that it brought the worktree's outputs back whole by writing `whole` as its builder, work folder and `list`, dropping the `mixed` entries it covers and removing the pending marker, in one hold of the records lock, and only while `id` is still the one it read (an install: the one its open wrote, replacing that one) or the one a second walk of the outputs was made under. A record that cannot be written (said) leaves the marker.
+
+    **A record that moved during the run.** Where another install or a build here gave the record a new `id` since the run read it, a run that would otherwise claim walks and hashes the outputs again, as for its manifest, under the worktree lock, and claims under that `id` when nothing differs from the manifest: the same paths, each with the same content whatever its stamp, leaving out the run's own log.
+
+    A file another install added is a difference. Each member the install moved into place or found there must still hold its content, whatever its stamp (one that records a root, its stamp), so one overwritten or deleted here since is a difference too.
+
+    An install walks only for a move of the `id` before its open (or, opening nothing, before it settles), and claims only while the `id` stays. A run whose box packed nothing walks only if the worktree lock is free at once.
+
+    A walk that fails says `gate: the worktree's outputs could not be checked again: <why>`; one an interrupt cuts says nothing. Then, as on a difference or a lock that is not free, the run claims nothing and the marker stays.
 
     `list` is the lower-case hex SHA-256 of the file's `outputs` as written, sorted, without repeats and joined by newlines; derived and failure output globs are no part of it. A run under any other list has none, which matches a record with none.
 
@@ -4620,7 +4629,7 @@ A command that names none of those, whose first positional word is a folder that
 
     A record that cannot be opened moves no file: `gate: remote outputs not brought back: <reason>` (a failed run's reports say their own name), and the command's status stands.
 
-    After the last move the install settles in one hold of the records lock, writing the nothing-back record, then this record, then the marker, so a kill between two leaves the worktree trusted no more than it is. It names `whole` only while nothing else changed the `id`: by its claim, or by putting back its own whole set for a complete install after a send that landed, whose builder built nothing. Else `whole` stays out and the next run is full.
+    After the last move the install settles in one hold of the records lock, writing the nothing-back record, then this record, then the marker, so a kill between two leaves the worktree trusted no more than it is. It names `whole` by its claim, or, only while nothing else changed the `id`, by putting back its own whole set for a complete install after a send that landed, whose builder built nothing. Else `whole` stays out and the next run is full.
 
     The marker goes with the claim; on a refusal a refetch would repeat, where `whole` is the run's own; and for a run with failure output globs alone, where it wrote the marker itself (none stood at its manifest) and the `id` did not move, once it left nothing out: a failed command's install that brought every file back, or a command, passing or failed, whose box packed nothing, with no name skipped. A cut command's reports keep it, and so does every end of a run whose outputs or bins the route withheld.
 
@@ -4936,11 +4945,21 @@ A command that names none of those, whose first positional word is a folder that
 
     Each copy's bytes count against the 50 GiB limit, each copy counts in the 200,000-file limit, and both add to the disk peak.
 
-    A copy that no member and no PC file can supply refuses the install (`no PC file still holds the content of <path>, SHA-256 <hex>: tried <p1> (<why>), … and <n> more`, at most 5 paths named, each why being missing, not a plain file, outside the root, `unreadable: <OS message>` or other content), which keeps the pending marker. Ctrl+C is honoured before each folder a copy needs and between 64 KiB buffers of a copy, and says `the unpack was stopped while its copies were made`.
+    A copy that no member and no PC file can supply refuses the install (`no PC file still holds the content of <path>, SHA-256 <hex>: tried <p1> (<why>), … and <n> more`, at most 5 paths named, each why being missing, not a plain file, outside the root, `unreadable: <OS message>` or other content), which keeps the pending marker.
 
-    Before any move, in order, each member is checked against the run's output globs, against the manifest (the file must still have its size and last write; a file the manifest lacked that now exists counts as changed), for being writable, and against the worktree's git index (Tracked members, below).
+    Before it ends so, the install waits for the worktree lock, as before its checks, and then reads the outputs-from record. Where its `id` has moved since the run read it, something else changed the PC's outputs: the install moves nothing and says the same line, but the command's status stands, and the marker is kept. A lock that cannot be had ends it as it ends any install (`gate: remote outputs not brought back: `, status 0).
+
+    Ctrl+C is honoured before each folder a copy needs and between 64 KiB buffers of a copy, and says `the unpack was stopped while its copies were made`.
+
+    Before any move, in order, each member is checked against the run's output globs, against the manifest (the file must still have its size and last write; a file the manifest lacked that now exists counts as changed; one another install put there is judged as below), for being writable, and against the worktree's git index (Tracked members, below).
 
     A PC file whose stamp (size and last write) differs from the manifest's, or that the manifest lacked, is hashed: when its size and SHA-256 equal the member's, the member is already in place and is not a change. It is not moved, not counted in the success line, said by no line, and leaves the result and the marker as a complete install does. A file with other bytes is a change.
+
+    **A file another install put here** does not refuse the install. A changed file whose size and last write are those the installed record holds for it was put there by an install, and the member is ordered against it: one the run wrote goes in over a file stamped earlier than this run's snapshot time, never over one of that time or later; one marked `unwritten` goes in unless the box the PC's file came from wrote it in a later whole second.
+
+    A member that goes in is checked against that file's stamp, not the manifest's, up to its move, and the newer-here rule does not apply to it. Otherwise the PC's file is kept and the member skipped. A file changed any other way is a change.
+
+    One line before the success line names the first member kept so in archive order, and how many more: `gate: outputs: kept <path>, brought back by a later run`, or `gate: outputs: kept <path> and <n> more, brought back by a later run`, for those the run wrote. A kept `unwritten` member is said in the newer-here line (A newer file here, below).
 
     A member the install rewrites after unpacking (`MvcTestingAppManifest.json`, the coverage roots files, a web project's `*.staticwebassets.runtime.json`) is in place whenever its PC file changed during the run or was made during it, by whichever writer (a local build, an IDE, a second gate): these files hold only folders of the machine and tree that built them, so such a file already records the PC's roots, which is what the rewrite aims at.
 
@@ -4974,7 +4993,9 @@ A command that names none of those, whose first positional word is a folder that
 
     A rewritten file over 16 MiB, or whose body is not text in that encoding (not UTF-8, or UTF-16 of an odd length or with an unpaired surrogate), is skipped, not refused, as below. The client does not skip the back-commit paths again; the box does.
 
-    **The record before the moves.** Every staged file first takes its final last write (the snapshot time below) and its stamp is read back, and the installed record is saved naming them all as `moving` ([State root](#state-root), Files), so no moved file is left undescribed however the install ends. The next install takes each `moving` entry whose file has exactly its stamp into the record's files and drops the others, before the newer-here rule reads the record.
+    **The record before the moves.** Every staged file first takes its final last write (the snapshot time below) and its stamp is read back, and the installed record is saved naming them all as `moving` ([State root](#state-root), Files), so no moved file is left undescribed however the install ends. The next install takes each `moving` entry whose file has exactly its stamp into the record's files and drops the others.
+
+    It does so before the rule for a file another install put here and the newer-here rule read the record.
 
     Each file is then moved with a rename, after a link and junction check on the way, and the PC file checked against the manifest once more just before the rename (a file found holding the member's bytes only then is left in place, as above).
 
@@ -5012,9 +5033,9 @@ A command that names none of those, whose first positional word is a folder that
 
     A file that cannot be rewritten is not installed, so the PC keeps whatever file it had. A file starting `FF FE 00 00` (UTF-32 little-endian) is not text and is skipped the same way.
 
-    An install whose only skips are such files is complete: it claims the outputs, which clears the marker, keeps the hashes of the files it moved in the hash cache and counts as brought back (the nothing-back record's builds it covers are cleared); only the tracked and in-use skips, and a file kept as newer here, make an install incomplete.
+    An install whose only skips are such files is complete: it claims the outputs, which clears the marker, keeps the hashes of the files it moved in the hash cache and counts as brought back (the nothing-back record's builds it covers are cleared); only the tracked and in-use skips, a file kept as newer here and a file a later run brought back make an install incomplete.
 
-    The tracked and in-use skips and a file kept as newer here keep the pending marker, so the next routed run sends `OutputsFull`; a run whose only skips are files that cannot be rewritten, its own log or the repo's routing declaration claims as a complete one does, since a refetch would skip them again.
+    The tracked and in-use skips, a file kept as newer here and a file a later run brought back keep the pending marker, so the next routed run sends `OutputsFull`; a run whose only skips are files that cannot be rewritten, its own log or the repo's routing declaration claims as a complete one does, since a refetch would skip them again.
 
     A failed run's test reports and failure outputs are installed the same way, with the same snapshot time, and only the members under the failed run's set (the globs narrowed by `Globs::test_results_only` followed by the failure output globs, `gate_inputs::failure::failed_run_globs`) and each line naming `the failed run's test reports` where it says outputs: `gate: the failed run's test reports: <n> file(s), <MB> MB (<MB> MB compressed) in <s> s (pulled in <s> s, <rate>)`, `gate: the failed run's test reports not brought back: <reason>` and `gate: the failed run's test reports not fully brought back: <path> <why>`.
 
@@ -5022,7 +5043,7 @@ A command that names none of those, whose first positional word is a folder that
 
     The install says `gate: installing outputs: <n> file(s)` before it moves anything (`<n>` is the count the pull's start line gave); a failed run's reports say `gate: installing the failed run's test reports: <n> file(s)`, or `the failed run's outputs` for a set holding a failure output glob.
 
-    The success line is `gate: outputs: <n> file(s), <X.X> MB (<Y.Y> MB compressed) in <Z.Z> s (pulled in <F.F> s, <rate>/s)`: `<n>` counts installed files only (a file left in place or kept as newer here is not counted).
+    The success line is `gate: outputs: <n> file(s), <X.X> MB (<Y.Y> MB compressed) in <Z.Z> s (pulled in <F.F> s, <rate>/s)`: `<n>` counts installed files only (a file left in place, kept as newer here or kept for a later run is not counted).
 
     The seconds run from the start of the fetch to the end of the install, `<F.F>` is the fetch alone, from its start to the archive's last byte (to the call's end when it received none), and `<rate>` the compressed size over it in the same MB (`<x.x> MB/s`), and each decimal rounds a half away from zero.
 
@@ -5062,7 +5083,6 @@ A command that names none of those, whose first positional word is a folder that
     An archive with no members asks git nothing. A listing past the runner's 16 MiB cap, or a failed call, refuses the install with the runner's line; an interrupt is an interrupt.
 
     A skipped member carries its reason, so a line ends `is tracked by git`, `is in use or read-only` or `cannot be rewritten (…)`, and each counts as not fully brought back; the first two keep the pending marker, the third does not.
-
     The repo's routing declaration, `.gate/routing.toml` at the root of the worktree in any spelling Windows opens as it, is skipped whatever glob or `--bring-tracked` reaches it, tracked or not and held here or not: a builder never changes what the next run sends. It is left out before the PC's copies are compared, so an edit of it here during the run refuses nothing. The line ends `is the repo's routing declaration`, and the skip does not keep the pending marker.
 
     A repo that checks build outputs into git opts in per call with `--bring-tracked <glob>` (repeatable, matched with the output-glob matcher), which installs tracked members matching it as before. The matcher's exclusions hold for it too, so it never brings back a path the output globs never do (`.git*`, `.lfsconfig`, `.tmp/` unless the glob names it, `.env` files, and `TestResults/` unless the glob names that folder).
