@@ -73,6 +73,10 @@ NO_PATTERN = "no pattern"
 FASTER_HERE = "faster here"
 # The `notRouted` tokens of a refused run that a pattern would have let route.
 MISSING_PATTERN = (NO_PATTERN, "no desktop pattern")
+# How the gate's ``why`` starts when a critical run's command matched no ``critical`` pattern.
+CRITICAL_NOT_LISTED = "not routed: remote.json's critical table has no pattern of "
+# What a block says in place of the journal's token for such a run.
+NO_CRITICAL_PATTERN = "no critical pattern"
 # What asks the gate which pattern a command of a repo matches, without the two operands.
 MATCH_CALL = ("pwsh", "-NoProfile", "-File", "tools/gate.ps1", "remote", "match")
 # Whether a pattern of the repo matches the words now.
@@ -397,14 +401,30 @@ def counts_refusal(event: dict[str, Any], cursor: datetime) -> bool:
 def refusal_prefix(event: dict[str, Any]) -> str:
     """What a refused run's shape starts with: ``refused`` and its option, a builder's name left out.
 
-    Empty for a line of any other event.
+    A critical run's says ``critical`` before the option. Empty for a line of any other event.
     """
     if event.get("event") != "refused":
         return ""
     option = str(event.get("option") or "")
     if option.startswith("--builder "):
         option = "--builder"
-    return f"refused {option}: " if option else "refused: "
+    words = ["refused"]
+    if event.get("kind") == "critical":
+        words.append("critical")
+    if option:
+        words.append(option)
+    return f"{' '.join(words)}: "
+
+
+def lacks_critical_pattern(event: dict[str, Any]) -> bool:
+    """Whether a line is a critical run refused for want of a ``critical`` table pattern."""
+    why = event.get("why")
+    return (
+        event.get("event") == "refused"
+        and event.get("kind") == "critical"
+        and isinstance(why, str)
+        and why.startswith(CRITICAL_NOT_LISTED)
+    )
 
 
 def after_cursor(event: dict[str, Any], cursor: datetime) -> bool:
@@ -726,8 +746,20 @@ def patterns_of(remote: object) -> dict[str, list[str]]:
     return patterns
 
 
-def load_patterns(path: Path) -> dict[str, list[str]]:
-    """``remote.json``'s repo patterns as a map of repo to its patterns."""
+@dataclass(frozen=True)
+class Patterns:
+    """``remote.json``'s two pattern tables, each a map of repo to its patterns."""
+
+    routed: dict[str, list[str]]
+    critical: dict[str, list[str]]
+
+    def table_of(self, event: dict[str, Any]) -> dict[str, list[str]]:
+        """The table a line's nearest pattern comes from."""
+        return self.critical if lacks_critical_pattern(event) else self.routed
+
+
+def load_patterns(path: Path) -> Patterns:
+    """``remote.json``'s routed patterns and its ``critical`` table's."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
@@ -736,7 +768,8 @@ def load_patterns(path: Path) -> dict[str, list[str]]:
         remote = json.loads(text)
     except json.JSONDecodeError as error:
         raise LocalRunsError(f"cannot read {path}: {error}") from error
-    return patterns_of(remote)
+    critical = remote.get("critical") if isinstance(remote, dict) else None
+    return Patterns(routed=patterns_of(remote), critical=repo_lists(critical))
 
 
 def load_siblings(path: Path) -> dict[str, list[str]]:
@@ -956,10 +989,15 @@ def cost_and_reason(group: Group, reason: str) -> tuple[str, str, str]:
     """A block's cost and reason facts, and the flag of a shape whose fix failed.
 
     A local run's are its seconds and ``reason``; a refused one's, how often it was refused
-    and its ``notRouted`` token.
+    and its ``notRouted`` token, or that the ``critical`` table has no pattern for it.
     """
     if group.prefix:
-        token = group.latest.event.get("notRouted")
+        event = group.latest.event
+        token = (
+            NO_CRITICAL_PATTERN
+            if lacks_critical_pattern(event)
+            else event.get("notRouted")
+        )
         return f"refused={len(group.runs)}", f"notRouted={token}", STILL_REFUSED
     return f"seconds={group.seconds}", f"reason={reason}", STILL_LOCAL
 
@@ -967,7 +1005,7 @@ def cost_and_reason(group: Group, reason: str) -> tuple[str, str, str]:
 def block_of(
     group: Group,
     *,
-    patterns: dict[str, list[str]],
+    patterns: Patterns,
     counter: Counter[tuple[str, str]],
     routable: Routable,
     ask: Ask,
@@ -979,8 +1017,8 @@ def block_of(
     line follows, and a run that says no reason of its own reads ``routable under parent``.
     A refused shape has facts of its own (``cost_and_reason``).
     """
-    own = patterns_for(patterns, group.repo)
     latest = group.latest
+    own = patterns_for(patterns.table_of(latest.event), group.repo)
     inside = routable_inside(latest.event, routable)
     reason = reason_of(latest.event)
     if inside and reason == "none":
@@ -1043,7 +1081,7 @@ def report(options: Options, view: View, cursor: datetime) -> list[str]:
     pending = pending_of(view.groups, state)
     settled = settled_of(view.groups, state)
     shown = [*pending, *settled]
-    patterns = load_patterns(options.remote) if shown else {}
+    patterns = load_patterns(options.remote) if shown else Patterns({}, {})
     counter = (
         routed_counter(view.events, census.RepoNamer(load_siblings(options.remote)))
         if shown
