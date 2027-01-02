@@ -4,7 +4,8 @@
 
 ## Do first
 
-- [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml · release vNext — High · Remote
+- [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes · release vNext — High · Remote
+- [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back · release vNext — High · Remote
 
 ## Local gate
 
@@ -174,10 +175,6 @@
 - [ ] GATE-625 Redact the journal's command field and the kill diagnostics' command lines
 - [ ] GATE-626 Journal the rest of where a run's time went: phase bytes, nested gates, ready time
 - [ ] GATE-627 Read a repo's routing settings from its tracked .gate/, not remote.json
-  - [ ] GATE-1506 Let a routed builders entry in remote.json name no repo · release vNext
-  - [ ] GATE-1507 Write a repo's .gate/routing.toml from remote.json with gate remote move · release vNext
-  - [ ] GATE-1508 Edit a repo's own routing file with gate remote add and remove · release vNext
-  - [ ] GATE-1509 Take a moved repo's entries out of remote.json with gate remote move --finish · release vNext
 - [ ] GATE-633 Give a commit hook gate's heavy fallback build its durations
 - [ ] GATE-639 Test the macOS snapshot from a subfolder and list the repo once per decision
 - [ ] GATE-640 Refuse a macOS builder root holding ':' when remote.json is read
@@ -325,8 +322,6 @@
 - [ ] GATE-1240 Check the drain barrier before each removal of the box age prune's passes
 - [ ] GATE-1242 Place a merged cargo build key after a multi-line value, and handle CRLF configs on macOS
 - [ ] GATE-1262 Give lanes to routed runs that bring outputs back
-  - [ ] GATE-1391 Accept a synced-back file that already holds the run's bytes · release vNext+1
-  - [ ] GATE-1392 Turn lanes on for routed runs that bring outputs back · release vNext+1
 - [!] GATE-1334 Give the Test-capable Unreal 5.9 a place on the Windows builder that a routed run can choose
 - [!] GATE-1335 Upgrade Rust to the latest stable on every builder, this PC and the repos that pin it
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
@@ -347,9 +342,11 @@
 - [ ] GATE-1498 Keep a pair's commit stage from removing the main tree's globbed inputs
 - [ ] GATE-1500 Try a builder again that a run passed over after a failover
 - [ ] GATE-1503 Count a new process as life in a Mac builder's heartbeat too
-- [ ] GATE-1510 Move each caller repo's routing settings into its own file by inbox note · release vNext+1
+- [ ] GATE-1510 Move each caller repo's routing settings into its own file by inbox note · release vNext
 - [ ] GATE-1514 List a Mac builder's Godot install by name when its version check cannot be killed
 - [ ] GATE-1517 Say that a declarations folder cannot be used when a repo's patterns live in it
+- [ ] GATE-1518 Say when a moved pattern list reaches a builder that left the repo out
+- [ ] GATE-1525 Name the stale lock when a locked worktree without a folder holds up a finish
 
 ## Cutover sweep
 
