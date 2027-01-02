@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::routing::{consent_to_kinds, consent_to_routing_file, declarations_holding, declare_local, name_declarations, repo, routing_file};
+use crate::routing::{consent_to_kinds, declare_local, repo, routing_file};
 use crate::support::{Case, Outcome, git_init, write_remote_json};
 
 /// A routing file as the rewrite lays it out.
@@ -264,38 +264,6 @@ fn inputs_edit_case(name: &str) -> Case {
 }
 
 #[test]
-fn remote_cmd_an_inputs_edit_a_routing_declaration_shadows_says_so() {
-    let case = inputs_edit_case("remote_cmd_inputs_shadowed");
-    consent_to_routing_file(&case, "inputs = ['own/**']\n");
-    let repo = repo(&case);
-    let line = |file: &str| format!("remote: inputs.{repo}: no effect in this worktree, whose {file} declares its own list");
-    let own = line(".gate/routing.toml");
-
-    for (words, first) in [
-        (vec!["add", "inputs", &repo, "data/**", "--dry-run"], "+ data/**"),
-        (vec!["add", "inputs", &repo, "data/**"], "+ data/**"),
-        (vec!["add", "inputs", &repo, "data/**"], "unchanged (already has data/**)"),
-        (vec!["remove", "inputs", &repo, "data/**"], "- data/**"),
-    ] {
-        let outcome = case.run(&[&["remote"], words.as_slice()].concat());
-
-        assert_eq!(outcome.code, Some(0), "{outcome:?}");
-        let said = lines(&outcome.stdout);
-        assert_eq!(said.first(), Some(&format!("remote: inputs.{repo}: {first}").as_str()), "{outcome:?}");
-        assert_eq!(said.last(), Some(&own.as_str()), "{outcome:?}");
-        assert_eq!(said.iter().filter(|said| **said == own).count(), 1, "said once: {outcome:?}");
-        assert_eq!(outcome.stderr, "", "{outcome:?}");
-    }
-
-    fs::remove_file(case.folder().join(".gate").join("routing.toml")).expect("the routing declaration can be removed");
-    let folder = declarations_holding(&case, &[("routing.toml", "inputs = []\n")]);
-    name_declarations(&case, &folder);
-    let outcome = case.run(&["remote", "add", "inputs", &repo, "data/**", "--dry-run"]);
-    let copy = line(&folder.join("routing.toml").to_string_lossy());
-    assert_eq!(lines(&outcome.stdout).last(), Some(&copy.as_str()), "{outcome:?}");
-}
-
-#[test]
 fn remote_cmd_an_inputs_edit_without_the_consent_says_nothing_of_the_file() {
     let case = inputs_edit_case("remote_cmd_inputs_unconsented");
     routing_file(&case, "inputs = ['own/**']\n");
@@ -311,65 +279,6 @@ fn remote_cmd_an_inputs_edit_without_the_consent_says_nothing_of_the_file() {
         "{outcome:?}"
     );
     assert_eq!(outcome.stderr, "", "{outcome:?}");
-}
-
-/// The last stdout line of `gate remote` with `words`, which succeeds.
-fn last_line(case: &Case, words: &[&str]) -> String {
-    let outcome = case.run(&[&["remote"], words].concat());
-    assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    assert_eq!(outcome.stderr, "", "{outcome:?}");
-    let said = lines(&outcome.stdout);
-    (*said.last().expect("the edit says something")).to_owned()
-}
-
-#[test]
-fn remote_cmd_an_edit_of_a_list_the_routing_declaration_governs_says_so_and_no_other() {
-    let case = Case::new("remote_cmd_outputs_shadowed");
-    git_init(&case);
-    let repo = repo(&case);
-    let routing = json!({
-        "host": "builder@example",
-        "repos": { &repo: ["cargo test*"] },
-        "builders": [{ "host": "one@example", "os": "windows", "repos": { &repo: ["x*"] } }],
-        "repoRouting": { &repo: ["outputs", "failureOutputs"] },
-    });
-    write_remote_json(&case, &routing.to_string());
-    let shadowed = |section: &str| format!("remote: {section}.{repo}: no effect in this worktree, whose .gate/routing.toml declares its own list");
-    let dry = "remote: dry run; nothing written";
-
-    routing_file(&case, "inputs = ['own/**']\noutputs = []\n");
-    for (section, expected) in [
-        ("outputs", shadowed("outputs")),
-        ("failureOutputs", dry.to_owned()),
-        ("inputs", dry.to_owned()),
-        ("repos", dry.to_owned()),
-    ] {
-        assert_eq!(last_line(&case, &["add", section, &repo, "data/**", "--dry-run"]), expected, "{section}");
-    }
-
-    routing_file(&case, "outputs = ['own/**']\nfailureOutputs = ['own/*.dmp']\n");
-    for section in ["outputs", "failureOutputs"] {
-        let add = ["add", section, &repo, "data/**", "--dry-run"];
-        assert_eq!(last_line(&case, &add), shadowed(section));
-        let on_builder = [&add[..], &["--builder", "one@example"]].concat();
-        assert_eq!(last_line(&case, &on_builder), dry, "{section}: a builder's own list");
-    }
-}
-
-#[test]
-fn remote_cmd_an_edit_of_a_rule_the_routing_declaration_governs_says_so() {
-    let case = inputs_edit_case("remote_cmd_rules_shadowed");
-    routing_file(&case, "noOutputs = ['own*']\ncarriedFolders = []\n");
-    let repo = repo(&case);
-    let dry = "remote: dry run; nothing written";
-    for section in ["noOutputs", "carriedFolders"] {
-        let add = ["add", section, &repo, "data", "--dry-run"];
-        consent_to_kinds(&case, &["inputs"]);
-        assert_eq!(last_line(&case, &add), dry, "{section}: no consent");
-        consent_to_kinds(&case, &[section]);
-        let shadowed = format!("remote: {section}.{repo}: no effect in this worktree, whose .gate/routing.toml declares its own list");
-        assert_eq!(last_line(&case, &add), shadowed);
-    }
 }
 
 #[test]
@@ -499,25 +408,4 @@ fn a_match_outside_a_worktree_of_a_repo_whose_file_has_its_patterns_cannot_answe
         ["remote: other's patterns are in its .gate/routing.toml; run this in a worktree of other"],
         "{outcome:?}"
     );
-}
-
-#[test]
-fn remote_cmd_a_repos_edit_the_declared_patterns_shadow_says_so_by_its_builder_s_system() {
-    let case = own_patterns_case("remote_cmd_repos_shadowed");
-    let repo = repo(&case);
-    let dry = "remote: dry run; nothing written";
-    let top = ["add", "repos", &repo, "x*", "--dry-run"];
-    let on_mac = [&top[..], &["--builder", "mac@example"]].concat();
-    let shadowed = |label: &str| format!("remote: {label}.{repo}: no effect in this worktree, whose .gate/routing.toml declares its own list");
-
-    routing_file(&case, "[patterns]\nwindows = []\n");
-    assert_eq!(last_line(&case, &top), shadowed("repos"));
-    assert_eq!(last_line(&case, &on_mac), dry, "no macOS list is declared");
-
-    routing_file(&case, "[patterns]\nmacos = ['y*']\n");
-    assert_eq!(last_line(&case, &top), dry, "no Windows list is declared");
-    assert_eq!(last_line(&case, &on_mac), shadowed("builders[0].repos"));
-
-    consent_to_kinds(&case, &["inputs"]);
-    assert_eq!(last_line(&case, &on_mac), dry, "no consent");
 }

@@ -2,9 +2,8 @@
 //! [`gate_router::edit_remote_json`], which refuses a result the gate would not read or that changes anything else. Before
 //! the write the file is read again and a change since the first read refuses the edit; then the original bytes are
 //! copied to a backup made new beside it, and the new text replaces the file in one move, so a reader sees the old
-//! file or the new one. No line names a `host` the file holds. An edit of a top-level list run inside a worktree of the
-//! repo whose own routing declaration governs that list says that it has no effect there ([`shadowing_file`]), and so does one
-//! of a `repos` list, a `builders` entry's among them, in place of which the declaration gives patterns ([`shadowing_patterns`]).
+//! file or the new one. No line names a `host` the file holds. An edit of a list the repo's own routing declaration
+//! may give is made there instead ([`remote_file::edit`]).
 //!
 //! `gate remote match` reads the file as routing does and prints the pattern a command would match and the list that
 //! holds it ([`gate_router::pattern_and_list_for`]), so nothing outside the gate needs a matcher of its own. A repo whose own
@@ -19,15 +18,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use gate_args::{RemoteMatchRequest, RemoteRequest, RemoteVerb, TestSeams};
-use gate_router::routing_file::{ListKind, shadowing_file, shadowing_patterns};
 use gate_router::{
-    BuilderOs, Config, Edit, EditRefusal, EditVerb, Edited, Facts, LocalReason, Place, config_at, edit_remote_json, escaped, kept_here,
-    pattern_and_list_for, repo_name,
+    Config, Edit, EditRefusal, EditVerb, Edited, Facts, LocalReason, Place, config_at, edit_remote_json, escaped, kept_here, pattern_and_list_for,
+    repo_name,
 };
 use jiff::Timestamp;
 
 use crate::answer::FAILED_STATUS;
 use crate::console::Console;
+use crate::remote_file;
 use crate::resolve::Environment;
 use crate::route::{self, Machine};
 
@@ -41,18 +40,19 @@ const CANNOT_ANSWER_STATUS: u32 = 2;
 /// What `gate remote match` answers outside a worktree of a repo whose patterns are in its own routing declaration.
 const NOT_IN_REPO_STATUS: u32 = 3;
 
-/// Runs `gate remote` and returns its exit status: 0 changed or nothing to do, 1 refused or failed, the file untouched.
+/// Runs `gate remote add` or `remove` and returns its exit status: 0 changed or nothing to do, 1 refused or failed, each file
+/// untouched.
 pub(crate) fn remote(request: &RemoteRequest, environment: &Environment, console: &mut Console) -> u32 {
     let Some(path) = route::remote_json_path(environment.local_app_data.as_deref()) else {
         console.err("remote: no remote.json: LOCALAPPDATA is not an absolute folder");
         return u32::from(FAILED_STATUS);
     };
-    match edit_file(request, &path, |path| fs::read(path), Timestamp::now()) {
+    let edited = remote_file::edit(request, &path, environment);
+    match edited.unwrap_or_else(|| edit_file(request, &path, |path| fs::read(path), Timestamp::now())) {
         Ok(lines) => {
             for line in lines {
                 console.out(&line);
             }
-            say_shadowed(request, &path, environment, console);
             0
         }
         Err(line) => {
@@ -149,54 +149,6 @@ fn say_kept_here(request: &RemoteMatchRequest, machine: &Machine<'_>, console: &
     }
 }
 
-/// The system whose builders' patterns the `repos` list `request` edits holds, with the prefix its lines carry: Windows for
-/// the top-level one, the named `builders` entry's own for `--builder`; `None` for another section, and for a builder
-/// `config` has no entry of.
-fn edited_patterns(request: &RemoteRequest, config: &Config) -> Option<(BuilderOs, String)> {
-    if request.section != "repos" {
-        return None;
-    }
-    let Some(host) = &request.builder else {
-        return Some((BuilderOs::Windows, String::new()));
-    };
-    let mut entries = config.builder_entries().enumerate();
-    let (index, entry) = entries.find(|(_, entry)| entry.alias.eq_ignore_ascii_case(host))?;
-    Some((entry.os, format!("builders[{index}].")))
-}
-
-/// Says on stdout that the edit `request` of a list in the routing file at `path` has no effect in the worktree the gate
-/// is run in, whose own routing declaration gives that list ([`shadowing_file`], [`shadowing_patterns`]); nothing for a
-/// section no declaration replaces, for a `builders` entry's own list but `repos`, or when the file or git's answer cannot
-/// tell.
-fn say_shadowed(request: &RemoteRequest, path: &Path, environment: &Environment, console: &mut Console) {
-    let Ok(Some(config)) = route::read_remote_json(path) else {
-        return;
-    };
-    let patterns = edited_patterns(request, &config);
-    let kind = ListKind::named(&request.section).filter(|_| request.builder.is_none());
-    if patterns.is_none() && kind.is_none() {
-        return;
-    }
-    let machine = Machine::new(environment, &TestSeams::default());
-    machine.hold_config(&config);
-    let Ok(Some(place)) = machine.place() else {
-        return;
-    };
-    let (prefix, file) = match (patterns, kind) {
-        (Some((os, prefix)), _) => (prefix, shadowing_patterns(os, &request.repo, &config, &place, &machine)),
-        (None, Some(kind)) => (String::new(), shadowing_file(kind, &request.repo, &config, &place, &machine)),
-        (None, None) => return,
-    };
-    if let Some(file) = file {
-        console.out(&format!(
-            "remote: {prefix}{}.{}: no effect in this worktree, whose {} declares its own list",
-            request.section,
-            escaped(&request.repo),
-            escaped(&file)
-        ));
-    }
-}
-
 /// Makes `request`'s edit on the file at `path`, read a second time through `reread` just before the write, a backup
 /// named for `now`: the stdout lines; else the one refusal line, nothing written.
 fn edit_file(request: &RemoteRequest, path: &Path, reread: impl FnOnce(&Path) -> io::Result<Vec<u8>>, now: Timestamp) -> Result<Vec<String>, String> {
@@ -268,13 +220,18 @@ pub(crate) fn unchanged(path: &Path, original: &[u8], reread: impl FnOnce(&Path)
     }
 }
 
+/// The router's word for `verb`.
+pub(crate) fn verb_of(verb: RemoteVerb) -> EditVerb {
+    match verb {
+        RemoteVerb::Add => EditVerb::Add,
+        RemoteVerb::Remove => EditVerb::Remove,
+    }
+}
+
 /// The router's edit of `request`.
 fn edit_of(request: &RemoteRequest) -> Edit<'_> {
     Edit {
-        verb: match request.verb {
-            RemoteVerb::Add => EditVerb::Add,
-            RemoteVerb::Remove => EditVerb::Remove,
-        },
+        verb: verb_of(request.verb),
         section: &request.section,
         builder: request.builder.as_deref(),
         repo: &request.repo,

@@ -25,7 +25,7 @@ linear: gate
 - The port is the owner's top priority. claude-config's CC-212 is its umbrella; the PowerShell gate in `~/.claude/tools/gate/` is frozen to bug fixes, which stay claude-config's.
 - Routing a repo (its builder setup, `remote.json` entry, routing trial and what stays local) follows [docs/routing-a-repo.md](../../../docs/routing-a-repo.md); a trial runs the full command routed once and reruns locally only what failed.
 
-  A new input glob goes in the repo's own `.gate/routing.toml`, with its consent from `gate remote add repoRouting <repo> inputs`; `remote.json`'s `inputs` stays for a repo without that file. A repo whose patterns live in that file (`repoRouting` consents to `patterns`) takes a new pattern there, by inbox request, not in `remote.json`.
+  A new input glob goes in the repo's own `.gate/routing.toml`, with its consent from `gate remote add repoRouting <repo> inputs`; `remote.json`'s `inputs` stays for a repo without that file. For a list that file may declare (`repos` under a `patterns` consent among them), `gate remote add`, run in a worktree of the repo, edits the file, not `remote.json`, so from this repo it is asked for by inbox request.
 - A request of another repo's agents that reports breakage (a healthy run killed, a route that fails, a wrong result) is created High without asking. One that asks for more (a new route, a new option, a repo's adoption) is placed by the owner like any other idea.
 - A steer or a finding the item does not fix gets an **add**, in the project whose files it shares, else in `Backlog`. A change another repo needs (claude-config's launcher, docs or skills; ops-tower's use of `gate-state`) goes as a repo inbox request.
 - Tracker: **triage** as plan-operations says.

@@ -7,22 +7,19 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use gate_args::{RemoteMoveRequest, RemoteRequest, RemoteVerb, TestSeams};
-use gate_router::routing_file::ROUTING_NAME;
-use gate_router::{Config, Facts, Moved, escaped, move_lists, repo_name};
+use gate_args::{RemoteMoveRequest, RemoteRequest, RemoteVerb};
+use gate_router::{Moved, escaped, move_lists};
 use jiff::Timestamp;
 
 use crate::answer::FAILED_STATUS;
 use crate::console::Console;
 use crate::remote_cmd::{edit_read, unchanged};
+use crate::remote_file::{DRY_RUN, Declaration, Target, Worktree, read_remote};
 use crate::remote_finish::{Finishing, finish};
 use crate::resolve::Environment;
-use crate::route::{self, Machine, RepoRead, Source};
-
-/// The line of a dry run that would change something.
-const DRY_RUN: &str = "remote: dry run; nothing written";
+use crate::route;
 
 /// The lines a move that is refused or fails says on stderr, in order.
 #[derive(Debug)]
@@ -52,7 +49,8 @@ fn run(request: &RemoteMoveRequest, environment: &Environment, console: &mut Con
     let path = route::remote_json_path(environment.local_app_data.as_deref())
         .ok_or_else(|| "remote: no remote.json: LOCALAPPDATA is not an absolute folder".to_owned())?;
     let (text, config) = read_remote(&path)?;
-    let worktree = Worktree::of(&request.repo, environment, &config)?;
+    let worktree =
+        Worktree::of(&request.repo, environment, &config)?.ok_or_else(|| format!("remote: run this in a worktree of {}", escaped(&request.repo)))?;
     if request.finish {
         let asked = Finishing {
             root: &worktree.root,
@@ -66,7 +64,7 @@ fn run(request: &RemoteMoveRequest, environment: &Environment, console: &mut Con
     let plan = Plan::of(&worktree, &path, &text)?;
     let dry = plan.consent(true, |path| fs::read(path))?;
     if request.dry_run {
-        say_dry(&plan.moved, &plan.target, dry, console);
+        say_dry(&plan.moved, &plan.found.target, dry, console);
         return Ok(());
     }
     plan.make(|path| fs::read(path), console)
@@ -80,8 +78,7 @@ struct Plan<'p> {
     /// The text of `remote.json` the lists were read from.
     text: &'p str,
     /// The declaration there before the move.
-    found: Found,
-    target: Target,
+    found: Declaration,
     moved: Moved,
 }
 
@@ -89,21 +86,13 @@ impl<'p> Plan<'p> {
     /// The move of the lists that `text`, read from the routing file at `path`, has for the repo of `worktree`; else the
     /// line to refuse with.
     fn of(worktree: &'p Worktree<'p>, path: &'p Path, text: &'p str) -> Result<Plan<'p>, String> {
-        if matches!(route::read_repo_file(&worktree.root, ROUTING_NAME), RepoRead::GateNotFolder) {
-            let gate = worktree.root.join(".gate");
-            return Err(format!("remote: {} is not a folder; nothing written", gate.display()));
-        }
-        let found = worktree.read();
-        let own = found.0.as_ref();
-        let own = own.map_err(|why| format!("remote: {}: {}", escaped(&found.1.said(ROUTING_NAME)), escaped(why)))?;
-        let target = worktree.target(own.is_some(), &found.1)?;
-        let moved = move_lists(text, &worktree.repo, own.as_deref()).map_err(|why| format!("remote: refused: {why}; nothing written"))?;
+        let found = worktree.declaration()?;
+        let moved = move_lists(text, &worktree.repo, found.bytes.as_deref()).map_err(|why| format!("remote: refused: {why}; nothing written"))?;
         Ok(Plan {
             worktree,
             path,
             text,
             found,
-            target,
             moved,
         })
     }
@@ -111,11 +100,9 @@ impl<'p> Plan<'p> {
     /// Writes the file, then the consent, `remote.json` read again through `reread` before each; says what was done on
     /// stdout.
     fn make(&self, mut reread: impl FnMut(&Path) -> io::Result<Vec<u8>>, console: &mut Console) -> Result<(), Refusal> {
-        let target = &self.target;
+        let target = &self.found.target;
         if let Some(text) = &self.moved.text {
-            if self.worktree.read() != self.found {
-                return Err("remote: changed while editing; nothing written".to_owned().into());
-            }
+            self.worktree.unchanged(&self.found)?;
             unchanged(self.path, self.text.as_bytes(), &mut reread)?;
             target.write(text)?;
         }
@@ -155,24 +142,12 @@ impl<'p> Plan<'p> {
         let mut lines = vec![line];
         if self.moved.text.is_some() {
             lines.push(format!(
-                "remote: {} is written but not read until remote.json lets it; run this again",
-                self.target.said
+                "remote: {} is written, and not read until remote.json lets it; run this again, and make the two equal first if it says they differ",
+                self.found.target.said
             ));
         }
         Refusal(lines)
     }
-}
-
-/// The text of the routing file at `path` and what it says; else the refusal line, worded as `gate remote add` words it.
-fn read_remote(path: &Path) -> Result<(String, Config), String> {
-    let shown = path.display();
-    let bytes = fs::read(path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => format!("remote: no remote.json at {shown}"),
-        _ => format!("remote: cannot read {shown}: {error}"),
-    })?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("remote: refused: {shown} is not UTF-8 text; nothing written"))?;
-    let config = Config::parse(&text).map_err(|reason| format!("remote: ignored {shown}: {reason}"))?;
-    Ok((text, config))
 }
 
 /// Says what each key comes to in the file.
@@ -198,89 +173,6 @@ fn say_dry(moved: &Moved, target: &Target, mut consent: Vec<String>, console: &m
     }
     if changes {
         console.out(DRY_RUN);
-    }
-}
-
-/// What a read of the declaration gave: its bytes, or its problem, and where it was read from.
-type Found = (Result<Option<Vec<u8>>, String>, Source);
-
-/// Where the declaration is written.
-struct Target {
-    path: PathBuf,
-    /// As the lines name it, escaped.
-    said: String,
-    /// Whether it is the worktree's own file, which is committed.
-    in_worktree: bool,
-}
-
-impl Target {
-    /// Writes `text` there, `.gate` made when missing; else the line to refuse with.
-    fn write(&self, text: &str) -> Result<(), String> {
-        if let Some(folder) = self.path.parent().filter(|_| self.in_worktree) {
-            fs::create_dir_all(folder).map_err(|error| format!("remote: cannot make {}: {error}; nothing written", folder.display()))?;
-        }
-        gate_state::write_text_replacing_synced(&self.path, text)
-            .map_err(|error| format!("remote: cannot write {}: {error}; nothing written", self.path.display()))
-    }
-}
-
-/// The worktree the gate is run in, one of the repo asked about.
-struct Worktree<'c> {
-    root: PathBuf,
-    /// The repo's name as its checkout gives it.
-    repo: String,
-    config: &'c Config,
-}
-
-impl<'c> Worktree<'c> {
-    /// The worktree of `asked` the gate is run in; else the line to refuse with.
-    fn of(asked: &str, environment: &Environment, config: &'c Config) -> Result<Worktree<'c>, String> {
-        let place = Machine::new(environment, &TestSeams::default())
-            .place()
-            .map_err(|why| format!("remote: cannot find the git worktree: {}", escaped(&why)))?;
-        place
-            .map(|place| (repo_name(&place.checkout), place.root))
-            .filter(|(repo, _)| repo.eq_ignore_ascii_case(asked))
-            .map(|(repo, root)| Worktree {
-                root: PathBuf::from(root.replace('/', r"\")),
-                repo,
-                config,
-            })
-            .ok_or_else(|| format!("remote: run this in a worktree of {}", escaped(asked)))
-    }
-
-    /// The declaration a run here reads now.
-    fn read(&self) -> Found {
-        route::read_declaration(&self.root, &self.repo, Some(self.config), ROUTING_NAME)
-    }
-
-    /// Where the declaration goes: over the one `source` names when one was `found`, else into the repo's declarations
-    /// folder when it has one, else into the worktree. The line to refuse with when that folder cannot be used.
-    fn target(&self, found: bool, source: &Source) -> Result<Target, String> {
-        let unusable = |why: &str| format!("remote: declarations for {} not usable: {}; nothing written", self.repo, escaped(why));
-        let outside = match &source.origin {
-            route::Origin::Declarations(path) => Some(path.clone()),
-            route::Origin::Repo if found => None,
-            route::Origin::Repo => {
-                if let Some(why) = route::judge_declarations(&self.repo, Some(self.config)) {
-                    return Err(unusable(&why));
-                }
-                let folder = self.config.declarations_folder(&self.repo).map_err(unusable)?;
-                folder.map(|folder| Path::new(folder).join(ROUTING_NAME))
-            }
-        };
-        Ok(match outside {
-            Some(path) => Target {
-                said: escaped(&path.to_string_lossy()),
-                path,
-                in_worktree: false,
-            },
-            None => Target {
-                path: self.root.join(".gate").join(ROUTING_NAME),
-                said: format!(".gate/{ROUTING_NAME}"),
-                in_worktree: true,
-            },
-        })
     }
 }
 
@@ -354,7 +246,8 @@ mod tests {
             lines,
             [
                 "remote: changed while editing; nothing written",
-                "remote: .gate/routing.toml is written but not read until remote.json lets it; run this again",
+                "remote: .gate/routing.toml is written, and not read until remote.json lets it; run this again, and make the two equal \
+                 first if it says they differ",
             ]
         );
         assert!(root.join(".gate").join("routing.toml").exists(), "the file is written");

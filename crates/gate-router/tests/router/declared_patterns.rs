@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gate_router::desktop::read_desktop;
-use gate_router::routing_file::{read_lists, shadowing_patterns};
+use gate_router::routing_file::read_lists;
 use gate_router::{
     BuilderOs, Config, Edit, EditVerb, Inputs, LaterCandidate, LocalReason, PinRefusal, RemoteRun, Route, config_at, decide, edit_remote_json,
     later_run, later_stage_run, pattern_and_list_for, target,
@@ -543,20 +543,6 @@ fn a_match_names_the_list_that_holds_its_pattern() {
         of("x", "patterns.macos of .gate/routing.toml")
     );
     assert_eq!(listed("", "cargo build"), of("cargo build*", "repos.yaat"));
-}
-
-#[test]
-fn the_file_s_patterns_shadow_the_lists_of_the_system_they_are_declared_for() {
-    let shadow = |os: BuilderOs, repo: &str, facts: &FakeFacts| {
-        let config = facts.config.clone().expect("usable").expect("there is one");
-        shadowing_patterns(os, repo, &config, &place_at(""), facts)
-    };
-    let declared = consented(PC, Some(WINDOWS));
-    assert_eq!(shadow(BuilderOs::Windows, "YAAT", &declared).as_deref(), Some(".gate/routing.toml"));
-    assert_eq!(shadow(BuilderOs::Macos, "yaat", &declared), None, "no list for that system");
-    assert_eq!(shadow(BuilderOs::Windows, "other", &declared), None, "another repo");
-    let inputs = gate(r#""inputs""#, PC, Some(WINDOWS));
-    assert_eq!(shadow(BuilderOs::Windows, "yaat", &inputs), None, "no consent");
 }
 
 /// Another worktree of `yaat`, as a command spells it and as its root is read.

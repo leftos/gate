@@ -2,7 +2,7 @@
 //! every entry the repo's own file replaces.
 
 use gate_router::routing_file::ListKind;
-use gate_router::{BuilderOs, Config, HeldKey, remote_keys, remove_repo_lists};
+use gate_router::{BuilderOs, Config, ListKey, remote_keys, remove_repo_lists};
 
 /// A file indented with tabs that holds every kind for `gate`, `builders` entries with lists of their own, and another
 /// repo's entries.
@@ -179,7 +179,7 @@ fn a_byte_order_mark_and_crlf_are_kept() {
 }
 
 /// The names of the keys, as the lines name them.
-fn names(keys: &[HeldKey]) -> Vec<&'static str> {
+fn names(keys: &[ListKey]) -> Vec<&'static str> {
     keys.iter().map(|key| key.name()).collect()
 }
 
@@ -202,7 +202,7 @@ fn the_keys_held_are_the_ones_a_move_would_write() {
     );
     assert_eq!(
         keys.last(),
-        Some(&HeldKey {
+        Some(&ListKey {
             kind: ListKind::Patterns,
             os: Some(BuilderOs::Windows),
         })

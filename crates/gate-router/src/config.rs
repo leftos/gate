@@ -281,13 +281,6 @@ impl Config {
         })
     }
 
-    /// Whether the worktree's own file gives the Windows builders their patterns for `repo`, in a decision about it.
-    pub(crate) fn declares_windows_patterns(&self, repo: &str) -> bool {
-        self.governing
-            .as_ref()
-            .is_some_and(|governing| governing.patterns(BuilderOs::Windows, repo).is_some())
-    }
-
     /// A copy of this file as a decision about the worktree `governing` speaks for sees it.
     pub(crate) fn governed_by(&self, governing: Governing) -> Config {
         Config {

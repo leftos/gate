@@ -13,7 +13,7 @@ use crate::edit::EditRefusal;
 use crate::escape::escaped;
 use crate::like::eq_ignoring_case;
 use crate::list::table_of;
-use crate::routing_file::{ListKind, patterns_key, read_lists};
+use crate::routing_file::{DeclaredLists, ListKind, patterns_key, read_lists};
 
 /// The text a new file starts with.
 const HEADER: &str = "# What gate routes for this repo, and what a routed run sends and brings back.\n\n";
@@ -36,20 +36,26 @@ impl fmt::Display for MovedValue {
     }
 }
 
-/// A key of the repo's own file that the PC's routing file has a value for.
+/// A key of the repo's own file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeldKey {
+pub struct ListKey {
     /// The kind of the key.
     pub kind: ListKind,
     /// The system of a key of the `patterns` table; `None` for a root key.
     pub os: Option<BuilderOs>,
 }
 
-impl HeldKey {
+impl ListKey {
     /// The key as the lines name it: `outputs`, `patterns.windows`.
     #[must_use]
     pub fn name(self) -> &'static str {
         self.os.map_or(self.kind.name(), patterns_key)
+    }
+
+    /// Whether a file that declares `lists` has the key.
+    #[must_use]
+    pub fn declared_in(self, lists: &DeclaredLists) -> bool {
+        self.os.map_or_else(|| lists.has(self.kind), |os| lists.patterns.of(os).is_some())
     }
 }
 
@@ -120,24 +126,18 @@ impl fmt::Display for MoveRefusal {
 }
 
 /// What the PC's routing file has for one key of the repo's file.
-enum Held {
+pub(crate) enum Held {
     List(Vec<String>),
     True,
 }
 
 /// One key of the repo's file with what the PC's routing file has for it.
-struct Key {
-    kind: ListKind,
-    /// The system of a key of the `patterns` table; `None` for a root key.
-    os: Option<BuilderOs>,
-    held: Held,
+pub(crate) struct Key {
+    pub(crate) key: ListKey,
+    pub(crate) held: Held,
 }
 
 impl Key {
-    fn name(&self) -> &'static str {
-        self.os.map_or(self.kind.name(), patterns_key)
-    }
-
     fn value(&self) -> MovedValue {
         match &self.held {
             Held::List(entries) => MovedValue::Entries(entries.len()),
@@ -147,8 +147,8 @@ impl Key {
 
     /// Whether the file whose table is `declared` has this key with the same value; `None` when it lacks it.
     fn declared_same(&self, declared: &toml::Table) -> Option<bool> {
-        let value = declared.get(self.kind.name())?;
-        let value = self.os.map_or(Some(value), |os| value.get(system(os)))?;
+        let value = declared.get(self.key.kind.name())?;
+        let value = self.key.os.map_or(Some(value), |os| value.get(system(os)))?;
         Some(match &self.held {
             Held::True => value.as_bool() == Some(true),
             Held::List(entries) => value
@@ -175,7 +175,7 @@ impl Key {
 }
 
 /// The key of `patterns` for the builders that run `os`.
-fn system(os: BuilderOs) -> &'static str {
+pub(crate) fn system(os: BuilderOs) -> &'static str {
     match os {
         BuilderOs::Windows => "windows",
         BuilderOs::Macos => "macos",
@@ -199,24 +199,24 @@ pub fn move_lists(remote_json: &str, repo: &str, own: Option<&[u8]>) -> Result<M
     for key in &held {
         let same = key.declared_same(&declared);
         match same {
-            Some(false) => return Err(MoveRefusal::Declared(key.name())),
+            Some(false) => return Err(MoveRefusal::Declared(key.key.name())),
             Some(true) => {}
             None => missing.push(key),
         }
         keys.push(MovedKey {
-            name: key.name(),
+            name: key.key.name(),
             value: key.value(),
             present: same.is_some(),
         });
     }
     let text = if missing.is_empty() { None } else { Some(written(own, &missing)?) };
-    let has = |kind: &ListKind| held.iter().any(|key| key.kind == *kind);
+    let has = |kind: &ListKind| held.iter().any(|held| held.key.kind == *kind);
     let kinds = ListKind::ALL.into_iter().filter(has).collect();
     Ok(Moved { text, keys, kinds })
 }
 
 /// The table of the file whose bytes are `own`, or its first problem, [`read_lists`]'s included.
-fn declared_table(own: &[u8]) -> Result<toml::Table, String> {
+pub(crate) fn declared_table(own: &[u8]) -> Result<toml::Table, String> {
     read_lists(own)?;
     table_of(own)
 }
@@ -227,15 +227,12 @@ fn declared_table(own: &[u8]) -> Result<toml::Table, String> {
 /// # Errors
 ///
 /// [`MoveRefusal`]: a routing file that cannot be read or holds comments, or a section of it that cannot be used.
-pub fn remote_keys(remote_json: &str, repo: &str) -> Result<Vec<HeldKey>, MoveRefusal> {
+pub fn remote_keys(remote_json: &str, repo: &str) -> Result<Vec<ListKey>, MoveRefusal> {
     let (file, config) = parsed(remote_json)?;
-    let mut keys: Vec<HeldKey> = root_keys(&file, &config, repo)?
-        .iter()
-        .map(|key| HeldKey { kind: key.kind, os: key.os })
-        .collect();
+    let mut keys: Vec<ListKey> = root_keys(&file, &config, repo)?.iter().map(|held| held.key).collect();
     for os in [BuilderOs::Windows, BuilderOs::Macos] {
         if !matches!(patterns_for(&file, &config, os, repo), Ok(None)) {
-            keys.push(HeldKey {
+            keys.push(ListKey {
                 kind: ListKind::Patterns,
                 os: Some(os),
             });
@@ -259,7 +256,10 @@ fn root_keys(file: &Value, config: &Config, repo: &str) -> Result<Vec<Key>, Move
     let mut keys = Vec::new();
     for kind in ListKind::ALL {
         let held = held_at_root(file, config, kind, repo).map_err(unusable)?;
-        keys.extend(held.map(|held| Key { kind, os: None, held }));
+        keys.extend(held.map(|held| Key {
+            key: ListKey { kind, os: None },
+            held,
+        }));
     }
     Ok(keys)
 }
@@ -272,8 +272,10 @@ fn held_keys(remote_json: &str, repo: &str) -> Result<Vec<Key>, MoveRefusal> {
     for os in [BuilderOs::Windows, BuilderOs::Macos] {
         let list = patterns_for(&file, &config, os, repo)?;
         keys.extend(list.map(|entries| Key {
-            kind: ListKind::Patterns,
-            os: Some(os),
+            key: ListKey {
+                kind: ListKind::Patterns,
+                os: Some(os),
+            },
             held: Held::List(entries),
         }));
     }
@@ -337,20 +339,25 @@ fn lookup<'v>(scope: &'v Value, name: &str) -> Option<&'v Value> {
     Some(value)
 }
 
-/// The text of `own`, or of a new file, with the keys `missing` added, its byte order mark and its line ends kept.
-fn written(own: Option<&[u8]>, missing: &[&Key]) -> Result<String, MoveRefusal> {
+/// The text of `own`, or of a new file, with the keys `missing` added.
+pub(crate) fn written(own: Option<&[u8]>, missing: &[&Key]) -> Result<String, MoveRefusal> {
+    rewritten(own, |body| {
+        let mut document: DocumentMut = body.parse().map_err(|error: toml_edit::TomlError| error.message().to_owned())?;
+        add_keys(&mut document, missing);
+        Ok(document.to_string())
+    })
+}
+
+/// The text of `own`, or of a new file, as `edit` rewrites it, its byte order mark and its line ends kept: `edit` is handed
+/// the text with neither, and answers with the file's problem when it cannot read it.
+pub(crate) fn rewritten(own: Option<&[u8]>, edit: impl FnOnce(&str) -> Result<String, String>) -> Result<String, MoveRefusal> {
     let whole = own
         .map_or(Ok(HEADER), std::str::from_utf8)
         .map_err(|error| MoveRefusal::OwnFile(error.to_string()))?;
     let (bom, body) = whole.strip_prefix('\u{feff}').map_or(("", whole), |body| ("\u{feff}", body));
     // The writer ends its lines in LF alone, so a file in CRLF is edited in LF and turned back.
     let crlf = body.contains("\r\n");
-    let mut document: DocumentMut = body
-        .replace("\r\n", "\n")
-        .parse()
-        .map_err(|error: toml_edit::TomlError| MoveRefusal::OwnFile(error.message().to_owned()))?;
-    add_keys(&mut document, missing);
-    let edited = document.to_string();
+    let edited = edit(&body.replace("\r\n", "\n")).map_err(MoveRefusal::OwnFile)?;
     let edited = if crlf { edited.replace('\n', "\r\n") } else { edited };
     let text = format!("{bom}{edited}");
     read_lists(text.as_bytes()).map_err(MoveRefusal::Result)?;
@@ -360,12 +367,12 @@ fn written(own: Option<&[u8]>, missing: &[&Key]) -> Result<String, MoveRefusal> 
 /// Adds `missing` to `document`: the root keys after the ones it has, and the lists of `patterns` at the end of that
 /// table, made when it has none.
 fn add_keys(document: &mut DocumentMut, missing: &[&Key]) {
-    let (roots, patterns): (Vec<&Key>, Vec<&Key>) = missing.iter().partition(|key| key.os.is_none());
+    let (roots, patterns): (Vec<&Key>, Vec<&Key>) = missing.iter().partition(|key| key.key.os.is_none());
     let mut head = take_head(document, !roots.is_empty());
     for key in roots {
-        document.insert(key.name(), key.item());
+        document.insert(key.key.name(), key.item());
         if let Some(head) = head.take()
-            && let Some(mut added) = document.key_mut(key.name())
+            && let Some(mut added) = document.key_mut(key.key.name())
         {
             added.leaf_decor_mut().set_prefix(head);
         }
@@ -378,7 +385,7 @@ fn add_keys(document: &mut DocumentMut, missing: &[&Key]) {
     }
     let table = document.get_mut(table_name).and_then(Item::as_table_like_mut);
     if let Some(table) = table {
-        for (os, key) in patterns.iter().filter_map(|key| Some((key.os?, key))) {
+        for (os, key) in patterns.iter().filter_map(|key| Some((key.key.os?, key))) {
             table.insert(system(os), key.item());
         }
     }

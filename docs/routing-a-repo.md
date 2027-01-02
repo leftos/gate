@@ -88,7 +88,7 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 2. Set the builder up ([Builder setup](#builder-setup)). A session installs what a routed repo needs, at the repo's pinned version, and changes the builder's configuration (PATH, ACLs, environment) directly over ssh.
 
    A change to the builder's toolchains, tools, work root or git config is also made in `tools/builder/install-toolchains.ps1` in the same item, so a new builder gets the same setup. A change to the machine's provisioning goes to claude-config as a repo inbox note with what changed and the exact commands. Run `gate check --builder <alias>` from the repo (the builder's `remote.json` host).
-3. Add the repo's patterns with `gate remote add repos <repo> <pattern>...`, plus `outputs`, `failureOutputs`, `noOutputs`, `onlyReports`, `inputs`, `siblings`, `desktop` and `desktopSession` entries the same way where the repo needs them ([design.md, `gate remote`](design.md#gate-remote)).
+3. Add the repo's patterns with `gate remote add repos <repo> <pattern>...`, plus `outputs`, `failureOutputs`, `noOutputs`, `onlyReports`, `inputs`, `siblings`, `desktop` and `desktopSession` entries the same way where the repo needs them ([design.md, `gate remote`](design.md#gate-remote)). For a repo with its own `.gate/routing.toml` (below), the same command for a list that file may declare, run in a worktree of the repo, edits the file, which is then committed.
 
 
 

@@ -67,7 +67,7 @@ Those rewrites come with the sync-back (`gate: syncing back from <builder>`), ne
 
 A file a command writes under an ignored folder, such as `--out .tmp/report.txt`, comes back only once a glob names it: `gate remote add outputs <repo> '.tmp/report.txt'` for a passing run, `gate remote add failureOutputs <repo> '<glob>'` for a failed one.
 
-A repo with no `outputs` list brings back `**/bin/**` and `**/.godot/mono/temp/bin/**` (a cargo command its built exes, dlls and pdbs) and loses those defaults once it has a list, so its first `add` names the ones it needs too. `jq '.outputs["<repo>"]' "$LOCALAPPDATA/gate/remote.json"` shows the list, `null` meaning the defaults. Where the repo's own `.gate/routing.toml` gives the list, edit that file instead.
+A repo with no `outputs` list brings back `**/bin/**` and `**/.godot/mono/temp/bin/**` (a cargo command its built exes, dlls and pdbs) and loses those defaults once it has a list, so its first `add` names the ones it needs too. `jq '.outputs["<repo>"]' "$LOCALAPPDATA/gate/remote.json"` shows the list, `null` meaning the defaults. Where the repo's own `.gate/routing.toml` gives the list, the same `add`, run in a worktree of the repo, edits that file, which you then commit.
 
 A `--local` run, a `--slot critical` run and an `--alone` run each need `--reason "<why>"`, a free-text reason that gate records; `--reason` is accepted on any run. Every `--local` run is journalled with its reason. A missing or blank reason exits 2 with nothing queued: `gate: --local needs --reason "<why>"`, `gate: --slot critical needs --reason "<why>"`, `gate: --local and --slot critical need --reason "<why>"` or `gate: --reason must not be empty`.
 
@@ -84,12 +84,11 @@ gate: refused: this command usually takes about <time> here, and no pattern of r
 gate: refused: this command is new here and asks for a timeout of <n> s, and no pattern of remote.json sends it to a builder; if it is short, pass --timeout 120 or less; else <how>
 ```
 
-`<how>` reads `make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) and add its pattern with: gate remote add repos <repo> "<pattern>"; or, if only this PC can run it, pass --local --reason "<why>"`. For a repo whose `repoRouting` names `patterns`, in a worktree whose own `.gate/routing.toml` declares `patterns.windows`, it says `and add its pattern to patterns in .gate/routing.toml` instead of naming `gate remote add`.
-
+`<how>` reads `make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) and add its pattern with: gate remote add repos <repo> "<pattern>"; or, if only this PC can run it, pass --local --reason "<why>"`.
 Take the first of these that fits:
 
 1. **It is short.** Pass `--timeout 120` or less (with `auto:<seconds>`, the floor counts). This helps only a command with no passing run here; one whose usual time is over 60 s is not short.
-2. **It can run on a builder.** Put it in a tracked script, or one in `.tmp/routed/<name>/`, that uses only paths inside the worktree, add its pattern where the refusal says (the `gate remote add` line, or `patterns` in `.gate/routing.toml`), and run it again.
+2. **It can run on a builder.** Put it in a tracked script, or one in `.tmp/routed/<name>/`, that uses only paths inside the worktree, add its pattern with the refusal's `gate remote add` line, and run it again. For a repo whose patterns are in its `.gate/routing.toml`, that line, run in a worktree of it, edits the file, which you then commit.
 3. **Only this PC can run it.** Pass `--local --reason "<why>"` with the real reason. A command that always has to stay here goes in the repo's `.gate/local.toml`, which also keeps it from being refused.
 
 [design.md, Routing](https://github.com/leftos/gate/blob/main/docs/design.md#routing) lists the runs that are never refused.

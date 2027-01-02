@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use gate_router::routing_file::{DeclaredLists, ROUTING_NAME, read_lists};
-use gate_router::{Config, HeldKey, escaped, remote_keys, remove_repo_lists};
+use gate_router::{Config, ListKey, escaped, remote_keys, remove_repo_lists};
 use jiff::Timestamp;
 
 use crate::console::Console;
@@ -61,7 +61,7 @@ pub(crate) fn finish(asked: &Finishing<'_>, dry_run: bool, console: &mut Console
 
 impl Finishing<'_> {
     /// Refuses when `repoRouting` does not let the repo's own file declare the kind of one of `keys`.
-    fn consented(&self, keys: &[HeldKey]) -> Result<(), String> {
+    fn consented(&self, keys: &[ListKey]) -> Result<(), String> {
         let kinds = self
             .config
             .repo_kinds(self.repo)
@@ -79,7 +79,7 @@ impl Finishing<'_> {
     }
 
     /// Refuses, naming each, when a live worktree of the repo lacks one of `keys`.
-    fn every_worktree_has(&self, keys: &[HeldKey]) -> Result<(), Vec<String>> {
+    fn every_worktree_has(&self, keys: &[ListKey]) -> Result<(), Vec<String>> {
         let refused = |why: String| vec![format!("remote: {why}; nothing written")];
         let git = Git::find(self.root).map_err(refused)?;
         let roots = self.live_worktrees(&git).map_err(refused)?;
@@ -106,7 +106,7 @@ impl Finishing<'_> {
 
     /// The line naming what the worktree at `root` lacks of `keys`, read as a run there reads it and then, for a file of
     /// its own, as its `HEAD` has it; `None` when nothing.
-    fn lacking(&self, git: &Git, root: &str, keys: &[HeldKey]) -> Option<String> {
+    fn lacking(&self, git: &Git, root: &str, keys: &[ListKey]) -> Option<String> {
         let (read, source) = route::read_declaration(Path::new(root), self.repo, Some(self.config), ROUTING_NAME);
         let lists = read.and_then(|bytes| bytes.map_or_else(|| Ok(DeclaredLists::default()), |bytes| read_lists(&bytes)));
         let shown = escaped(root);
@@ -127,7 +127,7 @@ impl Finishing<'_> {
 
 /// What the file committed in the `HEAD` of the worktree at `root` lacks of `keys`, as the end of that worktree's line;
 /// `None` when nothing.
-fn uncommitted(git: &Git, root: &Path, keys: &[HeldKey]) -> Option<String> {
+fn uncommitted(git: &Git, root: &Path, keys: &[ListKey]) -> Option<String> {
     let lists = match committed(git, root) {
         Ok(bytes) => bytes.map_or_else(|| Ok(DeclaredLists::default()), |bytes| read_lists(&bytes)),
         Err(why) => return Some(format!(": {why}")),
@@ -178,14 +178,9 @@ fn git_in(git: &Git, root: &Path, args: &[&str]) -> Result<Vec<u8>, Fault> {
 }
 
 /// The names of the `keys` the file that declares `lists` does not have, joined; `None` when it has each.
-fn lacked(lists: &DeclaredLists, keys: &[HeldKey]) -> Option<String> {
-    let lacked: Vec<&str> = keys.iter().filter(|key| !has(lists, **key)).map(|key| key.name()).collect();
+fn lacked(lists: &DeclaredLists, keys: &[ListKey]) -> Option<String> {
+    let lacked: Vec<&str> = keys.iter().filter(|key| !key.declared_in(lists)).map(|key| key.name()).collect();
     (!lacked.is_empty()).then(|| lacked.join(", "))
-}
-
-/// Whether the file that declares `lists` has `key`.
-fn has(lists: &DeclaredLists, key: HeldKey) -> bool {
-    key.os.map_or_else(|| lists.has(key.kind), |os| lists.patterns.of(os).is_some())
 }
 
 /// The roots `git worktree list --porcelain` names in `porcelain`, spelled with `\`, but the bare and the prunable ones.

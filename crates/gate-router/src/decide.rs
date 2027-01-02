@@ -390,9 +390,8 @@ pub trait Facts {
     /// for `why`: its worktree could not be opened or settled for its builder.
     fn stage_kept_here(&self, why: &str);
 
-    /// Told the words a command's patterns were asked about, joined as they were matched, whether one matched, and whether
-    /// the worktree's own routing declaration gave the Windows builders their patterns (`own_list`).
-    fn matched_against(&self, sent: &str, matched: bool, own_list: bool);
+    /// Told the words a command's patterns were asked about, joined as they were matched, and whether one matched.
+    fn matched_against(&self, sent: &str, matched: bool);
 
     /// What the snapshot sends of the gate's folder ([`FolderSends`]): a file, tracked or untracked and not ignored, or
     /// nothing, the folder itself gitignored or not. Asked only below the root.
@@ -754,25 +753,20 @@ pub enum PinRefusal {
     /// locked or a session one.
     CriticalDesktop,
     /// A run no pattern of its repo `repo` matches, whose command usually takes too long here: `usual_tenths` whole
-    /// tenths of a second ([`balance::tenths`]); `declares` is whether the worktree's own file declares
-    /// `patterns.windows` under the repo's consent ([`Facts::matched_against`]).
-    LongUnmatched { repo: String, declares: bool, usual_tenths: u64 },
+    /// tenths of a second ([`balance::tenths`]).
+    LongUnmatched { repo: String, usual_tenths: u64 },
     /// A run no pattern of its repo `repo` matches, whose command has no passing run on record here and asks for too long
-    /// a timeout: `timeout` seconds, an auto ceiling's floor; `declares` as for [`PinRefusal::LongUnmatched`].
-    NewUnmatched { repo: String, declares: bool, timeout: u64 },
+    /// a timeout: `timeout` seconds, an auto ceiling's floor.
+    NewUnmatched { repo: String, timeout: u64 },
 }
 
 /// How a run refused as too long to run here goes on, for a command of `repo`: made to run on a builder, or kept here
-/// with a reason. Its pattern goes in the worktree's own file when that `declares` them.
-fn how_to_go_on(repo: &str, declares: bool) -> String {
-    let add = if declares {
-        "to patterns in .gate/routing.toml".to_owned()
-    } else {
-        format!("with: gate remote add repos {} \"<pattern>\"", escaped(repo))
-    };
+/// with a reason.
+fn how_to_go_on(repo: &str) -> String {
     format!(
         "make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) \
-         and add its pattern {add}; or, if only this PC can run it, pass --local --reason \"<why>\""
+         and add its pattern with: gate remote add repos {} \"<pattern>\"; or, if only this PC can run it, pass --local --reason \"<why>\"",
+        escaped(repo)
     )
 }
 
@@ -862,19 +856,15 @@ impl PinRefusal {
             Self::CriticalDesktop => "gate: not routed: this command matches a desktop pattern of .gate/desktop.toml; a critical run takes a \
                  hidden desktop only, so give --desktop hidden"
                 .to_owned(),
-            Self::LongUnmatched {
-                repo,
-                declares,
-                usual_tenths,
-            } => format!(
+            Self::LongUnmatched { repo, usual_tenths } => format!(
                 "gate: refused: this command usually takes about {} here, and no pattern of remote.json sends it to a builder; {}",
                 balance::span_text(balance::from_tenths(*usual_tenths)),
-                how_to_go_on(repo, *declares)
+                how_to_go_on(repo)
             ),
-            Self::NewUnmatched { repo, declares, timeout } => format!(
+            Self::NewUnmatched { repo, timeout } => format!(
                 "gate: refused: this command is new here and asks for a timeout of {timeout} s, and no pattern of remote.json \
                  sends it to a builder; if it is short, pass --timeout 120 or less; else {}",
-                how_to_go_on(repo, *declares)
+                how_to_go_on(repo)
             ),
         }
     }
@@ -2506,11 +2496,7 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
         .map_err(|unopened| unopened_unrouted(unopened, config, inputs, facts))?;
     let config = &*view;
     let matching = matching(config, &opened.repo, &sent.words);
-    facts.matched_against(
-        &sent.words.join(" "),
-        !matching.is_empty(),
-        config.declares_windows_patterns(&opened.repo),
-    );
+    facts.matched_against(&sent.words.join(" "), !matching.is_empty());
     if matching.is_empty() {
         let unmatched = Unmatched {
             opened: &opened,
@@ -3679,7 +3665,7 @@ fn picked_by_os(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result
     critical_listed(config, inputs, &opened.repo, &sent.words)?;
     let mut of_os = matching(config, &opened.repo, &sent.words);
     of_os.retain(|(builder, _)| builder.os == os);
-    facts.matched_against(&sent.words.join(" "), !of_os.is_empty(), config.declares_windows_patterns(&opened.repo));
+    facts.matched_against(&sent.words.join(" "), !of_os.is_empty());
     if of_os.is_empty() {
         return Err(no_candidate());
     }
@@ -5996,7 +5982,6 @@ mod tests {
         let known = |usual_tenths: u64| {
             PinRefusal::LongUnmatched {
                 repo: "my-repo".to_owned(),
-                declares: false,
                 usual_tenths,
             }
             .line()
@@ -6009,7 +5994,6 @@ mod tests {
         }
         let new = PinRefusal::NewUnmatched {
             repo: "my-repo".to_owned(),
-            declares: false,
             timeout: 3600,
         };
         assert_eq!(
@@ -6019,13 +6003,6 @@ mod tests {
                  to a builder; if it is short, pass --timeout 120 or less; else {how}"
             )
         );
-        let declaring = PinRefusal::LongUnmatched {
-            repo: "my-repo".to_owned(),
-            declares: true,
-            usual_tenths: 610,
-        };
-        let (with, own) = ("with: gate remote add repos my-repo \"<pattern>\"", "to patterns in .gate/routing.toml");
-        assert_eq!(declaring.line(), known(610).replace(with, own), "the repo's own file may declare it");
     }
 
     #[test]

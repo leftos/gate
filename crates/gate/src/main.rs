@@ -54,6 +54,7 @@ mod prune_stamp;
 mod push;
 mod remote;
 mod remote_cmd;
+mod remote_file;
 mod remote_finish;
 mod remote_move;
 mod request_json;

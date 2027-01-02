@@ -1,10 +1,10 @@
 //! The repo's own routing declaration, `.gate/routing.toml`: the glob lists it declares and the problems it can have, and
 //! what the decision makes of it under `remote.json`'s consent.
 
-use gate_router::routing_file::{DeclaredFile, DeclaredLists, Kinds, ListKind, read_lists, reads_whole, shadowing_file};
+use gate_router::routing_file::{DeclaredFile, DeclaredLists, Kinds, ListKind, read_lists, reads_whole};
 use gate_router::{
-    BuilderOs, CARGO_OUTPUTS, CARRIED_INPUT, Config, DECLARED_NO_OUTPUTS_LINE, Declared, Facts, Inputs, LocalReason, PinRefusal, RemoteRun, Route,
-    decide, later_run,
+    BuilderOs, CARGO_OUTPUTS, CARRIED_INPUT, Config, DECLARED_NO_OUTPUTS_LINE, Declared, Inputs, LocalReason, PinRefusal, RemoteRun, Route, decide,
+    later_run,
 };
 
 use crate::support::{FakeFacts, ROOT, heavy, sibling_root, words};
@@ -337,28 +337,6 @@ fn a_run_names_the_file_each_tree_s_list_came_from() {
         let run = run(&pair_facts(extra, &files));
         let named = (run.inputs_file.as_deref(), run.siblings[0].inputs_file.as_deref());
         assert_eq!(named, expected, "{case}");
-    }
-}
-
-#[test]
-fn a_routing_declaration_shadows_the_pc_s_list_only_where_it_governs() {
-    let list: Read<'_> = Ok(Some(&["own/**"]));
-    let own = Some(".gate/routing.toml");
-    for (case, repo, extra, file, expected) in [
-        ("its own repo", "yaat", YAAT, Some(list), own),
-        ("another letter case", "YAAT", YAAT, Some(list), own),
-        ("an empty list", "yaat", YAAT, Some(Ok(Some(&[][..]))), own),
-        ("another repo", "b", BOTH, Some(list), None),
-        ("no consent", "yaat", B, Some(list), None),
-        ("no file", "yaat", YAAT, None, None),
-        ("no inputs key", "yaat", YAAT, Some(Ok(None)), None),
-        ("a problem", "yaat", YAAT, Some(Err("bad")), None),
-    ] {
-        let files: Vec<(&str, Read<'_>)> = file.into_iter().map(|read| (ROOT, read)).collect();
-        let facts = facts(extra, &files);
-        let place = facts.place().expect("the place reads").expect("there is a worktree");
-        let shadow = shadowing_file(ListKind::Inputs, repo, &config(extra), &place, &facts);
-        assert_eq!(shadow.as_deref(), expected, "{case}");
     }
 }
 
@@ -757,18 +735,14 @@ const RULES: [(&str, &str, &str); 3] = [
 ];
 
 #[test]
-fn each_rule_a_routing_file_sets_reads_alone_and_empty_and_shadows_the_pc_s_under_its_own_consent() {
+fn each_rule_a_routing_file_sets_reads_alone_and_empty() {
     for (name, value, empty) in RULES {
         let kind = ListKind::named(name).expect("the key is a kind");
         for value in [value, empty] {
             let text = format!("{name} = {value}\n");
-            for (consented, expected) in [(name, Some(".gate/routing.toml")), ("outputs", None)] {
-                let extra = consent(&format!(r#"["{consented}"]"#));
-                let facts = ruled(&extra, &text);
-                let place = facts.place().expect("the place reads").expect("there is a worktree");
-                let shadow = |kind| shadowing_file(kind, "yaat", &config(&extra), &place, &facts);
-                assert_eq!(shadow(kind).as_deref(), expected, "{text}: {consented}");
-                assert_eq!(shadow(ListKind::Outputs), None, "{text}: no other key");
+            let lists = read_lists(text.as_bytes()).expect("the file reads");
+            for other in ListKind::ALL {
+                assert_eq!(lists.has(other), other == kind, "{text}: {}", other.name());
             }
         }
     }

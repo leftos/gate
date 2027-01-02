@@ -157,12 +157,11 @@ impl Placed {
     }
 }
 
-/// The words a command's patterns were asked about, as they were matched, whether one matched, and whether the
-/// worktree's own file gave the Windows builders their patterns ([`Facts::matched_against`]).
+/// The words a command's patterns were asked about, as they were matched, and whether one matched
+/// ([`Facts::matched_against`]).
 pub(crate) struct Sent {
     pub(crate) text: String,
     pub(crate) matched: bool,
-    pub(crate) own_list: bool,
 }
 
 /// Where a run's command runs ([`route`]), what the decision learnt of the gate's place in its git worktree, the hash of
@@ -441,17 +440,15 @@ fn long_unmatched(request: &RunRequest, decision: &Decision, heavy_dropped: &Hea
     let place = machine.found.borrow().place().cloned()?;
     machine.config.borrow().as_ref()?;
     let repo = repo_name(&place.checkout);
-    let declares = machine.sent.borrow().as_ref().is_some_and(|sent| sent.own_list);
     let timeout = request.timeout.floor();
     let mut said = Vec::new();
     let dropped = heavy_dropped(&place, &mut said);
     let refusal = match reader.local_usual(&place, dropped.as_deref()) {
         LocalUsual::Usual(seconds) if seconds > LONG_USUAL_SECONDS => PinRefusal::LongUnmatched {
             repo,
-            declares,
             usual_tenths: tenths(seconds),
         },
-        LocalUsual::New if timeout > LONG_NEW_TIMEOUT => PinRefusal::NewUnmatched { repo, declares, timeout },
+        LocalUsual::New if timeout > LONG_NEW_TIMEOUT => PinRefusal::NewUnmatched { repo, timeout },
         LocalUsual::Usual(_) | LocalUsual::New | LocalUsual::Unknown => return None,
     };
     if machine.declarations_unusable(&place) || decision.inputs(slot(request.slot)).declared_local(&place, machine) {
@@ -2397,11 +2394,10 @@ impl Facts for Machine<'_> {
         self.notes.borrow_mut().push(format!("gate: the commit's hooks run here: {why}"));
     }
 
-    fn matched_against(&self, sent: &str, matched: bool, own_list: bool) {
+    fn matched_against(&self, sent: &str, matched: bool) {
         self.sent.replace(Some(Sent {
             text: sent.to_owned(),
             matched,
-            own_list,
         }));
     }
 
@@ -5386,7 +5382,6 @@ mod tests {
         Sent {
             text: "dotnet build".to_owned(),
             matched,
-            own_list: false,
         }
     }
 
@@ -5468,7 +5463,6 @@ mod tests {
             (
                 PinRefusal::LongUnmatched {
                     repo: "r".to_owned(),
-                    declares: false,
                     usual_tenths: 610,
                 },
                 "long, no pattern",
@@ -5476,7 +5470,6 @@ mod tests {
             (
                 PinRefusal::NewUnmatched {
                     repo: "r".to_owned(),
-                    declares: false,
                     timeout: 121,
                 },
                 "long, no pattern",

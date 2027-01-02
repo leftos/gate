@@ -38,7 +38,7 @@ A `--help` or `-h` before the `--` of a `run`, `stop-tree`, `cutover`, `push`, `
 | `gate drain` | Raise a barrier on a builder and wait until no routed run is going there, so it can be redeployed; `--lift` lifts it, `--status` reports ([`gate drain`](#gate-drain)). |
 | `gate desktop hold` | Hold a Windows builder's desktop lock for an agent driving apps on its console desktop, so locked desktop runs wait for it, until the gate ends or its ceiling passes ([`gate desktop hold`](#gate-desktop-hold)). |
 | `gate prune --builders` | Mark the worktree records whose worktree is gone, and prune the work folder of each one that has been gone an hour on every builder `remote.json` lists, then remove what this PC keeps of the key ([`gate prune`](#gate-prune)). |
-| `gate remote` | Add or remove entries (patterns, names, folder globs or kinds) in one list of `remote.json`, keeping the rest of the file as it is, ask which pattern of a repo matches a text with `match`, or write a repo's `.gate/routing.toml` from it with `move` ([`gate remote`](#gate-remote)). |
+| `gate remote` | Add or remove entries (patterns, names, folder globs or kinds) in one list of `remote.json` or of a repo's `.gate/routing.toml`, keeping the rest of the file as it is, ask which pattern of a repo matches a text with `match`, or write a repo's `.gate/routing.toml` from it with `move` ([`gate remote`](#gate-remote)). |
 | `gate check` | Say what this PC lacks for the repo in the current folder, and how to install it. |
 | `gate burn` | Spin the CPU for a set time, for the load-burn tool. |
 | `gate expect` | Print the expected time of a command here and on each builder, from the durations store. |
@@ -960,7 +960,9 @@ Test-seams builds accept hidden options on `prune` and no `--test-print-request`
 
 ### `gate remote`
 
-`gate remote add <section> <repo> <pattern>... [--builder <host>] [--tag <word>] [--dry-run]` and `gate remote remove <section> <repo> <pattern>... [--builder <host>] [--dry-run]` edit one list of `%LOCALAPPDATA%\gate\remote.json`, so no session hand-edits the file other sessions share. Its usage lines follow `gate prune --builders`'s.
+`gate remote add <section> <repo> <pattern>... [--builder <host>] [--tag <word>] [--dry-run]` and `gate remote remove <section> <repo> <pattern>... [--builder <host>] [--dry-run]` edit one list of `%LOCALAPPDATA%\gate\remote.json`, so no session hand-edits the file other sessions share.
+
+A list the repo's own `.gate/routing.toml` may declare is edited there instead ([A list of the repo's own file](#a-list-of-the-repos-own-file)), and what follows on the rewrite, backups and output lines is of an edit of `remote.json`. Its usage lines follow `gate prune --builders`'s.
 
 `gate remote match <repo> <text>` edits nothing: it reads `remote.json` as routing does and prints, on stdout, the first pattern of the repo's lists that matches `<text>`, the text taken as the command's words joined by single spaces (a journal line's `sentWords`), then `in <list>`, the list that holds it (`repos.<repo>` or `builders[<n>].repos.<repo>`, or a list of the repo's own file, below), and exits 0.
 
@@ -1000,12 +1002,6 @@ Output on stdout, one line per pattern: `remote: <section>.<repo>: + <pattern>`,
 
 Then `remote: backup <path>` and `remote: wrote <path>`, or `remote: dry run; nothing written`. Adding a present pattern or removing an absent one is not an error (exit 0).
 
-An `add` or `remove` of a top-level `inputs`, `outputs`, `failureOutputs`, `noOutputs` or `carriedFolders` list run inside a worktree of `<repo>` whose routing declaration gives that list there ([remote.json](#remotejson), the `.gate` readers) prints one more stdout line, last: `remote: <kind>.<repo>: no effect in this worktree, whose <file> declares its own list`. It is said for a dry run and an unchanged list too, and leaves the exit status alone.
-
-An edit of a `repos` list says it too, as `remote: repos.<repo>: no effect in this worktree, ...`, when that file declares `patterns.windows`; with `--builder`, as `remote: builders[<n>].repos.<repo>: ...`, when it declares the list of that builder's system.
-
-It is not said outside a worktree, in another repo's, with `--builder`, without the consent for that kind, for a file with a problem or with no key of that kind, or when git cannot give the worktree.
-
 Exit 0 on success, 1 on a refusal and 2 on usage.
 
 Usage errors print their `gate: ` line before the usage: `gate: remote: missing the verb add, remove, match or move` (likewise a missing section, repo, pattern or, for `match`, `the text`), `unknown verb <v>; add, remove, match or move`, `<option> is for add and remove only; match changes nothing`, `match takes a repo and one text, and not <word>`, `<option> is for add and remove only; move takes neither` and `move takes one repo, and not <word>`.
@@ -1023,6 +1019,28 @@ A refusal prints one `remote: ` line on stderr and leaves the file as it was:
 - `refused: <section> is not an object of lists; edit it by hand; nothing written` (and `.<repo> is not a list`), and `refused: <path> is not UTF-8 text; nothing written`;
 - `changed while editing; nothing written` when the re-read differs;
 - `cannot read <path>[ again]: <error>`, `cannot make the backup <path>: <error>; nothing written` (the path is the numbered file the gate made, which it removes again; `; <path> may be left partly written` is added before `; nothing written` when that removal fails too), `cannot make the backup <path>: it and every numbered name up to -99 are taken; nothing written` and `cannot write <path>: <error>; it is left as it was, and <backup> holds it`.
+
+#### A list of the repo's own file
+
+`add` and `remove` of a `repos`, `inputs`, `outputs`, `failureOutputs`, `noOutputs` or `carriedFolders` list edit the repo's `.gate/routing.toml` instead of `remote.json` when `repoRouting` lets the file declare that kind (`patterns` for `repos`). `repos` is `patterns.windows`, and with `--builder <host>` the `patterns` list of that builder's system. An edit without that consent, a `--builder` edit of another section and an edit of any other section are of `remote.json`.
+
+The command runs in a worktree of the repo and edits the declaration a run there reads: the worktree's own file, or the copy in the repo's declarations folder; with neither, the file is made where [`gate remote move`](#gate-remote-move) makes it. `remote.json` is not written and no backup is made. The file is replaced atomically, flushed first, and only while it and `remote.json` still hold what the edit was made from.
+
+Entries are compared exactly. An added entry goes after the last one, on its line when that one shares it with what is before it and no comment follows, else on a line of its own. A remove takes every copy of the entry, with a comment after it on its line and, where it has a line of its own, the comment lines right above. Those stay when another entry follows on the next line, since they may head both.
+
+The rest of the text is kept: comments, layout, byte order mark and line endings. A list the file lacks is made as `move` makes it. Removing the last entry leaves the key as `[]`, since a file without the key would let `remote.json`'s list govern again (`edit_own_list` and `List` in `crates/gate-router/src/routing_edit.rs`).
+
+Output on stdout, one line per entry: `remote: <file>: <key>: + <entry>`, `- <entry>`, `unchanged (already has <entry>)` or `absent (no <entry>)`, `<key>` being `inputs`, say, or `patterns.windows`, and `<file>` `.gate/routing.toml` or the full path, escaped, of a declarations-folder copy.
+
+Then `remote: wrote <path>`, and for the worktree's own file `remote: commit .gate/routing.toml; another worktree of <repo> gets the change once it has the commit`. A dry run that would change something ends with `remote: dry run; nothing written`.
+
+A refusal prints one `remote: ` line on stderr, exits 1 and writes nothing:
+
+- `--tag names a backup of remote.json, and this edit is of <repo>'s .gate/routing.toml, which git keeps; nothing written`;
+- `<repo>'s <key> is in its .gate/routing.toml; run this in a worktree of <repo>`, outside one;
+- `remote.json lists <repo>'s <key> and <file> does not, so a list there would replace it; take <file> from the branch that has it, or, when none has, run gate remote move <repo> here first; nothing written` (listed: an entry, for `outputs` a list even when empty, for `repos` a pattern of any builder of the system);
+- `refused: the file has a problem: <problem>; nothing written` and `refused: the file would have a problem: <problem>; nothing written`;
+- the lines [`gate remote move`](#gate-remote-move) has for the worktree, the declaration and the writes.
 
 #### `gate remote move`
 
@@ -1061,7 +1079,7 @@ A refusal or failure prints `remote: ` lines on stderr. The lines for `remote.js
   `<why>` may also be the reason a `remote.json` section or the repo's `repoRouting` entry cannot be used, or the comments and trailing commas text above;
 - `changed while editing; nothing written`, `cannot read <path> again: <error>; nothing written`, `cannot make <folder>: <error>; nothing written` and `cannot write <path>: <error>; nothing written`.
 
-A consent refused after the file is written adds `remote: <file> is written but not read until remote.json lets it; run this again`.
+A consent refused after the file is written adds `remote: <file> is written, and not read until remote.json lets it; run this again, and make the two equal first if it says they differ`.
 
 Exit 0 when the move is done or there is nothing to do, 1 on a refusal or failure and 2 on usage.
 
@@ -1287,8 +1305,6 @@ The lines of a run that starts its command:
   The line is `gate: refused: this command usually takes about <time> here, and no pattern of remote.json sends it to a builder; <how>` (`<time>` in the expected-time line's units), or, with no passing run of it on record here, `gate: refused: this command is new here and asks for a timeout of <n> s, and no pattern of remote.json sends it to a builder; if it is short, pass --timeout 120 or less; else <how>`.
 
   `<how>` is `make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) and add its pattern with: gate remote add repos <repo> "<pattern>"; or, if only this PC can run it, pass --local --reason "<why>"`, `<repo>` escaped onto one line.
-
-  For a repo whose `repoRouting` names `patterns`, in a worktree whose own file declares `patterns.windows`, `and add its pattern to patterns in .gate/routing.toml` stands in place of `and add its pattern with: gate remote add repos <repo> "<pattern>"`.
 - A commit run ([Commit run](#critical-drain-and-nesting)), on stderr and in the log: asked for on no slot, `gate: a commit's hooks take a slot: pass --slot heavy or --slot light` once, before its slot wait (not said under a covering parent or inside a box run). A critical or `--alone` gate inside a commit's hooks is refused, exit 2, on stderr only, with the earlier log left in place: `gate: inside a git commit's hooks; a critical or --alone gate cannot run there`.
 - A local run that drops its dotnet `--no-build`, on stderr and in the log, before it takes a slot: `gate: dropped --no-build: <reason>; building on a heavy slot`, `gate: dropped --no-build: <reason>; building on its critical slot` for a critical run, or `gate: dropped --no-build: <reason>; building on the parent gate's <heavy|critical|light> slot` for a gate covered or lent a slot ([Routing](#routing)).
 - An `--alone` run whose dotnet `--no-build` would be dropped, refused with exit 2 before it takes a slot, on stderr only, nothing journaled and an earlier `<log>` and `<log>.err` left untouched: `gate: refused: --no-build cannot stand: <reason>; an --alone run measures the command as given, so build first (a passing build of the project here or on a builder clears the record) and run it again` ([Routing](#routing)).
@@ -1728,7 +1744,7 @@ For any other root, every kernel object name carries `<h>`, the first 8 lower-ca
 | `remote\prune-sweep.log` | the background prune sweep's process, as its stdout and stderr | nobody | The output of the last background sweep, replaced at each start. |
 `<start>` everywhere in a name is the process start time in Unix epoch milliseconds. Claims, tickets, counts, the nothing-back record and the outputs cap record are written to a temporary sibling (`<file>.<pid>.<n>.tmp`, where `<n>` is a per-process counter so two threads of one process never share one) and moved over the target, so a reader never sees a torn file (kept, L1, Q1).
 
-The temporary file is flushed to disk before the move for `remote.json` as `gate remote` rewrites it, a `routing.toml` as `gate remote move` writes it, the slot-counts files as `write_slot_counts` and `apply_slot_count` write them, and the cutover flag, so each outlives a power loss. No other file of the state root is flushed before its move.
+The temporary file is flushed to disk before the move for `remote.json` as `gate remote` rewrites it, a `routing.toml` as `gate remote` writes it, the slot-counts files as `write_slot_counts` and `apply_slot_count` write them, and the cutover flag, so each outlives a power loss. No other file of the state root is flushed before its move.
 
 A `remote-cutover.flag` or `remote-cutover.draining` left in a state root is ignored: nothing reads or writes either file.
 

@@ -13,6 +13,7 @@ mod like;
 mod pass_order;
 mod pre_restore;
 mod rewrite;
+mod routing_edit;
 mod routing_file;
 mod routing_finish;
 mod routing_move;

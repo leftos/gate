@@ -22,10 +22,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::config::{BuilderOs, Config, FolderGlob, judge_folder, judge_glob};
-use crate::decide::{Facts, LocalReason, Place, fold_lines};
+use crate::decide::{Facts, LocalReason, fold_lines};
 use crate::escape::escaped;
-use crate::key::repo_name;
-use crate::like::{Pattern, eq_ignoring_case};
+use crate::like::Pattern;
 use crate::list::{not_a_key, pattern_of, read_entries, table_of};
 
 /// The file's name in `.gate`.
@@ -598,36 +597,4 @@ fn tree_inputs(config: &Config, repo: &str, file: Option<&DeclaredFile>) -> Tree
             file: None,
         },
     }
-}
-
-/// How the lines name the routing declaration whose list of `kind` governs the worktree at `place` in place of the one the
-/// top level of `config` has for `repo` ([`own_lists`]). `None` when `config`'s list governs, when the file has a problem,
-/// or when the worktree is not one of `repo`: its main checkout's [`repo_name`] is compared with `repo` in any letter case.
-#[must_use]
-pub fn shadowing_file(kind: ListKind, repo: &str, config: &Config, place: &Place, facts: &dyn Facts) -> Option<String> {
-    shadowing(kind, (repo, config), place, facts, |lists| lists.has(kind))
-}
-
-/// How the lines name the routing declaration whose patterns for the builders that run `os` govern the worktree at `place`
-/// in place of the `repos` lists such builders have in `config` for `repo`; `None` as for [`shadowing_file`].
-#[must_use]
-pub fn shadowing_patterns(os: BuilderOs, repo: &str, config: &Config, place: &Place, facts: &dyn Facts) -> Option<String> {
-    shadowing(ListKind::Patterns, (repo, config), place, facts, |lists| lists.patterns.of(os).is_some())
-}
-
-/// How the lines name the routing declaration of the worktree at `place`, one of `repo`, when `config` lets it declare
-/// `kind` and what it declares is as `declares` asks.
-fn shadowing(
-    kind: ListKind,
-    (repo, config): (&str, &Config),
-    place: &Place,
-    facts: &dyn Facts,
-    declares: impl FnOnce(&DeclaredLists) -> bool,
-) -> Option<String> {
-    let own = repo_name(&place.checkout);
-    if !eq_ignoring_case(&own, repo) || !*consented(config, &own).get(kind) {
-        return None;
-    }
-    let DeclaredFile { file, lists, .. } = facts.declared_lists(&place.root, &own).ok()?;
-    declares(&lists).then_some(file)
 }

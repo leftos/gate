@@ -10,7 +10,7 @@
 //! read ([`env`]), of the commands that stay on this PC ([`local`]), of the paths whose change keeps a run off a
 //! macOS builder ([`windows`]) of the folders the box's clear after an interrupted command spares ([`spare`]) and of the
 //! input globs a routed run sends and the patterns that route it ([`routing_file`]), with the text of that
-//! file made from what the PC has for the repo ([`move_lists`]).
+//! file made from what the PC has for the repo ([`move_lists`]), or with one list of it edited ([`edit_own_list`]).
 //! The order a run tries the builders able to run it in is a builder with room first, then the earliest expected finish ([`balance`]).
 //!
 //! The crate is pure: it reads no file, runs no git or other process and reads no environment or clock. The decision
@@ -31,6 +31,7 @@ mod like;
 mod list;
 pub mod local;
 mod rewrite;
+mod routing_edit;
 pub mod routing_file;
 mod routing_move;
 pub mod spare;
@@ -59,6 +60,7 @@ pub use governed::config_at;
 pub use key::{MOST_LANES, is_layout_char, is_layout_name, lane_key, repo_name, work_folder_key};
 pub use like::{InvalidPattern, Pattern};
 pub use rewrite::{RewritePlace, Rewritten, SiblingRoot, rewrite_words};
-pub use routing_move::{HeldKey, MoveRefusal, Moved, MovedKey, MovedValue, move_lists, remote_keys};
+pub use routing_edit::{ListEdit, edit_own_list};
+pub use routing_move::{ListKey, MoveRefusal, Moved, MovedKey, MovedValue, move_lists, remote_keys};
 pub use warm::{parse_failure, spelled};
 pub use watch::{dropped_env, dropped_env_line};

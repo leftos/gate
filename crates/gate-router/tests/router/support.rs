@@ -327,7 +327,7 @@ impl Facts for FakeFacts {
 
     fn stage_kept_here(&self, _why: &str) {}
 
-    fn matched_against(&self, sent: &str, matched: bool, _own_list: bool) {
+    fn matched_against(&self, sent: &str, matched: bool) {
         self.matched_against.replace(Some((sent.to_owned(), matched)));
     }
 

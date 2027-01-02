@@ -19,7 +19,7 @@ The first release. This section describes gate as a whole; later ones list what 
 
 - Commands a repo lists can run on another Windows machine or a Mac over ssh, your uncommitted changes included.
 - A command that several builders can run waits for all of them at once and takes the first free place.
-- A repo can list its commands in a file of its own, which `gate remote move` writes from this PC's settings.
+- A repo can list its commands in a file of its own, which `gate remote move` writes from this PC's settings and `gate remote add` extends.
 - What the command changed or built there comes back to your worktree.
 - A command that no builder can take runs on this PC instead and says why.
 - `gate check` names the tools a repo needs that this PC or a builder lacks.

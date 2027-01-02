@@ -98,7 +98,7 @@ Routing is opt-out: a repo routes a whole verb, and keeps what must stay here in
 2. A build gets the verb's wildcard when the repo's `outputs` bring back everything this PC uses from it. Otherwise write the shape's words, each `#` as `*` and each path separator as `?`, since a run may spell it either way.
 3. Run `pwsh -NoProfile -File tools/gate.ps1 remote add repos <key> "<pattern>" --dry-run`, read the line, then run it without `--dry-run`. The tool writes its own backup. `<key>` is the gate's routing key: the report's repo, except `claude-config`, whose key is `claude` (`GATE_KEYS` in `watch_local.py`); a pattern under `claude-config` is never read. `gate remote match <key> "<command>"` confirms it.
 
-   For a repo whose patterns live in its file (`repoRouting` consents to `patterns` and its `.gate/routing.toml` declares a list for the system), the pattern goes into that file, by inbox request to the repo, never into `remote.json`; mark the shape `booked`.
+   For a repo whose `repoRouting` consents to `patterns`, that command, run in a worktree of the repo, edits its `.gate/routing.toml`, never `remote.json`, and the file is then committed. So from here it is asked for by inbox request to the repo; mark the shape `booked`.
 4. For a pattern added to `remote.json`, mark the shape `routed`, the pattern as the note. If the command runs here again, the report flags it `STILL-LOCAL-AFTER-FIX`.
 
 ## Report

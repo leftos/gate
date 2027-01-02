@@ -59,7 +59,7 @@ fn a_command_the_repo_s_own_file_does_not_list_runs_here_though_remote_json_list
 }
 
 #[test]
-fn a_bad_file_keeps_a_long_unmatched_command_here_and_a_good_one_says_where_its_pattern_goes() {
+fn a_bad_file_keeps_a_long_unmatched_command_here_and_a_good_one_says_how_its_pattern_is_added() {
     let case = unmatched_case("routing-own-pattern-long");
     consent_to_kinds(&case, &["patterns"]);
     routing_file(&case, BAD);
@@ -74,31 +74,12 @@ fn a_bad_file_keeps_a_long_unmatched_command_here_and_a_good_one_says_where_its_
     let (outcome, own, ran) = run_marking(&case, ("heavy", "121"), &[], ("good", |_| {}));
 
     assert_eq!((outcome.code, ran), (Some(2), false), "{outcome:?}");
-    let how = "and add its pattern to patterns in .gate/routing.toml; or, if only this PC can run it, pass --local";
-    assert!(outcome.stderr.contains(how), "{outcome:?}");
+    let how = format!(
+        "and add its pattern with: gate remote add repos {} \"<pattern>\"; or, if only this PC can run it, pass --local",
+        repo(&case)
+    );
+    assert!(outcome.stderr.contains(&how), "{outcome:?}");
     assert_eq!(own[0]["notRouted"], LONG_NO_PATTERN, "{:#}", own[0]);
-}
-
-#[test]
-fn a_long_run_s_refusal_names_the_repo_s_own_file_only_once_it_lists_windows_patterns() {
-    let case = unmatched_case("routing-own-pattern-long-list");
-    consent_to_kinds(&case, &["patterns"]);
-    let remote = format!("and add its pattern with: gate remote add repos {} \"<pattern>\"; or, if", repo(&case));
-    let own = "and add its pattern to patterns in .gate/routing.toml; or, if";
-    let refused = |marker: &str| {
-        let (outcome, _, ran) = run_marking(&case, ("heavy", "121"), &[], (marker, |_| {}));
-        assert_eq!((outcome.code, ran), (Some(2), false), "{marker}: {outcome:?}");
-        outcome.stderr
-    };
-
-    let said = refused("no-file");
-    assert!(said.contains(&remote), "no file, so remote.json's list routes: {said}");
-    routing_file(&case, "[patterns]\nmacos = ['x']\n");
-    let said = refused("macos-only");
-    assert!(said.contains(&remote), "no Windows list in the file: {said}");
-    routing_file(&case, OUT_ONLY);
-    let said = refused("windows");
-    assert!(said.contains(own), "{said}");
 }
 
 #[test]
