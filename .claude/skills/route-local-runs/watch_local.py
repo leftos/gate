@@ -11,6 +11,11 @@ differs, so the session can decide whether to route it. The gate is the only mat
 is not asked of a run refused for its ``--os`` or ``--builder``, since its answer names no
 builder, and such a shape reads ``matched=unasked``.
 
+A repo that ``repoRouting`` consents to ``patterns`` declares its own in its worktree's
+``.gate/routing.toml`` (``own_patterns``). The gate is then asked from the run's folder, the
+nearest pattern comes from that worktree's lists, and an answer the gate cannot give reads
+``matched=unknown``.
+
 A shape is pending until it is marked ``local`` or ``booked``, and an unmarked shape
 stays in every report with the lines it last had; a shape marked ``routed`` that ran
 here again after the fix is pending, flagged as still local after it, and stays in
@@ -46,6 +51,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "local-run-censu
 # The census is the skill beside this one, so its folder is put on the path first.
 import census
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# `python -I` leaves this folder off the path.
+import own_patterns
+
 SELFTEST_MARKER = "gate-selftest"
 # A `.tmp` path after the start of a word, up to whitespace or a quote, so a quoted
 # path keeps its closing quote.
@@ -77,27 +86,36 @@ MISSING_PATTERN = (NO_PATTERN, "no desktop pattern")
 CRITICAL_NOT_LISTED = "not routed: remote.json's critical table has no pattern of "
 # What a block says in place of the journal's token for such a run.
 NO_CRITICAL_PATTERN = "no critical pattern"
-# What asks the gate which pattern a command of a repo matches, without the two operands.
-MATCH_CALL = ("pwsh", "-NoProfile", "-File", "tools/gate.ps1", "remote", "match")
-# Whether a pattern of the repo matches the words now.
-Ask = Callable[[str, str], bool]
+# The launcher that asks the gate, from the gate repo's folder.
+LAUNCHER = "tools/gate.ps1"
+# The statuses of ``gate remote match`` that give no answer: cannot tell, and not run from a
+# worktree of the repo. Only a repo that declares its own patterns can end with them.
+NO_ANSWER = (2, 3)
+# Whether a pattern of the repo matches the words now, or None when the gate cannot tell. The
+# folder is the one to ask from, for a repo that declares its own patterns, else None.
+Ask = Callable[[str, str, Path | None], bool | None]
 
 
 class LocalRunsError(Exception):
     """A file the run cannot read or write, said as ``local-runs: <text>``."""
 
 
-def gate_match(repo: str, text: str) -> bool:
+def gate_match(repo: str, text: str, own_folder: Path | None) -> bool | None:
     """Whether a pattern of ``repo`` matches ``text`` now, as ``gate remote match`` says.
 
-    Status 0 is a match and 1 none; any other status raises with the command and its
-    output.
+    Status 0 is a match and 1 none. A repo that declares its own patterns is asked from
+    ``own_folder``, and there status 2 or 3 is None, its output said on stderr. Any other
+    status raises with the command and its output.
     """
-    command = [*MATCH_CALL, repo, text]
+    launcher = LAUNCHER
+    if own_folder is not None:
+        launcher = str(own_patterns.GATE_ROOT / LAUNCHER)
+    command = ["pwsh", "-NoProfile", "-File", launcher, "remote", "match", repo, text]
     shown = " ".join(command)
     try:
         done = subprocess.run(
             command,
+            cwd=own_folder,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -106,10 +124,14 @@ def gate_match(repo: str, text: str) -> bool:
         )
     except OSError as error:
         raise LocalRunsError(f"cannot run {shown}: {error}") from error
-    if done.returncode not in (0, 1):
-        output = (done.stdout + done.stderr).strip()
-        raise LocalRunsError(f"{shown} ended with status {done.returncode}: {output}")
-    return done.returncode == 0
+    if done.returncode in (0, 1):
+        return done.returncode == 0
+    output = (done.stdout + done.stderr).strip()
+    said = f"{shown} ended with status {done.returncode}: {output}"
+    if own_folder is None or done.returncode not in NO_ANSWER:
+        raise LocalRunsError(said)
+    print(f"local-runs: {said}", file=sys.stderr)
+    return None
 
 
 @dataclass
@@ -748,18 +770,49 @@ def patterns_of(remote: object) -> dict[str, list[str]]:
 
 @dataclass(frozen=True)
 class Patterns:
-    """``remote.json``'s two pattern tables, each a map of repo to its patterns."""
+    """The patterns a report reads: ``remote.json``'s two tables and the worktrees' own lists.
+
+    ``declared`` keeps each worktree's file, read once per report.
+    """
 
     routed: dict[str, list[str]]
     critical: dict[str, list[str]]
+    remote: dict[str, Any]
+    declared: dict[Path, dict[str, list[str]]] = field(default_factory=dict)
 
-    def table_of(self, event: dict[str, Any]) -> dict[str, list[str]]:
-        """The table a line's nearest pattern comes from."""
-        return self.critical if lacks_critical_pattern(event) else self.routed
+    def asking_folder(self, event: dict[str, Any], repo: str) -> Path | None:
+        """Where the gate is asked of a run of a repo that declares its own patterns.
+
+        The run's folder, or the gate repo's when that is gone; None for any other repo.
+        """
+        if not own_patterns.consented(self.remote, gate_key(repo)):
+            return None
+        return own_patterns.folder_of(event.get("cwd")) or own_patterns.GATE_ROOT
+
+    def list_of(self, event: dict[str, Any], repo: str) -> list[str]:
+        """The patterns a line's nearest pattern comes from.
+
+        The ``critical`` table's for a run it refused; else the routed ones, with the lists
+        the run's worktree declares when its repo may declare them.
+        """
+        if lacks_critical_pattern(event):
+            return patterns_for(self.critical, repo)
+        key = gate_key(repo)
+        root = None
+        if own_patterns.consented(self.remote, key):
+            root = own_patterns.worktree_root(event.get("cwd"))
+        if root is None:
+            return patterns_for(self.routed, repo)
+        if root not in self.declared:
+            self.declared[root] = own_patterns.read_declared(root)
+        if not self.declared[root]:
+            return patterns_for(self.routed, repo)
+        merged = own_patterns.with_declared(self.remote, key, self.declared[root])
+        return patterns_for(patterns_of(merged), repo)
 
 
 def load_patterns(path: Path) -> Patterns:
-    """``remote.json``'s routed patterns and its ``critical`` table's."""
+    """``remote.json``'s routed patterns, its ``critical`` table's and its data."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
@@ -768,8 +821,12 @@ def load_patterns(path: Path) -> Patterns:
         remote = json.loads(text)
     except json.JSONDecodeError as error:
         raise LocalRunsError(f"cannot read {path}: {error}") from error
-    critical = remote.get("critical") if isinstance(remote, dict) else None
-    return Patterns(routed=patterns_of(remote), critical=repo_lists(critical))
+    data = remote if isinstance(remote, dict) else {}
+    return Patterns(
+        routed=patterns_of(data),
+        critical=repo_lists(data.get("critical")),
+        remote=data,
+    )
 
 
 def load_siblings(path: Path) -> dict[str, list[str]]:
@@ -842,14 +899,17 @@ def differs(nearest: str, shape: str) -> list[str]:
     return missing + extra
 
 
-def match_state(event: dict[str, Any], repo: str, ask: Ask) -> str:
-    """What the gate says of a run's patterns: ``yes``, ``since``, ``no`` or ``unasked``.
+def match_state(
+    event: dict[str, Any], repo: str, ask: Ask, own_folder: Path | None
+) -> str:
+    """What the gate says of a run's patterns: ``yes``, ``since``, ``no``, ``unasked`` or ``unknown``.
 
     A run refused for its ``--os`` or ``--builder`` is ``unasked``: the gate's answer names no
     builder, so another builder's pattern would read as a fix of a refusal that still stands.
     A run the gate gave no words matched nothing it can tell of (``no``). One it says
     matched no pattern is ``since`` when a pattern matches its words now, else ``no``; any
-    other run with words matched a pattern at the run (``yes``).
+    other run with words matched a pattern at the run (``yes``). A gate that cannot tell of a
+    repo that declares its own patterns reads ``unknown``.
     """
     option = str(event.get("option") or "")
     if event.get("event") == "refused" and option.startswith(("--os ", "--builder ")):
@@ -859,7 +919,10 @@ def match_state(event: dict[str, Any], repo: str, ask: Ask) -> str:
         return "no"
     if event.get("notRouted") != NO_PATTERN:
         return "yes"
-    return "since" if ask(gate_key(repo), str(sent)) else "no"
+    answer = ask(gate_key(repo), str(sent), own_folder)
+    if answer is None:
+        return "unknown"
+    return "since" if answer else "no"
 
 
 # ---------------------------------------------------------------- facts
@@ -1018,7 +1081,8 @@ def block_of(
     A refused shape has facts of its own (``cost_and_reason``).
     """
     latest = group.latest
-    own = patterns_for(patterns.table_of(latest.event), group.repo)
+    own = patterns.list_of(latest.event, group.repo)
+    folder = patterns.asking_folder(latest.event, group.repo)
     inside = routable_inside(latest.event, routable)
     reason = reason_of(latest.event)
     if inside and reason == "none":
@@ -1027,7 +1091,7 @@ def block_of(
     facts = [
         f"runs={len(group.runs)}",
         cost,
-        f"matched={match_state(latest.event, group.repo, ask)}",
+        f"matched={match_state(latest.event, group.repo, ask, folder)}",
         f"routed={routed_count(counter, group)}",
         why,
     ]
@@ -1081,7 +1145,7 @@ def report(options: Options, view: View, cursor: datetime) -> list[str]:
     pending = pending_of(view.groups, state)
     settled = settled_of(view.groups, state)
     shown = [*pending, *settled]
-    patterns = load_patterns(options.remote) if shown else Patterns({}, {})
+    patterns = load_patterns(options.remote) if shown else Patterns({}, {}, {})
     counter = (
         routed_counter(view.events, census.RepoNamer(load_siblings(options.remote)))
         if shown

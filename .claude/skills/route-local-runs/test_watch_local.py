@@ -14,7 +14,7 @@ from typing import ClassVar
 from unittest import mock
 
 import watch_local
-from watch_local import census
+from watch_local import census, own_patterns
 
 WT = r"X:\dev\rustling-tulip.wt\rt-763"
 OTHER_WT = r"X:\dev\rustling-tulip.wt\rt-764"
@@ -496,7 +496,7 @@ class RefusalTests(Case):
                 status, text = self.scan(ask=ask)
                 self.assertEqual(status, 0)
                 self.assertIn(" matched=since ", text)
-                ask.assert_called_once_with("rustling-tulip", "cargo build a.txt")
+                ask.assert_called_once_with("rustling-tulip", "cargo build a.txt", None)
 
     def test_a_refusal_is_a_shape_apart_from_a_local_run_s(self) -> None:
         pattern = "cargo build --release"
@@ -693,7 +693,7 @@ class ReportTests(Case):
         self.write_events(
             release(1, START, sent_words="cargo build a.txt", notRouted="no pattern")
         )
-        status, text = self.scan(ask=lambda repo, words: False)
+        status, text = self.scan(ask=lambda repo, words, folder: False)
         self.assertEqual(status, 0)
         self.assertIn("reason=none", text)
 
@@ -706,7 +706,7 @@ class ReportTests(Case):
                 7, START, sent_words="pwsh career.ps1 format", notRouted="no pattern"
             ),
         )
-        status, text = self.scan(ask=lambda repo, words: False)
+        status, text = self.scan(ask=lambda repo, words, folder: False)
         self.assertEqual(status, 0)
         self.assertIn("reason=routable under parent", text)
         self.assertIn("\n  routable inside: dotnet csharpier *, dotnet format *", text)
@@ -723,7 +723,7 @@ class ReportTests(Case):
                 processStart=stamp(START - timedelta(minutes=2)),
             ),
         )
-        status, text = self.scan(ask=lambda repo, words: False)
+        status, text = self.scan(ask=lambda repo, words, folder: False)
         self.assertEqual(status, 0)
         self.assertIn("reason=none", text)
         self.assertNotIn("routable", text)
@@ -740,7 +740,7 @@ class ReportTests(Case):
                 notRouted="declared local",
             ),
         )
-        status, text = self.scan(ask=lambda repo, words: False)
+        status, text = self.scan(ask=lambda repo, words, folder: False)
         self.assertEqual(status, 0)
         self.assertIn("reason=declared local", text)
         self.assertIn("\n  routable inside: dotnet format *", text)
@@ -1004,7 +1004,7 @@ class ReportTests(Case):
         self.write_remote({"claude": ["cargo build*"]})
         asked: list[tuple[str, str]] = []
 
-        def ask(repo: str, text: str) -> bool:
+        def ask(repo: str, text: str, folder: Path | None) -> bool:
             asked.append((repo, text))
             return True
 
@@ -1033,7 +1033,7 @@ class MatchTests(Case):
         self.asked: list[tuple[str, str]] = []
         self.answer = False
 
-    def ask(self, repo: str, text: str) -> bool:
+    def ask(self, repo: str, text: str, folder: Path | None) -> bool:
         self.asked.append((repo, text))
         return self.answer
 
@@ -1086,20 +1086,180 @@ class MatchTests(Case):
         self.assertEqual(self.asked, [])
 
 
+class OwnPatternsTests(Case):
+    """A repo whose ``.gate/routing.toml`` declares its patterns, by its consent."""
+
+    FILE = '[patterns]\nwindows = ["cargo win-file"]\nmacos = ["cargo mac-file"]\n'
+    REMOTE_LISTS: ClassVar = ["cargo test mac", "cargo test win", "cargo build*"]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.worktree = Path(self.folder.name) / "rustling-tulip.wt" / "rt-763"
+        self.cwd = self.worktree / "sub"
+        (self.worktree / ".gate").mkdir(parents=True)
+        self.cwd.mkdir()
+        (self.worktree / ".git").write_text("gitdir: x\n", encoding="utf-8")
+        self.consent({"Rustling-Tulip": ["inputs", "patterns"]})
+
+    def consent(self, routing: object) -> None:
+        self.write_remote_data(
+            {
+                "repos": {"rustling-tulip": ["cargo build*"]},
+                "builders": [
+                    {"os": "MacOS", "repos": {"rustling-tulip": ["cargo test mac"]}},
+                    {"repos": {"rustling-tulip": ["cargo test win"]}},
+                ],
+                "critical": {"rustling-tulip": ["cargo bench*"]},
+                "repoRouting": routing,
+            }
+        )
+
+    def declare(self, text: str) -> None:
+        path = self.worktree / ".gate" / "routing.toml"
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    def listed(self, cwd: Path | None = None, **fields: object) -> list[str]:
+        event = release(1, START, cwd=str(cwd or self.cwd), **fields)
+        patterns = watch_local.load_patterns(self.remote)
+        return patterns.list_of(event, "rustling-tulip")
+
+    def asked_from(
+        self, cwd: Path, answer: bool | None = True
+    ) -> tuple[list[Path | None], str]:
+        self.state.unlink(missing_ok=True)
+        self.write_events(
+            release(
+                1,
+                START,
+                cwd=str(cwd),
+                sent_words="cargo build a.txt",
+                notRouted="no pattern",
+            )
+        )
+        ask = mock.Mock(return_value=answer)
+        status, text = self.scan(ask=ask)
+        self.assertEqual(status, 0)
+        return [call.args[2] for call in ask.call_args_list], text
+
+    def test_a_consented_repo_is_asked_from_the_runs_folder(self) -> None:
+        self.assertEqual(self.asked_from(self.cwd)[0], [self.cwd])
+
+    def test_a_gone_folder_is_asked_from_the_gate_repo(self) -> None:
+        folders, _ = self.asked_from(self.worktree / "gone")
+        self.assertEqual(folders, [own_patterns.GATE_ROOT])
+
+    def test_a_repo_without_consent_is_asked_without_a_folder(self) -> None:
+        for routing in (
+            {},
+            {"rustling-tulip": ["inputs"]},
+            {"rustling-tulip": "patterns"},
+            {"rustling-tulip": ["patterns", "nonsense"]},
+        ):
+            with self.subTest(routing=routing):
+                self.consent(routing)
+                self.assertEqual(self.asked_from(self.cwd)[0], [None])
+
+    def test_no_answer_reads_unknown(self) -> None:
+        self.assertIn(" matched=unknown ", self.asked_from(self.cwd, None)[1])
+
+    def test_declared_lists_replace_each_systems_builders(self) -> None:
+        self.declare(self.FILE)
+        self.assertEqual(
+            self.listed(), ["cargo mac-file", "cargo win-file", "cargo win-file"]
+        )
+
+    def test_an_absent_key_keeps_the_remote_list(self) -> None:
+        self.declare('[patterns]\nwindows = ["cargo win-file"]\n')
+        self.assertEqual(
+            self.listed(), ["cargo test mac", "cargo win-file", "cargo win-file"]
+        )
+
+    def test_a_name_spelled_otherwise_stays_one_entry(self) -> None:
+        spelled = {"Rustling-Tulip": ["cargo test mac"]}
+        data = json.loads(self.remote.read_text(encoding="utf-8"))
+        data["builders"][0]["repos"] = spelled
+        self.write_remote_data(data)
+        self.declare('[patterns]\nwindows = ["cargo win-file"]\n')
+        self.assertEqual(
+            self.listed(), ["cargo test mac", "cargo win-file", "cargo win-file"]
+        )
+
+    def test_no_file_or_a_gone_folder_keeps_the_remote_lists(self) -> None:
+        self.assertEqual(self.listed(), self.REMOTE_LISTS)
+        self.declare(self.FILE)
+        self.assertEqual(self.listed(self.worktree / "gone"), self.REMOTE_LISTS)
+
+    def test_a_file_with_a_byte_order_mark_is_read(self) -> None:
+        self.declare("\ufeff" + self.FILE)
+        self.write_events(release(1, START, command="cargo one", cwd=str(self.cwd)))
+        _, text = self.scan()
+        self.assertIn("  nearest: cargo mac-file", text)
+
+    def test_a_bad_file_keeps_the_remote_lists_and_says_so(self) -> None:
+        for text in ("[patterns\n", '[patterns]\nwindows = "cargo"\n'):
+            with self.subTest(text=text):
+                self.declare(text)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(self.listed(), self.REMOTE_LISTS)
+                self.assertIn("routing.toml", err.getvalue())
+
+    def test_a_repo_without_consent_ignores_its_file(self) -> None:
+        self.consent({})
+        self.declare(self.FILE)
+        self.assertEqual(self.listed(), self.REMOTE_LISTS)
+
+    def test_a_run_without_a_critical_pattern_reads_the_critical_table(self) -> None:
+        self.declare(self.FILE)
+        why = watch_local.CRITICAL_NOT_LISTED
+        self.assertEqual(
+            self.listed(
+                event="refused",
+                kind="critical",
+                notRouted="no critical pattern",
+                why=why,
+            ),
+            ["cargo bench*"],
+        )
+
+    def test_the_file_is_read_once_per_worktree(self) -> None:
+        self.declare(self.FILE)
+        self.write_events(
+            release(1, START, command="cargo one", cwd=str(self.cwd)),
+            release(2, START, command="cargo two", cwd=str(self.worktree)),
+        )
+        with mock.patch.object(
+            own_patterns.tomllib, "loads", wraps=own_patterns.tomllib.loads
+        ) as load:
+            _, text = self.scan()
+        self.assertEqual(load.call_count, 1)
+        self.assertIn("  nearest: cargo mac-file", text)
+
+
 class GateMatchTests(unittest.TestCase):
     """The one call that asks the gate, by its exit status."""
 
-    def run_with(self, status: int, stdout: str = "", stderr: str = "") -> bool:
+    def run_with(
+        self,
+        status: int,
+        stdout: str = "",
+        stderr: str = "",
+        folder: Path | None = None,
+    ) -> bool | None:
         done = subprocess.CompletedProcess([], status, stdout, stderr)
         with mock.patch.object(watch_local.subprocess, "run", return_value=done) as run:
-            answer = watch_local.gate_match("gate", "cargo test --workspace")
+            answer = watch_local.gate_match("gate", "cargo test --workspace", folder)
+        launcher = "tools/gate.ps1"
+        if folder is not None:
+            launcher = str(own_patterns.GATE_ROOT / "tools" / "gate.ps1")
+        self.assertEqual(run.call_args.kwargs["cwd"], folder)
         self.assertEqual(
             run.call_args.args[0],
             [
                 "pwsh",
                 "-NoProfile",
                 "-File",
-                "tools/gate.ps1",
+                launcher,
                 "remote",
                 "match",
                 "gate",
@@ -1122,13 +1282,30 @@ class GateMatchTests(unittest.TestCase):
         self.assertIn("status 2", said)
         self.assertIn("unknown verb match", said)
 
+    def test_a_consented_repo_is_asked_by_the_gate_repos_launcher(self) -> None:
+        self.assertTrue((own_patterns.GATE_ROOT / "tools" / "gate.ps1").is_file())
+        self.assertTrue(self.run_with(0, folder=Path("wt")))
+
+    def test_status_2_and_3_are_no_answer_for_a_consented_repo(self) -> None:
+        for status in (2, 3):
+            with self.subTest(status=status), redirect_stderr(io.StringIO()):
+                self.assertIsNone(self.run_with(status, folder=Path("wt")))
+
+    def test_status_3_raises_without_the_consent(self) -> None:
+        with self.assertRaises(watch_local.LocalRunsError):
+            self.run_with(3)
+
+    def test_any_status_but_0_to_3_raises_for_a_consented_repo(self) -> None:
+        with self.assertRaises(watch_local.LocalRunsError):
+            self.run_with(64, folder=Path("wt"))
+
     def test_a_shell_that_cannot_start_raises(self) -> None:
         refused = mock.Mock(side_effect=OSError("no pwsh"))
         with (
             mock.patch.object(watch_local.subprocess, "run", refused),
             self.assertRaises(watch_local.LocalRunsError),
         ):
-            watch_local.gate_match("gate", "cargo test")
+            watch_local.gate_match("gate", "cargo test", None)
 
 
 class MarkTests(Case):

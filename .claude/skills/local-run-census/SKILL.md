@@ -68,11 +68,11 @@ So the `notRouted` cells, the fallback reasons and the `--local` table cover eve
 
 ## Sort every heavy family with local runs
 
-Read `remote.json` (`%LOCALAPPDATA%\gate\remote.json`) and each repo's `.gate/local.toml` under its main checkout, read-only, and compare the local runs' commands with the repo's patterns. Never quote a host, address or user from `remote.json`.
+Read `remote.json` (`%LOCALAPPDATA%\gate\remote.json`) and each repo's `.gate/local.toml` under its main checkout, read-only, and compare the local runs' commands with the repo's patterns: `remote.json`'s, or the lists of the repo's `.gate/routing.toml` for each system it declares when `repoRouting` consents to `patterns`. Never quote a host, address or user from `remote.json`.
 
 | State | Evidence that puts a family there | The note names |
 |---|---|---|
-| **ready to route** | No `notRouted` reason left, or one a config change removes: a `remote.json` pattern the repo lacks, an `outputs` glob, or an `inputs` glob (in the repo's `.gate/routing.toml` when `repoRouting` consents, else in `remote.json`). A family that already routes and whose local runs carry no reason is here too, with no change. | The config change, or "routes already". |
+| **ready to route** | No `notRouted` reason left, or one a config change removes: a pattern the repo lacks (in its `.gate/routing.toml` when its patterns live there, else in `remote.json`), an `outputs` glob, or an `inputs` glob (in the repo's `.gate/routing.toml` when `repoRouting` consents, else in `remote.json`). A family that already routes and whose local runs carry no reason is here too, with no change. | The config change, or "routes already". |
 | **blocked on work** | A reason work can remove: a tool or SDK the builder lacks, a fallback reason that repeats, an outputs list that would need to grow, a `--local` reason showing a routing gap, a window or GL the desktop route can serve. | The blocker in one line, with the run count. |
 | **truly local** | The command names this PC's own state (its WSL state, an install into this PC's folders, a rig or measurement of this PC's own processes, a `git` command, or a `prek` one naming no files, writing this checkout's refs, a `git commit` with no gate nested in it), or its local median is shorter than what routing adds. | The reason. For the time case: the same repo's routed median minus local median of a comparable family, and which family. |
 
@@ -82,7 +82,7 @@ A reason work can remove never makes a family truly local: it is a blocker to bo
 
 | State | Booked as |
 |---|---|
-| ready to route | The `remote.json` change (back the file up first, change only the repo's keys, as routing-a-repo.md says), or an issue in the project `Remote`, placed by the release fence (`gate-nextup`, "Plan and tracker"). |
+| ready to route | The `remote.json` change (back the file up first, change only the repo's keys, as routing-a-repo.md says), an inbox request to the repo for a pattern that lives in its `.gate/routing.toml`, or an issue in the project `Remote`, placed by the release fence (`gate-nextup`, "Plan and tracker"). |
 | blocked on work | A GATE issue on the gate repo's routing path, High only for breakage and else labelled `to-place` (the same fence), citing the runs (repo, family, counts, window). |
 | truly local | The repo's `.gate/local.toml` pattern, or a row in routing-a-repo.md's table, with the reason. `git`, and a `prek` that names no files, need neither: they stay local silently. A `prek run --files` or `--all-files` routes on a pattern like any command. A `git commit (ungated hooks)` row is never truly local: it is booked like any blocked-on-work family, in the repo whose hooks run ungated. |
 

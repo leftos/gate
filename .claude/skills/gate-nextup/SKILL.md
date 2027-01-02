@@ -23,7 +23,9 @@ linear: gate
 
   While every path item waits on another repo (Blocked, or open on another repo's work), the loop works the rest of the release in project order.
 - The port is the owner's top priority. claude-config's CC-212 is its umbrella; the PowerShell gate in `~/.claude/tools/gate/` is frozen to bug fixes, which stay claude-config's.
-- Routing a repo (its builder setup, `remote.json` entry, routing trial and what stays local) follows [docs/routing-a-repo.md](../../../docs/routing-a-repo.md); a trial runs the full command routed once and reruns locally only what failed. A new input glob goes in the repo's own `.gate/routing.toml`, with its consent from `gate remote add repoRouting <repo> inputs`; `remote.json`'s `inputs` stays for a repo without that file.
+- Routing a repo (its builder setup, `remote.json` entry, routing trial and what stays local) follows [docs/routing-a-repo.md](../../../docs/routing-a-repo.md); a trial runs the full command routed once and reruns locally only what failed.
+
+  A new input glob goes in the repo's own `.gate/routing.toml`, with its consent from `gate remote add repoRouting <repo> inputs`; `remote.json`'s `inputs` stays for a repo without that file. A repo whose patterns live in that file (`repoRouting` consents to `patterns`) takes a new pattern there, by inbox request, not in `remote.json`.
 - A request of another repo's agents that reports breakage (a healthy run killed, a route that fails, a wrong result) is created High without asking. One that asks for more (a new route, a new option, a repo's adoption) is placed by the owner like any other idea.
 - A steer or a finding the item does not fix gets an **add**, in the project whose files it shares, else in `Backlog`. A change another repo needs (claude-config's launcher, docs or skills; ops-tower's use of `gate-state`) goes as a repo inbox request.
 - Tracker: **triage** as plan-operations says.
@@ -65,7 +67,7 @@ Every start arms both watches as soon as this profile is loaded, before anything
 - **Inbox.** Invoke the `monitor-inbox` skill and keep its Monitor armed for the whole run. A request that reports breakage is worked when it arrives, ahead of the queue. Any other is booked with `to-place`, and the sender is told that it waits for a place in a release.
 
   At a context pause, `nextup`'s checkpoint handoff takes the place of the `/handoff monitor-inbox` that skill names.
-- **Local runs.** Invoke the `route-local-runs` skill and arm its watch. Each report is handled ahead of the queue, and the watch is armed again after it. A pattern added to `remote.json` is configuration and done at once; a GATE issue it books follows the fence above.
+- **Local runs.** Invoke the `route-local-runs` skill and arm its watch. Each report is handled ahead of the queue, and the watch is armed again after it. A pattern added to `remote.json` is configuration and done at once, and one for a repo's own `.gate/routing.toml` goes to it by inbox request; a GATE issue it books follows the fence above.
 
 ## Pre-loop hooks
 

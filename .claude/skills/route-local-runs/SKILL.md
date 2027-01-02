@@ -31,7 +31,7 @@ It exits 0 with a report when something is pending, and 1 after 8 hours with not
 
 ## Decide each pending shape
 
-Read the report largest first. In it, `seconds` sums the shape's runs in this report; `routed` counts this repo's routed runs of the same family; `matched` is what the gate reports: `yes` (a pattern matched at the run and it stayed here anyway), `since` (the gate matched no pattern at the run and one matches its words now) or `no` (none matches them, or the gate gave the run no words).
+Read the report largest first. In it, `seconds` sums the shape's runs in this report; `routed` counts this repo's routed runs of the same family; `matched` is what the gate reports: `yes` (a pattern matched at the run and it stayed here anyway), `since` (the gate matched no pattern at the run and one matches its words now) or `no` (none matches them, or the gate gave the run no words). A repo that declares its own patterns may also read `unknown`: the gate could not tell.
 
 `reason=` is the gate's own `notRouted` token (`none` when it gave none), or `routable under parent` when a run that gave none is a gate whose command ran gates of its own under it that said they match routing patterns; a `routable inside:` line then names those patterns, and it follows any run whose command ran such gates.
 
@@ -42,10 +42,11 @@ Take the first row that holds, then record the decision with `watch_local.py mar
 | # | The report shows | Decision |
 |---|---|---|
 | 1 | `STILL-LOCAL-AFTER-FIX` or `STILL-REFUSED-AFTER-FIX` | The fix did not take. Find why, book it, mark `booked`. |
-| 1a | `refused=` with `notRouted=no pattern` | The caller asked for a builder no pattern sends the command to. Judge it by the clear-route test below, for the builders of the system the shape names. When it passes, add the pattern to that builder's list (the `builders` entry, or the top level for `host`) and mark `routed`; else book what blocks it, or tell the caller by inbox request to drop the option, and mark `booked`. |
+| 1a | `refused=` with `notRouted=no pattern` | The caller asked for a builder no pattern sends the command to. Judge it by the clear-route test below, for the builders of the system the shape names. When it passes, add the pattern to that builder's list (the `builders` entry, or the top level for `host`; a repo that declares its own patterns takes it as "Apply a pattern", step 3, says) and mark `routed`, or `booked` for a pattern sent to the repo, until the repo has it; else book what blocks it, or tell the caller by inbox request to drop the option, and mark `booked`. |
 | 1b | `refused=` with `notRouted=no desktop pattern` | The repo's `.gate/desktop.toml` has no pattern for the command. Inbox request to the caller repo, mark `booked`. |
 | 1c | `refused=` with `notRouted=no critical pattern` | The caller asked for a builder to itself, and `remote.json`'s `critical` table has no pattern for the command. A real measurement (a timing or profiling run) gets a narrow pattern there, `pwsh -NoProfile -File tools/gate.ps1 remote add critical <key> "<pattern>"`. It also needs an ordinary pattern of a builder of the system the shape names: when none matches, judge and add one as in row 1a. Mark it `routed` once both match. Anything else: an inbox request telling the caller to run it as an ordinary heavy run, marked `booked`. |
 | 2 | `matched=since` | Covered now. Mark `routed`, note `pattern added since`. |
+| 2a | `matched=unknown` | Run `gate check` in the worktree the run was in. A bad file is an inbox request to the repo that owns it, marked `-Urgent`, as in row 5p; mark `booked`. Else, and when the folder is gone, judge by the shape alone with the later rows. |
 | 3 | `fellBack=` | A route failed and fell back. Book it with the reason, mark `booked`. A `parity` reason says in parentheses what the builder lacked, when the journal has it (`needs <need>; has <has>`, or `needs <need> in <repo>; has <has>` for a pair's sibling, comma-separated). `fellBack=push` with `promisor remote` in the run's log is a partial clone missing objects, not a down builder: the run's repo can run `git backfill`, or the gate now routes it without history refs. |
 | 4 | `reason=declared local` | The repo keeps it here in `.gate/local.toml`. Mark `local`, its reason there as the note. When the block also has a `routable inside:` line, book the caller as in row 5r too (mark `booked`). |
 | 5 | `reason=--local: <text>` where the text names something no work can move off this PC | Mark `local`, the reason as the note. When the repo gives the same reason for other commands too, settle it once instead ("Settle a reason once"). |
@@ -56,9 +57,9 @@ Take the first row that holds, then record the decision with `watch_local.py mar
 | 5b | `matched=yes` and `reason=none` | A matching command stayed here with no reason given. Book it, mark `booked`. |
 | 6 | The command drives this PC's own state: a window, a GPU session, an install into this PC's folders, a rig or measurement of its own processes, a build whose exes are started on this PC by a repo with no `outputs` for them | Mark `local`, the reason as the note. |
 | 7 | The repo is `(no repo)` | No repo owns it. Mark `local`, note `no repo`. |
-| 7a | The repo is not a key of `remote.json`'s `repos` | **Add** one issue in the project `Remote` for the repo, labelled `to-place`, unless an open one names it, mark `booked`. |
+| 7a | The repo is not a key of `remote.json`'s `repos` and has no `patterns` consent in its `repoRouting` | **Add** one issue in the project `Remote` for the repo, labelled `to-place`, unless an open one names it, mark `booked`. |
 | 8 | The shape holds `.tmp/*` | Scratch work. The shape hides the script, so read the name from the journal, and add up `seconds` across every shape of one script, counting the parts of one job (`rerun_a` to `rerun_d`) as one. Look at the script once, whatever its time: if row 6 fits, take it. Else, under 600, mark `local`, note `scratch`; at 600 or more, ask the repo by inbox to run such jobs from `.tmp/routed/<name>/`, one request per repo for all its scripts, and mark `booked`. A script no longer on disk is judged by its arguments. |
-| 9 | The clear-route test below passes | Apply the pattern, mark `routed`. |
+| 9 | The clear-route test below passes | Apply the pattern. Mark `routed` for one added to `remote.json`, `booked` for one sent to the repo, until the repo has it. |
 | 10 | Anything else | Book what blocks the route, mark `booked`. |
 
 ### Read the reason
@@ -96,7 +97,9 @@ Routing is opt-out: a repo routes a whole verb, and keeps what must stay here in
 1. A test, lint, check or format command gets the verb's wildcard (`cargo nextest run *`, `cargo test *`, `cargo clippy *`, `cargo check *`, `dotnet test *`, `dotnet format *`), not one shape. A variation that cannot route is an opt-out, never a narrower pattern.
 2. A build gets the verb's wildcard when the repo's `outputs` bring back everything this PC uses from it. Otherwise write the shape's words, each `#` as `*` and each path separator as `?`, since a run may spell it either way.
 3. Run `pwsh -NoProfile -File tools/gate.ps1 remote add repos <key> "<pattern>" --dry-run`, read the line, then run it without `--dry-run`. The tool writes its own backup. `<key>` is the gate's routing key: the report's repo, except `claude-config`, whose key is `claude` (`GATE_KEYS` in `watch_local.py`); a pattern under `claude-config` is never read. `gate remote match <key> "<command>"` confirms it.
-4. Mark the shape `routed`, the pattern as the note. If the command runs here again, the report flags it `STILL-LOCAL-AFTER-FIX`.
+
+   For a repo whose patterns live in its file (`repoRouting` consents to `patterns` and its `.gate/routing.toml` declares a list for the system), the pattern goes into that file, by inbox request to the repo, never into `remote.json`; mark the shape `booked`.
+4. For a pattern added to `remote.json`, mark the shape `routed`, the pattern as the note. If the command runs here again, the report flags it `STILL-LOCAL-AFTER-FIX`.
 
 ## Report
 
