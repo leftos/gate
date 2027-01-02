@@ -72,9 +72,10 @@
 //! after another, each waited for; `desktop-name-to <path>` writes the name of the desktop its thread is on to the file
 //! at the path, whole, loading user32 only then, so no other step needs a desktop it can connect to;
 //! `argv` prints every word after it, each on its own line, and ends, so it is always the last step;
-//! `--version` adds the line `run` to the file `ran` beside this program's own file, then prints the first line of the
+//! `--version` adds the line `run` to the file `ran` beside this program's own file, runs the steps of the file
+//! `version-steps.txt` beside it, one step or operand a line, when there is one, then prints the first line of the
 //! file `version.txt` beside it, and nothing when there is no such file, so a copy named `Godot_console.exe` stands in
-//! for a Godot install a case can tell the running of from what it answers;
+//! for a Godot install a case can tell the running of from what it answers, and can hold back;
 //! `--hook-stage <stage>` runs the steps of the file `hook-steps.txt` beside this program, one a line, and ends with
 //! their status, so a copy named `prek.exe` stands in for `prek run --hook-stage pre-commit`; `hook-impl` adds the line
 //! `run` to the file `local-hooks.ran` beside this program, says `fake-tool: hook-impl ran` on stderr and ends, so the
@@ -879,12 +880,14 @@ fn ctrl_c_console(pid: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-/// The `--version` step: adds the line `run` to the file `ran` beside this program's own file, then prints the first
-/// line of the file `version.txt` beside it, and nothing when there is no `version.txt`, so a copy named
-/// `Godot_console.exe` answers a probe as a Godot install of the version a case chose does.
+/// The `--version` step: adds the line `run` to the file `ran` beside this program's own file, runs the steps of the
+/// file `version-steps.txt` beside it when there is one, then prints the first line of the file `version.txt` beside it,
+/// and nothing when there is no `version.txt`, so a copy named `Godot_console.exe` answers a probe as a Godot install of
+/// the version a case chose does, when the case's steps let it.
 fn version_beside(stdout: &mut impl Write) -> Result<(), String> {
     let folder = own_folder()?;
     mark(&folder.join("ran").to_string_lossy())?;
+    version_steps(&folder)?;
     let version = folder.join("version.txt");
     let text = match std::fs::read_to_string(&version) {
         Ok(text) => text,
@@ -895,6 +898,21 @@ fn version_beside(stdout: &mut impl Write) -> Result<(), String> {
         writeln!(stdout, "{line}").map_err(|error| write_failed(&error))?;
     }
     Ok(())
+}
+
+/// Runs the steps of the file `version-steps.txt` in `folder`, one step or operand a line; no file runs no step.
+fn version_steps(folder: &Path) -> Result<(), String> {
+    let file = folder.join("version-steps.txt");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot read {}: {error}", file.display())),
+    };
+    let steps: Vec<OsString> = text.lines().map(OsString::from).collect();
+    match run(&steps)? {
+        0 => Ok(()),
+        status => Err(format!("the steps of {} ended with status {status}", file.display())),
+    }
 }
 
 /// The file beside this program that `hook-impl` adds a line to each time a commit's hooks run it here.

@@ -101,52 +101,77 @@ fn probe(name: &str, path: Option<&str>, roots: Roots<'_>, deadline: Instant) ->
     }
 }
 
-/// What `program` run with `args` along `path` until `deadline` found, `read` turning what it wrote into it; nothing is
-/// run once the deadline has passed.
+/// A probe's program gave no answer by the deadline, or the deadline had passed before it could be run: the reason the
+/// probe is skipped for.
+struct Unanswered(String);
+
+/// What `program` run with `args` along `path` until `deadline` found, as [`asked`] comes to it, a program that gave no
+/// answer skipped with that reason.
 fn ran(program: &str, args: &[&str], path: Option<&str>, deadline: Instant, read: impl Fn(&Ran) -> Probed) -> Probed {
+    asked(program, args, path, deadline, read).unwrap_or_else(|Unanswered(why)| Probed::Skipped(why))
+}
+
+/// What `program` run with `args` along `path` until `deadline` found, `read` turning what it wrote into it; nothing is
+/// run once the deadline has passed. Else that it gave no answer.
+fn asked(program: &str, args: &[&str], path: Option<&str>, deadline: Instant, read: impl Fn(&Ran) -> Probed) -> Result<Probed, Unanswered> {
     if Instant::now() >= deadline {
-        return Probed::Skipped(no_answer(PROBE_LIMIT));
+        return Err(Unanswered(no_answer(PROBE_LIMIT)));
     }
     let mut command = Command::new(program);
     with_path(command.args(args).current_dir(RUN_FOLDER), path);
-    match run_bounded(command, OUTPUT_CAP, deadline) {
+    Ok(match run_bounded(command, OUTPUT_CAP, deadline) {
         Ok(ran) => read(&ran),
         Err(NotRan::Start(error)) if error.kind() == io::ErrorKind::NotFound => Probed::Missing,
         Err(NotRan::Start(error)) => Probed::Skipped(format!("cannot run {program}: {error}")),
-        Err(NotRan::TimedOut { .. }) => Probed::Skipped(no_answer(PROBE_LIMIT)),
+        Err(NotRan::TimedOut { .. }) => return Err(Unanswered(no_answer(PROBE_LIMIT))),
         Err(NotRan::OverCap) => Probed::Skipped(format!("{program} {} wrote more than 16 MiB", args.join(" "))),
         Err(NotRan::Setup(why) | NotRan::Failed(why)) => Probed::Skipped(format!("cannot run {program}: {why}")),
         // A probe has no group record, so no marker holds it back.
         Err(NotRan::Stopped { job }) => Probed::Skipped(format!("cannot run {program}: the job {job} was stopped")),
-    }
+    })
 }
 
 /// What the godot probe finds under the Godot root `root`, each install's `--version` run along `path` until
 /// `deadline`: the version of every install, `,`-joined in version order, an install whose folder is not named the
-/// version it reports left out, as a run finds an install by its folder's name ([`installed_godot`]); `missing` with no
-/// root or no install under it; `skipped` when the root is not an absolute path or cannot be read, or with the first
-/// reason an install gave when installs are there and none of them gives its version.
+/// version it reports left out, as a run finds an install by its folder's name ([`installed_godot`]), and one that gives
+/// no answer counted as the version its folder is named for ([`by_name`]); `missing` with no root or no install under it;
+/// `skipped` when the root is not an absolute path or cannot be read, or with the first reason an install gave when
+/// installs are there and none of them gives its version.
 fn godot(root: Option<&str>, path: Option<&str>, deadline: Instant) -> Probed {
     root_probe(GODOT_ROOT, root, path, deadline, |folder, path, deadline| {
         app_install(folder, GODOT_PROGRAM).map(|candidate| match candidate {
             Candidate::Install(program) => {
-                let found = ran(&program.to_string_lossy(), &["--version"], path, deadline, read_godot);
-                named_as(&folder.file_name().unwrap_or_default().to_string_lossy(), found)
+                let name = folder.file_name().unwrap_or_default().to_string_lossy();
+                match asked(&program.to_string_lossy(), &["--version"], path, deadline, read_godot) {
+                    Ok(found) => named_as(&name, found),
+                    Err(unanswered) => by_name(&name, unanswered),
+                }
             }
             Candidate::Skipped(why) => Probed::Skipped(why),
         })
     })
 }
 
+/// What an install under the Godot root whose folder is named `folder` and that gave no answer comes to: the version that
+/// name is, which is what a run finds it by, when it is a canonical version ([`gate_wire::is_canonical_version`]); else
+/// skipped with why.
+fn by_name(folder: &str, Unanswered(why): Unanswered) -> Probed {
+    if gate_wire::is_canonical_version(folder) {
+        Probed::Version(folder.to_owned())
+    } else {
+        Probed::Skipped(why)
+    }
+}
+
 /// What a probe of the installs under the root `root`, which the variable `variable` names, finds, `per_folder`
-/// judging each of its listed folders ([`listed`]) along `path` until `deadline`, and [`gathered`] joining what they
+/// judging each of its listed folders ([`listed`]) along `path` until `deadline`, all at once ([`at_once`]), and [`gathered`] joining what they
 /// come to: `missing` with no root, `skipped` when the root is not an absolute path or cannot be read.
 fn root_probe(
     variable: &str,
     root: Option<&str>,
     path: Option<&str>,
     deadline: Instant,
-    per_folder: impl Fn(&Path, Option<&str>, Instant) -> Option<Probed>,
+    per_folder: impl Fn(&Path, Option<&str>, Instant) -> Option<Probed> + Sync,
 ) -> Probed {
     let Some(root) = root else {
         return Probed::Missing;
@@ -158,7 +183,21 @@ fn root_probe(
         Ok(folders) => folders,
         Err(why) => return Probed::Skipped(why),
     };
-    gathered(folders.iter().filter_map(|folder| per_folder(folder, path, deadline)))
+    gathered(at_once(&folders, |folder| per_folder(folder, path, deadline)))
+}
+
+/// What `judged` makes of each of `folders`, each on a thread of its own, in their order, those it gives nothing for left
+/// out; one whose thread panicked is skipped.
+fn at_once(folders: &[PathBuf], judged: impl Fn(&Path) -> Option<Probed> + Sync) -> impl Iterator<Item = Probed> {
+    thread::scope(|scope| {
+        let judged = &judged;
+        let asking: Vec<_> = folders.iter().map(|folder| scope.spawn(move || judged(folder))).collect();
+        asking
+            .into_iter()
+            .filter_map(|asking| asking.join().unwrap_or_else(|_| Some(Probed::Skipped("the probe failed".to_owned()))))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
 }
 
 /// What the blender probe finds under the Blender root `root`, each install's `--version` run along `path` until
@@ -338,8 +377,8 @@ fn named_as(folder: &str, found: Probed) -> Probed {
 }
 
 /// What a probe of several installs comes to from what each install's probe `found`, in order: the version of every
-/// one that gave one, `,`-joined in version order, `missing` when there is none at all, and `skipped` with the first
-/// reason one gave when none gave a version.
+/// one that came to one, answered or named by its folder, `,`-joined in version order, `missing` when there is none at
+/// all, and `skipped` with the first reason one gave when none gave a version.
 fn gathered(found: impl Iterator<Item = Probed>) -> Probed {
     let mut versions = Vec::new();
     let mut reason: Option<String> = None;
@@ -445,7 +484,7 @@ pub(crate) mod tests {
     use gate_wire::Probed;
 
     use super::{
-        BLENDER_PROGRAM, GODOT_PROGRAM, GODOT_ROOT, Plan, Roots, godot_version, installed_blender, installed_godot, listed, plan, probe_all,
+        BLENDER_PROGRAM, GODOT_PROGRAM, GODOT_ROOT, Plan, Roots, godot, godot_version, installed_blender, installed_godot, listed, plan, probe_all,
     };
 
     #[test]
@@ -754,6 +793,58 @@ pub(crate) mod tests {
         let considered = listed(GODOT_ROOT, &root, Instant::now() + Duration::from_secs(3600)).expect("the root is listed");
         assert_eq!(considered.len(), 64, "{considered:?}");
         assert!(considered.is_sorted(), "{considered:?}");
+    }
+
+    /// A deadline a case reaches with an install that never answers; what its probe finds does not depend on whether
+    /// another install answers before it.
+    const REACHED_LIMIT: Duration = Duration::from_secs(3);
+    /// A deadline no case reaches however slow a loaded machine makes the run: a hang guard.
+    const UNREACHED_LIMIT: Duration = Duration::from_secs(120);
+
+    /// A script standing in for a Godot that never answers.
+    const NEVER_ANSWERING: &str = "#!/bin/sh\nexec sleep 600\n";
+
+    #[test]
+    fn the_godot_probe_lists_an_install_that_gives_no_answer_by_its_folder_s_name() {
+        let case = Folder::new("no-answer");
+        let root = case.root();
+        fake_godot(Path::new(&root), "4.3.0", NEVER_ANSWERING);
+        fake_godot(Path::new(&root), "4.7.2", &answering("4.7.2.stable.mono.official.abc"));
+
+        let found = godot(Some(&root), None, Instant::now() + REACHED_LIMIT);
+
+        assert_eq!(found, Probed::Version("4.3.0,4.7.2".to_owned()));
+    }
+
+    #[test]
+    fn the_godot_probe_asks_its_installs_at_once() {
+        let case = Folder::new("at-once");
+        let root = case.root();
+        let started = case.0.join("started");
+        let waiting = format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.02; done\necho '4.3.stable.mono.official.def'\n",
+            started.display()
+        );
+        let starting = format!("#!/bin/sh\n: > '{}'\necho '4.7.2.stable.mono.official.abc'\n", started.display());
+        fake_godot(Path::new(&root), "4.3.0", &waiting);
+        fake_godot(Path::new(&root), "4.7.2", &starting);
+
+        let found = godot(Some(&root), None, Instant::now() + UNREACHED_LIMIT);
+
+        assert_eq!(found, Probed::Version("4.3.0,4.7.2".to_owned()));
+        assert!(started.exists(), "the second install ran");
+    }
+
+    #[test]
+    fn the_godot_probe_leaves_out_an_unanswering_install_whose_folder_is_no_full_version() {
+        let case = Folder::new("no-answer-misnamed");
+        let root = case.root();
+        fake_godot(Path::new(&root), "4.3.0", &answering("4.3.stable.mono.official.def"));
+        fake_godot(Path::new(&root), "4.7", NEVER_ANSWERING);
+
+        let found = godot(Some(&root), None, Instant::now() + REACHED_LIMIT);
+
+        assert_eq!(found, Probed::Version("4.3.0".to_owned()));
     }
 
     #[test]

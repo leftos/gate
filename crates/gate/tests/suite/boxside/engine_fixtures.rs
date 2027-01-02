@@ -76,6 +76,11 @@ pub(super) fn fake_godot(folder: &Path, line: &str) {
     fs::write(folder.join("version.txt"), line).expect("the line the fake godot answers with can be written");
 }
 
+/// Has the fake Godot in `folder` run the fake-tool steps `steps` before it answers `--version`.
+pub(super) fn fake_godot_first(folder: &Path, steps: &[&str]) {
+    fs::write(folder.join("version-steps.txt"), steps.join("\n")).expect("the fake godot's steps can be written");
+}
+
 /// The folder a case's `GATE_GODOT_ROOT` names, made and holding no install: one goes in a subfolder of it, put there
 /// with [`fake_godot`].
 pub(super) fn godot_root(case: &Case) -> PathBuf {

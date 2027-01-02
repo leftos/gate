@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use super::calls::{BoxCall, Folders, ReadBack, box_call, gate_box, lines, passed, path_with_git};
 use super::engine_fixtures::{
-    UNREACHED_PROBE_DRAIN_MS, UNREACHED_PROBE_LIMIT_MS, after_sdks, blender_root, fake_blender, fake_godot, fake_unreal, fake_unreal_text,
-    godot_root, needing, probed, tool_stubs, unreal_build_version, unreal_root,
+    UNREACHED_PROBE_DRAIN_MS, UNREACHED_PROBE_LIMIT_MS, after_sdks, blender_root, fake_blender, fake_godot, fake_godot_first, fake_unreal,
+    fake_unreal_text, godot_root, needing, probed, tool_stubs, unreal_build_version, unreal_root,
 };
 use super::fixtures::{after_boot, preflight_seamed};
 use crate::support::{Case, NetfxKey, Outcome, RebootKey, junction};
@@ -56,6 +56,78 @@ fn preflight_says_every_godot_the_root_names() {
     let outcome = probed_with_root(&case, &json!({"godot": "4.7.2"}), &[], Some(&root));
 
     assert_eq!(after_sdks(&outcome), ["gate: remote tool godot 4.3.0,4.7.2"], "{outcome:?}");
+}
+
+/// A probe bound a case reaches with an install that never answers; what the case's line says does not depend on
+/// whether another install answers within it.
+const REACHED_PROBE_LIMIT_MS: &str = "3000";
+
+/// A `gate box preflight` needing Godot under the root `root`, its probes given `limit_ms`.
+fn godot_within(case: &Case, root: &Path, limit_ms: &str) -> Outcome {
+    let folders = Folders::new(case);
+    let mut command = box_call(
+        case,
+        &[
+            "box",
+            "--test-probe-limit-ms",
+            limit_ms,
+            "--test-probe-drain-ms",
+            UNREACHED_PROBE_DRAIN_MS,
+            "preflight",
+        ],
+        &needing(&folders, &json!({"godot": "4.7.2"})),
+    );
+    command.env("PATH", path_with_git(&[])).env("GATE_GODOT_ROOT", root);
+    command.finish_read()
+}
+
+/// An install that gives no answer by the deadline is listed as the version its folder is named for, as a run finds it
+/// by that name.
+#[test]
+fn preflight_lists_a_godot_that_gives_no_answer_by_its_folder_s_name() {
+    let case = Case::new("preflight_godot_no_answer");
+    let root = godot_root(&case);
+    let never = case.folder().join("never").display().to_string();
+    fake_godot(&root.join("4.3.0"), "4.3.stable.mono.official.y\n");
+    fake_godot_first(&root.join("4.3.0"), &["wait", &never]);
+    fake_godot(&root.join("4.7.2"), "4.7.2.stable.mono.official.x\n");
+
+    let outcome = godot_within(&case, &root, REACHED_PROBE_LIMIT_MS);
+
+    assert_eq!(after_sdks(&outcome), ["gate: remote tool godot 4.3.0,4.7.2"], "{outcome:?}");
+}
+
+/// The installs of a root are asked at once: the first by name answers only once the second's program has started.
+#[test]
+fn preflight_asks_its_godot_installs_at_once() {
+    let case = Case::new("preflight_godot_at_once");
+    let root = godot_root(&case);
+    let started = case.folder().join("started");
+    let marker = started.display().to_string();
+    fake_godot(&root.join("4.3.0"), "4.3.stable.mono.official.y\n");
+    fake_godot_first(&root.join("4.3.0"), &["wait", &marker]);
+    fake_godot(&root.join("4.7.2"), "4.7.2.stable.mono.official.x\n");
+    fake_godot_first(&root.join("4.7.2"), &["write", &marker, "started"]);
+
+    let outcome = godot_within(&case, &root, UNREACHED_PROBE_LIMIT_MS);
+
+    assert_eq!(after_sdks(&outcome), ["gate: remote tool godot 4.3.0,4.7.2"], "{outcome:?}");
+    assert!(started.exists(), "the second install ran: {outcome:?}");
+}
+
+/// An install that gives no answer and whose folder is not named a full version is left out.
+#[test]
+fn preflight_leaves_out_an_unanswering_godot_whose_folder_is_no_full_version() {
+    let case = Case::new("preflight_godot_no_answer_misnamed");
+    let root = godot_root(&case);
+    let never = case.folder().join("never").display().to_string();
+    fake_godot(&root.join("4.3.0"), "4.3.stable.mono.official.y\n");
+    fake_godot(&root.join("4.7"), "4.7.2.stable.mono.official.x\n");
+    fake_godot_first(&root.join("4.7"), &["wait", &never]);
+
+    let outcome = godot_within(&case, &root, REACHED_PROBE_LIMIT_MS);
+
+    assert_eq!(after_sdks(&outcome), ["gate: remote tool godot 4.3.0"], "{outcome:?}");
 }
 
 /// A root that names no Godot install is missing, as any other tool the box does not find.

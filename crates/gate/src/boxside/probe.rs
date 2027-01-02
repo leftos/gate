@@ -1,7 +1,8 @@
 //! The builder's tool probes: for each tool a routed run needs, what the builder has, read by running the tool's own
 //! version command from this module's table, never a program the caller names. The tool the box may have several
 //! installs of is godot: the folder the batch's environment names as its root holds one install per subfolder, and each
-//! is asked for its version, so the line carries every version the box has. The unreal probe reads the folder the
+//! is asked for its version, all at once, so the line carries every version the box has; one that gives no answer in
+//! time counts as the version its folder is named for. The unreal probe reads the folder the
 //! batch's environment names as `GATE_UNREAL_ROOT` likewise, one Unreal Engine install per subfolder, each one's version
 //! read from its `Engine\Build\Build.version` file without running anything. The blender probe reads the folder the
 //! batch's environment names as `GATE_BLENDER_ROOT`, one Blender install per subfolder named for its version
@@ -265,13 +266,23 @@ fn no_answer(limit: Duration) -> String {
     format!("no answer in {}", git::spelled_limit(limit))
 }
 
+/// A probe's program gave no answer by the batch's deadline, or the deadline had passed before it could be run: the
+/// reason the probe is skipped for.
+struct Unanswered(String);
+
+/// What running `program` with `args` in `place` finds by the batch's deadline, as [`asked`] comes to it, a program
+/// that gave no answer skipped with that reason.
+fn ran(program: &str, args: &[&str], place: &ProgramPlace, batch: Batch<'_>, read: fn(&ProgramOutput) -> Probed) -> Probed {
+    asked(program, args, place, batch, read).unwrap_or_else(|Unanswered(why)| Probed::Skipped(why))
+}
+
 /// What running `program` with `args` in `place` finds by the batch's deadline, `read` turning what it wrote into what
 /// the probe found; nothing is run once the deadline has passed, and a program that lies inside one of the batch's
-/// worktrees is refused.
-fn ran(program: &str, args: &[&str], place: &ProgramPlace, batch: Batch<'_>, read: fn(&ProgramOutput) -> Probed) -> Probed {
+/// worktrees is refused. Else that it gave no answer.
+fn asked(program: &str, args: &[&str], place: &ProgramPlace, batch: Batch<'_>, read: fn(&ProgramOutput) -> Probed) -> Result<Probed, Unanswered> {
     let remaining = batch.deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Probed::Skipped(no_answer(batch.limit));
+        return Err(Unanswered(no_answer(batch.limit)));
     }
     let call = ProgramCall {
         program,
@@ -285,10 +296,13 @@ fn ran(program: &str, args: &[&str], place: &ProgramPlace, batch: Batch<'_>, rea
         launch_guard: None,
     };
     match git::program_output(&call, place) {
-        Ok(None) => Probed::Missing,
-        Ok(Some(output)) => read(&output),
-        Err(GitError::Failed(why)) => Probed::Skipped(late_reason(&why, &call.late_line(), batch.limit).unwrap_or(why)),
-        Err(error) => Probed::Skipped(String::from(error)),
+        Ok(None) => Ok(Probed::Missing),
+        Ok(Some(output)) => Ok(read(&output)),
+        Err(GitError::Failed(why)) => match late_reason(&why, &call.late_line(), batch.limit) {
+            Some(late) => Err(Unanswered(late)),
+            None => Ok(Probed::Skipped(why)),
+        },
+        Err(error) => Ok(Probed::Skipped(String::from(error))),
     }
 }
 
@@ -302,29 +316,68 @@ fn late_reason(why: &str, late: &str, limit: Duration) -> Option<String> {
 
 /// What the godot probe finds in `place`: the version of every install the batch's environment names, `,`-joined,
 /// `missing` when the root names no install at all, and `skipped` with the first reason its entries gave when installs
-/// are there and none of them answers with a version. An install of the root whose folder is not named the version it
-/// answers with is left out, as a run finds an install by its folder's name ([`installed_godot`]).
+/// are there and none of them gives a version. The installs are asked at once ([`at_once`]), each judged by
+/// [`godot_found`].
 fn godot(place: &ProgramPlace, batch: Batch<'_>) -> Probed {
     let candidates = match godot_candidates(batch.godot_root, batch.deadline, batch.limit) {
         Ok(candidates) => candidates,
         Err(why) => return Probed::Skipped(why),
     };
-    gathered(candidates.iter().map(|candidate| match candidate {
-        Candidate::Install(install) => {
-            let found = ran(install, GODOT_VERSION, place, batch, read_godot);
-            if batch.godot_root.is_some() {
-                named_as_found(install, found, godot_named)
-            } else {
-                found
-            }
-        }
-        Candidate::Skipped(why) => Probed::Skipped(why.clone()),
-    }))
+    gathered(at_once(&candidates, |candidate| godot_found(candidate, place, batch)))
+}
+
+/// What the Godot `candidate` comes to, its `--version` run in `place` by the batch's deadline. An install of the root
+/// whose folder is not named the version it answers with is left out, as a run finds an install by its folder's name
+/// ([`installed_godot`]); one that gives no answer counts as the version its folder is named for ([`by_name`]).
+fn godot_found(candidate: &Candidate, place: &ProgramPlace, batch: Batch<'_>) -> Probed {
+    let install = match candidate {
+        Candidate::Install(install) => install,
+        Candidate::Skipped(why) => return Probed::Skipped(why.clone()),
+    };
+    match asked(install, GODOT_VERSION, place, batch, read_godot) {
+        Ok(found) if batch.godot_root.is_some() => named_as_found(install, found, godot_named),
+        Ok(found) => found,
+        Err(unanswered) if batch.godot_root.is_some() => by_name(install, unanswered),
+        Err(Unanswered(why)) => Probed::Skipped(why),
+    }
+}
+
+/// The name of the folder the program `install` is in.
+fn folder_name(install: &str) -> String {
+    Path::new(install)
+        .parent()
+        .and_then(Path::file_name)
+        .map_or_default(|name| name.to_string_lossy().into_owned())
+}
+
+/// What the root's install `install` that gave no answer comes to: the version its folder is named for, which is what a
+/// run finds it by, when that name is a canonical version ([`is_canonical_version`]); else skipped with why.
+fn by_name(install: &str, Unanswered(why): Unanswered) -> Probed {
+    let folder = folder_name(install);
+    if is_canonical_version(&folder) {
+        Probed::Version(folder)
+    } else {
+        Probed::Skipped(why)
+    }
+}
+
+/// What `found` makes of each of `candidates`, each on a thread of its own, in their order; one whose thread panicked is
+/// skipped with what it said.
+fn at_once(candidates: &[Candidate], found: impl Fn(&Candidate) -> Probed + Sync) -> impl Iterator<Item = Probed> {
+    thread::scope(|scope| {
+        let found = &found;
+        let asking: Vec<_> = candidates.iter().map(|candidate| scope.spawn(move || found(candidate))).collect();
+        asking
+            .into_iter()
+            .map(|asking| asking.join().unwrap_or_else(|panic| Probed::Skipped(panic_reason(&*panic))))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
 }
 
 /// What a probe of several installs comes to from what each install's probe `found`, in order: the version of every
-/// one that gave one, `,`-joined ([`version_list`]), `missing` when there is none at all, and `skipped` with the first
-/// reason one gave when none gave a version.
+/// one that came to one, answered or named by its folder, `,`-joined ([`version_list`]), `missing` when there is none
+/// at all, and `skipped` with the first reason one gave when none gave a version.
 fn gathered(found: impl Iterator<Item = Probed>) -> Probed {
     let mut versions = Vec::new();
     let mut reason: Option<String> = None;
@@ -351,10 +404,7 @@ fn named_as_found(install: &str, found: Probed, named: fn(&str, &str) -> bool) -
     let Probed::Version(version) = found else {
         return found;
     };
-    let folder = Path::new(install)
-        .parent()
-        .and_then(Path::file_name)
-        .map_or_default(|name| name.to_string_lossy().into_owned());
+    let folder = folder_name(install);
     if named(&folder, &version) {
         Probed::Version(version)
     } else {
@@ -539,7 +589,7 @@ pub(crate) fn installed_unreal(root: &OsStr, version: &str, worktrees: &[&Path])
 /// What the blender probe finds in `place`: the version of every install the folder the batch's environment names as
 /// `GATE_BLENDER_ROOT` holds, `,`-joined, as [`gathered`] comes to it; `missing` with no root, as nothing is looked for
 /// along the `PATH`; `skipped` when the root is refused ([`checked_root`]), cannot be read, or the environment could not
-/// be read. Each install's `blender.exe --version` is run, and an install whose folder names a version the one it
+/// be read. Each install's `blender.exe --version` is run, all at once ([`at_once`]), and an install whose folder names a version the one it
 /// reports does not meet is left out ([`kept_blender`]), as a run keeps the same install ([`installed_blender`]).
 fn blender(place: &ProgramPlace, batch: Batch<'_>) -> Probed {
     let root = match batch.blender_root {
@@ -553,7 +603,7 @@ fn blender(place: &ProgramPlace, batch: Batch<'_>) -> Probed {
         Ok(candidates) => candidates,
         Err(why) => return Probed::Skipped(why),
     };
-    gathered(candidates.iter().map(|candidate| kept_blender(candidate, place, batch)))
+    gathered(at_once(&candidates, |candidate| kept_blender(candidate, place, batch)))
 }
 
 /// What `folder`, one direct subfolder of `GATE_BLENDER_ROOT`, comes to: nothing when its name names no version

@@ -5661,13 +5661,23 @@ Built verbs:
 
   The `godot` probe reads `GATE_GODOT_ROOT`, an environment variable of the builder naming a folder of side-by-side Godot installs, one per subfolder, each holding `Godot_console.exe`. A subfolder is named for its install's version in full canonical form, `x.y.z` (`4.7.2`: three parts, no leading zero in a part, as `04.7.2` and `4.3` are not), since a run finds an install by that name, `<root>\<version>\Godot_console.exe`.
 
-  The probe lists the direct subfolders of that folder (the first 64 entries, in path-name order), runs each install's `Godot_console.exe --version` under the batch's deadline and says the versions found as one line, `gate: remote tool godot <v1>,<v2>,...`, ordered by number and without repeats.
+  The probe lists the direct subfolders of that folder (the first 64 entries, in path-name order), runs every install's `Godot_console.exe --version` at once under the batch's deadline and says the versions found as one line, `gate: remote tool godot <v1>,<v2>,...`, ordered by number and without repeats.
 
   A version is the leading dot-separated digits of the first line of stdout, three parts as printed or two with `.0` added (`4.3.stable.mono.official.<hash>` is `4.3.0`), each part spelled with no leading zero (`04.07.2` is `4.7.2`); an install that prints a version and exits non-zero is still listed.
 
   An install under `GATE_GODOT_ROOT` whose folder is not named exactly the version it reports is left out of the list, as a run could not find it by name. With no `GATE_GODOT_ROOT` the probe runs the `Godot_console.exe` found on `PATH`. A root that names no install is `missing`. Subfolders whose name is not valid Unicode, that hold no plain `Godot_console.exe`, past the first 64, or that cannot be read are left out.
 
-  When no install gives a version the line is `gate: remote tool godot skipped: <why>`, the first reason met: `cannot run <install>: <install> lies inside the worktree` (an install inside the run's own folders, the folder above `Work`, `Work`, `Bare` and the outputs folder, is refused unrun; a `gate check` refuses the repo root), `cannot run <exe>: <path> is a link or a junction` (a subfolder or the exe, being any reparse point: a link, a junction, an app execution alias or a cloud placeholder), `named <folder> but reports <version>` (an install of the root whose folder is not named the version it reports; said only when no other install lists), `GATE_GODOT_ROOT <path> is not an absolute path on a drive`, `cannot read GATE_GODOT_ROOT <path>: <error>`, `no answer in <limit>` (the listing was cut by the deadline with nothing read) or `Godot_console.exe --version gave no version: <line>` (the first line of stdout, cut to 200 characters with `…`, escaped, when a version part has over ten digits or the line leads with no version).
+  An install under `GATE_GODOT_ROOT` that gives no answer by the deadline is listed as the version its folder is named for, when that name is a full `x.y.z`, since that is the name a run finds it by. One in a folder named otherwise is left out.
+
+  When no install gives a version the line is `gate: remote tool godot skipped: <why>`, the first reason met. An install gives `cannot run <install>: <install> lies inside the worktree` (an install inside the run's own folders, the folder above `Work`, `Work`, `Bare` and the outputs folder, is refused unrun; a `gate check` refuses the repo root).
+
+  An install also gives `cannot run <exe>: <path> is a link or a junction` (a subfolder or the exe, being any reparse point: a link, a junction, an app execution alias or a cloud placeholder).
+
+  Another reason is `named <folder> but reports <version>` (an install of the root whose folder is not named the version it reports; said only when no other install lists).
+
+  An install also gives `no answer in <limit>` (it answered nothing by the deadline and is not listed by its folder's name) or `Godot_console.exe --version gave no version: <line>` (the first line of stdout, cut to 200 characters with `…`, escaped, when a version part has over ten digits or the line leads with no version).
+
+  The root gives `GATE_GODOT_ROOT <path> is not an absolute path on a drive`, `cannot read GATE_GODOT_ROOT <path>: <error>` or `no answer in <limit>` (the listing was cut by the deadline with nothing read).
 
   The `unreal` probe reads `GATE_UNREAL_ROOT`, an environment variable of the builder naming a folder of side-by-side Unreal Engine installs, one per subfolder, each named for its version in full canonical form, `x.y.z`, as `GATE_GODOT_ROOT`'s are, since a run finds an install by that name, `<root>\<version>`.
 
@@ -5681,7 +5691,9 @@ Built verbs:
 
   The `blender` probe reads `GATE_BLENDER_ROOT`, an environment variable of the builder naming a folder of side-by-side Blender installs (on the Windows builder `C:\Program Files\Blender Foundation`, holding folders like `Blender 5.2`). It takes the root's checks of the unreal probe (an absolute path on a drive, no link above it, overlapping none of the run's folders) and the godot probe's 64-entry cap.
 
-  A candidate is a folder whose name, after an optional `Blender ` prefix, is a version of one to three dot-separated numbers (`gate_wire::blender_folder_version`: `Blender 5.2` is `5.2`, `5.2.2` itself, `Blender 5.2 LTS` none) and that holds a plain `blender.exe` (a folder or exe that is a reparse point is left out). Its `blender.exe --version` is run, and the version is the first one on the first line of its output (`Blender 5.2.2 LTS` gives `5.2.2`).
+  A candidate is a folder whose name, after an optional `Blender ` prefix, is a version of one to three dot-separated numbers (`gate_wire::blender_folder_version`: `Blender 5.2` is `5.2`, `5.2.2` itself, `Blender 5.2 LTS` none) and that holds a plain `blender.exe` (a folder or exe that is a reparse point is left out). The `blender.exe --version` runs all start at once, and a version is the first one on the first line of the output (`Blender 5.2.2 LTS` gives `5.2.2`).
+
+  A blender that gives no answer is not listed by its folder's name.
 
   An install is kept only when the version it reports meets its folder's name on every part the name gives (`gate_wire::version_meets`: `5.2` meets `5.2.2`, `5.3` does not), else it is skipped as `named <folder> but reports <version>`; the line is `gate: remote tool blender <v1>,<v2>,...` as godot's is. There is no `PATH` fallback: with no `GATE_BLENDER_ROOT`, or no kept install, it is `gate: remote tool blender missing`. A program that gives no version is `blender.exe --version gave no version: <line>`.
 
@@ -7298,7 +7310,11 @@ A macOS builder runs `gate-box` (crate `gate-box-unix`), not `gate.exe`. It spea
 
   `godot` reads the installs under the login shell's `GATE_GODOT_ROOT`, as the Windows probe does under its own. A candidate is `<root>/<version>/Godot.app/Contents/MacOS/Godot`, run with `--version`, whose reported version must be its folder's name. The root itself may be a link; the version folder and each level below it (`Godot.app`, `Contents`, `MacOS`, the program) may not. At most the first 64 entries read are considered, then sorted.
 
+  The installs are asked at once. One that gives no answer by the deadline is listed as the version its folder is named for, when that name is a full `x.y.z`; else it is left out, with `no answer in 10 s` as its reason.
+
   `blender` reads the installs under the login shell's `GATE_BLENDER_ROOT` the same way, with no `PATH` fallback. A candidate is a folder whose name names a version (`5.2.2`, or `Blender 5.2`; `gate_wire::blender_folder_version`), its `Blender.app/Contents/MacOS/Blender` run with `--version`. The version is the first one on the first line of its output (`Blender 5.2.2 LTS` gives `5.2.2`). An install is kept only when that version meets its folder's (`5.2` meets `5.2.2`), else skipped as `named <folder> but reports <version>`.
+
+  Its installs are asked at once too, and one that gives no answer is not listed by its folder's name.
 
   With no root, or none that holds an install, the line is `gate: remote tool godot missing` (the Windows probe falls back to `PATH` instead); a root that is not an absolute path or cannot be read is `gate: remote tool godot skipped: <why>`, as is a root whose installs all give no version, with the first reason met.
 
