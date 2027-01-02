@@ -81,6 +81,15 @@ pub(crate) struct Sibling {
     pub found: Found,
 }
 
+/// Which file requires the repo's declared siblings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequiredBy {
+    /// This PC's routing file.
+    RemoteJson,
+    /// The worktree's own routing declaration, under this PC's consent.
+    RoutingFile,
+}
+
 /// What the check found of a declared sibling, asked in routing's order: consent, then the name, then the folder.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Found {
@@ -147,7 +156,6 @@ pub(crate) struct Problem {
 
 /// What the check found of one repo.
 #[derive(Debug)]
-#[expect(clippy::struct_excessive_bools, reason = "each bool is an independent fact of the check, read by name")]
 pub(crate) struct Checked {
     /// The repo's name, as routing names it.
     pub repo: String,
@@ -198,9 +206,10 @@ pub(crate) struct Checked {
     pub commits_problem: Option<String>,
     /// Why this PC's routing file's `requireSiblings` value cannot be used, when it cannot.
     pub require_siblings_problem: Option<String>,
-    /// Whether this PC's routing file requires the repo's declared siblings, by routing's rule: a value that cannot be
-    /// used requires every repo's. Never for a builder, which lays no siblings out.
-    pub siblings_required: bool,
+    /// Which file requires the repo's declared siblings, by routing's rule: the worktree's own when it may answer, else
+    /// this PC's routing file, whose value that cannot be used requires every repo's. `None` when neither does, and for a
+    /// builder, which lays no siblings out.
+    pub siblings_required: Option<RequiredBy>,
     /// Why this PC's routing file's `ssh` value cannot be used, or that the file it names does not exist; none for a
     /// builder.
     pub ssh_problem: Option<String>,
@@ -440,7 +449,11 @@ fn items(at: At<'_>, checked: &Checked) -> Vec<Item> {
             Kind::Missing,
         ));
     }
-    items.extend(checked.siblings.iter().map(|sibling| sibling_item(sibling, checked.siblings_required)));
+    let required_by = checked.siblings_required.map(|by| match by {
+        RequiredBy::RemoteJson => "remote.json".to_owned(),
+        RequiredBy::RoutingFile => checked.named(ROUTING),
+    });
+    items.extend(checked.siblings.iter().map(|sibling| sibling_item(sibling, required_by.as_deref())));
     if checked.siblings_skipped {
         items.push(Item::new("siblings skipped: a routed run lays them out".to_owned(), Kind::Skipped));
     }
@@ -818,8 +831,8 @@ fn builder_sdks(have: &[String]) -> String {
 }
 
 /// The line of a declared sibling; a refused one worded as routing words it, `sibling {name} {reason}`, and an absent one
-/// informs only, as a routed run goes without it.
-fn sibling_item(sibling: &Sibling, required: bool) -> Item {
+/// informs only, as a routed run goes without it, unless `required_by` names the file that requires it.
+fn sibling_item(sibling: &Sibling, required_by: Option<&str>) -> Item {
     let Sibling { name, path, found } = sibling;
     let folder = match found {
         Found::NotAllowed => return Item::new(format!("sibling {name} not allowed in remote.json"), Kind::Missing),
@@ -828,11 +841,13 @@ fn sibling_item(sibling: &Sibling, required: bool) -> Item {
     match folder {
         Ok(SiblingFolder::Present(_)) => Item::new(format!("sibling {name} ok ({path})"), Kind::Ok),
         Ok(SiblingFolder::Refused(reason)) => Item::new(format!("sibling {name} {reason}"), Kind::Missing),
-        Ok(SiblingFolder::Missing) if required => Item::new(
-            format!("sibling {name} absent, and remote.json requires it (routed runs stay here; {path})"),
-            Kind::Missing,
-        ),
-        Ok(SiblingFolder::Missing) => Item::new(format!("sibling {name} absent (routed runs go without it; {path})"), Kind::Unchecked),
+        Ok(SiblingFolder::Missing) => match required_by {
+            Some(file) => Item::new(
+                format!("sibling {name} absent, and {file} requires it (routed runs stay here; {path})"),
+                Kind::Missing,
+            ),
+            None => Item::new(format!("sibling {name} absent (routed runs go without it; {path})"), Kind::Unchecked),
+        },
         Err(why) => Item::new(format!("sibling {name} skipped: {}", escaped(why)), Kind::Skipped),
     }
 }
@@ -898,7 +913,7 @@ mod tests {
             user_tools_problem: None,
             commits_problem: None,
             require_siblings_problem: None,
-            siblings_required: false,
+            siblings_required: None,
             ssh_problem: None,
             desktop_session_problem: None,
             critical_problem: None,

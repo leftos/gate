@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use crate::config::{Config, SoftProblemKey, soft_table_problems};
 use crate::escape::escaped;
 use crate::like::eq_ignoring_case;
+use crate::routing_file::read_consent;
 
 /// The sections `gate remote` edits: each an object of repo names to lists of strings.
 pub const EDIT_SECTIONS: [&str; 13] = [
@@ -208,9 +209,10 @@ fn apply(file: &mut Value, edit: &Edit<'_>) -> Result<(Vec<String>, bool), EditR
 
 /// Whether `repo`'s list in `section` goes with its last pattern: in every section but `outputs`, where an empty list
 /// reads as an absent one. An absent `outputs` list lets a routed dotnet build bring its bin back and an empty one
-/// brings nothing back, so it goes only when no `repos` list names the repo and nothing reads it.
+/// brings nothing back, so it goes only when nothing reads it: no `repos` list names
+/// the repo, and `repoRouting` does not let the repo's own file declare the patterns that route it.
 fn drops_when_emptied(file: &Value, section: &str, repo: &str) -> bool {
-    section != "outputs" || !repos_names(file, repo)
+    section != "outputs" || !(repos_names(file, repo) || patterns_consented(file, repo))
 }
 
 /// Whether the top-level `repos` or any `builders` entry's `repos` names `repo`, in any letter case.
@@ -229,6 +231,16 @@ fn repos_names(file: &Value, repo: &str) -> bool {
             .and_then(|key| top.get(&key))
             .and_then(Value::as_array)
             .is_some_and(|entries| entries.iter().filter_map(Value::as_object).any(names))
+}
+
+/// Whether `repoRouting` lets `repo`'s own file declare its patterns; an entry that cannot be used lets it nothing.
+fn patterns_consented(file: &Value, repo: &str) -> bool {
+    let consent = file.as_object().and_then(|top| key_of(top, "repoRouting").and_then(|key| top.get(&key)));
+    read_consent(consent).is_ok_and(|table| {
+        table
+            .iter()
+            .any(|(name, kinds)| eq_ignoring_case(name, repo) && kinds.as_ref().is_ok_and(|kinds| kinds.patterns))
+    })
 }
 
 /// The object the edit's section lives in, the top level or the named `builders` entry, and the prefix its lines carry.

@@ -130,7 +130,7 @@ A repo describes itself to gate in a tracked `.gate` folder. Every file is optio
 | `env.toml` | The prefixes of the repo's own environment variables (`prefixes`), so a routed run names the ones it does not send. |
 | `spare.toml` | The folders below the worktree root (`folders`) whose files the Windows builder's clear after an interrupted command keeps. |
 | `windows.toml` | The paths whose change keeps a run off a macOS builder (`paths`). |
-| `routing.toml` | The ignored files a routed run sends to the builder (`inputs`) and those it brings back (`outputs`, `failureOutputs`), and the repo's `noOutputs`, `carriedFolders` and `sendBuild` rules, each once `remote.json` consents to it under `repoRouting`. |
+| `routing.toml` | The ignored files a routed run sends to the builder (`inputs`) and those it brings back (`outputs`, `failureOutputs`), the repo's `noOutputs`, `carriedFolders` and `sendBuild` rules, its routing `patterns` and its `requireSiblings` answer, each once `remote.json` consents to it under `repoRouting`. |
 
 A repo that builds with Rust and tests with cargo-nextest might declare:
 
@@ -277,7 +277,7 @@ The Mac's `root` in `remote.json` is that same absolute work root.
 
 ### Route a repo
 
-A heavy or light gated command routes when its repo is listed in `remote.json` and its words match one of the repo's patterns. A routed run that passes ends with `gate: passed in <s> s on <builder> (...)`. A command a pattern matches that gate keeps here says why, `gate: not routed: <why>`; a command no pattern matches stays here silently.
+A heavy or light gated command routes when its repo is listed in `remote.json` and its words match one of the repo's patterns, which a consented repo may declare itself in `.gate/routing.toml`. A routed run that passes ends with `gate: passed in <s> s on <builder> (...)`. A command a pattern matches that gate keeps here says why, `gate: not routed: <why>`; a command no pattern matches stays here silently.
 
 Adding a repo and running its routing trial are in [routing-a-repo.md](routing-a-repo.md#adding-a-repo), and trialling a new builder before it takes routed runs is in [Trialling a new builder](routing-a-repo.md#trialling-a-new-builder).
 
@@ -297,7 +297,7 @@ A new worktree's first routed run meets a cold work folder, and gate raises its 
 | `install: cargo build --release failed; see .tmp/install-build.log` | The build failed; the log in the clone says why. |
 | `gate: no gate.exe found; running the command without slots or watchdog` | The launcher found no installed gate. Run `pwsh tools/install.ps1` in this repo. |
 | `gate: --local needs --reason "<why>"`, `gate: --slot critical needs --reason "<why>"` | A local or critical run states why it runs that way. Add `--reason "<why>"`. |
-| `gate: refused: this command usually takes about <time> here, and no pattern of remote.json sends it to a builder; ...` | The command is too long to run here and nothing routes it. Make it a tracked script, or one in `.tmp/routed/<name>/`, and add its pattern with `gate remote add`; or, if only this PC can run it, pass `--local --reason "<why>"`. |
+| `gate: refused: this command usually takes about <time> here, and no pattern of remote.json sends it to a builder; ...` | The command is too long to run here and nothing routes it. Make it a tracked script, or one in `.tmp/routed/<name>/`, and add its pattern with `gate remote add` (or to `patterns` in `.gate/routing.toml` where the refusal says so); or, if only this PC can run it, pass `--local --reason "<why>"`. |
 | `gate: refused: this command is new here and asks for a timeout of <n> s, ...` | As above, for a command with no passing run on record here. If it is short, pass `--timeout 120` or less. |
 | `gate: command exited 0 but its log reports a failure -> <log>` | A failure marker matched; the marker lines follow. A command whose passing output holds `: error ` takes `--no-markers`. |
 | `gate: STALLED: ...` | The command made no progress for the stall window. Raise `--stall` for a command that is quiet for long stretches. |

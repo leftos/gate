@@ -70,7 +70,7 @@ const GITIGNORED_FOLDER: &str = "gitignored folder";
 const COULD_NOT_DECIDE: &str = "could not decide";
 /// The `notRouted` value of a matched command kept here because its siblings file cannot be read or has a problem.
 const SIBLINGS_FILE: &str = "siblings file";
-/// The `notRouted` value of a matched command kept here because a routing declaration cannot be read or has a problem.
+/// The `notRouted` value of a command kept here because a routing declaration cannot be read or has a problem.
 const ROUTING_DECLARATION: &str = "routing declaration";
 /// The `notRouted` value of a matched command kept here because a declared sibling cannot be carried.
 const SIBLING_REFUSED: &str = "sibling refused";
@@ -157,11 +157,12 @@ impl Placed {
     }
 }
 
-/// The words a command's patterns were asked about, as they were matched, and whether one matched
-/// ([`Facts::matched_against`]).
+/// The words a command's patterns were asked about, as they were matched, whether one matched, and whether the
+/// worktree's own file gave the Windows builders their patterns ([`Facts::matched_against`]).
 pub(crate) struct Sent {
     pub(crate) text: String,
     pub(crate) matched: bool,
+    pub(crate) own_list: bool,
 }
 
 /// Where a run's command runs ([`route`]), what the decision learnt of the gate's place in its git worktree, the hash of
@@ -438,20 +439,22 @@ fn long_unmatched(request: &RunRequest, decision: &Decision, heavy_dropped: &Hea
         return None;
     };
     let place = machine.found.borrow().place().cloned()?;
+    machine.config.borrow().as_ref()?;
     let repo = repo_name(&place.checkout);
+    let declares = machine.sent.borrow().as_ref().is_some_and(|sent| sent.own_list);
     let timeout = request.timeout.floor();
     let mut said = Vec::new();
     let dropped = heavy_dropped(&place, &mut said);
     let refusal = match reader.local_usual(&place, dropped.as_deref()) {
         LocalUsual::Usual(seconds) if seconds > LONG_USUAL_SECONDS => PinRefusal::LongUnmatched {
             repo,
+            declares,
             usual_tenths: tenths(seconds),
         },
-        LocalUsual::New if timeout > LONG_NEW_TIMEOUT => PinRefusal::NewUnmatched { repo, timeout },
+        LocalUsual::New if timeout > LONG_NEW_TIMEOUT => PinRefusal::NewUnmatched { repo, declares, timeout },
         LocalUsual::Usual(_) | LocalUsual::New | LocalUsual::Unknown => return None,
     };
-    let config = machine.config.borrow().clone()?;
-    if machine.declarations_unusable(&place) || decision.inputs(slot(request.slot)).declared_local(&config, &place, machine) {
+    if machine.declarations_unusable(&place) || decision.inputs(slot(request.slot)).declared_local(&place, machine) {
         return None;
     }
     machine.notes.borrow_mut().extend(said);
@@ -2394,10 +2397,11 @@ impl Facts for Machine<'_> {
         self.notes.borrow_mut().push(format!("gate: the commit's hooks run here: {why}"));
     }
 
-    fn matched_against(&self, sent: &str, matched: bool) {
+    fn matched_against(&self, sent: &str, matched: bool, own_list: bool) {
         self.sent.replace(Some(Sent {
             text: sent.to_owned(),
             matched,
+            own_list,
         }));
     }
 
@@ -2639,8 +2643,6 @@ impl Facts for Machine<'_> {
         read_patterns(self.declaration(place, "local.toml"), gate_router::local::read_local)
     }
 
-    /// Each list the file declares is noted for the log, taken or not, as where the file was read from is; for a warm-up
-    /// the input globs' alone.
     fn declared_lists(&self, root: &str, repo: &str) -> Result<DeclaredFile, RoutingProblem> {
         let config = self.config.borrow();
         let (read, source) = read_declaration(Path::new(root), repo, config.as_ref(), ROUTING_NAME);
@@ -2649,17 +2651,25 @@ impl Facts for Machine<'_> {
             Origin::Repo if !own => format!("{root}/.gate/{ROUTING_NAME}"),
             _ => source.said(ROUTING_NAME),
         };
-        let mut notes = self.notes.borrow_mut();
-        notes.extend(source.log_lines(repo, ROUTING_NAME));
         match read_patterns(read, read_lists) {
-            Ok(lists) => {
-                let kinds = config.as_ref().and_then(|config| config.repo_kinds(repo).ok()).unwrap_or_default();
-                let declared = DeclaredFile { file, lists };
-                notes.extend(declared.lines(kinds, own && self.brings_back));
-                Ok(declared)
-            }
+            Ok(lists) => Ok(DeclaredFile {
+                file,
+                lists,
+                source: source.log_lines(repo, ROUTING_NAME),
+            }),
             Err(problem) => Err(RoutingProblem { file, problem }),
         }
+    }
+
+    /// Notes for the log where the file was read from, then each kind it declares, taken or not; for a sibling's and a
+    /// warm-up's the input globs' alone.
+    fn declared_taken(&self, root: &str, repo: &str, file: &DeclaredFile) {
+        let config = self.config.borrow();
+        let kinds = config.as_ref().and_then(|config| config.repo_kinds(repo).ok()).unwrap_or_default();
+        let own = self.found.borrow().place().is_none_or(|own| own.root == root);
+        let mut notes = self.notes.borrow_mut();
+        notes.extend(file.source.iter().cloned());
+        notes.extend(file.lines(kinds, own && self.brings_back));
     }
 
     /// As the last read of `name` named it; `.gate/<name>` when it was not read.
@@ -5376,6 +5386,7 @@ mod tests {
         Sent {
             text: "dotnet build".to_owned(),
             matched,
+            own_list: false,
         }
     }
 
@@ -5457,6 +5468,7 @@ mod tests {
             (
                 PinRefusal::LongUnmatched {
                     repo: "r".to_owned(),
+                    declares: false,
                     usual_tenths: 610,
                 },
                 "long, no pattern",
@@ -5464,6 +5476,7 @@ mod tests {
             (
                 PinRefusal::NewUnmatched {
                     repo: "r".to_owned(),
+                    declares: false,
                     timeout: 121,
                 },
                 "long, no pattern",

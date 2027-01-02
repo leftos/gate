@@ -559,16 +559,16 @@ fn a_bad_repo_routing_value_consents_to_nothing_and_leaves_routing_alone() {
         ("null", "repoRouting must be a JSON object"),
         (r#"{"g": "inputs"}"#, r#"repoRouting."g" is not an array of strings"#),
         (
-            r#"{"g": ["patterns"]}"#,
-            r#"repoRouting."g"[0] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"#,
+            r#"{"g": ["pattern"]}"#,
+            r#"repoRouting."g"[0] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)"#,
         ),
         (
             r#"{"g": ["inputs", "Inputs"]}"#,
-            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"#,
+            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)"#,
         ),
         (
             r#"{"g": ["outputs", "failureoutputs", "inputs"]}"#,
-            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"#,
+            r#"repoRouting."g"[1] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)"#,
         ),
         (r#"{"g": ["inputs", 3]}"#, r#"repoRouting."g"[1] is not a non-empty string"#),
         (r#"{"g": [""]}"#, r#"repoRouting."g"[0] is not a non-empty string"#),

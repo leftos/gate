@@ -311,6 +311,31 @@ fn a_warm_up_consent_names_the_repo_in_any_letter_case() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
 }
 
+/// The consent to a repo's own patterns makes it a listed one, whatever its file holds; a bad file keeps its warm-up here.
+#[test]
+fn a_warm_up_of_a_repo_listed_by_its_consent_alone_warms() {
+    let case = warm_case("warm-own-patterns");
+    let routing = json!({
+        "host": HOST,
+        "repos": {},
+        "warmup": [repo(&case)],
+        "repoRouting": { repo(&case): ["patterns"] },
+    });
+    write_remote_json(&case, &routing.to_string());
+
+    let outcome = warm(&case, &steps(&case, &["warmed"]), &[]);
+
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+    assert_eq!(record(&case).expect("a record")["state"], "warm");
+
+    let bad = warm_case("warm-own-patterns-bad");
+    let routing = json!({ "host": HOST, "repos": {}, "warmup": [repo(&bad)], "repoRouting": { repo(&bad): ["patterns"] } });
+    write_remote_json(&bad, &routing.to_string());
+    routing_file(&bad, "patterns = []\n");
+    let line = "gate: not routed: .gate/routing.toml: patterns is not a table (TOML array)";
+    assert_refused(&bad, &warm(&bad, &steps(&bad, &["warmed"]), &[]), line);
+}
+
 #[test]
 fn a_warm_up_of_a_repo_remote_json_does_not_list_is_refused() {
     let case = warm_case("warm-unlisted");

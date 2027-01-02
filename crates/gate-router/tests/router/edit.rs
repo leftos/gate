@@ -459,8 +459,8 @@ fn a_repo_s_consent_to_its_routing_declaration_is_added_and_removed_and_a_builde
 fn a_consent_to_no_kind_the_router_reads_is_refused() {
     for (bad, why) in [
         (
-            "patterns",
-            "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)",
+            "pattern",
+            "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)",
         ),
         ("", "is not a non-empty string"),
     ] {
@@ -620,11 +620,11 @@ const SOFT_TABLES: [SoftTable; 8] = [
     SoftTable {
         section: "repoRouting",
         good: "inputs",
-        bad: "patterns",
+        bad: "pattern",
         other_bad_json: r#""desktop""#,
-        planted_bad_json: r#""patterns""#,
+        planted_bad_json: r#""pattern""#,
         added_bad: "desktop",
-        reason: "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)",
+        reason: "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)",
     },
 ];
 

@@ -668,7 +668,7 @@ impl Answer<'_> {
             user_tools_problem: None,
             commits_problem: None,
             require_siblings_problem: None,
-            siblings_required: false,
+            siblings_required: None,
             ssh_problem: None,
             desktop_session_problem: None,
             critical_problem: None,

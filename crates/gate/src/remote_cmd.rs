@@ -3,20 +3,27 @@
 //! the write the file is read again and a change since the first read refuses the edit; then the original bytes are
 //! copied to a backup made new beside it, and the new text replaces the file in one move, so a reader sees the old
 //! file or the new one. No line names a `host` the file holds. An edit of a top-level list run inside a worktree of the
-//! repo whose own routing declaration governs that list says that it has no effect there ([`shadowing_file`]).
+//! repo whose own routing declaration governs that list says that it has no effect there ([`shadowing_file`]), and so does one
+//! of a `repos` list, a `builders` entry's among them, in place of which the declaration gives patterns ([`shadowing_patterns`]).
 //!
 //! `gate remote match` reads the file as routing does and prints the pattern a command would match and the list that
-//! holds it ([`gate_router::pattern_and_list_for`]), so nothing outside the gate needs a matcher of its own. Asked inside a
+//! holds it ([`gate_router::pattern_and_list_for`]), so nothing outside the gate needs a matcher of its own. A repo whose own
+//! routing declaration may give its patterns is asked about inside a worktree of it, whose declaration is read as a run there
+//! reads it ([`gate_router::config_at`]). Asked inside a
 //! worktree of that repo whose `.gate/local.toml` keeps the command here, it says so on a line after those two
 //! ([`gate_router::kept_here`]).
 
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use gate_args::{RemoteMatchRequest, RemoteRequest, RemoteVerb, TestSeams};
-use gate_router::routing_file::{ListKind, shadowing_file};
-use gate_router::{Config, Edit, EditRefusal, EditVerb, Edited, Facts, LocalReason, edit_remote_json, escaped, kept_here, pattern_and_list_for};
+use gate_router::routing_file::{ListKind, shadowing_file, shadowing_patterns};
+use gate_router::{
+    BuilderOs, Config, Edit, EditRefusal, EditVerb, Edited, Facts, LocalReason, Place, config_at, edit_remote_json, escaped, kept_here,
+    pattern_and_list_for, repo_name,
+};
 use jiff::Timestamp;
 
 use crate::answer::FAILED_STATUS;
@@ -30,6 +37,9 @@ const LAST_BACKUP_NUMBER: u32 = 99;
 /// What `gate remote match` answers when it cannot tell whether a pattern matches, as `grep` answers a file it cannot
 /// read: 2, with a match staying 0 and no match staying 1.
 const CANNOT_ANSWER_STATUS: u32 = 2;
+
+/// What `gate remote match` answers outside a worktree of a repo whose patterns are in its own routing declaration.
+const NOT_IN_REPO_STATUS: u32 = 3;
 
 /// Runs `gate remote` and returns its exit status: 0 changed or nothing to do, 1 refused or failed, the file untouched.
 pub(crate) fn remote(request: &RemoteRequest, environment: &Environment, console: &mut Console) -> u32 {
@@ -54,7 +64,8 @@ pub(crate) fn remote(request: &RemoteRequest, environment: &Environment, console
 
 /// Runs `gate remote match` and returns its exit status: 0 with the first pattern of the repo that matches the text on
 /// stdout and the list holding it on the line after, 1 with nothing on it when none matches, or
-/// [`CANNOT_ANSWER_STATUS`] saying why on stderr when `remote.json` cannot be read. The status answers for the routing
+/// [`CANNOT_ANSWER_STATUS`] saying why on stderr when `remote.json` cannot be read; for a repo whose own routing declaration
+/// may give its patterns also what [`declared_view`] answers. The status answers for the routing
 /// pattern alone: what the worktree's `.gate/local.toml` says of a match ([`say_kept_here`]) leaves it 0.
 pub(crate) fn remote_match(request: &RemoteMatchRequest, environment: &Environment, console: &mut Console) -> u32 {
     let Some(path) = route::remote_json_path(environment.local_app_data.as_deref()) else {
@@ -72,23 +83,55 @@ pub(crate) fn remote_match(request: &RemoteMatchRequest, environment: &Environme
             return CANNOT_ANSWER_STATUS;
         }
     };
-    match pattern_and_list_for(&config, &request.repo, &request.text) {
+    let machine = Machine::new(environment, &TestSeams::default());
+    machine.hold_config(&config);
+    let view = match declared_view(&request.repo, &config, &machine) {
+        Ok(view) => view,
+        Err((line, status)) => {
+            console.err(&line);
+            return status;
+        }
+    };
+    match pattern_and_list_for(&view, &request.repo, &request.text) {
         Some((pattern, list)) => {
             console.out(&pattern);
             console.out(&format!("in {list}"));
-            say_kept_here(request, &config, environment, console);
+            say_kept_here(request, &machine, console);
             0
         }
         None => u32::from(FAILED_STATUS),
     }
 }
 
+/// `config` as a run in the worktree the gate is run in sees it, when it lets `repo`'s own routing declaration give its
+/// patterns; else `config` itself, git not asked.
+///
+/// # Errors
+///
+/// The line and the status: [`NOT_IN_REPO_STATUS`] outside a worktree of `repo`, [`CANNOT_ANSWER_STATUS`] when git cannot
+/// give the worktree or the declaration has a problem.
+fn declared_view<'c>(repo: &str, config: &'c Config, machine: &Machine<'_>) -> Result<Cow<'c, Config>, (String, u32)> {
+    if !config.patterns_consented(repo) {
+        return Ok(Cow::Borrowed(config));
+    }
+    let own = |place: &Place| repo_name(&place.checkout).eq_ignore_ascii_case(repo);
+    match machine.place() {
+        Ok(Some(place)) if own(&place) => {
+            config_at(config, &place, machine).map_err(|problem| (format!("remote: {}", LocalReason::from(problem).reason()), CANNOT_ANSWER_STATUS))
+        }
+        Ok(_) => {
+            let repo = escaped(repo);
+            let line = format!("remote: {repo}'s patterns are in its .gate/routing.toml; run this in a worktree of {repo}");
+            Err((line, NOT_IN_REPO_STATUS))
+        }
+        Err(why) => Err((format!("remote: cannot find the git worktree: {}", escaped(&why)), CANNOT_ANSWER_STATUS)),
+    }
+}
+
 /// Says on stdout that the `.gate/local.toml` of the worktree the gate is run in keeps the matched command here, or has
 /// a problem that keeps every command here, when that worktree is one of the repo asked about; nothing otherwise, or
 /// outside a git worktree. Says on stderr why it cannot tell, when git cannot give the worktree.
-fn say_kept_here(request: &RemoteMatchRequest, config: &Config, environment: &Environment, console: &mut Console) {
-    let machine = Machine::new(environment, &TestSeams::default());
-    machine.hold_config(config);
+fn say_kept_here(request: &RemoteMatchRequest, machine: &Machine<'_>, console: &mut Console) {
     let place = match machine.place() {
         Ok(Some(place)) => place,
         Ok(None) => return,
@@ -97,7 +140,7 @@ fn say_kept_here(request: &RemoteMatchRequest, config: &Config, environment: &En
             return;
         }
     };
-    match kept_here(&request.repo, &place, &request.text, &machine) {
+    match kept_here(&request.repo, &place, &request.text, machine) {
         Some(reason @ LocalReason::LocalFile { .. }) => {
             console.out(&format!("{}; every command stays here until it reads", reason.reason()));
         }
@@ -106,25 +149,48 @@ fn say_kept_here(request: &RemoteMatchRequest, config: &Config, environment: &En
     }
 }
 
-/// Says on stdout that the edit `request` of a top-level list in the routing file at `path` has no effect in the worktree
-/// the gate is run in, whose own routing declaration gives that list ([`shadowing_file`]); nothing for a section no
-/// declaration replaces, for a `builders` entry's own list, or when the file or git's answer cannot tell.
-fn say_shadowed(request: &RemoteRequest, path: &Path, environment: &Environment, console: &mut Console) {
-    let Some(kind) = ListKind::named(&request.section).filter(|_| request.builder.is_none()) else {
-        return;
+/// The system whose builders' patterns the `repos` list `request` edits holds, with the prefix its lines carry: Windows for
+/// the top-level one, the named `builders` entry's own for `--builder`; `None` for another section, and for a builder
+/// `config` has no entry of.
+fn edited_patterns(request: &RemoteRequest, config: &Config) -> Option<(BuilderOs, String)> {
+    if request.section != "repos" {
+        return None;
+    }
+    let Some(host) = &request.builder else {
+        return Some((BuilderOs::Windows, String::new()));
     };
+    let mut entries = config.builder_entries().enumerate();
+    let (index, entry) = entries.find(|(_, entry)| entry.alias.eq_ignore_ascii_case(host))?;
+    Some((entry.os, format!("builders[{index}].")))
+}
+
+/// Says on stdout that the edit `request` of a list in the routing file at `path` has no effect in the worktree the gate
+/// is run in, whose own routing declaration gives that list ([`shadowing_file`], [`shadowing_patterns`]); nothing for a
+/// section no declaration replaces, for a `builders` entry's own list but `repos`, or when the file or git's answer cannot
+/// tell.
+fn say_shadowed(request: &RemoteRequest, path: &Path, environment: &Environment, console: &mut Console) {
     let Ok(Some(config)) = route::read_remote_json(path) else {
         return;
     };
+    let patterns = edited_patterns(request, &config);
+    let kind = ListKind::named(&request.section).filter(|_| request.builder.is_none());
+    if patterns.is_none() && kind.is_none() {
+        return;
+    }
     let machine = Machine::new(environment, &TestSeams::default());
     machine.hold_config(&config);
     let Ok(Some(place)) = machine.place() else {
         return;
     };
-    if let Some(file) = shadowing_file(kind, &request.repo, &config, &place, &machine) {
+    let (prefix, file) = match (patterns, kind) {
+        (Some((os, prefix)), _) => (prefix, shadowing_patterns(os, &request.repo, &config, &place, &machine)),
+        (None, Some(kind)) => (String::new(), shadowing_file(kind, &request.repo, &config, &place, &machine)),
+        (None, None) => return,
+    };
+    if let Some(file) = file {
         console.out(&format!(
-            "remote: {}.{}: no effect in this worktree, whose {} declares its own list",
-            kind.name(),
+            "remote: {prefix}{}.{}: no effect in this worktree, whose {} declares its own list",
+            request.section,
             escaped(&request.repo),
             escaped(&file)
         ));

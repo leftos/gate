@@ -19,7 +19,7 @@ use gate_state::v1;
 use crate::answer::FAILED_STATUS;
 use crate::boxside::probe;
 use crate::check::prune;
-use crate::check::report::{self, Checked, Found, Problem, Sdk, Sibling, Tool, Warmup};
+use crate::check::report::{self, Checked, Found, Problem, RequiredBy, Sdk, Sibling, Tool, Warmup};
 use crate::check::routing;
 use crate::console::Console;
 use crate::environment::Variables;
@@ -337,6 +337,10 @@ fn checked(place: &Place, seams: &CheckSeams) -> Checked {
     let (siblings, siblings_unreadable) = read_siblings(&place.root, allowed.as_deref(), &mut declarations, &mut declared.problems);
     let consent_problem = consent_problem.filter(|_| !siblings.is_empty());
     let routing = routing::read(root, &mut declarations, &mut declared.problems);
+    let siblings_required = match routing.requires_siblings() {
+        Some(required) => required.then_some(RequiredBy::RoutingFile),
+        None => siblings_required.then_some(RequiredBy::RemoteJson),
+    };
     let warmed = warmup(&place.root, WarmSources::from_process(&repo, declarations), None, &mut declared.problems);
     let mut unreadable = declared.unreadable(siblings_unreadable, warmed.unreadable);
     unreadable.extend(routing.unreadable().then_some(report::ROUTING));
@@ -415,14 +419,14 @@ impl WarmSources {
     }
 }
 
-/// How this PC's routing file answers `repo`'s warm-up consent: a repo its `repos` does not list has none, whatever
-/// the `warmup` value, as the siblings consent is asked only of a listed repo and the route never weighs a warm-up for
-/// one it does not route.
+/// How this PC's routing file answers `repo`'s warm-up consent: a repo its `repos` does not list, and whose own routing
+/// declaration it does not let give its patterns ([`Config::lists_on_host`]), has none, whatever the `warmup` value, as
+/// the siblings consent is asked only of a listed repo and the route never weighs a warm-up for one it does not route.
 fn warmup_consent(repo: &str, config: Option<&Config>) -> Consent {
     let Some(config) = config else {
         return Consent::Refused;
     };
-    if config.patterns(repo).is_none() {
+    if !config.lists_on_host(repo) {
         return Consent::Refused;
     }
     match config.warmup_consented(repo) {
@@ -862,7 +866,8 @@ fn cross_build_problems(config: Option<&Config>) -> Vec<String> {
 /// ([`gate_router::Config::allowed_siblings`], an exact match), or why its `siblings` value cannot be used, which
 /// allows none. `None` when no run of the repo would ever route, so asks no consent: no routing file, one routing
 /// ignores, or one no listing names the repo in, a `builders` entry's routed or not ([`gate_router::Config::lists`]),
-/// since a run pinned to a not-routed entry that lists the repo needs the consent too.
+/// since a run pinned to a not-routed entry that lists the repo needs the consent too, and so does one of a repo whose own
+/// routing declaration may give its patterns.
 fn allowed_siblings(repo: &str, config: Option<&Config>) -> Option<Result<Vec<String>, String>> {
     let config = config?;
     if !config.lists(repo) {
@@ -990,6 +995,19 @@ mod tests {
         );
         assert_eq!(critical_problem("g", Some(&config)).as_deref(), Some("critical must be a JSON object"));
         assert_eq!(outputs_problems("g", Some(&config)), ["noOutputs must be a JSON object"]);
+    }
+
+    #[test]
+    fn a_repo_whose_own_file_may_give_its_patterns_is_listed_for_its_siblings_and_its_warm_up() {
+        let asked = |kind: &str| {
+            let text =
+                format!(r#"{{"host": "builder-1", "repos": {{}}, "warmup": ["g"], "siblings": {{"g": ["b"]}}, "repoRouting": {{"g": ["{kind}"]}}}}"#);
+            let config = Config::parse(&text).expect("the routing file is usable");
+            let warms = matches!(warmup_consent("g", Some(&config)), Consent::Given { .. });
+            (warms, allowed_siblings("g", Some(&config)))
+        };
+        assert_eq!(asked("patterns"), (true, Some(Ok(vec!["b".to_owned()]))));
+        assert_eq!(asked("inputs"), (false, None));
     }
 
     #[test]

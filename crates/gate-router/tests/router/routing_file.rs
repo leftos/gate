@@ -181,8 +181,8 @@ fn a_glob_the_routing_file_may_not_declare_is_a_problem_naming_it() {
 #[test]
 fn a_routing_file_that_does_not_read_is_a_problem() {
     assert_eq!(
-        problem(b"inputs = []\npatterns = []\n"),
-        "patterns is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"
+        problem(b"inputs = []\npattern = []\n"),
+        "pattern is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)"
     );
     assert_eq!(problem(b"outputs = 'data/**'\n"), "outputs is not an array (TOML string)");
     assert_eq!(problem(b"inputs = 'data/**'\n"), "inputs is not an array (TOML string)");
@@ -203,6 +203,7 @@ fn the_line_of_a_file_that_gave_the_list_names_it_escaped() {
         DeclaredFile {
             file: file.to_owned(),
             lists,
+            source: Vec::new(),
         }
         .lines(inputs, true)
     };
@@ -290,8 +291,8 @@ fn a_repo_without_the_consent_never_has_its_routing_file_read() {
         "",
         B,
         r#", "repoRouting": {"yaat": []}"#,
-        r#", "repoRouting": {"yaat": ["patterns"]}"#,
-        r#", "repoRouting": {"yaat": ["inputs", "outputs", "patterns"]}"#,
+        r#", "repoRouting": {"yaat": ["pattern"]}"#,
+        r#", "repoRouting": {"yaat": ["inputs", "outputs", "pattern"]}"#,
         r#", "repoRouting": 3"#,
     ] {
         let facts = facts(extra, &bad);
@@ -534,7 +535,7 @@ fn without_a_file_or_without_the_consent_every_list_is_the_pc_s() {
     let pc = globs("pc.json", "pc/**", "pc/*.dmp");
     let no_file = listing(&format!("{PC_LISTS}{every}"), None);
     assert_eq!(carried(run(&no_file)), pc, "no file");
-    for extra in [String::new(), consent("[]"), consent(r#"["outputs", "patterns"]"#)] {
+    for extra in [String::new(), consent("[]"), consent(r#"["outputs", "pattern"]"#)] {
         let facts = listing(&format!("{PC_LISTS}{extra}"), Some(&every_kind()));
         assert_eq!(carried(run(&facts)), pc, "{extra}");
         assert!(facts.routing_read.borrow().is_empty(), "{extra}: never read");
@@ -834,6 +835,7 @@ fn each_rule_a_file_sets_has_one_line_by_its_consent_and_none_in_a_tree_that_run
             let declared = DeclaredFile {
                 file: ".gate/routing.toml".to_owned(),
                 lists: lists(format!("{name} = {value}\n").as_bytes()),
+                source: Vec::new(),
             };
             let kinds = |extra: &str| config(extra).repo_kinds("yaat").expect("the consent is usable");
             let own = kinds(&consent(&format!(r#"["{name}"]"#)));

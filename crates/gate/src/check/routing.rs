@@ -5,8 +5,8 @@
 use std::fmt;
 use std::path::Path;
 
-use gate_router::escaped;
-use gate_router::routing_file::{Kinds, ListKind, PerKind, ROUTING_NAME, read_lists, reads_whole};
+use gate_router::routing_file::{DeclaredLists, Kinds, ListKind, PerKind, PerSystem, ROUTING_NAME, patterns_key, read_lists, reads_whole};
+use gate_router::{BuilderOs, escaped};
 
 use crate::check::local::Declarations;
 use crate::check::report::{Checked, Item, Kind, Problem, ROUTING};
@@ -16,17 +16,23 @@ use crate::check::report::{Checked, Item, Kind, Problem, ROUTING};
 pub(crate) struct Routing {
     /// The kinds `repoRouting` lets the repo's file declare, or why it cannot be used, which consents to nothing.
     consent: Result<Kinds, String>,
-    /// How many entries the routing file lists for the repo in each of its top-level lists; for `sendBuild`, a list of
-    /// repos, how many of it name the repo, one at most.
+    /// How many entries the routing file lists for the repo in each of its top-level lists; for `sendBuild` and
+    /// `requireSiblings`, lists of repos, how many of it name the repo, one at most. Its patterns are in
+    /// [`Routing::listed_patterns`].
     listed: PerKind<usize>,
+    /// How many patterns the lists of each system's builders hold for the repo ([`gate_router::Config::listed_patterns`]).
+    listed_patterns: PerSystem<usize>,
     file: File,
+    /// The patterns the file declares for each system, `None` for one it has no list of.
+    patterns: PerSystem<Option<Amount>>,
 }
 
 /// The routing declaration's file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum File {
     Absent,
-    /// It reads, and declares this of each kind; `None` for a key it does not have.
+    /// It reads, and declares this of each kind; `None` for a key it does not have, and for the patterns, which
+    /// [`Routing::patterns`] holds.
     Declares(PerKind<Option<Amount>>),
     /// It has a problem; `unreadable` when it cannot be read whole.
     Problem {
@@ -57,15 +63,30 @@ impl Routing {
     pub(super) fn unreadable(&self) -> bool {
         self.file == File::Problem { unreadable: true }
     }
+
+    /// The file's answer on whether every declared sibling is required, when `repoRouting` lets it give one.
+    pub(super) fn requires_siblings(&self) -> Option<bool> {
+        match (&self.consent, self.file) {
+            (Ok(Kinds { require_siblings: true, .. }), File::Declares(declared)) => match declared.require_siblings {
+                Some(Amount::Answer(required)) => Some(required),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// The routing declaration of the worktree `root`, read through `declarations` ([`Declarations::read`]), consent or not;
 /// its problem is added to `problems`.
 pub(super) fn read(root: &Path, declarations: &mut Declarations, problems: &mut Vec<Problem>) -> Routing {
-    let file = read_file(root, declarations).unwrap_or_else(|(text, unreadable)| {
-        problems.push(Problem { file: ROUTING, text });
-        File::Problem { unreadable }
-    });
+    let (file, patterns) = match read_file(root, declarations) {
+        Ok(None) => (File::Absent, PerSystem::default()),
+        Ok(Some(lists)) => declared_amounts(&lists),
+        Err((text, unreadable)) => {
+            problems.push(Problem { file: ROUTING, text });
+            (File::Problem { unreadable }, PerSystem::default())
+        }
+    };
     let (repo, config) = (&declarations.repo, declarations.config.as_ref());
     Routing {
         consent: config.map_or(Ok(Kinds::default()), |config| config.repo_kinds(repo).map_err(str::to_owned)),
@@ -76,27 +97,49 @@ pub(super) fn read(root: &Path, declarations: &mut Declarations, problems: &mut 
             no_outputs: config.no_outputs(repo).map_or(0, <[_]>::len),
             carried_folders: config.carried_folders(repo).map_or(0, <[_]>::len),
             send_build: usize::from(config.send_build_allowed(repo) == Ok(true)),
+            require_siblings: usize::from(config.siblings_required(repo) == Ok(true)),
+            patterns: 0,
+        }),
+        listed_patterns: config.map_or_else(PerSystem::default, |config| PerSystem {
+            windows: config.listed_patterns(repo, BuilderOs::Windows),
+            macos: config.listed_patterns(repo, BuilderOs::Macos),
         }),
         file,
+        patterns,
     }
 }
 
-/// The file, there or not; else its problem and whether it cannot be read whole.
-fn read_file(root: &Path, declarations: &mut Declarations) -> Result<File, (String, bool)> {
+/// What the file declares, `None` when it is not there; else its problem and whether it cannot be read whole.
+fn read_file(root: &Path, declarations: &mut Declarations) -> Result<Option<DeclaredLists>, (String, bool)> {
     let Some(bytes) = declarations.read(root, ROUTING_NAME, ROUTING).map_err(|why| (why, true))? else {
-        return Ok(File::Absent);
+        return Ok(None);
     };
-    match read_lists(&bytes) {
-        Ok(lists) => Ok(File::Declares(PerKind {
-            inputs: lists.inputs.map(|globs| Amount::Entries(globs.len())),
-            outputs: lists.outputs.map(|globs| Amount::Entries(globs.len())),
-            failure_outputs: lists.failure_outputs.map(|globs| Amount::Entries(globs.len())),
-            no_outputs: lists.rules.no_outputs.map(|patterns| Amount::Entries(patterns.len())),
-            carried_folders: lists.rules.carried_folders.map(|folders| Amount::Entries(folders.len())),
-            send_build: lists.rules.send_build.map(Amount::Answer),
-        })),
-        Err(problem) => Err((problem, !reads_whole(&bytes))),
-    }
+    read_lists(&bytes).map(Some).map_err(|problem| (problem, !reads_whole(&bytes)))
+}
+
+/// How much `lists`, a file that reads, declares of each kind, and of the patterns of each system.
+fn declared_amounts(lists: &DeclaredLists) -> (File, PerSystem<Option<Amount>>) {
+    let rules = &lists.rules;
+    let file = File::Declares(PerKind {
+        inputs: entries(lists.inputs.as_deref()),
+        outputs: entries(lists.outputs.as_deref()),
+        failure_outputs: entries(lists.failure_outputs.as_deref()),
+        no_outputs: entries(rules.no_outputs.as_deref()),
+        carried_folders: entries(rules.carried_folders.as_deref()),
+        send_build: rules.send_build.map(Amount::Answer),
+        patterns: None,
+        require_siblings: lists.require_siblings.map(Amount::Answer),
+    });
+    let patterns = PerSystem {
+        windows: entries(lists.patterns.windows.as_deref()),
+        macos: entries(lists.patterns.macos.as_deref()),
+    };
+    (file, patterns)
+}
+
+/// How many entries `list` holds, when it is declared.
+fn entries<T>(list: Option<&[T]>) -> Option<Amount> {
+    list.map(|list| Amount::Entries(list.len()))
 }
 
 /// The items of `checked`'s routing declaration, none for a builder: why the consent cannot be used, then whose value of
@@ -112,7 +155,7 @@ pub(super) fn items(checked: &Checked) -> Vec<Item> {
 }
 
 /// The items of the file the lines name `file`, of the repo they name `repo`: none when there is no file, one for a file
-/// with a problem, which is of no one kind, else one for each kind with something to say.
+/// with a problem, which is of no one kind, else one for each kind with something to say, the patterns' one for each system.
 fn file_items(routing: &Routing, file: &str, repo: &str) -> Vec<Item> {
     let consent = routing.consent.as_ref().copied().unwrap_or_default();
     let declared = match routing.file {
@@ -120,12 +163,11 @@ fn file_items(routing: &Routing, file: &str, repo: &str) -> Vec<Item> {
         File::Problem { .. } => return vec![problem_item(consent, file, repo)],
         File::Declares(declared) => declared,
     };
-    let said = |kind: ListKind| {
-        let (name, amount) = (kind.name(), *declared.get(kind));
+    let said = |(kind, name, amount, listed): Key| {
         let (text, state) = if *consent.get(kind) {
-            consented_text(amount, *routing.listed.get(kind), file)
+            consented_text(amount, listed, file)
         } else if consent.any() {
-            let why = format!("remote.json's repoRouting does not name {name} for {repo}");
+            let why = format!("remote.json's repoRouting does not name {} for {repo}", kind.name());
             (format!("{file} declares {}, not used: {why}", amount?), Kind::Unchecked)
         } else {
             // A file nothing consents to is said once at least, whatever it declares.
@@ -136,7 +178,21 @@ fn file_items(routing: &Routing, file: &str, repo: &str) -> Vec<Item> {
         };
         Some(Item::new(format!("{name}: {text}"), state))
     };
-    ListKind::ALL.into_iter().filter_map(said).collect()
+    let keys = ListKind::ALL.into_iter().flat_map(|kind| keys_of(routing, &declared, kind));
+    keys.filter_map(said).collect()
+}
+
+/// What an item says of: a kind, the key the lines name it by, how much the file declares of it, `None` without the key, and
+/// how many entries `remote.json` lists.
+type Key = (ListKind, &'static str, Option<Amount>, usize);
+
+/// The keys of `kind`, of a file that declares `declared`: one for each system for the patterns, else its own.
+fn keys_of(routing: &Routing, declared: &PerKind<Option<Amount>>, kind: ListKind) -> Vec<Key> {
+    let of_system = |os: BuilderOs| (kind, patterns_key(os), *routing.patterns.of(os), *routing.listed_patterns.of(os));
+    match kind {
+        ListKind::Patterns => vec![of_system(BuilderOs::Windows), of_system(BuilderOs::Macos)],
+        _ => vec![(kind, kind.name(), *declared.get(kind), *routing.listed.get(kind))],
+    }
 }
 
 /// What is said of a kind `remote.json` lets the file declare, which declares `amount`, `None` without the key, while
@@ -174,9 +230,9 @@ mod tests {
     use std::path::Path;
 
     use gate_router::Config;
-    use gate_router::routing_file::{Kinds, ListKind, PerKind};
+    use gate_router::routing_file::{Kinds, ListKind, PerKind, PerSystem};
 
-    use super::{Amount, File, Routing, file_items, read};
+    use super::{Amount, File, Routing, file_items, read, read_lists};
     use crate::check::local::Declarations;
     use crate::check::report::{Kind, Problem};
 
@@ -213,8 +269,22 @@ mod tests {
             no_outputs: listed,
             carried_folders: listed,
             send_build: listed,
+            patterns: 0,
+            require_siblings: listed,
         };
-        let items = file_items(&Routing { consent, listed, file }, FILE, "app");
+        let routing = Routing {
+            consent,
+            listed,
+            listed_patterns: PerSystem::default(),
+            file,
+            patterns: PerSystem::default(),
+        };
+        texts(&routing)
+    }
+
+    /// The items' texts and kinds of `routing`.
+    fn texts(routing: &Routing) -> Vec<(String, Kind)> {
+        let items = file_items(routing, FILE, "app");
         items.into_iter().map(|item| (item.text, item.kind)).collect()
     }
 
@@ -404,6 +474,78 @@ mod tests {
         assert_eq!(problem, one(text, Kind::Missing));
     }
 
+    /// The items' texts and kinds of a file holding `text`, consented `kinds`, under a routing file whose Windows builders list
+    /// five patterns of `app` between them and whose Mac lists one.
+    fn patterns_said(text: &str, kinds: &[ListKind]) -> Vec<(String, Kind)> {
+        let (file, patterns) = super::declared_amounts(&read_lists(text.as_bytes()).expect("the declaration reads"));
+        texts(&Routing {
+            consent: Ok(to(kinds)),
+            listed: PerKind {
+                require_siblings: 1,
+                ..PerKind::default()
+            },
+            listed_patterns: PerSystem { windows: 5, macos: 1 },
+            file,
+            patterns,
+        })
+    }
+
+    #[test]
+    fn the_patterns_have_an_item_for_each_system_and_the_answer_on_siblings_one() {
+        let item = |text: &str, kind: Kind| (text.to_owned(), kind);
+        let both = [ListKind::Patterns, ListKind::RequireSiblings];
+        assert_eq!(
+            patterns_said("requireSiblings = false\n[patterns]\nwindows = ['a', 'b']\n", &both),
+            [
+                item(
+                    "patterns.windows: .gate/routing.toml declares 2, so remote.json's 5 are not used",
+                    Kind::Ok
+                ),
+                item(
+                    "patterns.macos: .gate/routing.toml declares none, so remote.json's list is used",
+                    Kind::Unchecked
+                ),
+                item(
+                    "requireSiblings: .gate/routing.toml declares false, so remote.json's list is not used",
+                    Kind::Ok
+                ),
+            ]
+        );
+        assert_eq!(
+            patterns_said("[patterns]\nmacos = []\n", &[ListKind::RequireSiblings]),
+            [
+                item(
+                    "patterns.macos: .gate/routing.toml declares 0, not used: remote.json's repoRouting does not name patterns for app",
+                    Kind::Unchecked
+                ),
+                item(
+                    "requireSiblings: .gate/routing.toml declares none, so remote.json's list is used",
+                    Kind::Unchecked
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_file_answers_on_siblings_only_once_consented() {
+        let answer = |text: &str, kinds: &[ListKind]| {
+            let (file, patterns) = super::declared_amounts(&read_lists(text.as_bytes()).expect("the declaration reads"));
+            let routing = Routing {
+                consent: Ok(to(kinds)),
+                listed: PerKind::default(),
+                listed_patterns: PerSystem::default(),
+                file,
+                patterns,
+            };
+            routing.requires_siblings()
+        };
+        let consented = [ListKind::RequireSiblings];
+        assert_eq!(answer("requireSiblings = true", &consented), Some(true));
+        assert_eq!(answer("requireSiblings = false", &consented), Some(false));
+        assert_eq!(answer("", &consented), None);
+        assert_eq!(answer("requireSiblings = true", &[ListKind::Patterns]), None);
+    }
+
     /// What the file `text` in `root` is read as under a routing file listing two input globs, one output glob and three
     /// failure output globs of `app`, and for it one pattern in `noOutputs`, two folders and `sendBuild`, with the
     /// `repoRouting` value `consent`, and its problems.
@@ -426,7 +568,7 @@ mod tests {
         fs::create_dir_all(root.join(".gate")).expect("the .gate folder can be made");
         let rules = "noOutputs = ['y', 'z']\ncarriedFolders = []\nsendBuild = true\n";
         let (good, none) = read_as(&root, &format!("inputs = ['c/**']\noutputs = []\n{rules}"), r#"{"app": ["inputs"]}"#);
-        let (bad_key, one) = read_as(&root, "patterns = []\n", "3");
+        let (bad_key, one) = read_as(&root, "pattern = []\n", "3");
         let (broken, another) = read_as(&root, "inputs = [\n", "{}");
         fs::remove_dir_all(&root).expect("the test folder can be removed");
 
@@ -437,8 +579,16 @@ mod tests {
             no_outputs: 1,
             carried_folders: 2,
             send_build: 1,
+            patterns: 0,
+            require_siblings: 0,
         };
-        let expected = |consent: Result<Kinds, String>, file: File| Routing { consent, listed, file };
+        let expected = |consent: Result<Kinds, String>, file: File| Routing {
+            consent,
+            listed,
+            listed_patterns: PerSystem { windows: 1, macos: 0 },
+            file,
+            patterns: PerSystem::default(),
+        };
         let declared = File::Declares(PerKind {
             inputs: Some(Amount::Entries(1)),
             outputs: Some(Amount::Entries(0)),
@@ -446,6 +596,8 @@ mod tests {
             no_outputs: Some(Amount::Entries(2)),
             carried_folders: Some(Amount::Entries(0)),
             send_build: Some(Amount::Answer(true)),
+            patterns: None,
+            require_siblings: None,
         });
         assert_eq!(good, expected(Ok(to_inputs()), declared));
         assert!(!good.unreadable() && none.is_empty());
@@ -458,7 +610,7 @@ mod tests {
             texts[0],
             [(
                 FILE,
-                "patterns is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)".to_owned()
+                "pattern is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)".to_owned()
             )]
         );
         assert!(matches!(texts[1].as_slice(), [(FILE, text)] if text.starts_with("line ")), "{texts:?}");

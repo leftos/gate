@@ -5,6 +5,7 @@
 
 mod config;
 mod decide;
+mod declared_patterns;
 mod edit;
 mod godot;
 mod key;

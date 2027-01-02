@@ -84,12 +84,12 @@ gate: refused: this command usually takes about <time> here, and no pattern of r
 gate: refused: this command is new here and asks for a timeout of <n> s, and no pattern of remote.json sends it to a builder; if it is short, pass --timeout 120 or less; else <how>
 ```
 
-`<how>` reads `make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) and add its pattern with: gate remote add repos <repo> "<pattern>"; or, if only this PC can run it, pass --local --reason "<why>"`.
+`<how>` reads `make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) and add its pattern with: gate remote add repos <repo> "<pattern>"; or, if only this PC can run it, pass --local --reason "<why>"`. For a repo whose `repoRouting` names `patterns`, in a worktree whose own `.gate/routing.toml` declares `patterns.windows`, it says `and add its pattern to patterns in .gate/routing.toml` instead of naming `gate remote add`.
 
 Take the first of these that fits:
 
 1. **It is short.** Pass `--timeout 120` or less (with `auto:<seconds>`, the floor counts). This helps only a command with no passing run here; one whose usual time is over 60 s is not short.
-2. **It can run on a builder.** Put it in a tracked script, or one in `.tmp/routed/<name>/`, that uses only paths inside the worktree, add its pattern with the `gate remote add` line the refusal gives, and run it again.
+2. **It can run on a builder.** Put it in a tracked script, or one in `.tmp/routed/<name>/`, that uses only paths inside the worktree, add its pattern where the refusal says (the `gate remote add` line, or `patterns` in `.gate/routing.toml`), and run it again.
 3. **Only this PC can run it.** Pass `--local --reason "<why>"` with the real reason. A command that always has to stay here goes in the repo's `.gate/local.toml`, which also keeps it from being refused.
 
 [design.md, Routing](https://github.com/leftos/gate/blob/main/docs/design.md#routing) lists the runs that are never refused.

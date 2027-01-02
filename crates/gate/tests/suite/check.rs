@@ -789,6 +789,27 @@ fn check_reports_a_required_absent_sibling_as_missing() {
     assert_eq!(outcome.code, Some(1), "{outcome:?}");
 }
 
+/// A sibling the worktree's own routing file requires is counted missing under that file's name.
+#[test]
+fn check_names_the_repo_s_own_file_for_a_required_absent_sibling() {
+    let case = repo_case("check_own_file_requires_sibling");
+    write(&case, ".gate/siblings.toml", "siblings = ['docs']\n");
+    write(&case, ".gate/routing.toml", "requireSiblings = true\n");
+    write_remote_json(
+        &case,
+        r#"{"host": "builder-1", "repos": {"app": ["*"]}, "siblings": {"app": ["docs"]}, "repoRouting": {"app": ["requireSiblings"]}}"#,
+    );
+    let stub = stubs(&case, &[]);
+
+    let outcome = check(&case, &[stub], &[]);
+
+    let root = root(&case);
+    let parent = root.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let line = format!("check: here: sibling docs absent, and .gate/routing.toml requires it (routed runs stay here; {parent}/docs)");
+    assert!(lines(&outcome.stdout).iter().any(|said| *said == line), "{outcome:?}");
+    assert_eq!(outcome.code, Some(1), "{outcome:?}");
+}
+
 /// A routing file whose `siblings` value cannot be used says why on a line of its own, counted missing, and allows no
 /// sibling.
 #[test]
@@ -1469,12 +1490,46 @@ fn check_says_whose_rules_for_a_command_a_run_uses() {
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
 }
 
+/// The patterns have an item for each system, counted against every list that system's builders have, and the answer on
+/// siblings one of its own.
+#[test]
+fn check_says_whose_patterns_and_requirement_a_run_uses() {
+    let case = repo_case("check_routing_declaration_patterns");
+    let routing = r#"{"host": "builder-1", "repos": {"app": ["a", "b"]}, "requireSiblings": ["app"],
+        "builders": [{"host": "builder-2", "os": "windows", "repos": {"app": ["c"]}}],
+        "repoRouting": {"app": ["patterns", "requireSiblings"]}}"#;
+    write_remote_json(&case, routing);
+    write(
+        &case,
+        ".gate/routing.toml",
+        "requireSiblings = false\n[patterns]\nwindows = ['a*', 'b*']\n",
+    );
+
+    let outcome = check(&case, &[], &[]);
+
+    let said: Vec<&str> = lines(&outcome.stdout)
+        .into_iter()
+        .filter(|line| line.contains(".gate/routing.toml"))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "check: here: patterns.windows: .gate/routing.toml declares 2, so remote.json's 3 are not used",
+            "check: here: patterns.macos: .gate/routing.toml declares none, so remote.json's list is used",
+            "check: here: requireSiblings: .gate/routing.toml declares false, so remote.json's list is not used",
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
+    assert_eq!(outcome.code, Some(0), "{outcome:?}");
+}
+
 /// A consented routing declaration with a problem keeps every run here, so it fails the check.
 #[test]
 fn check_a_consented_routing_declaration_with_a_problem_exits_1() {
     let case = repo_case("check_routing_declaration_problem");
     write_remote_json(&case, CONSENTED_ROUTING);
-    write(&case, ".gate/routing.toml", "patterns = []\n");
+    write(&case, ".gate/routing.toml", "pattern = []\n");
 
     let outcome = check(&case, &[], &[]);
 
@@ -1489,7 +1544,8 @@ fn check_a_consented_routing_declaration_with_a_problem_exits_1() {
     );
     assert_eq!(
         lines(&outcome.stderr),
-        ["check: .gate/routing.toml: patterns is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)"],
+        ["check: .gate/routing.toml: pattern is not a key (inputs, outputs, failureOutputs, \
+             noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)"],
         "{outcome:?}"
     );
     assert_eq!(outcome.code, Some(1), "{outcome:?}");

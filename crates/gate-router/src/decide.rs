@@ -4,6 +4,7 @@
 //! no routing file costs no git call. A heavy and a light gate route alike, except that a light one stays here when its
 //! learned local run time proves it faster here ([`balance::faster_here`]).
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -14,10 +15,13 @@ use crate::config::{Builder, BuilderOs, CARGO_OUTPUTS, Config, ConfigProblem, DE
 use crate::desktop::{DesktopDeclaration, DesktopMode};
 use crate::escape::escaped;
 use crate::godot::{self, GodotAhead};
+use crate::governed::{Governed, governed};
 use crate::key::{is_layout_name, lane_key, repo_name, work_folder_key};
 use crate::like::{Pattern, eq_ignoring_case};
 use crate::rewrite::{RewritePlace, Rewritten, Separators, SiblingRoot, drive_letters, is_script_text, rewrite_named, root_letter, split_root};
-use crate::routing_file::{DeclaredFile, DeclaredRules, ListedOutputs, RoutingProblem, TreeInputs, own_lists, sibling_inputs, stage_inputs};
+use crate::routing_file::{
+    DeclaredFile, DeclaredRules, ListedOutputs, RoutingProblem, TreeInputs, own_file, own_lists, sibling_inputs, stage_inputs,
+};
 use crate::windows::{WINDOWS_NAME, WindowsChange};
 
 mod pre_restore;
@@ -386,8 +390,9 @@ pub trait Facts {
     /// for `why`: its worktree could not be opened or settled for its builder.
     fn stage_kept_here(&self, why: &str);
 
-    /// Told the words a command's patterns were asked about, joined as they were matched, and whether one matched.
-    fn matched_against(&self, sent: &str, matched: bool);
+    /// Told the words a command's patterns were asked about, joined as they were matched, whether one matched, and whether
+    /// the worktree's own routing declaration gave the Windows builders their patterns (`own_list`).
+    fn matched_against(&self, sent: &str, matched: bool, own_list: bool);
 
     /// What the snapshot sends of the gate's folder ([`FolderSends`]): a file, tracked or untracked and not ignored, or
     /// nothing, the folder itself gitignored or not. Asked only below the root.
@@ -544,16 +549,23 @@ pub trait Facts {
     fn local(&self, place: &Place) -> Result<Vec<Pattern>, String>;
 
     /// The lists `.gate/routing.toml` of the tree at `root`, a worktree of `repo`, declares and how the lines name the
-    /// file, read from disk as it stands: no list when there is no such file. Asked once the siblings pass their checks, of
-    /// each carried sibling whose own file `remote.json` lets declare its input globs ([`Config::repo_kinds`]), in declared
-    /// order, then of the worktree when its own may declare any kind, but never of the worktree of a commit's stage, which
-    /// carries none of its globs.
+    /// file, read from disk as it stands: no list when there is no such file. Nothing is noted for the log
+    /// ([`Facts::declared_taken`]). Asked of the worktree once a decision: before anything else of it when `remote.json` lets
+    /// its own file declare its patterns or its `requireSiblings` ([`Config::repo_kinds`]); else once the siblings pass their
+    /// checks, when it may declare any kind, a commit's stage asking only for its input globs. Asked too of each carried
+    /// sibling whose own file may declare its input globs, in declared order, before the worktree's late reading; and of
+    /// another worktree a command names a path in, when its own may declare its patterns or its `requireSiblings`.
     ///
     /// # Errors
     ///
     /// The file's first problem, when it cannot be read, does not parse or has any problem, and how the lines name the
     /// file; the gate then runs here, saying so.
     fn declared_lists(&self, root: &str, repo: &str) -> Result<DeclaredFile, RoutingProblem>;
+
+    /// Told of each routing declaration a settled target takes its settings from, `file` of the tree at `root`, a worktree
+    /// of `repo`: each carried sibling's in declared order, then the worktree's. What the gate notes of it for the log, it
+    /// notes here, so a command kept here before its target is settled notes nothing.
+    fn declared_taken(&self, root: &str, repo: &str, file: &DeclaredFile);
 
     /// How the lines name the declaration file `name` (`siblings.toml`, `desktop.toml` or `local.toml`) of the worktree
     /// at `place`, as [`Facts::siblings`], [`Facts::desktop`] or [`Facts::local`] read it: `.gate/<name>` for the
@@ -742,21 +754,25 @@ pub enum PinRefusal {
     /// locked or a session one.
     CriticalDesktop,
     /// A run no pattern of its repo `repo` matches, whose command usually takes too long here: `usual_tenths` whole
-    /// tenths of a second ([`balance::tenths`]).
-    LongUnmatched { repo: String, usual_tenths: u64 },
+    /// tenths of a second ([`balance::tenths`]); `declares` is whether the worktree's own file declares
+    /// `patterns.windows` under the repo's consent ([`Facts::matched_against`]).
+    LongUnmatched { repo: String, declares: bool, usual_tenths: u64 },
     /// A run no pattern of its repo `repo` matches, whose command has no passing run on record here and asks for too long
-    /// a timeout: `timeout` seconds, an auto ceiling's floor.
-    NewUnmatched { repo: String, timeout: u64 },
+    /// a timeout: `timeout` seconds, an auto ceiling's floor; `declares` as for [`PinRefusal::LongUnmatched`].
+    NewUnmatched { repo: String, declares: bool, timeout: u64 },
 }
 
 /// How a run refused as too long to run here goes on, for a command of `repo`: made to run on a builder, or kept here
-/// with a reason.
-fn how_to_go_on(repo: &str) -> String {
+/// with a reason. Its pattern goes in the worktree's own file when that `declares` them.
+fn how_to_go_on(repo: &str, declares: bool) -> String {
+    let add = if declares {
+        "to patterns in .gate/routing.toml".to_owned()
+    } else {
+        format!("with: gate remote add repos {} \"<pattern>\"", escaped(repo))
+    };
     format!(
         "make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) \
-         and add its pattern with: gate remote add repos {} \"<pattern>\"; or, if only this PC can run it, pass --local \
-         --reason \"<why>\"",
-        escaped(repo)
+         and add its pattern {add}; or, if only this PC can run it, pass --local --reason \"<why>\""
     )
 }
 
@@ -846,15 +862,19 @@ impl PinRefusal {
             Self::CriticalDesktop => "gate: not routed: this command matches a desktop pattern of .gate/desktop.toml; a critical run takes a \
                  hidden desktop only, so give --desktop hidden"
                 .to_owned(),
-            Self::LongUnmatched { repo, usual_tenths } => format!(
+            Self::LongUnmatched {
+                repo,
+                declares,
+                usual_tenths,
+            } => format!(
                 "gate: refused: this command usually takes about {} here, and no pattern of remote.json sends it to a builder; {}",
                 balance::span_text(balance::from_tenths(*usual_tenths)),
-                how_to_go_on(repo)
+                how_to_go_on(repo, *declares)
             ),
-            Self::NewUnmatched { repo, timeout } => format!(
+            Self::NewUnmatched { repo, declares, timeout } => format!(
                 "gate: refused: this command is new here and asks for a timeout of {timeout} s, and no pattern of remote.json \
                  sends it to a builder; if it is short, pass --timeout 120 or less; else {}",
-                how_to_go_on(repo)
+                how_to_go_on(repo, *declares)
             ),
         }
     }
@@ -1491,7 +1511,7 @@ fn absent_line(names: &[String]) -> Option<String> {
 /// matches a declared pattern of any mode that the routing file allows its repo; when none matches, or that pattern is
 /// not allowed, it runs here saying why ([`LocalReason::NoDesktopPattern`], [`LocalReason::DesktopNotAllowed`]). A
 /// hidden run the decision would keep here before any desktop pattern matched runs here too, but for a required
-/// sibling absent, which refuses it ([`PinRefusal::HiddenKeptHere`]). A desktop run never runs here: it is refused
+/// sibling absent and a bad routing declaration, which refuse it ([`PinRefusal::HiddenKeptHere`]). A desktop run never runs here: it is refused
 /// when the decision would keep it here ([`PinRefusal::DesktopNotHere`]). Given `--local` too, it asks for a hidden
 /// desktop here, so none of these refuse it: it stays here as any `--local` run does.
 #[must_use]
@@ -1505,9 +1525,11 @@ pub fn decide(inputs: &Inputs<'_>, facts: &dyn Facts) -> Route {
     match route(inputs, facts) {
         Ok(Decided::Routed(run)) => Route::Routed(Box::new(run)),
         Ok(Decided::Stage(run)) => Route::Stage(Box::new(run)),
-        // A required sibling keeps a run here before its desktop file is read, so whether a pattern routes a hidden run
-        // is not known.
-        Err(Unrouted::Here(Some(reason @ LocalReason::SiblingAbsent { .. }))) if inputs.desktop_hidden => {
+        // A required sibling, or a bad routing declaration, keeps a run here before its desktop file is read, so whether a
+        // pattern routes a hidden run is not known.
+        Err(Unrouted::Here(Some(reason @ (LocalReason::SiblingAbsent { .. } | LocalReason::RepoRoutingDeclaration { .. }))))
+            if inputs.desktop_hidden =>
+        {
             Route::Refused(PinRefusal::HiddenKeptHere { reason: Some(reason) })
         }
         Err(Unrouted::Here(reason)) => Route::Local { reason },
@@ -1559,8 +1581,10 @@ pub const STAGE_WORDS: [&str; 4] = ["prek", "run", "--hook-stage", "pre-commit"]
 /// the facts judge a commit whose stage may route ([`Facts::commit_stage`]), in a worktree the routing file lists for a
 /// Windows builder: [`STAGE_WORDS`] at the worktree's root on the best of those builders by score, the others its later
 /// candidates, with no outputs, failure outputs, send or desktop, its input globs those of its own tree
-/// ([`stage_inputs`]), its siblings carried as any run's are. The repo's patterns, `.gate/local.toml`, a light run's local
-/// p50 and the backslash steer-off are never asked. A worktree that cannot be opened or settled for the builder is noted
+/// ([`stage_inputs`]), its siblings carried as any run's are. The builders listed are those of the routing file as the
+/// worktree's own file governs it ([`governed`]), and a bad one of a repo it may govern has the hooks run here,
+/// noted. The repo's patterns, `.gate/local.toml`, a light run's local p50 and the backslash steer-off are never
+/// asked. A worktree that cannot be opened or settled for the builder is noted
 /// ([`Facts::stage_kept_here`]). `None` when the run is no stage, and the decision goes on as for any other.
 fn commit_stage(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Option<RemoteRun> {
     let is_git = first_word(inputs.words).is_some_and(|(_, word)| eq_ignoring_case(file_stem(word), "git"));
@@ -1569,13 +1593,21 @@ fn commit_stage(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Opti
     }
     let place = facts.place().ok().flatten()?;
     let words = stage_words();
-    let windows = windows_builders(config, &repo_name(&place.checkout));
+    let repo = repo_name(&place.checkout);
+    let (config, declared) = match governed(config, facts, &place.root, &repo) {
+        Ok(governed) => governed,
+        Err(problem) => {
+            facts.stage_kept_here(&LocalReason::from(problem).reason());
+            return None;
+        }
+    };
+    let windows = windows_builders(&config, &repo);
     let candidates = windows.into_iter().map(Candidate::plain).collect();
     let ranked = scored(candidates, &place, &words, facts, None);
     let (builder, _) = ranked.order.first()?.clone();
     let later = later_candidates(&ranked.order, &builder);
     let (balanced, standings) = told(ranked, &builder);
-    let mut run = match stage_run(config, place, builder, facts) {
+    let mut run = match stage_run((config, declared), place, builder, facts) {
         Ok(run) => run,
         Err(why) => {
             facts.stage_kept_here(&why);
@@ -1601,11 +1633,14 @@ pub fn later_stage_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &Later
         .map_err(Some)?
         .ok_or_else(|| Some("git no longer finds the worktree".to_owned()))?;
     let repo = repo_name(&place.checkout);
-    let (builder, _) = windows_builders(&config, &repo)
+    let (view, declared) = governed(&config, facts, &place.root, &repo).map_err(|problem| Some(LocalReason::from(problem).reason()))?;
+    let (builder, _) = windows_builders(&view, &repo)
         .into_iter()
         .find(|(builder, _)| builder.alias == candidate.alias)
-        .ok_or_else(|| Some(format!("remote.json no longer lists it as a Windows builder for {repo}")))?;
-    stage_run(&config, place, builder, facts).map_err(Some)
+        .ok_or_else(|| {
+            Some(unlisted_by_both(&config, &repo).unwrap_or_else(|| format!("remote.json no longer lists it as a Windows builder for {repo}")))
+        })?;
+    stage_run((view, declared), place, builder, facts).map_err(Some)
 }
 
 /// [`STAGE_WORDS`], owned.
@@ -1624,16 +1659,18 @@ fn windows_builders(config: &Config, repo: &str) -> Vec<(Builder, String)> {
         .collect()
 }
 
-/// A commit stage's run of the worktree at `place` on `builder`, its target settled as any run's
-/// ([`settle_without_inputs`]) and its own input globs read so that a bad file gives the configured ones
-/// ([`stage_inputs`]), with no later candidates. A commit that stages the routing declaration
-/// runs its hooks here (the commit stage judges the staged paths), and one that does not stage it routes even while the
-/// worktree's file is bad. Else why the worktree cannot be opened or settled, and the commit runs as it would with no
-/// stage.
-fn stage_run(config: &Config, place: Place, builder: Builder, facts: &dyn Facts) -> Result<RemoteRun, String> {
-    let opened = open(config, place, facts, |repo| config.is_routed(repo)).map_err(why_skipped)?;
-    let target = settle_without_inputs(config, opened, builder, facts).map_err(why_skipped)?;
-    let own = stage_inputs(config, facts, &target.place.root, &target.repo);
+/// A commit stage's run of the worktree at `place`, whose decision sees the routing file as `governed` and lists its repo, on
+/// `builder`, its target settled as any run's ([`settle_without_inputs`]) and its own input globs read
+/// so that a bad file gives the configured ones ([`stage_inputs`]), with no later candidates. A commit that stages the
+/// routing declaration runs its hooks here (the commit stage judges the staged paths), and one that does not stage it routes even while the
+/// worktree's file is bad, when that file may not govern the decision ([`governed`]). Else why the worktree
+/// cannot be opened or settled, and the commit runs as it would with no stage.
+fn stage_run((config, declared): Governed<'_>, place: Place, builder: Builder, facts: &dyn Facts) -> Result<RemoteRun, String> {
+    let mut opened = open(&config, place, facts, declared).map_err(|reason| reason.reason())?;
+    let declared = opened.declared.take();
+    let (target, beside) = settle_without_inputs(&config, opened, builder, facts).map_err(why_skipped)?;
+    let (own, file) = stage_inputs(&config, facts, (&target.place.root, &target.repo), declared);
+    take_files(&target, &beside, file.as_ref(), facts);
     Ok(RemoteRun {
         builder: target.builder,
         key: target.key,
@@ -1726,16 +1763,22 @@ pub struct BuilderWords {
 
 /// The target of the worktree at `place` under the routing file `config`, on `host`, asked of the facts in the order a
 /// routed run asks them: the siblings file, then each sibling's folder and the root's id, then each tree's routing
-/// declaration. A repo the routing file's
-/// top-level `repos` does not list has none, saying nothing, even when a `builders` entry lists it; a siblings problem
+/// declaration, but the worktree's first when its own file may govern the decision ([`governed`]). A repo the routing file's
+/// top-level `repos` does not list and whose own file may not declare its patterns ([`Config::lists_on_host`]) has none, saying
+/// nothing, even when a `builders` entry lists it; a siblings problem
 /// or one of a routing declaration keeps the work here as it keeps a routed run ([`decide`]).
 ///
 /// # Errors
 ///
 /// The reason to say, if any, when the worktree has no target.
 pub fn target(config: &Config, place: Place, facts: &dyn Facts) -> Result<Target, Option<LocalReason>> {
-    let opened = open(config, place, facts, |repo| config.patterns(repo).is_some())?;
-    settle(config, opened, config.host_builder().clone(), facts)
+    let repo = repo_name(&place.checkout);
+    if !config.lists_on_host(&repo) {
+        return Err(None);
+    }
+    let (config, declared) = governed(config, facts, &place.root, &repo).map_err(LocalReason::from)?;
+    let opened = open(&config, place, facts, declared)?;
+    settle(&config, opened, config.host_builder().clone(), facts)
 }
 
 /// The words the builder of `target` runs for the command `words`: `--no-build` and `--no-restore` dropped as a routed run drops them, then
@@ -1836,9 +1879,9 @@ struct Unmatched<'a> {
 /// in another git worktree of a repo the routing file lists ([`listed_tree`]) and a run from that tree's root would
 /// route it: its words as given, rewritten against that root with no siblings, name nothing outside it (a relative
 /// word climbing out of the gate's folder climbs out of that root too), their first word names no program that stays
-/// here ([`stays_local`]), a gate in a git hook has `hooks` consent for that repo, one of the repo's patterns matches
-/// them, and that tree's `.gate/local.toml` does not keep them here ([`check_local`]). Else silently. A command with
-/// no outside path asks nothing.
+/// here ([`stays_local`]), a gate in a git hook has `hooks` consent for that repo, one of the repo's patterns, as that
+/// tree's own file governs them ([`governed`]), matches them, and that tree's `.gate/local.toml` does not keep them here
+/// ([`check_local`]). Else silently. A command with no outside path asks nothing.
 fn another_worktree(config: &Config, unmatched: &Unmatched<'_>, git_hook: bool, facts: &dyn Facts) -> Here {
     let Unmatched { opened, sent, words, drives } = *unmatched;
     let path = sent.outside_path.as_deref()?;
@@ -1858,10 +1901,7 @@ fn another_worktree(config: &Config, unmatched: &Unmatched<'_>, git_hook: bool, 
     let there = rewritten(&place, std::iter::empty(), words, drives, Separators::AsWritten);
     let routes_there = there.outside.is_none()
         && !(there.program_named && stays_local(&there.words))
-        && config
-            .routes(&repo)
-            .into_iter()
-            .any(|(_, patterns)| first_match(patterns, &there.words).is_some())
+        && governed(config, facts, &place.root, &repo).is_ok_and(|(config, _)| !matching(&config, &repo, &there.words).is_empty())
         && check_local(&place, &[&there.words], facts).is_ok();
     routes_there.then_some(LocalReason::OtherWorktree { tree })
 }
@@ -2040,7 +2080,7 @@ fn desktop_under_parent(words: &[String], facts: &dyn Facts) -> Here {
         return None;
     }
     let listed = |repo: &str| config.is_routed(repo) && config.has_desktop_consent_for(repo);
-    let (opened, _, sent) = opened_and_sent(&config, false, words, facts, listed).ok()?;
+    let (_, (opened, _, sent)) = opened_and_sent(&config, false, words, facts, listed).ok()?;
     let (pattern, mode) = desktop_pattern(&opened.place, &sent.words, facts).ok().flatten()?;
     desktop_consent(&config, &opened.repo, &pattern, mode).ok()?;
     Some(LocalReason::DesktopUnderParent { pattern })
@@ -2462,10 +2502,15 @@ fn file_stem(path: &str) -> &str {
 fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Matched, Unrouted> {
     let (git_hook, words) = (inputs.git_hook, inputs.words);
     let hidden = inputs.desktop_hidden;
-    let (opened, drives, sent) =
-        opened_and_sent(config, git_hook, words, facts, |repo| config.is_routed(repo)).map_err(|unopened| unopened.here(git_hook))?;
+    let (view, (opened, drives, sent)) = opened_and_sent(config, git_hook, words, facts, |repo| config.is_routed(repo))
+        .map_err(|unopened| unopened_unrouted(unopened, config, inputs, facts))?;
+    let config = &*view;
     let matching = matching(config, &opened.repo, &sent.words);
-    facts.matched_against(&sent.words.join(" "), !matching.is_empty());
+    facts.matched_against(
+        &sent.words.join(" "),
+        !matching.is_empty(),
+        config.declares_windows_patterns(&opened.repo),
+    );
     if matching.is_empty() {
         let unmatched = Unmatched {
             opened: &opened,
@@ -2513,6 +2558,30 @@ fn matched(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<Ma
         Ok(matched)
     };
     picked().map_err(|here| Unrouted::kept(desktop_run, here))
+}
+
+/// What the decision ends with for the command of `inputs` whose worktree was not opened: here, but for a desktop run a bad
+/// routing declaration keeps here, which is refused as one it keeps here later is ([`PinRefusal::DesktopNotHere`]).
+fn unopened_unrouted(unopened: Unopened, config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Unrouted {
+    let here = unopened.here(inputs.git_hook);
+    let bad_file = matches!(here, Some(LocalReason::RepoRoutingDeclaration { .. }));
+    Unrouted::kept(bad_file && !inputs.desktop_hidden && asks_desktop(config, inputs.words, facts), here)
+}
+
+/// Whether the command `words` of a worktree its bad routing declaration left unopened is a desktop run as far as can be told
+/// without its patterns: the worktree's `.gate/local.toml` does not keep it here, and it matches a desktop pattern
+/// `remote.json` allows its repo. A file that cannot be read says it is none.
+fn asks_desktop(config: &Config, words: &[String], facts: &dyn Facts) -> bool {
+    let Ok(Some(place)) = facts.place() else {
+        return false;
+    };
+    let opened = opening(place, facts);
+    let sent = written(&opened, words, facts);
+    if check_local(&opened.place, &[&sent], facts).is_err() {
+        return false;
+    }
+    let found = desktop_pattern(&opened.place, &sent, facts).ok().flatten();
+    found.is_some_and(|(pattern, mode)| desktop_consent(config, &opened.repo, &pattern, mode).is_ok())
 }
 
 /// The steps every pick ends with once its builder is final ([`matched`]): a light run proven faster here than on
@@ -3261,6 +3330,9 @@ fn slashed(builder: &Builder, opened: &Opened, words: &[String], drives: &[(char
 /// ([`opened_and_sent`]).
 type OpenedAndSent = (Opened, Vec<(char, String)>, Rewritten);
 
+/// An opened worktree with the routing file as its own routing declaration governs it ([`governed`]).
+type OpenedUnder<'c> = (Cow<'c, Config>, OpenedAndSent);
+
 /// Why [`opened_and_sent`] did not open the gate's worktree, which each caller says its own way.
 enum Unopened {
     /// The gate's folder is in no git worktree.
@@ -3272,7 +3344,7 @@ enum Unopened {
     /// The repo, named, is not one the caller's listing names.
     NotListed(String),
     /// The worktree opened, and the routing file keeps its run here for this reason ([`open`]): a declared sibling it
-    /// requires is absent.
+    /// requires is absent; or its own routing declaration, which may govern the decision, has a problem ([`governed`]).
     Kept(LocalReason),
     /// The command's first word, as the rewrite sent it, names a program that stays on this PC ([`stays_local`]).
     StaysLocal,
@@ -3290,7 +3362,8 @@ impl Unopened {
     }
 }
 
-/// The worktree of the gate's place when `listed` says the routing file lists its repo, the subst table of `words` and
+/// The routing file as the worktree of the gate's place governs it ([`governed`]), then that worktree, when `listed` says
+/// the routing file lists its repo, the subst table of `words` and
 /// the words rewritten for Windows ([`Separators::AsWritten`]): what every pick of the command and a pinned run start
 /// from ([`matched`], [`later_run`], [`pinned`]). A gate inside a git hook whose repo `hooks` does not name is not
 /// opened, before its siblings file is read, nor is one whose place cannot be read, nor one whose first word the
@@ -3299,13 +3372,13 @@ impl Unopened {
 /// # Errors
 ///
 /// Why the worktree was not opened ([`Unopened`]).
-fn opened_and_sent(
-    config: &Config,
+fn opened_and_sent<'c>(
+    config: &'c Config,
     git_hook: bool,
     words: &[String],
     facts: &dyn Facts,
     listed: impl FnOnce(&str) -> bool,
-) -> Result<OpenedAndSent, Unopened> {
+) -> Result<OpenedUnder<'c>, Unopened> {
     let place = match facts.place() {
         Ok(Some(place)) => place,
         Ok(None) => return Err(Unopened::NoWorktree),
@@ -3315,19 +3388,18 @@ fn opened_and_sent(
     if git_hook && config.hooks_allowed(&repo) != Ok(true) {
         return Err(Unopened::HookNotAllowed);
     }
-    let is_listed = listed(&repo);
-    let mut opened = match open(config, place, facts, |_| is_listed) {
-        Ok(opened) => opened,
-        Err(Some(reason)) => return Err(Unopened::Kept(reason)),
-        Err(None) => return Err(Unopened::NotListed(repo)),
-    };
+    if !listed(&repo) {
+        return Err(Unopened::NotListed(repo));
+    }
+    let (config, declared) = governed(config, facts, &place.root, &repo).map_err(|problem| Unopened::Kept(problem.into()))?;
+    let mut opened = open(&config, place, facts, declared).map_err(Unopened::Kept)?;
     opened.built_here = BuiltHere::of(words);
     let drives = subst_drives(&opened.place.root, words, facts);
     let sent = rewritten(&opened.place, declared_pairs(&opened.siblings), words, &drives, Separators::AsWritten);
     if sent.program_named && stays_local(&sent.words) {
         return Err(Unopened::StaysLocal);
     }
-    Ok((opened, drives, sent))
+    Ok((config, (opened, drives, sent)))
 }
 
 /// The routed run on the later `candidate` of a run ([`RemoteRun::later`]), built before the run queues for a slot,
@@ -3346,20 +3418,21 @@ fn opened_and_sent(
 /// the routing file no longer gives that OS. The caller goes on to the next.
 pub fn later_run(inputs: &Inputs<'_>, facts: &dyn Facts, candidate: &LaterCandidate) -> Result<RemoteRun, Option<String>> {
     let config = eligible(inputs, facts).map_err(|here| Some(why_skipped(here)))?;
-    let (opened, drives, sent) = opened_again(&config, inputs, facts)?;
-    critical_listed(&config, inputs, &opened.repo, &sent.words).map_err(|refusal| Some(unprefixed(&refusal)))?;
-    let (builder, patterns) = still_listed(&config, inputs.os, &opened.repo, &candidate.alias)?;
+    let (view, (opened, drives, sent)) = opened_again(&config, inputs, facts)?;
+    let config = &*view;
+    critical_listed(config, inputs, &opened.repo, &sent.words).map_err(|refusal| Some(unprefixed(&refusal)))?;
+    let (builder, patterns) = still_listed(config, inputs.os, &opened.repo, &candidate.alias)?;
     let builder = builder.clone();
     let pattern = first_match(patterns, &sent.words).ok_or_else(|| Some("none of its patterns matches the command now".to_owned()))?;
     let mut proven = None;
     if inputs.desktop_hidden {
         // Read again, as the first pick read it: a hidden run that no longer matches never goes on without the desktop.
         proven = desktop_pattern(&opened.place, &sent.words, facts).map_err(|here| Some(why_skipped(here)))?;
-        if let Some(refusal) = hidden_refusal(&config, &opened.repo, proven.as_ref()) {
+        if let Some(refusal) = hidden_refusal(config, &opened.repo, proven.as_ref()) {
             return Err(Some(unprefixed(&refusal)));
         }
     }
-    let run = kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| match unkept {
+    let run = kept_run(config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts).map_err(|unkept| match unkept {
         Unkept::Here(here) => Some(why_skipped(here)),
         steered_off => inputs.os.map(|_| unkept_why(steered_off)),
     })?;
@@ -3378,13 +3451,13 @@ fn unprefixed(refusal: &PinRefusal) -> String {
 /// # Errors
 ///
 /// Why the decision would now run it here ([`why_skipped`]).
-fn opened_again(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<OpenedAndSent, Option<String>> {
-    let (mut opened, drives, sent) = opened_and_sent(config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
+fn opened_again<'c>(config: &'c Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Result<OpenedUnder<'c>, Option<String>> {
+    let (view, (mut opened, drives, sent)) = opened_and_sent(config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
         .map_err(|unopened| Some(why_skipped(unopened.here(inputs.git_hook))))?;
     if inputs.os.is_some() {
         opened.built_here = BuiltHere::default();
     }
-    Ok((opened, drives, sent))
+    Ok((view, (opened, drives, sent)))
 }
 
 /// The builder `alias` of `repo`'s routes ([`Config::routes`]) with its patterns, as the routing file `config` reads now.
@@ -3394,11 +3467,20 @@ fn opened_again(config: &Config, inputs: &Inputs<'_>, facts: &dyn Facts) -> Resu
 /// That the file no longer lists it for the repo, or, for a run given `--os` for `os`, no longer as a builder of that OS.
 fn still_listed<'c>(config: &'c Config, os: Option<BuilderOs>, repo: &str, alias: &str) -> Result<(&'c Builder, &'c [Pattern]), Option<String>> {
     let listed = config.routes(repo).into_iter().find(|(builder, _)| builder.alias == alias);
-    let (builder, patterns) = listed.ok_or_else(|| Some(format!("remote.json no longer lists it for {repo}")))?;
+    let unlisted = || Some(unlisted_by_both(config, repo).unwrap_or_else(|| format!("remote.json no longer lists it for {repo}")));
+    let (builder, patterns) = listed.ok_or_else(unlisted)?;
     match os {
         Some(os) if builder.os != os => Err(Some(format!("remote.json no longer lists it as a {} builder for {repo}", os_name(os)))),
         _ => Ok((builder, patterns)),
     }
+}
+
+/// Why a later candidate no list names any more is skipped, when `repo`'s own file may list it too; `None` when only the
+/// routing file may.
+fn unlisted_by_both(config: &Config, repo: &str) -> Option<String> {
+    config
+        .patterns_consented(repo)
+        .then(|| format!("neither remote.json nor .gate/routing.toml lists it for {repo} now"))
 }
 
 /// Why [`kept_run`] did not keep the builder it was handed.
@@ -3495,21 +3577,22 @@ fn pinned(inputs: &Inputs<'_>, host: &str, facts: &dyn Facts) -> Result<RemoteRu
     };
     let (config, builder) = pinned_builder(inputs, host, facts)?;
     let listed = |repo: &str| config.own_patterns(&builder, repo).is_some() || config.is_routed(repo);
-    let (mut opened, drives, sent) =
+    let (view, (mut opened, drives, sent)) =
         opened_and_sent(&config, inputs.git_hook, inputs.words, facts, listed).map_err(|unopened| pin_unopened(host, unopened))?;
+    let config = &*view;
     // The pin asks for this builder: a build that ran here neither keeps the run here nor sends the PC's build.
     opened.built_here = BuiltHere::default();
-    critical_listed(&config, inputs, &opened.repo, &sent.words)?;
+    critical_listed(config, inputs, &opened.repo, &sent.words)?;
     let pattern = config
         .own_patterns(&builder, &opened.repo)
         .and_then(|patterns| first_match(patterns, &sent.words))
-        .or_else(|| pick(&matching(&config, &opened.repo, &sent.words), |_| true).map(|(_, pattern)| pattern));
+        .or_else(|| pick(&matching(config, &opened.repo, &sent.words), |_| true).map(|(_, pattern)| pattern));
     let pattern = pattern.ok_or_else(|| PinRefusal::NotRouted {
         host: host.to_owned(),
         why: "none of its patterns matches the command".to_owned(),
     })?;
-    let proven = proven_hidden(&config, inputs, (&opened, &sent), facts)?;
-    let run = kept_run(&config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts);
+    let proven = proven_hidden(config, inputs, (&opened, &sent), facts)?;
+    let run = kept_run(config, (opened, drives, sent), (builder, pattern), (inputs.words, proven), facts);
     critical_windowless(inputs, run.map_err(|unkept| cannot(&unkept_why(unkept)))?)
 }
 
@@ -3588,23 +3671,24 @@ fn picked_by_os(inputs: &Inputs<'_>, os: BuilderOs, facts: &dyn Facts) -> Result
     let cannot = |why: String| PinRefusal::OsCannotRoute { os, why };
     let no_candidate = || PinRefusal::OsNoCandidate { os };
     let config = os_config(inputs, os, facts)?;
-    let (mut opened, drives, sent) = opened_and_sent(&config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
+    let (view, (mut opened, drives, sent)) = opened_and_sent(&config, inputs.git_hook, inputs.words, facts, |repo| config.is_routed(repo))
         .map_err(|unopened| unopened_why(unopened).map_or_else(|_| no_candidate(), cannot))?;
+    let config = &*view;
     // The caller chose where the run goes: a build that ran here neither keeps the run here nor sends the PC's build.
     opened.built_here = BuiltHere::default();
-    critical_listed(&config, inputs, &opened.repo, &sent.words)?;
-    let mut of_os = matching(&config, &opened.repo, &sent.words);
+    critical_listed(config, inputs, &opened.repo, &sent.words)?;
+    let mut of_os = matching(config, &opened.repo, &sent.words);
     of_os.retain(|(builder, _)| builder.os == os);
-    facts.matched_against(&sent.words.join(" "), !of_os.is_empty());
+    facts.matched_against(&sent.words.join(" "), !of_os.is_empty(), config.declares_windows_patterns(&opened.repo));
     if of_os.is_empty() {
         return Err(no_candidate());
     }
-    let proven = proven_hidden(&config, inputs, (&opened, &sent), facts)?;
-    let candidates = candidates(&config, &opened.repo, &sent.words, of_os);
+    let proven = proven_hidden(config, inputs, (&opened, &sent), facts)?;
+    let candidates = candidates(config, &opened.repo, &sent.words, of_os);
     let ranked = scored(candidates, &opened.place, &sent.words, facts, None);
     let (builder, pattern) = pick(&ranked.order, |_| true).ok_or_else(no_candidate)?;
     let chosen = (builder.clone(), pattern);
-    let mut run = kept_run(&config, (opened, drives, sent), chosen, (inputs.words, proven), facts).map_err(|unkept| cannot(unkept_why(unkept)))?;
+    let mut run = kept_run(config, (opened, drives, sent), chosen, (inputs.words, proven), facts).map_err(|unkept| cannot(unkept_why(unkept)))?;
     run.later = later_candidates(&ranked.order, &builder);
     (run.balanced, run.standings) = told(ranked, &builder);
     critical_windowless(inputs, run)
@@ -3908,16 +3992,14 @@ fn written(opened: &Opened, given: &[String], facts: &dyn Facts) -> Vec<String> 
 
 impl Inputs<'_> {
     /// Whether the `.gate/local.toml` of the worktree at `place` keeps this run here, asked of a command that no pattern of
-    /// its repo, which the routing file `config` lists, matches: one of its patterns matches the words, or the words as
+    /// its listed repo matches: one of its patterns matches the words, or the words as
     /// given ([`Inputs::given`]), rewritten as a matched command's are ([`check_local`]). `true` too when the file has a
-    /// problem, or the worktree cannot be opened, as nothing then says that the repo does not keep the command here, and
+    /// problem, as nothing then says that the repo does not keep the command here, and
     /// when the siblings file has a problem: the words were then rewritten with no siblings, so the patterns were not
     /// asked about the ones the run may have.
     #[must_use]
-    pub fn declared_local(&self, config: &Config, place: &Place, facts: &dyn Facts) -> bool {
-        let Ok(opened) = open(config, place.clone(), facts, |_| true) else {
-            return true;
-        };
+    pub fn declared_local(&self, place: &Place, facts: &dyn Facts) -> bool {
+        let opened = opening(place.clone(), facts);
         if opened.problem.is_some() {
             return true;
         }
@@ -4260,6 +4342,8 @@ struct Opened {
     /// What the built-here record says of the command the worktree was opened for ([`opened_and_sent`]); never asked
     /// for any other opening.
     built_here: BuiltHere,
+    /// The decision's reading of the worktree's own routing declaration, when it read it before opening ([`governed`]).
+    declared: Option<DeclaredFile>,
 }
 
 /// What the worktree's built-here record says of a dotnet `test` or `run --no-build` command ([`Facts::built_here`]):
@@ -4306,31 +4390,40 @@ struct OpenedSibling {
     folder: FolderAnswer,
 }
 
-/// The worktree at `place` when `listed` says the routing file lists its repo, with its siblings file read and each
-/// declared sibling's presence learned ([`presence`]); `Err(None)` when it does not list it, whose file is then not read
-/// at all. A repo the routing file `config` requires every declared sibling of ([`Config::siblings_required`], a value
-/// that cannot be used requiring every repo's) keeps the run here when one is absent ([`LocalReason::SiblingAbsent`]),
-/// before any builder is picked.
-fn open(config: &Config, place: Place, facts: &dyn Facts, listed: impl FnOnce(&str) -> bool) -> Result<Opened, Here> {
-    let repo = repo_name(&place.checkout);
-    if !listed(&repo) {
-        return Err(None);
+/// The worktree at `place`, one of a repo the routing file lists, as [`opening`] gives it, with the decision's reading
+/// `declared` of its own routing declaration.
+///
+/// # Errors
+///
+/// [`LocalReason::SiblingAbsent`], before any builder is picked: a repo the routing file `config` requires every declared
+/// sibling of ([`Config::siblings_required`], a value that cannot be used requiring every repo's) keeps the run here when one
+/// is absent.
+fn open(config: &Config, place: Place, facts: &dyn Facts, declared: Option<DeclaredFile>) -> Result<Opened, LocalReason> {
+    let opened = Opened {
+        declared,
+        ..opening(place, facts)
+    };
+    let required = config.siblings_required(&opened.repo);
+    if required != Ok(false) && !opened.absent.is_empty() {
+        return Err(LocalReason::SiblingAbsent {
+            names: opened.absent,
+            problem: required.err().map(str::to_owned),
+        });
     }
+    Ok(opened)
+}
+
+/// The worktree at `place` with its siblings file read and each declared sibling's presence learned ([`presence`]).
+fn opening(place: Place, facts: &dyn Facts) -> Opened {
+    let repo = repo_name(&place.checkout);
     let leaf = split_root(&place.root).2.to_owned();
     let (declared, problem) = match facts.siblings(&place) {
         Ok(names) => (sibling_roots(&place.root, names), None),
         Err(problem) => (Vec::new(), Some(problem)),
     };
     let (siblings, absent) = presence(declared, &leaf, facts);
-    let required = config.siblings_required(&repo);
-    if required != Ok(false) && !absent.is_empty() {
-        return Err(Some(LocalReason::SiblingAbsent {
-            names: absent,
-            problem: required.err().map(str::to_owned),
-        }));
-    }
     let file = escaped(&facts.declaration_said(&place, "siblings.toml"));
-    Ok(Opened {
+    Opened {
         place,
         repo,
         leaf,
@@ -4339,7 +4432,8 @@ fn open(config: &Config, place: Place, facts: &dyn Facts, listed: impl FnOnce(&s
         problem,
         file,
         built_here: BuiltHere::default(),
-    })
+        declared: None,
+    }
 }
 
 /// The `declared` siblings split by presence: each whose name the builder can lay out ([`is_layout_name`]) is asked of
@@ -4423,7 +4517,8 @@ fn candidates(config: &Config, repo: &str, words: &[String], matching: Vec<(Buil
 
 /// The pattern a command of `repo` whose words, joined by single spaces, are `text` would match first, and the name of
 /// the list that holds it, as `gate remote match` prints it: `repos.<repo>` for the top-level `repos`,
-/// `builders[<n>].repos.<repo>` for a `builders` entry's own. What the first entry of [`matching`] holds, from the same
+/// `builders[<n>].repos.<repo>` for a `builders` entry's own, `patterns.<system> of <file>` for one the worktree's own file
+/// declares, when `config` is that worktree's view ([`config_at`](crate::config_at)). What the first entry of [`matching`] holds, from the same
 /// lists by the same match. `None` when no pattern of the repo matches it.
 #[must_use]
 pub fn pattern_and_list_for(config: &Config, repo: &str, text: &str) -> Option<(String, String)> {
@@ -4639,20 +4734,37 @@ fn carried_pairs(siblings: &[CarriedSibling]) -> impl Iterator<Item = (&str, &st
 
 /// The target on `builder` of an opened worktree once its siblings pass their checks ([`check_siblings`]), with the input
 /// globs of each tree ([`own_lists`], [`sibling_inputs`]).
-fn settle(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<Target, Here> {
-    let mut target = settle_without_inputs(config, opened, builder, facts)?;
-    let own = own_lists(config, facts, &target.place.root, &target.repo)?;
+fn settle(config: &Config, mut opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<Target, Here> {
+    let declared = opened.declared.take();
+    let (mut target, beside) = settle_without_inputs(config, opened, builder, facts)?;
+    let file = own_file(config, facts, (&target.place.root, &target.repo), declared)?;
+    let own = own_lists(config, &target.repo, file.as_ref());
     target.inputs = own.inputs.globs;
     target.inputs_file = own.inputs.file;
     target.declared_outputs = own.outputs;
     target.declared_failure_outputs = own.failure_outputs;
     target.declared_rules = own.rules;
+    take_files(&target, &beside, file.as_ref(), facts);
     Ok(target)
 }
 
+/// Tells the facts of each routing declaration the settled `target` took settings from ([`Facts::declared_taken`]): its
+/// siblings', `beside` in their order, then the worktree's `own`.
+fn take_files(target: &Target, beside: &[Option<DeclaredFile>], own: Option<&DeclaredFile>, facts: &dyn Facts) {
+    for (sibling, file) in target.siblings.iter().zip(beside) {
+        if let Some(file) = file {
+            facts.declared_taken(&sibling.root, &sibling.repo, file);
+        }
+    }
+    if let Some(file) = own {
+        facts.declared_taken(&target.place.root, &target.repo, file);
+    }
+}
+
 /// The target [`settle`] gives, with no input globs of the worktree's own, whose routing declaration is not read; each
-/// sibling carries its own. A commit's stage adds the worktree's own after it ([`stage_inputs`]).
-fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<Target, Here> {
+/// sibling carries its own. With it each sibling's routing declaration, in their order, `None` for one not read. A
+/// commit's stage adds the worktree's own after it ([`stage_inputs`]).
+fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, facts: &dyn Facts) -> Result<(Target, Vec<Option<DeclaredFile>>), Here> {
     let Opened {
         place,
         repo,
@@ -4671,12 +4783,13 @@ fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, fact
         siblings: &siblings,
     };
     let (root_id, ids) = check_siblings(&declared, config.allowed_siblings(&repo), facts)?;
-    let siblings = siblings
+    let carried = siblings
         .into_iter()
         .zip(ids)
         .map(|(sibling, id)| carried_sibling(config, sibling.root, id, facts))
-        .collect::<Result<_, _>>()?;
-    Ok(Target {
+        .collect::<Result<Vec<_>, _>>()?;
+    let (siblings, files) = carried.into_iter().unzip();
+    let target = Target {
         builder,
         key: work_folder_key(&place.root),
         inputs: Vec::new(),
@@ -4690,24 +4803,31 @@ fn settle_without_inputs(config: &Config, opened: Opened, builder: Builder, fact
         root_id,
         siblings,
         absent_siblings: absent,
-    })
+    };
+    Ok((target, files))
 }
 
 /// The checked sibling whose folder has the id `id`, as a run carries it, with the input globs of its own tree under its
-/// own repo's name ([`sibling_inputs`]).
-fn carried_sibling(config: &Config, SiblingRoot { name, root }: SiblingRoot, id: FolderId, facts: &dyn Facts) -> Result<CarriedSibling, LocalReason> {
+/// own repo's name ([`sibling_inputs`]), and that tree's routing declaration when it was read.
+fn carried_sibling(
+    config: &Config,
+    SiblingRoot { name, root }: SiblingRoot,
+    id: FolderId,
+    facts: &dyn Facts,
+) -> Result<(CarriedSibling, Option<DeclaredFile>), LocalReason> {
     let repo = facts
         .checkout_of(Path::new(&root))
         .map_or_else(|| repo_name(&name), |checkout| repo_name(&checkout));
-    let TreeInputs { globs, file } = sibling_inputs(config, facts, &root, &repo)?;
-    Ok(CarriedSibling {
+    let (TreeInputs { globs, file }, read) = sibling_inputs(config, facts, &root, &repo)?;
+    let sibling = CarriedSibling {
         name,
         root,
         id,
         repo,
         inputs: globs,
         inputs_file: file,
-    })
+    };
+    Ok((sibling, read))
 }
 
 /// The first of `patterns` that matches `words` joined by single spaces.
@@ -5876,6 +5996,7 @@ mod tests {
         let known = |usual_tenths: u64| {
             PinRefusal::LongUnmatched {
                 repo: "my-repo".to_owned(),
+                declares: false,
                 usual_tenths,
             }
             .line()
@@ -5888,6 +6009,7 @@ mod tests {
         }
         let new = PinRefusal::NewUnmatched {
             repo: "my-repo".to_owned(),
+            declares: false,
             timeout: 3600,
         };
         assert_eq!(
@@ -5897,6 +6019,13 @@ mod tests {
                  to a builder; if it is short, pass --timeout 120 or less; else {how}"
             )
         );
+        let declaring = PinRefusal::LongUnmatched {
+            repo: "my-repo".to_owned(),
+            declares: true,
+            usual_tenths: 610,
+        };
+        let (with, own) = ("with: gate remote add repos my-repo \"<pattern>\"", "to patterns in .gate/routing.toml");
+        assert_eq!(declaring.line(), known(610).replace(with, own), "the repo's own file may declare it");
     }
 
     #[test]

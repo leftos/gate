@@ -24,14 +24,16 @@
 //! whole, for the reason the PowerShell gate gives (or, for a host ssh or git would misread, a reason of its own),
 //! which the caller says in [`ignored_line`].
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::governed::Governing;
 use crate::key::{is_layout_char, is_layout_name};
 use crate::like::{Pattern, eq_ignoring_case};
-use crate::routing_file::{Kinds, ListedOutputs, RepoRouting, judge_kind, read_consent};
+use crate::routing_file::{Kinds, ListedOutputs, RepoRouting, consented, judge_kind, read_consent};
 
 /// The output globs of a repo the `outputs` key does not name.
 pub const DEFAULT_OUTPUTS: [&str; 2] = ["**/bin/**", "**/.godot/mono/temp/bin/**"];
@@ -145,6 +147,9 @@ pub struct Config {
     declarations: Result<Vec<(String, String)>, String>,
     /// Each repo name's consent for its own `.gate/routing.toml`, or why `repoRouting` cannot be used, which consents to none.
     repo_routing: RepoRouting,
+    /// What a worktree's own file says of its repo in place of this one's lists, in a decision about that worktree
+    /// ([`crate::governed`]); `None` in the file as it reads.
+    governing: Option<Governing>,
 }
 
 /// A routing file that is there but cannot be used: not a file, unreadable, or refused by [`Config::parse`].
@@ -261,7 +266,53 @@ impl Config {
             send_build: read_names(&data, "sendBuild"),
             declarations: read_declarations(&data),
             repo_routing: read_consent(property(&data, "repoRouting")),
+            governing: None,
         })
+    }
+
+    /// This file as it reads: itself, or a copy without the view of a worktree it holds.
+    pub(crate) fn as_read(&self) -> Cow<'_, Config> {
+        if self.governing.is_none() {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(Config {
+            governing: None,
+            ..self.clone()
+        })
+    }
+
+    /// Whether the worktree's own file gives the Windows builders their patterns for `repo`, in a decision about it.
+    pub(crate) fn declares_windows_patterns(&self, repo: &str) -> bool {
+        self.governing
+            .as_ref()
+            .is_some_and(|governing| governing.patterns(BuilderOs::Windows, repo).is_some())
+    }
+
+    /// A copy of this file as a decision about the worktree `governing` speaks for sees it.
+    pub(crate) fn governed_by(&self, governing: Governing) -> Config {
+        Config {
+            governing: Some(governing),
+            ..self.clone()
+        }
+    }
+
+    /// Whether `repoRouting` lets `repo`'s own file declare its patterns, which alone makes the repo a listed one.
+    #[must_use]
+    pub fn patterns_consented(&self, repo: &str) -> bool {
+        consented(self, repo).patterns
+    }
+
+    /// The patterns of a builder that runs `os` for `repo`: those the worktree's own file declares in a decision about it,
+    /// else `listed`, the builder's own in this file.
+    fn patterns_or<'a>(&'a self, os: BuilderOs, repo: &str, listed: Option<&'a [Pattern]>) -> Option<&'a [Pattern]> {
+        self.governing.as_ref().and_then(|governing| governing.patterns(os, repo)).or(listed)
+    }
+
+    /// The name of the list that gives a builder that runs `os` its patterns for `repo`, as [`Config::patterns_or`] finds
+    /// them: `listed` for the builder's own in this file.
+    fn list_name(&self, os: BuilderOs, repo: &str, listed: String) -> String {
+        let governing = self.governing.as_ref().filter(|governing| governing.patterns(os, repo).is_some());
+        governing.map_or(listed, |governing| governing.list_name(os))
     }
 
     /// The kinds of list `repoRouting` lets `repo`'s own `.gate/routing.toml` declare, its repo name matched in any
@@ -402,13 +453,17 @@ impl Config {
     }
 
     /// Whether `requireSiblings` requires every declared sibling of `repo` beside the worktree for its run to route, its
-    /// repo name matched in any letter case: `false` when it does not name the repo or there is no such key.
+    /// repo name matched in any letter case: `false` when it does not name the repo or there is no such key. In a decision
+    /// about a worktree whose own file answers, that answer, whatever `requireSiblings` holds.
     ///
     /// # Errors
     ///
     /// Why `requireSiblings` cannot be used: not an array of non-empty strings. Such a value requires no sibling, and the
     /// rest of the file is read whatever it holds.
     pub fn siblings_required(&self, repo: &str) -> Result<bool, &str> {
+        if let Some(required) = self.governing.as_ref().and_then(|governing| governing.require_siblings(repo)) {
+            return Ok(required);
+        }
         match &self.require_siblings {
             Err(problem) => Err(problem),
             Ok(names) => Ok(names.iter().any(|name| eq_ignoring_case(name, repo))),
@@ -614,13 +669,15 @@ impl Config {
     }
 
     /// The patterns `builder`'s own listing gives `repo`: its `builders` entry's `repos`, routed or not, or the top-level
-    /// `repos` for `host`; `None` when that listing does not name the repo, and for a `hosts` entry, which lists none.
+    /// `repos` for `host`; `None` when that listing does not name the repo, and for a `hosts` entry, which lists none. A list the
+    /// worktree's own file declares for the builder's system stands in place of it, whichever builder it is.
     pub(crate) fn own_patterns(&self, builder: &Builder, repo: &str) -> Option<&[Pattern]> {
-        match self.entries.iter().find(|entry| entry.builder == *builder) {
+        let listed = match self.entries.iter().find(|entry| entry.builder == *builder) {
             Some(entry) => find(&entry.repos, repo),
             None if *builder == self.host => self.patterns(repo),
             None => None,
-        }
+        };
+        self.patterns_or(builder.os, repo, listed)
     }
 
     /// The patterns `builder`'s own `first` gives `repo`: its `builders` entry's `first`, routed or not, or the top-level
@@ -643,19 +700,21 @@ impl Config {
 
     /// The builders that may run `repo`'s commands, in file order, each with the patterns listed for the repo: each
     /// routed `builders` entry whose `repos` lists it, then `host` when `repos` does. It is the order the pick's scorer
-    /// is fed and breaks its ties by. An entry marked `"routed": false` is never among them.
+    /// is fed and breaks its ties by. An entry marked `"routed": false` is never among them. In a decision about a worktree
+    /// whose own file declares the patterns of a system, every such builder of that system has those.
     pub(crate) fn routes(&self, repo: &str) -> Vec<(&Builder, &[Pattern])> {
-        let entries = self
-            .entries
-            .iter()
-            .filter(|entry| entry.routed)
-            .filter_map(|entry| find(&entry.repos, repo).map(|patterns| (&entry.builder, patterns)));
-        entries.chain(self.patterns(repo).map(|patterns| (&self.host, patterns))).collect()
+        let entries = self.entries.iter().filter(|entry| entry.routed).filter_map(|entry| {
+            self.patterns_or(entry.builder.os, repo, find(&entry.repos, repo))
+                .map(|patterns| (&entry.builder, patterns))
+        });
+        let host = self.patterns_or(self.host.os, repo, self.patterns(repo));
+        entries.chain(host.map(|patterns| (&self.host, patterns))).collect()
     }
 
     /// The builders that may run `repo`'s commands, in file order ([`Config::routes`]), each with the name of the list
     /// that holds its patterns: `repos.<repo>` for the top-level `repos`, `builders[<n>].repos.<repo>` for a `builders`
-    /// entry's own, `n` its index in the file's `builders` array and the repo spelled as `repo` is.
+    /// entry's own, `n` its index in the file's `builders` array and the repo spelled as `repo` is, or
+    /// `patterns.<system> of <file>` for the one the worktree's own file declares.
     #[must_use]
     pub(crate) fn routes_with_lists(&self, repo: &str) -> Vec<(&Builder, &[Pattern], String)> {
         let entries = self
@@ -664,25 +723,48 @@ impl Config {
             .enumerate()
             .filter(|(_, entry)| entry.routed)
             .filter_map(|(index, entry)| {
-                find(&entry.repos, repo).map(|patterns| (&entry.builder, patterns, format!("builders[{index}].repos.{repo}")))
+                let os = entry.builder.os;
+                let name = || self.list_name(os, repo, format!("builders[{index}].repos.{repo}"));
+                self.patterns_or(os, repo, find(&entry.repos, repo))
+                    .map(|patterns| (&entry.builder, patterns, name()))
             });
+        let os = self.host.os;
+        let host = self.patterns_or(os, repo, self.patterns(repo));
         entries
-            .chain(self.patterns(repo).map(|patterns| (&self.host, patterns, format!("repos.{repo}"))))
+            .chain(host.map(|patterns| (&self.host, patterns, self.list_name(os, repo, format!("repos.{repo}")))))
             .collect()
     }
 
     /// Whether any builder may run `repo`'s commands: `repos` or a `builders` entry's `repos` lists it, its name matched
-    /// in any letter case.
+    /// in any letter case, or `repoRouting` lets its own file declare its patterns ([`Config::patterns_consented`]).
     #[must_use]
     pub fn is_routed(&self, repo: &str) -> bool {
-        !self.routes(repo).is_empty()
+        self.patterns_consented(repo) || !self.routes(repo).is_empty()
+    }
+
+    /// Whether `repo`'s warm-ups may have a target on `host`: the top-level `repos` lists it, its name matched in any letter
+    /// case, or `repoRouting` lets its own file declare its patterns.
+    #[must_use]
+    pub fn lists_on_host(&self, repo: &str) -> bool {
+        self.patterns_consented(repo) || self.patterns(repo).is_some()
+    }
+
+    /// How many patterns the lists of the builders that run `os` hold for `repo` in this file, `host`'s and each
+    /// `builders` entry's, routed or not, added up.
+    #[must_use]
+    pub fn listed_patterns(&self, repo: &str, os: BuilderOs) -> usize {
+        let host = self.patterns(repo).filter(|_| self.host.os == os);
+        let entries = self.entries.iter().filter(|entry| entry.builder.os == os);
+        let lists = entries.filter_map(|entry| find(&entry.repos, repo)).chain(host);
+        lists.map(<[Pattern]>::len).sum()
     }
 
     /// Whether any listing names `repo`, matched in any letter case: the top-level `repos`, or a `builders` entry's
     /// `repos`, routed or not. A repo only a not-routed entry lists is reached only by a run pinned to that entry.
+    /// A repo whose own file `repoRouting` lets declare its patterns is listed whatever they name.
     #[must_use]
     pub fn lists(&self, repo: &str) -> bool {
-        self.patterns(repo).is_some() || self.entries.iter().any(|entry| find(&entry.repos, repo).is_some())
+        self.patterns_consented(repo) || self.patterns(repo).is_some() || self.entries.iter().any(|entry| find(&entry.repos, repo).is_some())
     }
 
     /// The output globs listed for `repo` on `builder`: the entry's own `outputs` for a `builders` entry; for `host` and a

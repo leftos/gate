@@ -134,6 +134,8 @@ pub struct FakeFacts {
     pub routing_files: Vec<(String, RoutingFile)>,
     /// Each root whose routing declaration was read, in order, kept apart from [`FakeFacts::asked`].
     pub routing_read: RefCell<Vec<String>>,
+    /// Each root whose routing declaration a settled target took settings from, in order.
+    pub routing_taken: RefCell<Vec<String>>,
     /// Each root asked whether a git worktree is there, in order, kept apart from [`FakeFacts::asked`].
     pub presence_asked: RefCell<Vec<String>>,
     /// The folders that hold a `.git`: the nearest of them a path lies in is its worktree.
@@ -237,6 +239,7 @@ impl FakeFacts {
             local_read: Cell::new(0),
             routing_files: Vec::new(),
             routing_read: RefCell::new(Vec::new()),
+            routing_taken: RefCell::new(Vec::new()),
             presence_asked: RefCell::new(Vec::new()),
             trees: Vec::new(),
             trees_asked: RefCell::new(Vec::new()),
@@ -302,11 +305,13 @@ impl FakeFacts {
     }
 
     /// Fails the case when the routing file does not let the file of the tree at `root`, a worktree of `repo`, be read:
-    /// for a sibling's, when it consents to no inputs; for the worktree's own, when it consents to no kind.
+    /// for another tree's, when it consents to neither inputs nor a kind that governs the decision; for the worktree's own, when it
+    /// consents to no kind.
     fn assert_routing_consent(&self, root: &str, repo: &str) {
         let config = self.config.as_ref().expect("the routing file is usable").as_ref().expect("there is one");
         let kinds = config.repo_kinds(repo).expect("the consent is usable");
-        let consented = if root == ROOT { kinds.any() } else { kinds.inputs };
+        let governs = kinds.patterns || kinds.require_siblings;
+        let consented = if root == ROOT { kinds.any() } else { kinds.inputs || governs };
         assert!(consented, "{repo}'s file is read without its consent");
     }
 
@@ -322,7 +327,7 @@ impl Facts for FakeFacts {
 
     fn stage_kept_here(&self, _why: &str) {}
 
-    fn matched_against(&self, sent: &str, matched: bool) {
+    fn matched_against(&self, sent: &str, matched: bool, _own_list: bool) {
         self.matched_against.replace(Some((sent.to_owned(), matched)));
     }
 
@@ -491,9 +496,17 @@ impl Facts for FakeFacts {
         let below = if root == ROOT { String::new() } else { format!("{root}/") };
         let file = format!("{below}.gate/routing.toml");
         match found.map_or_else(|| Ok(DeclaredLists::default()), |(_, read)| read.clone()) {
-            Ok(lists) => Ok(DeclaredFile { file, lists }),
+            Ok(lists) => Ok(DeclaredFile {
+                file,
+                lists,
+                source: Vec::new(),
+            }),
             Err(problem) => Err(RoutingProblem { file, problem }),
         }
+    }
+
+    fn declared_taken(&self, root: &str, _repo: &str, _file: &DeclaredFile) {
+        self.routing_taken.borrow_mut().push(root.to_owned());
     }
 
     fn declaration_said(&self, _place: &Place, name: &str) -> String {

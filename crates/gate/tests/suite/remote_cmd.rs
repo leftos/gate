@@ -442,3 +442,82 @@ fn no_match_of_a_text_the_local_file_lists_prints_nothing_and_ends_one() {
     assert_eq!(outcome.stdout, "", "{outcome:?}");
     assert_eq!(outcome.stderr, "", "{outcome:?}");
 }
+
+/// A case whose repo no list of `remote.json` names but its macOS builder's, and whose own file may declare its patterns.
+fn own_patterns_case(name: &str) -> Case {
+    let case = inputs_edit_case(name);
+    let routing = json!({
+        "host": "builder@example",
+        "repos": {},
+        "builders": [{ "host": "mac@example", "os": "macos", "root": "/m", "repos": { repo(&case): ["mac*"] } }],
+    });
+    write_remote_json(&case, &routing.to_string());
+    consent_to_kinds(&case, &["patterns"]);
+    case
+}
+
+#[test]
+fn a_match_in_a_worktree_of_the_repo_reads_its_own_file() {
+    let case = own_patterns_case("remote_match_own_file");
+    routing_file(&case, "[patterns]\nwindows = ['cargo test*']\n");
+    let repo = repo(&case);
+    let asked = |text: &str| case.run(&["remote", "match", &repo, text]);
+
+    let own = asked("cargo test --workspace");
+    assert_eq!(own.code, Some(0), "{own:?}");
+    assert_eq!(
+        lines(&own.stdout),
+        ["cargo test*", "in patterns.windows of .gate/routing.toml"],
+        "{own:?}"
+    );
+    let pc = asked("mac build");
+    assert_eq!(lines(&pc.stdout), ["mac*", &format!("in builders[0].repos.{repo}")], "{pc:?}");
+    let none = asked("cargo build");
+    assert_eq!((none.code, none.stdout.as_str(), none.stderr.as_str()), (Some(1), "", ""), "{none:?}");
+
+    routing_file(&case, "[patterns]\nwindows = ['']\n");
+    let bad = asked("cargo test");
+    assert_eq!((bad.code, bad.stdout.as_str()), (Some(2), ""), "{bad:?}");
+    assert_eq!(
+        lines(&bad.stderr),
+        ["remote: .gate/routing.toml: patterns.windows[0] is empty"],
+        "{bad:?}"
+    );
+}
+
+#[test]
+fn a_match_outside_a_worktree_of_a_repo_whose_file_has_its_patterns_cannot_answer() {
+    let case = own_patterns_case("remote_match_elsewhere");
+    let routing = json!({ "host": "builder@example", "repos": {"other": ["cargo test*"]}, "repoRouting": { "other": ["patterns"] } });
+    write_remote_json(&case, &routing.to_string());
+
+    let outcome = case.run(&["remote", "match", "other", "cargo test"]);
+
+    assert_eq!((outcome.code, outcome.stdout.as_str()), (Some(3), ""), "{outcome:?}");
+    assert_eq!(
+        lines(&outcome.stderr),
+        ["remote: other's patterns are in its .gate/routing.toml; run this in a worktree of other"],
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn remote_cmd_a_repos_edit_the_declared_patterns_shadow_says_so_by_its_builder_s_system() {
+    let case = own_patterns_case("remote_cmd_repos_shadowed");
+    let repo = repo(&case);
+    let dry = "remote: dry run; nothing written";
+    let top = ["add", "repos", &repo, "x*", "--dry-run"];
+    let on_mac = [&top[..], &["--builder", "mac@example"]].concat();
+    let shadowed = |label: &str| format!("remote: {label}.{repo}: no effect in this worktree, whose .gate/routing.toml declares its own list");
+
+    routing_file(&case, "[patterns]\nwindows = []\n");
+    assert_eq!(last_line(&case, &top), shadowed("repos"));
+    assert_eq!(last_line(&case, &on_mac), dry, "no macOS list is declared");
+
+    routing_file(&case, "[patterns]\nmacos = ['y*']\n");
+    assert_eq!(last_line(&case, &top), dry, "no Windows list is declared");
+    assert_eq!(last_line(&case, &on_mac), shadowed("builders[0].repos"));
+
+    consent_to_kinds(&case, &["inputs"]);
+    assert_eq!(last_line(&case, &on_mac), dry, "no consent");
+}

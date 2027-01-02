@@ -66,7 +66,9 @@ A gitignored project, solution or dotnet folder also stays local when its build 
 
 The line ends `the build reads <file> above its folder, which is not sent` or `the build reads <file> outside its folder, which is not sent`. A throwaway build under `.tmp/` that leans on ignored build files around it therefore stays on the PC by itself, and its caller needs no `--local`; one whose `.targets` or `.props` names the files it compiles routes and carries them.
 
-List a repo in `remote.json`'s `requireSiblings` when its build cannot work without its declared sibling (career-driver's cannot without godot-pad-claim). Its matched command then stays local, saying `gate: not routed: required sibling <name> is not beside the worktree` and journalled `notRouted: sibling absent`, instead of routing as a single repo that fails on the builder, and `gate check` counts the absent sibling missing. A value of `requireSiblings` that cannot be used requires every repo's siblings.
+List a repo in `remote.json`'s `requireSiblings` when its build cannot work without its declared sibling (career-driver's cannot without godot-pad-claim). Its matched command then stays local, saying `gate: not routed: required sibling <name> is not beside the worktree` and journalled `notRouted: sibling absent`, instead of routing as a single repo that fails on the builder, and `gate check` counts the absent sibling missing.
+
+A value of `requireSiblings` that cannot be used requires every repo's siblings. A repo may answer in its own `.gate/routing.toml` instead, under consent (step 3).
 
 A repo not listed keeps the rule above: declared siblings that are all absent make a single repo. The worktrees of a listed repo must be cut as pairs, `<repo>.wt/<slug>/<repo>` with the sibling beside it, through the repo's nextup profile `siblings:` line ([design.md, Formats](design.md#formats)).
 
@@ -94,7 +96,9 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 
    `warmup`, `hooks`, `commits` and `sendBuild` consent are flat lists none of which it edits; add those by hand, after a backup of your own. `gate remote match <repo> "<text>"` prints the first pattern of the repo that matches a text (a journal line's `sentWords`) and exits 0, or prints nothing and exits 1.
 
-   A repo can declare its `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders` and `sendBuild` itself in a tracked `.gate/routing.toml`, such as `inputs = ["game/Content/Imported/**"]`, once this PC's `remote.json` consents to each kind, as in `"repoRouting": {"<repo>": ["inputs", "outputs"]}`.
+   A repo can declare its `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders`, `sendBuild`, `patterns` and `requireSiblings` itself in a tracked `.gate/routing.toml`, such as `inputs = ["game/Content/Imported/**"]`, once this PC's `remote.json` consents to each kind, as in `"repoRouting": {"<repo>": ["inputs", "outputs"]}`.
+
+   `patterns` is a table of `windows` and `macos` lists, each replacing `remote.json`'s `repos` patterns for the builders of that system, and with its consent alone the repo routes with no `repos` entry ([design.md, remote.json](design.md#remotejson)).
 
    Give the consent with `gate remote add repoRouting <repo> <kind>...`, commit the file, and run `gate check` in the repo, whose `check: here:` line for each kind says whose list is used ([design.md, gate check](design.md#the-routing-declaration-items)).
 

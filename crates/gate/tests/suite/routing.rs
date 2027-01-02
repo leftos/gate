@@ -30,6 +30,7 @@ use crate::support::{
 };
 
 mod ask_again;
+mod declared_patterns;
 mod godot;
 mod nothing_back;
 
@@ -1675,14 +1676,14 @@ pub(crate) fn routing_file(case: &Case, text: &str) {
 #[test]
 fn a_bad_routing_file_keeps_the_run_here() {
     let case = routed_case("routing-file-bad");
-    consent_to_routing_file(&case, "patterns = []\n");
+    consent_to_routing_file(&case, "pattern = []\n");
     let call = case.folder().join("call.json");
     let steps = shown(&stub(&case, &[&format!("record {}", shown(&call)), "status 0"]));
     let outcome = finish(case.gate(&routed_words("out.log", &steps, &[], &[r".\tool.exe", "out", "ran here"])));
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
-    let line =
-        "gate: not routed: .gate/routing.toml: patterns is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)\n";
+    let line = "gate: not routed: .gate/routing.toml: pattern is not a key (inputs, outputs, failureOutputs, noOutputs, \
+                carriedFolders, sendBuild, patterns, requireSiblings)\n";
     assert!(outcome.stderr.contains(line), "{outcome:?}");
     assert!(outcome.stdout.contains("ran here"), "the command ran here: {outcome:?}");
     assert_local(&events(&case), Some("routing declaration"));

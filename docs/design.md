@@ -88,7 +88,7 @@ The watchdog samples the command and kills its job on a stall, at the ceiling an
 | `--local` | `-Local` | Never route this run to a builder (F1). | kept (F1) |
 | `--builder <host>` (or `--builder=<host>`) | none | Route this run to the builder `<host>` alone, never another and never here; heavy and light runs, and a critical one with `--alone` (without it, `gate: --slot critical on a builder needs --alone`) ([Routing](#routing), Pinned run). | ruling (GATE-677) |
 | `--os windows\|macos` (or `--os=<os>`) | none | Route this run to a builder of that OS, never another OS and never here; heavy and light runs, and a critical one with `--alone`, not with `--builder` ([Routing](#routing), OS pick). | ruling (GATE-1087) |
-| `--desktop hidden` | none | Run the command on a desktop no one sees, this run only. A heavy or light run whose command matches a consented `.gate/desktop.toml` pattern of any mode routes to a builder as a hidden run, whose command a `macos` builder runs as a plain one; any other command, any run with `--local` and a run under a parent gate runs here on a hidden desktop of its own, on every `--slot`. Refused when it may not run here: with `--builder`, `--os`, `--lock` or `--godot`, with a required sibling absent, or as a consented desktop run kept here ([Routing](#routing), the desktop paragraphs). | ruling (GATE-1039) |
+| `--desktop hidden` | none | Run the command on a desktop no one sees, this run only. A heavy or light run whose command matches a consented `.gate/desktop.toml` pattern of any mode routes to a builder as a hidden run, whose command a `macos` builder runs as a plain one; any other command, any run with `--local` and a run under a parent gate runs here on a hidden desktop of its own, on every `--slot`. Refused when it may not run here: with `--builder`, `--os`, `--lock` or `--godot`, with a required sibling absent or a routing declaration that keeps it here before the match, or as a consented desktop run kept here ([Routing](#routing), the desktop paragraphs). | ruling (GATE-1039) |
 | `--godot <x.y.z>` | none | Use the builder's Godot `<x.y.z>` install in place of the repo's Godot pins, this run only; a `--godot` run never runs here, so it is refused with `--local`, with `--slot none` and with `--slot critical` without `--builder` or `--os` ([Routing](#routing), the Godot option paragraphs). | ruling |
 | `--lock <name>` | none | Hold the builder-wide lock `<name>` while the command runs on its builder; a `--lock` run never runs here, so it is refused with `--local`, with `--slot none` and with `--slot critical` without `--builder` or `--os`. The macOS box holds it; the Windows box refuses it ([Routing](#routing), the lock paragraphs). | ruling |
 | `--reason "<why>"` | `-Reason "<why>"`, `-Reason:<why>` | The free-text reason a run states for itself. Required, and non-blank, when the run is `--local`, `--slot critical` or `--alone`; accepted and recorded on any run. Recorded on its `queue` event, in its claim and in its ticket. | ruling |
@@ -515,10 +515,12 @@ The tools in `.config/dotnet-tools.json` and a `Godot.NET.Sdk` pin are not check
 
 Each sibling the repo declares is checked as routing checks it, and gets one line:
 
-- `sibling <name> not allowed in remote.json`, counted missing, when this PC's `remote.json` does not allow the repo that sibling (`siblings`, [remote.json](#remotejson)) and its folder is there; a sibling whose folder is missing reads as absent, below, as it needs no consent. Consent is asked only when `remote.json` is usable and lists the repo; with no usable file, or one that does not list the repo, routing would never carry a sibling and every sibling is checked for its folder alone.
+- `sibling <name> not allowed in remote.json`, counted missing, when this PC's `remote.json` does not allow the repo that sibling (`siblings`, [remote.json](#remotejson)) and its folder is there; a sibling whose folder is missing reads as absent, below, as it needs no consent.
+
+  Consent is asked only when `remote.json` is usable and lists the repo (a repo whose `repoRouting` names `patterns` is listed); with no usable file, or one that does not list the repo, routing would never carry a sibling and every sibling is checked for its folder alone.
 - `sibling <name> ok (<path>)` when its folder, `../<name>` of the worktree root as routing spells it, is a real folder with a `.git` (a folder, or the file of a linked worktree) that is no link or junction.
 - `sibling <name> absent (routed runs go without it; <path>)` when nothing is there. It only informs: it is not counted missing, has no hint line, and leaves the exit alone.
-- `sibling <name> absent, and remote.json requires it (routed runs stay here; <path>)` in its place for a repo `requireSiblings` lists, or for every repo when that value cannot be used: counted missing, with no hint line.
+- `sibling <name> absent, and remote.json requires it (routed runs stay here; <path>)` in its place for a repo `requireSiblings` lists, or for every repo when that value cannot be used, a consented routing declaration's `requireSiblings` answering in place of both: counted missing, with no hint line. When that declaration is what requires it, the line names `.gate/routing.toml` (its full path for a copy from the declarations folder) in place of `remote.json`.
 - `sibling <name> <reason>`, counted missing, for a refused folder, worded as routing words it: `is a link or a junction`, `is not a folder`, `has no .git`, `has a .git that is a link or a junction`, or `is the worktree's own folder` for a name that is the root's folder name in any ASCII letter case.
 - `sibling <name> skipped: <why>` when its folder cannot be read.
 
@@ -541,16 +543,20 @@ This PC's check alone says them, never `--builder`'s. Each is one line prefixed 
 - `inputs: <file> is not used: remote.json's repoRouting does not name <repo>`, when `repoRouting` lets the file declare no kind, whatever it holds; every other kind says the same, under its own name, of a key the file declares. It only informs.
 - `<kind>: <file> has a problem, so every run of <repo> stays here`, one line, under the first kind consented, counted missing.
 - `<kind>: <file> declares none, so remote.json's list is used`, for a consented kind the file has no key for; it only informs.
-- `<kind>: <file> declares <n>`, ok, when `remote.json` lists no entry of that kind for the repo, else `<kind>: <file> declares <n>, so remote.json's <m> are not used`, ok. For `sendBuild`, `<n>` is `true` or `false`, and the second form ends `so remote.json's list is not used`, said when `remote.json`'s `sendBuild` names the repo.
+- `<kind>: <file> declares <n>`, ok, when `remote.json` lists no entry of that kind for the repo, else `<kind>: <file> declares <n>, so remote.json's <m> are not used`, ok.
+
+  For `sendBuild` and `requireSiblings`, `<n>` is `true` or `false`, and the second form ends `so remote.json's list is not used`, said when `remote.json`'s list of that name names the repo.
 - `<kind>: <file> declares <n>, not used: remote.json's repoRouting does not name <kind> for <repo>`, when the consent names other kinds alone; it only informs.
 
-`<kind>` is `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders` or `sendBuild`, said in that order; `<file>` is `.gate/routing.toml`, or the full path of the declarations-folder copy; `<n>` and `<m>` count entries, `<m>` of the top-level list.
+`<kind>` is `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders`, `sendBuild`, `patterns.windows`, `patterns.macos` or `requireSiblings`, said in that order; `<file>` is `.gate/routing.toml`, or the full path of the declarations-folder copy.
+
+`<n>` and `<m>` count entries, `<m>` of the top-level list, and for `patterns.<system>` the repo's entries added over every list of that system's builders. The lines about `repoRouting` name the kind `patterns` where the item names `patterns.<system>`.
 
 #### The warm-up items
 
 Each is one line `check: here: warm-up: <text>`. The state root, where the work folder's warm-up record and lock are, is found as the other commands find it, `GATE_STATE_DIR` and then `%LOCALAPPDATA%\gate\v1`; `gate check` takes no `--state-dir`.
 
-Consent is asked only of a repo `remote.json` lists in `repos`, whatever its `warmup` value: an unlisted repo has none, and so has one with no usable `remote.json`. A repo with neither `.gate/warmup.toml` nor consent, or whose `.gate` is not a folder, says nothing of warm-ups.
+Consent is asked only of a repo `remote.json` lists in `repos` or whose `repoRouting` names `patterns`, whatever its `warmup` value: any other repo has none, and so has one with no usable `remote.json`. A repo with neither `.gate/warmup.toml` nor consent, or whose `.gate` is not a folder, says nothing of warm-ups.
 
 - With the file and no consent: `.gate/warmup.toml is there, but remote.json does not consent to warm-ups for <repo>`. With consent and no file: `remote.json consents, but the repo has no .gate/warmup.toml`. Both only inform.
 - `remote.json: <problem>`, counted missing, when `remote.json` lists the repo, its `warmup` value cannot be used and the file is there.- `.gate/warmup.toml has problems, so gate warm cannot prewarm a new worktree`, counted missing, with consent and a file that has problems.
@@ -753,7 +759,9 @@ A warm-up takes no remote slot because queuing for the single default slot would
 
 It works in this order, each step ending the warm-up where it fails.
 
-1. The state root, then `--cd`, then the worktree root, then `remote.json`, then the repo's consent (`warmup` in `remote.json`; one that cannot be read is no consent), then the routing target (a repo `remote.json` does not list, or siblings that cannot be used, end here), then the warm-up file's first read: through the `.gate` reader (the repo's declarations folder's copy when the worktree has none), parsed and hashed, each command worded for the builder as a routed run words it (`builder_words`).
+1. The state root, then `--cd`, then the worktree root, then `remote.json`, then the repo's consent (`warmup` in `remote.json`; one that cannot be read is no consent), then the routing target.
+
+   A repo that `repos` does not list and whose `repoRouting` names no `patterns`, siblings that cannot be used or a bad routing declaration end the warm-up at the target. Then comes the warm-up file's first read: through the `.gate` reader (the repo's declarations folder's copy when the worktree has none), parsed and hashed, each command worded for the builder as a routed run words it (`builder_words`).
 
    This read gives the file's ceiling, and the hash a warm-up that fails before the late recheck records.
 
@@ -954,9 +962,15 @@ Test-seams builds accept hidden options on `prune` and no `--test-print-request`
 
 `gate remote add <section> <repo> <pattern>... [--builder <host>] [--tag <word>] [--dry-run]` and `gate remote remove <section> <repo> <pattern>... [--builder <host>] [--dry-run]` edit one list of `%LOCALAPPDATA%\gate\remote.json`, so no session hand-edits the file other sessions share. Its usage lines follow `gate prune --builders`'s.
 
-`gate remote match <repo> <text>` edits nothing: it reads `remote.json` as routing does and prints, on stdout, the first pattern of the repo's lists that matches `<text>`, the text taken as the command's words joined by single spaces (a journal line's `sentWords`), then `in <list>`, the list that holds it (`repos.<repo>` or `builders[<n>].repos.<repo>`), and exits 0. When no pattern matches, or the repo is not listed, it prints nothing and exits 1. A `remote.json` it cannot read says one `remote:` line on stderr and exits 2.
+`gate remote match <repo> <text>` edits nothing: it reads `remote.json` as routing does and prints, on stdout, the first pattern of the repo's lists that matches `<text>`, the text taken as the command's words joined by single spaces (a journal line's `sentWords`), then `in <list>`, the list that holds it (`repos.<repo>` or `builders[<n>].repos.<repo>`, or a list of the repo's own file, below), and exits 0.
+
+When no pattern matches, or the repo is not listed, it prints nothing and exits 1. A `remote.json` it cannot read says one `remote:` line on stderr and exits 2.
 
 Run inside a worktree of that repo, a match whose text the worktree's `.gate/local.toml` lists gets one more stdout line, `.gate/local.toml keeps it here (<pattern>)`: a run of the command stays on this PC. A file with a problem gives `.gate/local.toml: <problem>; every command stays here until it reads`. When git cannot give the worktree, stderr says `remote: cannot tell whether .gate/local.toml keeps it here: <why>`.
+
+For a repo whose `repoRouting` names `patterns`, the match reads the `.gate/routing.toml` of the worktree it is run in, as a run there does, and a list that file declares is named `patterns.windows of .gate/routing.toml` (or `patterns.macos`), the file escaped.
+
+Run outside a worktree of the repo, stderr says `remote: <repo>'s patterns are in its .gate/routing.toml; run this in a worktree of <repo>` and it exits 3. A bad file says `remote: .gate/routing.toml: <problem>` and exits 2, as does a worktree git cannot give (`remote: cannot find the git worktree: <why>`).
 
 The text is taken as it stands, without the path rewrite a run's words get. The exit status answers for the routing pattern alone, so it stays 0.
 
@@ -970,7 +984,7 @@ With `--builder <host>` (a `builders` entry matched by host in ASCII case) the l
 
 Removing the last entry of a list, at the top level or in a builder entry, deletes the repo's key too, since an empty list reads as an absent one. A remove from a list that is already empty deletes the key the same way, whatever pattern it names. The section stays, as an empty object.
 
-`outputs` is the exception, since an empty list there brings nothing back and an absent one lets the built-in globs apply. Its emptied list stays `[]` while a `repos` list names the repo, the top-level one or any builder entry's, and goes with its key once none does.
+`outputs` is the exception, since an empty list there brings nothing back and an absent one lets the built-in globs apply. Its emptied list stays `[]` while a `repos` list names the repo, the top-level one or any builder entry's, or `repoRouting` names `patterns` for it, and goes with its key once neither does.
 
 The file is rewritten as it stood: key order, indent (spaces or tabs), line ending, byte order mark and final newline are kept, and a file holding comments or trailing commas is refused, since a rewrite would drop them.
 
@@ -978,7 +992,7 @@ Before it writes, the command checks that the result passes the router's parse, 
 
 A problem of `siblings`, `carriedFolders`, `desktop`, `desktopSession`, `critical`, `noOutputs`, `onlyReports`, `repoRouting` or a `builders` entry's `crossBuild` is compared by its table, repo, offending value and reason, not its list index, and each one counts: a second bad entry in a table that has one is refused, and removing a good entry ahead of a bad one is made. Of every other soft table only the first problem is compared.
 
-`gate remote add repoRouting <repo> <kind>...` gives the consent for the repo's `.gate/routing.toml` ([remote.json](#remotejson)), a kind being `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders` or `sendBuild`. A value that is no kind is refused with `the result has a problem the file did not have: repoRouting."<repo>"[<i>] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)`.
+`gate remote add repoRouting <repo> <kind>...` gives the consent for the repo's `.gate/routing.toml` ([remote.json](#remotejson)), a kind being `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders`, `sendBuild`, `patterns` or `requireSiblings`. A value that is no kind is refused with `the result has a problem the file did not have: repoRouting."<repo>"[<i>] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)`.
 
 A write that changes the file first makes a backup beside it, `remote.json.bak-[<tag>-]<yyyyMMddTHHmmssZ>` (UTC; `-2` to `-99` is appended when the name is taken), created new before the replace. `--tag` names the backup (1 to 40 of `A-Za-z0-9_-`) and is for `add` only. A no-op or a `--dry-run` makes no backup and writes nothing.
 
@@ -987,6 +1001,8 @@ Output on stdout, one line per pattern: `remote: <section>.<repo>: + <pattern>`,
 Then `remote: backup <path>` and `remote: wrote <path>`, or `remote: dry run; nothing written`. Adding a present pattern or removing an absent one is not an error (exit 0).
 
 An `add` or `remove` of a top-level `inputs`, `outputs`, `failureOutputs`, `noOutputs` or `carriedFolders` list run inside a worktree of `<repo>` whose routing declaration gives that list there ([remote.json](#remotejson), the `.gate` readers) prints one more stdout line, last: `remote: <kind>.<repo>: no effect in this worktree, whose <file> declares its own list`. It is said for a dry run and an unchanged list too, and leaves the exit status alone.
+
+An edit of a `repos` list says it too, as `remote: repos.<repo>: no effect in this worktree, ...`, when that file declares `patterns.windows`; with `--builder`, as `remote: builders[<n>].repos.<repo>: ...`, when it declares the list of that builder's system.
 
 It is not said outside a worktree, in another repo's, with `--builder`, without the consent for that kind, for a file with a problem or with no key of that kind, or when git cannot give the worktree.
 
@@ -1159,7 +1175,7 @@ The lines of a run that starts its command:
 
   Also a present sibling `remote.json` does not allow: `gate: not routed: sibling <name> is not allowed in remote.json`, or `siblings <a>, <b> are not allowed in remote.json` for more, with `: <problem>` added when the `siblings` value cannot be used.
 
-  A consented repo's `.gate/routing.toml` the gate cannot use says `gate: not routed: .gate/routing.toml: <problem>`, escaped, a sibling's file or a declarations-folder copy named by its full path ([Routing](#routing), the decision).
+  A consented repo's `.gate/routing.toml` the gate cannot use says `gate: not routed: .gate/routing.toml: <problem>`, escaped, a sibling's file or a declarations-folder copy named by its full path ([Routing](#routing), the decision). With a `patterns` or `requireSiblings` consent it is said of every routable command of the repo, matched or not.
 
   A command the repo's `.gate/local.toml` keeps here says `gate: not routed: .gate/local.toml keeps it here (<pattern>)`, the first pattern its words match, escaped; a file the gate cannot use says `gate: not routed: .gate/local.toml: <problem>`, escaped, and keeps every routed command of the repo here ([Routing](#routing), the decision).
 
@@ -1199,6 +1215,8 @@ The lines of a run that starts its command:
   The line is `gate: refused: this command usually takes about <time> here, and no pattern of remote.json sends it to a builder; <how>` (`<time>` in the expected-time line's units), or, with no passing run of it on record here, `gate: refused: this command is new here and asks for a timeout of <n> s, and no pattern of remote.json sends it to a builder; if it is short, pass --timeout 120 or less; else <how>`.
 
   `<how>` is `make it run on a builder (a tracked script, or one in .tmp/routed/<name>/, that uses only paths inside the worktree) and add its pattern with: gate remote add repos <repo> "<pattern>"; or, if only this PC can run it, pass --local --reason "<why>"`, `<repo>` escaped onto one line.
+
+  For a repo whose `repoRouting` names `patterns`, in a worktree whose own file declares `patterns.windows`, `and add its pattern to patterns in .gate/routing.toml` stands in place of `and add its pattern with: gate remote add repos <repo> "<pattern>"`.
 - A commit run ([Commit run](#critical-drain-and-nesting)), on stderr and in the log: asked for on no slot, `gate: a commit's hooks take a slot: pass --slot heavy or --slot light` once, before its slot wait (not said under a covering parent or inside a box run). A critical or `--alone` gate inside a commit's hooks is refused, exit 2, on stderr only, with the earlier log left in place: `gate: inside a git commit's hooks; a critical or --alone gate cannot run there`.
 - A local run that drops its dotnet `--no-build`, on stderr and in the log, before it takes a slot: `gate: dropped --no-build: <reason>; building on a heavy slot`, `gate: dropped --no-build: <reason>; building on its critical slot` for a critical run, or `gate: dropped --no-build: <reason>; building on the parent gate's <heavy|critical|light> slot` for a gate covered or lent a slot ([Routing](#routing)).
 - An `--alone` run whose dotnet `--no-build` would be dropped, refused with exit 2 before it takes a slot, on stderr only, nothing journaled and an earlier `<log>` and `<log>.err` left untouched: `gate: refused: --no-build cannot stand: <reason>; an --alone run measures the command as given, so build first (a passing build of the project here or on a builder clears the record) and run it again` ([Routing](#routing)).
@@ -1295,7 +1313,7 @@ The lines of a run that starts its command:
 
   Four lines go to the log only: `gate: inputs: <n> file(s) unchanged` (the manifest's entries, said when the builder needed none), `gate: inputs: <glob> matched nothing`, `gate: inputs: <path> is in the snapshot; not sent as an input` and `gate: inputs: <folder> is another repository; not sent as an input`.
 
-  Each key a tree's `.gate/routing.toml` declares adds one line to the log when the file is read: `gate: <kind> from <file>`, which for `outputs` and `failureOutputs` goes on `(a builder with an entry of its own keeps its list)`.
+  Each key a tree's `.gate/routing.toml` declares adds one line to the log when a routed run, a commit's stage or a warm-up takes its settings from the file, and a command kept here before that adds none: `gate: <kind> from <file>`, which for `outputs` and `failureOutputs` goes on `(a builder with an entry of its own keeps its list)`.
   For a kind `repoRouting` does not name the line is `gate: <file> declares <kind>, which remote.json's repoRouting does not let it set; remote.json's list is used`. `<file>` is `.gate/routing.toml` for the worktree's own, else the full path of a sibling's file or a declarations-folder copy, escaped.
   A sibling's file and a warm-up say the `inputs` line alone, and a file whose repo consents to no kind is not read.
 
@@ -2196,7 +2214,7 @@ A minimal file, at `%LOCALAPPDATA%\gate\remote.json`, routes one repo's builds a
 
 `{builder}` is the builder's ssh alias (or `user@host`), whose work root is `D:\gate-remote`. `{repo}` is the folder name of the repo's main checkout. `slots` is how many routed runs this PC sends the builder at once, and `gate push` writes it to the builder as its own slot count.
 
-A command whose words match one of the repo's `-like` patterns routes, and `outputs` lists the ignored files a passing routed run brings back. A repo with no `outputs` entry brings back `**/bin/**` and `**/.godot/mono/temp/bin/**`, or a cargo command's `target/*/*.exe`, `target/*/*.dll` and `target/*/*.pdb`.
+A command whose words match one of the repo's `-like` patterns (`repos`, or `patterns` of the repo's consented `.gate/routing.toml`) routes, and `outputs` lists the ignored files a passing routed run brings back. A repo with no `outputs` entry brings back `**/bin/**` and `**/.godot/mono/temp/bin/**`, or a cargo command's `target/*/*.exe`, `target/*/*.dll` and `target/*/*.pdb`.
 
 A host of one letter is refused (`host must not be a single letter, which a git host:path URL reads as a drive`).
 
@@ -2252,15 +2270,17 @@ A `hosts` entry is a Windows builder with the default root and the top-level `sl
 
 `warmup` is an array of repo names, matched in any letter case, that consent to the repo's `.gate/warmup.toml` warming its builder work folders (`Config::warmup_consented`); a repo it does not name, or a file without the key, has no consent.
 
-A value that is not an array of non-empty strings consents to none and leaves the rest of the file usable, and `warmup_consented` gives its reason. `gate check` asks the consent only of a repo `repos` lists. A routed run reads the consent from the same `remote.json` read its routing decision used, one read per run.
+A value that is not an array of non-empty strings consents to none and leaves the rest of the file usable, and `warmup_consented` gives its reason. `gate check` asks the consent only of a repo `repos` lists or whose `repoRouting` names `patterns`. A routed run reads the consent from the same `remote.json` read its routing decision used, one read per run.
 
 `repoRouting` is an object of repo name (matched in any letter case) to an array of kinds, the consent that lets the repo's own `.gate/routing.toml` declare those keys (`Config::repo_kinds`): `{"repoRouting": {"<repo>": ["inputs", "outputs"]}}`.
 
-The kinds are `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders` and `sendBuild`, matched exactly; `[]` consents to nothing.
+The kinds are `inputs`, `outputs`, `failureOutputs`, `noOutputs`, `carriedFolders`, `sendBuild`, `patterns` and `requireSiblings`, matched exactly; `[]` consents to nothing.
+
+The `patterns` consent alone makes the repo a listed one, for runs, `gate warm`, `gate check` and commit stages, with no entry in `repos`.
 
 A bad value is a soft problem, never an unusable file: a `repoRouting` that is no object consents for no repo, and an entry that is not an array, or holds anything but those kinds, consents to nothing for its repo alone. A repo without the consent keeps this file's values, its `.gate/routing.toml` is not read, and the run says nothing of it.
 
-The reasons are `repoRouting must be a JSON object`, `repoRouting."<repo>" is not an array of strings`, `repoRouting."<repo>"[<n>] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)` and `repoRouting."<repo>"[<n>] is not a non-empty string`.
+The reasons are `repoRouting must be a JSON object`, `repoRouting."<repo>" is not an array of strings`, `repoRouting."<repo>"[<n>] is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)` and `repoRouting."<repo>"[<n>] is not a non-empty string`.
 
 `hooks` is an array of repo names, matched in any letter case, whose heavy gates started inside a git hook (`GIT_INDEX_FILE` set and non-empty) may route (`Config::hooks_allowed`, `Config::hooks_name_a_repo`). A hook gate of a repo it names routes like any heavy gate, with the remote-tagged `queue`, `take` and `release` and the usual routed lines. One of a repo it does not name stays local silently, as does every hook gate when the key is absent, empty or unusable.
 
@@ -2299,7 +2319,7 @@ The key is for check-only hook commands (a build, clippy, a format check): a rou
 
 The `git commit` that runs the hook is a commit run ([Commit run](#critical-drain-and-nesting)) on `--slot heavy` or `light`, so it holds a slot for its hooks: a heavy commit covers the hook's gate, which still routes when its patterns match and takes its own remote slot, and a light commit does not cover a heavy hook gate, which takes a heavy slot of its own.
 
-`requireSiblings` is an array of repo names, matched in any letter case, whose matched commands route only with every declared sibling beside the worktree (`Config::siblings_required`).
+`requireSiblings` is an array of repo names, matched in any letter case, whose matched commands route only with every declared sibling beside the worktree (`Config::siblings_required`). A consented repo's `.gate/routing.toml` that declares `requireSiblings` answers in place of this value, `false` included.
 
 A listed repo's run whose declared sibling is absent stays here saying `gate: not routed: required sibling <name> is not beside the worktree`, or `required siblings <a>, <b> are not beside the worktree` for more, in declared order, journalled `notRouted: sibling absent`. A repo it does not list keeps the absent-sibling rule: the run routes without the sibling, or as a single repo.
 
@@ -2353,21 +2373,27 @@ Any problem counts the change as unknown ([Routing](#routing), Windows paths). `
 
 Each `env.toml` entry must be ASCII letters, digits and `_` (`prefixes[<i>] is not ASCII letters, digits and _: "<text>"`) and not start `GATE_` in any letter case (`prefixes[<i>] starts with GATE_, whose names are the gate's: "<text>"`).
 
-A repo's `.gate/routing.toml`, which declares the input globs a routed run of the repo sends, the output and failure output globs it brings back and its rules for a command, is read by `gate_router::routing_file::read_lists`.
+A repo's `.gate/routing.toml`, which declares the input globs a routed run of the repo sends, the output and failure output globs it brings back, its rules for a command, the patterns that route it and whether it requires its siblings, is read by `gate_router::routing_file::read_lists`.
 
-Its keys are `inputs`, `outputs`, `failureOutputs`, `noOutputs` and `carriedFolders`, each an array of at most 64 non-empty strings, and `sendBuild`, a boolean. A leading byte order mark is skipped and any other key is a problem.
+Its keys are `inputs`, `outputs`, `failureOutputs`, `noOutputs` and `carriedFolders`, each an array of at most 64 non-empty strings; `sendBuild` and `requireSiblings`, booleans; and `patterns`, a table of `windows` and `macos`, each such an array. A leading byte order mark is skipped and any other key is a problem.
 
 Each key acts only once `remote.json`'s `repoRouting` names the repo and the key's kind, and then replaces what `remote.json` has of that kind for the repo, never adding to it: `outputs` and `failureOutputs` the top-level lists, so a builder with an entry of its own keeps its lists, and every other key on every builder.
 
+A declared `patterns.windows` or `patterns.macos` replaces the `repos` patterns of every builder of that system, a `builders` entry's own included, and an absent one keeps them; an empty one lists the builder with no pattern. `first`, `critical` and an entry's `outputs` stay `remote.json`'s.
+
 An empty list declares none of its kind (an empty `outputs` brings back neither the built-in output globs nor those a command derives), `sendBuild = false` stops the send `remote.json`'s `sendBuild` would allow, and no file or no key keeps `remote.json`'s value. Of a carried sibling's file the `inputs` alone are read for.
 
-A `noOutputs` entry is judged as one of the same section in `remote.json` is. A glob of the other four lists is judged so too, then refused when it holds a `\`, starts with `/` or a drive letter, holds a `.` or `..` name or a `.gate` or `.claude` name (letter case ignored), or is too wide: an `inputs` or `carriedFolders` glob with a wildcard in its first name, an output or failure output glob with a wildcard in every name. Only a glob that names a `.gate` or `.claude` folder is refused for it: a wildcard may still reach one nested below the root's first folder.
+A `noOutputs` entry is judged as one of the same section in `remote.json` is, and a `patterns` entry as one of `repos`. A glob of the other four lists is judged so too, then refused when it holds a `\`, starts with `/` or a drive letter, holds a `.` or `..` name or a `.gate` or `.claude` name (letter case ignored), or is too wide: an `inputs` or `carriedFolders` glob with a wildcard in its first name, an output or failure output glob with a wildcard in every name.
 
-The first problem wins, the count checked before the entries: `<key> is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)`, `sendBuild is not a boolean (TOML <type>)`, `inputs is not an array (TOML <type>)`, `declares more than 64 inputs`, `inputs[<i>] is empty`, `inputs[<i>] is not a string (TOML <type>)`, `inputs[<i>] <why>: "<glob>"`, plus the UTF-8 and parse failures.
+Only a glob that names a `.gate` or `.claude` folder is refused for it: a wildcard may still reach one nested below the root's first folder.
+
+The first problem wins, the count checked before the entries: `<key> is not a key (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)`, `sendBuild is not a boolean (TOML <type>)`, `requireSiblings is not a boolean (TOML <type>)`, `patterns is not a table (TOML <type>)`, `patterns.<key> is not a key (windows, macos)`.
+
+The others are `inputs is not an array (TOML <type>)`, `declares more than 64 inputs`, `inputs[<i>] is empty`, `inputs[<i>] is not a string (TOML <type>)`, `inputs[<i>] <why>: "<glob>"`, plus the UTF-8 and parse failures.
 
 `<why>` is one of `is not a valid wildcard pattern`, `is not a valid input glob: '[' and ']' are not allowed`, `holds a \, where names are separated by /`, `starts with /`, `starts with a drive letter`, `holds a . or .. name`, `holds a .gate or .claude name` and `holds a wildcard in its first name`, or, for an output or failure output glob, `holds a wildcard in every name`.
 
-A bad `noOutputs` entry says `noOutputs[<i>] is not a valid wildcard pattern: "<text>"`, and a bad `carriedFolders` one `carriedFolders[<i>]` followed by the folder glob reason of [remote.json](#remotejson), or by ` holds a .gate or .claude name` or ` holds a wildcard in its first name`, as an `inputs` entry does, and `: "<text>"`.
+A bad `noOutputs` entry says `noOutputs[<i>] is not a valid wildcard pattern: "<text>"`, a bad `patterns` one the same under `patterns.windows[<i>]` or `patterns.macos[<i>]` (`declares more than 64 patterns.windows` past the cap), and a bad `carriedFolders` one `carriedFolders[<i>]` followed by the folder glob reason of [remote.json](#remotejson), or by ` holds a .gate or .claude name` or ` holds a wildcard in its first name`, as an `inputs` entry does, and `: "<text>"`.
 
 The file is read from the tree's own `.gate` on disk, or else the repo's declarations folder, through the guarded read of the other `.gate` files. A problem keeps the run here ([Routing](#routing), the decision).
 
@@ -2524,7 +2550,7 @@ What `gate.exe` does of it today is part A, nesting under the slot marker (N1, K
 
   **Commit stage.** A commit that `stage_eligible` accepts ([Formats](#formats), `commits`) is decided before the `repos` patterns, `.gate/local.toml`, a light run's faster-here check and the backslash steering, and is not asked under `--local` or `--builder`.
 
-  The router returns `Route::Stage`: `prek run --hook-stage pre-commit` with no file list (`STAGE_WORDS`), no outputs, send or desktop, its input globs those of its own worktree ([Routing](#routing), Inputs), on the best Windows builder of the repo by score, the other Windows builders its later candidates. A macOS builder is never a candidate.
+  The router returns `Route::Stage`: `prek run --hook-stage pre-commit` with no file list (`STAGE_WORDS`), no outputs, send or desktop, its input globs those of its own worktree ([Routing](#routing), Inputs), on the best Windows builder of the repo by score, the other Windows builders its later candidates; the builders listed are those of `remote.json` as the worktree's consented declaration governs it ([Routing](#routing), the decision). A macOS builder is never a candidate.
 
   The commit holds its local slot throughout and says `gate: running the commit's pre-commit hooks on <host>`. The stage then goes through the routed client ([The remote client's run](#routing)) with these differences:
   - The remote slot is taken into a hold of its own, so the PC's routed-run count stays bounded; it writes no `take` or `release` line, and the run is remote-tagged only while the stage runs.
@@ -3202,7 +3228,7 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
   - `the gate's folder is in no git worktree`, `a word of the command is not valid Unicode`, or the text of another kept-here reason.
 
   Once routed, a refusal worth another builder (the failover's reasons, below) goes to the next candidate of that OS, saying `gate: remote <alias> <reason>; trying <next>`. A later candidate that cannot be tried, a steer-off included, says `gate: not trying <alias>: <why>` in the log.
-  `<why>` is `remote.json no longer lists it as a Windows builder for <repo>` (or `macOS`) when the file has since changed its OS.
+  `<why>` is `remote.json no longer lists it as a Windows builder for <repo>` (or `macOS`) when the file has since changed its OS. For a repo whose `repoRouting` names `patterns`, a builder no list names any more is skipped as `neither remote.json nor .gate/routing.toml lists it for <repo> now`.
 
   With no candidate left, or at any other reason, the run ends with exit 1 and `gate: remote <alias> <reason>; --os given, so not running here` (or `gate: remote <alias> client could not start: <detail>; --os given, so not running here`).
   A connection lost after the command's start marker says `gate: remote <alias> <reason> after the command started; it may have run there; --os given, so not running here`. No `fallback` line is journaled for that end; hops to earlier builders keep theirs.
@@ -3254,6 +3280,8 @@ Routing is off on a machine with no `remote.json` in `%LOCALAPPDATA%\gate\`: not
   A later candidate is built before the run queues, when its wait lists the other builders ([Slots](#taking-a-slot)), and else when it is tried, through the same pick pipeline as the first pick, a fresh `Machine` per candidate, and `remote.json` as it reads then. The macOS, backslash, Windows-only-test and Windows-paths steer-offs skip it silently, except for a run given `--os`, whose log says why (**OS pick**).
 
   A skip for any other reason (the file no longer lists the builder for the repo or no longer matches the command, or the decision would now keep the run here) goes in the log only, as `gate: not trying <alias>: <reason>`, `<reason>` the text `LocalReason::reason` gives after the line's own prefix and without `; running locally`, such as `ignored <path>: repos is missing`, and the walk goes on to the next candidate.
+
+  For a repo whose `repoRouting` names `patterns`, a builder no list names any more gives `neither remote.json nor .gate/routing.toml lists it for <repo> now`.
 
   The route-time values (the warm-up consent hash, the declared env prefixes, the route lines said once) stay the first pick's. Each candidate's own route lines (the dropped `--no-build`, no outputs, siblings) are said when it is tried, after the line naming it ([Output lines](#output-lines)).
 
@@ -3630,7 +3658,7 @@ A command that names none of those, whose first positional word is a folder that
 
   A command no pattern matches stays local silently on stderr whatever the file holds, journalled `notRouted: "no pattern"` with its `sentWords`, unless it names another worktree's file as the another-worktree paragraphs below say, which wins over the token, or it is refused as too long to run here (the next paragraph). `gate remote match` answers the same question for a given text.
 
-  **A long run no pattern matches** is refused with exit 2 before anything queues, journalled as one `refused` line with `notRouted` `long, no pattern` ([Journal](#journal); the lines are in [Output lines](#output-lines)). It is a heavy or light run that would be kept here only because no pattern of its repo, which `remote.json` lists, matched, a `--desktop hidden` run included.
+  **A long run no pattern matches** is refused with exit 2 before anything queues, journalled as one `refused` line with `notRouted` `long, no pattern` ([Journal](#journal); the lines are in [Output lines](#output-lines)). It is a heavy or light run that would be kept here only because no pattern of its listed repo matched, a `--desktop hidden` run included.
 
   It is refused when its usual time here is over 60 s, whatever its `--timeout`, or when it has no passing run on record here and its `--timeout` (the floor of an `auto:<n>`) is over 120 s. The usual time is the median of the last 5 passing runs within 14 days of the command's exact [durations key](GLOSSARY.md) here, and one run is enough. A heavy dotnet run that drops its `--no-build` here is judged by the history of the words it runs.
 
@@ -3646,13 +3674,15 @@ A command that names none of those, whose first positional word is a folder that
 
   The tree is the nearest folder from the path up that holds a `.git` file or folder, read from metadata alone with no git started and without following a link, so a `.git` that is a link or a junction holds none. It must be absolute on a local drive (`GetDriveTypeW` says neither network nor missing), and neither the run's root nor a carried sibling's, judged by folder id with the spellings compared in any letter case when an id cannot be read.
 
-  Its repo is named from its main checkout's folder, read from the `.git` file's `gitdir:` line and the git folder's `commondir` file (a link is not followed), and must be a repo `remote.json` lists. Any other case, an unlisted or unreadable repo among them, keeps the plain outside line and journals `outside path`.
+  Its repo is named from its main checkout's folder, read from the `.git` file's `gitdir:` line and the git folder's `commondir` file (a link is not followed), and must be a repo `remote.json` lists or lets declare its `patterns`. Any other case, an unlisted or unreadable repo among them, keeps the plain outside line and journals `outside path`.
 
   A command no pattern matches as written, whose outside word names a path in such a tree, is judged again with its words rewritten against that tree's root (its own paths only: the other tree's `.gate/siblings.toml` is not read; only the first outside word is judged, and a relative word that climbs out of the root stays outside there, since a rerun with `--cd` would read it the same way).
 
   For an unmatched command the tree must be neither the run's root nor a present declared sibling, judged the same way.
 
-  It says the same `--cd` line and journals `notRouted: another worktree` only when a run from that tree would be eligible there: the rewritten words name nothing outside that tree, their first word is not `git` nor a `prek` that stays here, a gate in a git hook has the `hooks` consent for that repo, one of that repo's patterns matches them, and that tree's `.gate/local.toml` does not keep the command here (a problem with that file keeps it silent too).
+  It says the same `--cd` line and journals `notRouted: another worktree` only when a run from that tree would be eligible there: the rewritten words name nothing outside that tree, their first word is not `git` nor a `prek` that stays here, a gate in a git hook has the `hooks` consent for that repo, one of that repo's patterns, as that tree's own routing declaration governs them, matches them, and that tree's `.gate/local.toml` does not keep the command here.
+
+  A problem with that `local.toml` keeps it silent too.
 
   Otherwise it stays local silently. Nothing routes that did not before, and the run still snapshots the worktree it runs in. The facts for the tree ([`Facts::worktree_of`], [`Facts::checkout_of`], and, for an unmatched command, `Facts::root_id` of the tree and the run's root and that tree's `.gate/local.toml`) are asked of any command whose outside word names a path, once, the listing checked before the folder ids; a matched command uses the root id it already read.
 
@@ -3668,7 +3698,9 @@ A command that names none of those, whose first positional word is a folder that
 
   Then, for declared siblings: a name the builder cannot lay out (the same `.gate/siblings.toml:` line, checked again whatever the reader checked, before consent).
 
-  Then, for a repo `requireSiblings` lists, a declared sibling with nothing at its name beside the root keeps the run here (`gate: not routed: required sibling <name> is not beside the worktree`, `required siblings <a>, <b> are not beside the worktree` for more, journalled `notRouted: sibling absent`), checked when the worktree is opened, before any builder is picked, so no pick, score or steer-off reads anything for it. A pinned run says `gate: --builder <host> cannot route this run: required sibling <name> is not beside the worktree`.
+  Then, for a repo `requireSiblings` lists, a declared sibling with nothing at its name beside the root keeps the run here (`gate: not routed: required sibling <name> is not beside the worktree`, `required siblings <a>, <b> are not beside the worktree` for more, journalled `notRouted: sibling absent`), checked when the worktree is opened, before any builder is picked, so no pick, score or steer-off reads anything for it.
+
+  A pinned run says `gate: --builder <host> cannot route this run: required sibling <name> is not beside the worktree`. A consented `.gate/routing.toml` that declares `requireSiblings` answers in place of `remote.json`'s, `false` included.
 
   Otherwise a declared sibling with nothing at its name beside the root is absent and none of the checks below touch it: it needs no consent, and the run routes with the present siblings, or single when none is present.
 
@@ -3754,11 +3786,19 @@ A command that names none of those, whose first positional word is a folder that
 
   The first pattern the words match keeps the run here with `gate: not routed: .gate/local.toml keeps it here (<pattern>)` (escaped). A file that cannot be used keeps every routed command of the repo here with `gate: not routed: .gate/local.toml: <problem>`, the first problem, on one line and escaped. Both journal `notRouted: "declared local"`, a copy from the declarations folder is named by its full path, and `gate check` does not report the file.
 
-  A repo `remote.json`'s `repoRouting` consents for declares its lists and command rules in its `.gate/routing.toml` ([remote.json](#remotejson), the `.gate` readers). The router asks it through `Facts::declared_lists` once the siblings pass their checks: of each carried sibling that may declare `inputs`, in declared order, from its own tree under its own repo's consent, then of the worktree when it may declare any kind.
+  A repo `remote.json`'s `repoRouting` consents for declares its lists, command rules, patterns and `requireSiblings` answer in its `.gate/routing.toml` ([remote.json](#remotejson), the `.gate` readers). The router asks it through `Facts::declared_lists`, once a decision for the worktree.
+
+  With a `patterns` or `requireSiblings` consent that reading comes before anything else of the worktree, and every later question of the decision is answered by `remote.json` with the declared values in place of its own (`governed.rs`).
+
+  With only other kinds consented it comes after the match, once the siblings pass their checks: of each carried sibling that may declare `inputs`, in declared order, from its own tree under its own repo's consent, then of the worktree when it may declare any kind.
 
   A file that cannot be read or has a problem keeps the run here with `gate: not routed: .gate/routing.toml: <problem>`, on one line and escaped, journalled `notRouted: "routing declaration"`; a run pinned by `--builder` or `--os`, a `--lock` run and a desktop run are refused with that reason. A sibling's file is named `<sibling root>/.gate/routing.toml`, and a declarations-folder copy by its full path.
 
-  A [commit stage](GLOSSARY.md) reads its worktree's own file for the input globs alone, when consented to `inputs`, using no `noOutputs`, `carriedFolders` or `sendBuild` of it, and a bad one gives `remote.json`'s list rather than keeping the hooks here; a sibling's bad file keeps the hooks here. A later builder's decision and `gate warm`'s recheck read the files again.
+  With a `patterns` or `requireSiblings` consent the bad file keeps every routable command of the repo here, matched or not, before the match, so none is refused as too long to run here. A `--desktop hidden` run it keeps here is refused. Without either consent only a matched command meets it.
+
+  A [commit stage](GLOSSARY.md) reads its worktree's own file for the input globs when consented to `inputs`, using no `noOutputs`, `carriedFolders` or `sendBuild` of it. With neither of the two consents a bad one gives `remote.json`'s list rather than keeping the hooks here.
+
+  With either, the file is read before the stage picks its builders, which are those the governed file lists, and a bad one has the hooks run here. A sibling's bad file keeps the hooks here. A later builder's decision and `gate warm`'s recheck read the files again.
 
   A command that needs the builder's desktop is declared in the repo's `.gate/desktop.toml` and consented to in `remote.json`'s `desktop` ([remote.json](#remotejson)); the check runs right after the `.gate/local.toml` check and before the siblings, outside-path and nothing-sent checks, on a command the `repos` patterns matched, and the file is read from disk as it stands, through the same guarded read as `siblings.toml` (`.gate` and the file not followed as links, at most 64 KiB), or, when the worktree has no such file, from the repo's declarations folder ([remote.json](#remotejson), Declarations folder).
 
@@ -3790,7 +3830,7 @@ A command that names none of those, whose first positional word is a folder that
 
   A command matching no desktop pattern says `gate: not routed: --desktop hidden routes only a command matching a pattern of .gate/desktop.toml`, and one whose pattern is not allowed says the `not allowed` line above.
 
-  A required sibling absent, judged before the desktop file is read, refuses it, exit 2 before anything runs: `gate: --desktop hidden cannot route this run: <the reason>`.
+  A required sibling absent, or a routing declaration that keeps the run here before the match, judged before the desktop file is read, refuses it, exit 2 before anything runs: `gate: --desktop hidden cannot route this run: <the reason>`.
 
   A run pinned by `--builder` or `--os` is never run here: it is refused with that line (`nothing routes it` where the reason would be silent), with `gate: --desktop hidden needs a command matching a pattern of .gate/desktop.toml`, or with `gate: --desktop hidden needs the desktop pattern '<pattern>' allowed in remote.json` (ending `: <problem>` when the value cannot be used).
 

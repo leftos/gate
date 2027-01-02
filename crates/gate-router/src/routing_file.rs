@@ -4,9 +4,10 @@
 //! `repoRouting` names the repo and the key's kind ([`Config::repo_kinds`]). Nothing here reads a file; the caller hands
 //! over its bytes.
 //!
-//! The file holds the keys [`ListKind`] names: `sendBuild` a boolean, every other an array of at most [`MOST_GLOBS`]
+//! The file holds the keys [`ListKind`] names: `sendBuild` and `requireSiblings` booleans, `patterns` a table of a list for each
+//! system's builders ([`PerSystem`]), every other an array; a list holds at most [`MOST_GLOBS`]
 //! entries; an empty array declares none, and a file without a key leaves `remote.json`'s value of that kind in place.
-//! Any other key is a problem. An entry of `noOutputs` is judged as one of the same section in `remote.json` is.
+//! Any other key is a problem. An entry of `noOutputs` and of `patterns` is judged as one of `noOutputs` and of `repos` in `remote.json` is.
 //! A glob of the other lists is first judged so too, then
 //! refused when it could reach outside the worktree, when it names a `.gate` or `.claude` folder, or when it is too wide:
 //! an input or carried folder glob that could reach every folder of the root, an output glob with no name of its own ([`refusal`]). Only a
@@ -20,7 +21,7 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::{Config, FolderGlob, judge_folder, judge_glob};
+use crate::config::{BuilderOs, Config, FolderGlob, judge_folder, judge_glob};
 use crate::decide::{Facts, LocalReason, Place, fold_lines};
 use crate::escape::escaped;
 use crate::key::repo_name;
@@ -32,9 +33,11 @@ pub const ROUTING_NAME: &str = "routing.toml";
 /// The most entries the file may declare under one key.
 pub const MOST_GLOBS: usize = 64;
 /// The file's keys, as a problem names them.
-const KEYS: &str = "inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild";
+const KEYS: &str = "inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings";
+/// The keys of the file's `patterns` table, as a problem names them.
+const SYSTEMS: &str = "windows, macos";
 /// Why an item of a `repoRouting` entry names no kind.
-const NOT_A_KIND: &str = "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild)";
+const NOT_A_KIND: &str = "is not a kind (inputs, outputs, failureOutputs, noOutputs, carriedFolders, sendBuild, patterns, requireSiblings)";
 
 /// A kind of setting the file may declare: a key of it, and an item of a `repoRouting` entry that lets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,20 +54,27 @@ pub enum ListKind {
     CarriedFolders,
     /// Whether a run may send the PC's build.
     SendBuild,
+    /// The patterns of the commands that route, by the system of the builders they route to.
+    Patterns,
+    /// Whether a run routes only with every declared sibling beside the worktree.
+    RequireSiblings,
 }
 
 impl ListKind {
     /// Every kind, in the order the lines name them.
-    pub const ALL: [ListKind; 6] = [
+    pub const ALL: [ListKind; 8] = [
         ListKind::Inputs,
         ListKind::Outputs,
         ListKind::FailureOutputs,
         ListKind::NoOutputs,
         ListKind::CarriedFolders,
         ListKind::SendBuild,
+        ListKind::Patterns,
+        ListKind::RequireSiblings,
     ];
 
-    /// The kind's key in the file, which is its name in `repoRouting` and the section of `remote.json` it replaces.
+    /// The kind's key in the file, which is its name in `repoRouting` and the section of `remote.json` it replaces, but for
+    /// [`ListKind::Patterns`], which replaces the `repos` lists.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -74,6 +84,8 @@ impl ListKind {
             ListKind::NoOutputs => "noOutputs",
             ListKind::CarriedFolders => "carriedFolders",
             ListKind::SendBuild => "sendBuild",
+            ListKind::Patterns => "patterns",
+            ListKind::RequireSiblings => "requireSiblings",
         }
     }
 
@@ -99,6 +111,10 @@ pub struct PerKind<T> {
     pub carried_folders: T,
     /// The value of [`ListKind::SendBuild`].
     pub send_build: T,
+    /// The value of [`ListKind::Patterns`].
+    pub patterns: T,
+    /// The value of [`ListKind::RequireSiblings`].
+    pub require_siblings: T,
 }
 
 impl<T> PerKind<T> {
@@ -111,6 +127,8 @@ impl<T> PerKind<T> {
             ListKind::NoOutputs => &self.no_outputs,
             ListKind::CarriedFolders => &self.carried_folders,
             ListKind::SendBuild => &self.send_build,
+            ListKind::Patterns => &self.patterns,
+            ListKind::RequireSiblings => &self.require_siblings,
         }
     }
 
@@ -123,7 +141,37 @@ impl<T> PerKind<T> {
             ListKind::NoOutputs => &mut self.no_outputs,
             ListKind::CarriedFolders => &mut self.carried_folders,
             ListKind::SendBuild => &mut self.send_build,
+            ListKind::Patterns => &mut self.patterns,
+            ListKind::RequireSiblings => &mut self.require_siblings,
         }
+    }
+}
+
+/// One value for each system a builder runs: the file's `patterns` table has a key of each name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PerSystem<T> {
+    /// The value for the Windows builders, `host` among them.
+    pub windows: T,
+    /// The value for the macOS builders.
+    pub macos: T,
+}
+
+impl<T> PerSystem<T> {
+    /// The value for the builders that run `os`.
+    pub fn of(&self, os: BuilderOs) -> &T {
+        match os {
+            BuilderOs::Windows => &self.windows,
+            BuilderOs::Macos => &self.macos,
+        }
+    }
+}
+
+/// How the lines name the file's list of patterns for the builders that run `os`.
+#[must_use]
+pub fn patterns_key(os: BuilderOs) -> &'static str {
+    match os {
+        BuilderOs::Windows => "patterns.windows",
+        BuilderOs::Macos => "patterns.macos",
     }
 }
 
@@ -149,10 +197,14 @@ pub struct DeclaredLists {
     pub failure_outputs: Option<Vec<String>>,
     /// The keys beside the lists of files.
     pub rules: DeclaredRules,
+    /// The patterns of the commands that route, a list for each system the file has a key of.
+    pub patterns: PerSystem<Option<Vec<Pattern>>>,
+    /// Whether a run routes only with every declared sibling beside the worktree.
+    pub require_siblings: Option<bool>,
 }
 
 impl DeclaredLists {
-    /// Whether the file has the key of `kind`.
+    /// Whether the file has the key of `kind`; of `patterns`, whether it has a list in it.
     #[must_use]
     pub fn has(&self, kind: ListKind) -> bool {
         match kind {
@@ -162,6 +214,8 @@ impl DeclaredLists {
             ListKind::NoOutputs => self.rules.no_outputs.is_some(),
             ListKind::CarriedFolders => self.rules.carried_folders.is_some(),
             ListKind::SendBuild => self.rules.send_build.is_some(),
+            ListKind::Patterns => self.patterns.windows.is_some() || self.patterns.macos.is_some(),
+            ListKind::RequireSiblings => self.require_siblings.is_some(),
         }
     }
 }
@@ -215,6 +269,8 @@ pub struct DeclaredFile {
     pub file: String,
     /// What it declares, whether `remote.json` lets it or not.
     pub lists: DeclaredLists,
+    /// The log lines that say where it was read from, when there is something to say.
+    pub source: Vec<String>,
 }
 
 impl DeclaredFile {
@@ -306,6 +362,15 @@ pub struct RoutingProblem {
     pub problem: String,
 }
 
+impl From<RoutingProblem> for LocalReason {
+    fn from(RoutingProblem { file, problem }: RoutingProblem) -> LocalReason {
+        LocalReason::RepoRoutingDeclaration {
+            file: escaped(&file),
+            problem: escaped(&fold_lines(&problem)),
+        }
+    }
+}
+
 /// The `repoRouting` table `value`, in file order; an empty one when the key is missing. An entry that cannot be used
 /// consents to nothing for its repo alone. A problem writes the repo name quoted and escaped, so no control character in
 /// it reaches the console.
@@ -345,7 +410,8 @@ pub(crate) fn judge_kind(kind: &Value) -> Result<ListKind, &'static str> {
 /// # Errors
 ///
 /// The file's first problem, such as `inputs[1] starts with /: "/data/**"`: bytes that are not UTF-8 or not TOML, a key
-/// that is no [`ListKind`], a `sendBuild` that is not a boolean, a list that is not an array, more than [`MOST_GLOBS`]
+/// that is no [`ListKind`], a `sendBuild` or a `requireSiblings` that is not a boolean, a `patterns` that is not a table of
+/// [`PerSystem`]'s keys, a list that is not an array, more than [`MOST_GLOBS`]
 /// entries in one, or an entry that is not a string, is empty or is none the file may declare there.
 pub fn read_lists(bytes: &[u8]) -> Result<DeclaredLists, String> {
     let mut lists = DeclaredLists::default();
@@ -356,18 +422,19 @@ pub fn read_lists(bytes: &[u8]) -> Result<DeclaredLists, String> {
             ListKind::Inputs => lists.inputs = globs(value)?,
             ListKind::Outputs => lists.outputs = globs(value)?,
             ListKind::FailureOutputs => lists.failure_outputs = globs(value)?,
-            ListKind::NoOutputs => lists.rules.no_outputs = Some(read_command_patterns(value)?),
+            ListKind::NoOutputs => lists.rules.no_outputs = Some(read_command_patterns(value, kind.name())?),
             ListKind::CarriedFolders => lists.rules.carried_folders = Some(read_folders(value)?),
-            ListKind::SendBuild => lists.rules.send_build = Some(read_send_build(&value)?),
+            ListKind::SendBuild => lists.rules.send_build = Some(read_boolean(&value, kind)?),
+            ListKind::Patterns => lists.patterns = read_patterns(value)?,
+            ListKind::RequireSiblings => lists.require_siblings = Some(read_boolean(&value, kind)?),
         }
     }
     Ok(lists)
 }
 
-/// The command patterns the `noOutputs` value `value` declares, each judged as one of `remote.json`'s is, or its first
+/// The command patterns the `key` value `value` declares, each judged as one of `remote.json`'s is, or its first
 /// problem.
-fn read_command_patterns(value: toml::Value) -> Result<Vec<Pattern>, String> {
-    let key = ListKind::NoOutputs.name();
+fn read_command_patterns(value: toml::Value, key: &str) -> Result<Vec<Pattern>, String> {
     read_entries(value, key, MOST_GLOBS, &|index, text| pattern_of(key, index, text))
 }
 
@@ -383,9 +450,28 @@ fn read_folders(value: toml::Value) -> Result<Vec<FolderGlob>, String> {
     read_entries(value, key, MOST_GLOBS, &folder)
 }
 
-/// The answer the `sendBuild` value `value` declares, or its problem.
-fn read_send_build(value: &toml::Value) -> Result<bool, String> {
-    let not_boolean = || format!("{} is not a boolean (TOML {})", ListKind::SendBuild.name(), value.type_str());
+/// The patterns the `patterns` value `value` declares for each system, or its first problem.
+fn read_patterns(value: toml::Value) -> Result<PerSystem<Option<Vec<Pattern>>>, String> {
+    let key = ListKind::Patterns.name();
+    let table = match value {
+        toml::Value::Table(table) => table,
+        other => return Err(format!("{key} is not a table (TOML {})", other.type_str())),
+    };
+    let mut patterns = PerSystem::default();
+    for (name, value) in table {
+        let (list, os) = match name.as_str() {
+            "windows" => (&mut patterns.windows, BuilderOs::Windows),
+            "macos" => (&mut patterns.macos, BuilderOs::Macos),
+            _ => return Err(format!("{key}.{}", not_a_key(&name, SYSTEMS))),
+        };
+        *list = Some(read_command_patterns(value, patterns_key(os))?);
+    }
+    Ok(patterns)
+}
+
+/// The answer the value `value` of the key `kind` declares, or its problem.
+fn read_boolean(value: &toml::Value, kind: ListKind) -> Result<bool, String> {
+    let not_boolean = || format!("{} is not a boolean (TOML {})", kind.name(), value.type_str());
     value.as_bool().ok_or_else(not_boolean)
 }
 
@@ -431,72 +517,82 @@ fn too_wide(kind: ListKind, names: &[&str]) -> (bool, &'static str) {
     }
 }
 
-/// The lists of a run's own worktree at `root`, a worktree of `repo`: its input globs ([`tree_inputs`]), and the output
-/// and failure output globs and the rules its own file declares, each kind only once `config` lets that repo's file declare it. The file
-/// is not asked for when `config` lets it declare no kind.
+/// The file of the worktree at `root`, a worktree of `repo`, when `config` lets it declare any kind: `read`, the decision's
+/// one reading of it, else read now; `None`, the file not asked for, when `config` lets it declare none.
 ///
 /// # Errors
 ///
-/// The reason to keep the run here, when a file that may declare a list cannot be read or has a problem, whichever list
+/// The reason to keep the run here, when a file that may declare a kind cannot be read or has a problem, whichever key
 /// has it.
-pub(crate) fn own_lists(config: &Config, facts: &dyn Facts, root: &str, repo: &str) -> Result<OwnLists, LocalReason> {
+pub(crate) fn own_file(
+    config: &Config,
+    facts: &dyn Facts,
+    (root, repo): (&str, &str),
+    read: Option<DeclaredFile>,
+) -> Result<Option<DeclaredFile>, LocalReason> {
+    if read.is_some() || !consented(config, repo).any() {
+        return Ok(read);
+    }
+    Ok(Some(facts.declared_lists(root, repo)?))
+}
+
+/// What governs a run of a worktree of `repo` whose own file is `file` ([`own_file`]): its input globs ([`tree_inputs`]), and
+/// the output and failure output globs and the rules the file declares, each kind only once `config` lets it.
+pub(crate) fn own_lists(config: &Config, repo: &str, file: Option<&DeclaredFile>) -> OwnLists {
     let kinds = consented(config, repo);
-    let declared = if kinds.any() {
-        read_tree(facts, root, repo)?
-    } else {
-        DeclaredFile::default()
-    };
-    let DeclaredFile { file, lists } = declared;
-    Ok(OwnLists {
-        inputs: tree_inputs(config, repo, file, lists.inputs.filter(|_| kinds.inputs)),
+    let lists = file.map_or_else(DeclaredLists::default, |file| file.lists.clone());
+    OwnLists {
+        inputs: tree_inputs(config, repo, file),
         outputs: lists.outputs.filter(|_| kinds.outputs),
         failure_outputs: lists.failure_outputs.filter(|_| kinds.failure_outputs),
         rules: lists.rules.let_by(kinds),
-    })
+    }
 }
 
 /// The input globs of a carried sibling's tree at `root`, a worktree of `repo` ([`tree_inputs`]), whose file is asked for
-/// only when `config` lets that repo's file declare its input globs.
+/// only when `config` lets that repo's file declare its input globs; with the file, when it was asked for.
 ///
 /// # Errors
 ///
-/// As [`own_lists`].
-pub(crate) fn sibling_inputs(config: &Config, facts: &dyn Facts, root: &str, repo: &str) -> Result<TreeInputs, LocalReason> {
-    let declared = if consented(config, repo).inputs {
-        read_tree(facts, root, repo)?
+/// As [`own_file`].
+pub(crate) fn sibling_inputs(config: &Config, facts: &dyn Facts, root: &str, repo: &str) -> Result<(TreeInputs, Option<DeclaredFile>), LocalReason> {
+    let file = if consented(config, repo).inputs {
+        Some(facts.declared_lists(root, repo)?)
     } else {
-        DeclaredFile::default()
+        None
     };
-    Ok(tree_inputs(config, repo, declared.file, declared.lists.inputs))
+    Ok((tree_inputs(config, repo, file.as_ref()), file))
 }
 
-/// The input globs a commit's stage sends of the worktree's own tree at `root`, a worktree of `repo`: those
-/// [`sibling_inputs`] gives, but the ones `config` lists for the repo when the tree's file is bad, so that a bad file
-/// never stops a commit.
-pub(crate) fn stage_inputs(config: &Config, facts: &dyn Facts, root: &str, repo: &str) -> TreeInputs {
-    sibling_inputs(config, facts, root, repo).unwrap_or_else(|_| tree_inputs(config, repo, String::new(), None))
+/// The input globs a commit's stage sends of the worktree's own tree at `root`, a worktree of `repo`, with its file when it
+/// was read: by `read`, the decision's one reading of it, else as [`sibling_inputs`] gives them, but the ones `config`
+/// lists for the repo when the tree's file is bad, so that a bad file never stops a commit.
+pub(crate) fn stage_inputs(
+    config: &Config,
+    facts: &dyn Facts,
+    (root, repo): (&str, &str),
+    read: Option<DeclaredFile>,
+) -> (TreeInputs, Option<DeclaredFile>) {
+    if read.is_some() {
+        return (tree_inputs(config, repo, read.as_ref()), read);
+    }
+    sibling_inputs(config, facts, root, repo).unwrap_or_else(|_| (tree_inputs(config, repo, None), None))
 }
 
 /// The kinds of list `config` lets `repo`'s own file declare: none for a consent that cannot be used.
-fn consented(config: &Config, repo: &str) -> Kinds {
+pub(crate) fn consented(config: &Config, repo: &str) -> Kinds {
     config.repo_kinds(repo).unwrap_or_default()
 }
 
-/// The routing declaration of the tree at `root`, a worktree of `repo`; else the reason to keep the run here.
-fn read_tree(facts: &dyn Facts, root: &str, repo: &str) -> Result<DeclaredFile, LocalReason> {
-    facts
-        .declared_lists(root, repo)
-        .map_err(|RoutingProblem { file, problem }| LocalReason::RepoRoutingDeclaration {
-            file: escaped(&file),
-            problem: escaped(&fold_lines(&problem)),
-        })
-}
-
-/// The input globs a routed run sends of a tree of `repo`: those its own `file` gives, `declared`, in place of the ones
-/// `config` lists for the repo; those when it gives no list.
-fn tree_inputs(config: &Config, repo: &str, file: String, declared: Option<Vec<String>>) -> TreeInputs {
-    match declared {
-        Some(globs) => TreeInputs { globs, file: Some(file) },
+/// The input globs a routed run sends of a tree of `repo`: those its own `file` declares and `config` lets it, in place of
+/// the ones `config` lists for the repo; those when it gives no list.
+fn tree_inputs(config: &Config, repo: &str, file: Option<&DeclaredFile>) -> TreeInputs {
+    let declared = file.and_then(|file| file.lists.inputs.as_ref().map(|globs| (globs, &file.file)));
+    match declared.filter(|_| consented(config, repo).inputs) {
+        Some((globs, file)) => TreeInputs {
+            globs: globs.clone(),
+            file: Some(file.clone()),
+        },
         None => TreeInputs {
             globs: config.inputs(repo),
             file: None,
@@ -509,10 +605,29 @@ fn tree_inputs(config: &Config, repo: &str, file: String, declared: Option<Vec<S
 /// or when the worktree is not one of `repo`: its main checkout's [`repo_name`] is compared with `repo` in any letter case.
 #[must_use]
 pub fn shadowing_file(kind: ListKind, repo: &str, config: &Config, place: &Place, facts: &dyn Facts) -> Option<String> {
+    shadowing(kind, (repo, config), place, facts, |lists| lists.has(kind))
+}
+
+/// How the lines name the routing declaration whose patterns for the builders that run `os` govern the worktree at `place`
+/// in place of the `repos` lists such builders have in `config` for `repo`; `None` as for [`shadowing_file`].
+#[must_use]
+pub fn shadowing_patterns(os: BuilderOs, repo: &str, config: &Config, place: &Place, facts: &dyn Facts) -> Option<String> {
+    shadowing(ListKind::Patterns, (repo, config), place, facts, |lists| lists.patterns.of(os).is_some())
+}
+
+/// How the lines name the routing declaration of the worktree at `place`, one of `repo`, when `config` lets it declare
+/// `kind` and what it declares is as `declares` asks.
+fn shadowing(
+    kind: ListKind,
+    (repo, config): (&str, &Config),
+    place: &Place,
+    facts: &dyn Facts,
+    declares: impl FnOnce(&DeclaredLists) -> bool,
+) -> Option<String> {
     let own = repo_name(&place.checkout);
     if !eq_ignoring_case(&own, repo) || !*consented(config, &own).get(kind) {
         return None;
     }
-    let DeclaredFile { file, lists } = facts.declared_lists(&place.root, &own).ok()?;
-    lists.has(kind).then_some(file)
+    let DeclaredFile { file, lists, .. } = facts.declared_lists(&place.root, &own).ok()?;
+    declares(&lists).then_some(file)
 }
