@@ -206,7 +206,20 @@ fn edit_file(request: &RemoteRequest, path: &Path, reread: impl FnOnce(&Path) ->
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(format!("remote: no remote.json at {shown}")),
         Err(error) => return Err(format!("remote: cannot read {shown}: {error}")),
     };
-    let text = std::str::from_utf8(&original).map_err(|_| format!("remote: refused: {shown} is not UTF-8 text; nothing written"))?;
+    edit_read(request, path, &original, reread, now)
+}
+
+/// Makes `request`'s edit on `original`, the bytes read from the file at `path`, as [`edit_file`] does: a file that is
+/// not those bytes any more when it is read again through `reread` refuses the edit.
+pub(crate) fn edit_read(
+    request: &RemoteRequest,
+    path: &Path,
+    original: &[u8],
+    reread: impl FnOnce(&Path) -> io::Result<Vec<u8>>,
+    now: Timestamp,
+) -> Result<Vec<String>, String> {
+    let shown = path.display();
+    let text = std::str::from_utf8(original).map_err(|_| format!("remote: refused: {shown} is not UTF-8 text; nothing written"))?;
     let edited = edit_remote_json(text, &edit_of(request)).map_err(|refusal| refusal_line(&refusal, path))?;
     let Edited {
         text: new_text,
@@ -220,13 +233,9 @@ fn edit_file(request: &RemoteRequest, path: &Path, reread: impl FnOnce(&Path) ->
         lines.push("remote: dry run; nothing written".to_owned());
         return Ok(lines);
     }
-    match reread(path) {
-        Ok(again) if again == original => {}
-        Ok(_) => return Err("remote: changed while editing; nothing written".to_owned()),
-        Err(error) => return Err(format!("remote: cannot read {shown} again: {error}; nothing written")),
-    }
+    unchanged(path, original, reread)?;
     let first = backup_path(path, request.tag.as_deref(), now);
-    let backup = back_up(&first, &original, write_backup)?;
+    let backup = back_up(&first, original, write_backup)?;
     gate_state::write_text_replacing_synced(path, &new_text).map_err(|error| {
         format!(
             "remote: cannot write {shown}: {error}; it is left as it was, and {} holds it",
@@ -236,6 +245,15 @@ fn edit_file(request: &RemoteRequest, path: &Path, reread: impl FnOnce(&Path) ->
     lines.push(format!("remote: backup {}", backup.display()));
     lines.push(format!("remote: wrote {shown}"));
     Ok(lines)
+}
+
+/// Refuses when the file at `path`, read again through `reread`, is not the bytes `original` any more.
+pub(crate) fn unchanged(path: &Path, original: &[u8], reread: impl FnOnce(&Path) -> io::Result<Vec<u8>>) -> Result<(), String> {
+    match reread(path) {
+        Ok(again) if again == original => Ok(()),
+        Ok(_) => Err("remote: changed while editing; nothing written".to_owned()),
+        Err(error) => Err(format!("remote: cannot read {} again: {error}; nothing written", path.display())),
+    }
 }
 
 /// The router's edit of `request`.
@@ -325,7 +343,7 @@ mod tests {
     use gate_args::{RemoteRequest, RemoteVerb};
     use jiff::Timestamp;
 
-    use super::{back_up, backup_path, edit_file};
+    use super::{back_up, backup_path, edit_file, edit_read};
     use crate::test_support::temp_dir;
 
     const FILE: &str =
@@ -374,6 +392,18 @@ mod tests {
         let changed = |_: &Path| -> io::Result<Vec<u8>> { Ok(FILE.replace("cargo test*", "cargo nextest*").into_bytes()) };
         assert_eq!(
             edit_file(&add("cargo build*"), &path, changed, now()),
+            Err("remote: changed while editing; nothing written".to_owned())
+        );
+        assert_eq!(fs::read_to_string(&path).expect("the file reads"), FILE);
+        assert_eq!(entries(path.parent().expect("a folder")), ["remote.json"]);
+    }
+
+    #[test]
+    fn an_edit_of_bytes_the_file_no_longer_holds_is_refused() {
+        let path = routing_file("given");
+        let given = FILE.replace("cargo test*", "cargo nextest*");
+        assert_eq!(
+            edit_read(&add("cargo build*"), &path, given.as_bytes(), |path| fs::read(path), now()),
             Err("remote: changed while editing; nothing written".to_owned())
         );
         assert_eq!(fs::read_to_string(&path).expect("the file reads"), FILE);

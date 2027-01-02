@@ -42,6 +42,7 @@ mod remote_client;
 mod remote_cmd;
 mod remote_inputs;
 mod remote_lfs;
+mod remote_move;
 mod request;
 mod routing;
 mod shared_line;

@@ -3204,7 +3204,7 @@ fn read_beneath(folder: &fs::File, name: &str) -> Result<Option<Vec<u8>>, String
 /// than [`GATE_FILE_MOST_BYTES`]. A file that is any other reparse point, such as a deduplicated one, is read through
 /// its filter, from a handle opened again that must be of the same file ([`gate_win32::same_file`]); one of any other
 /// is the not-a-file problem.
-fn read_repo_file(root: &Path, name: &str) -> RepoRead {
+pub(crate) fn read_repo_file(root: &Path, name: &str) -> RepoRead {
     let held = match hold_folder(&root.join(".gate")) {
         Ok(held) => held,
         Err(error) => return RepoRead::File(Err(format!(".gate: cannot read it: {error}"))),
@@ -3222,7 +3222,7 @@ fn read_repo_file(root: &Path, name: &str) -> RepoRead {
 }
 
 /// What the repo's own `.gate` answers for one of its files ([`read_repo_file`]).
-enum RepoRead {
+pub(crate) enum RepoRead {
     /// `.gate` is there as something other than a folder: the repo's answer, with no file.
     GateNotFolder,
     /// The file's bytes; `None` when `.gate` is absent or is a folder without the file; else the file's problem.

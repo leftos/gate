@@ -1,7 +1,7 @@
 //! `gate remote add|remove`: the verb, section, repo and patterns, `--builder`, `--tag` and `--dry-run` anywhere, each
-//! usage error, `--help`, and the usage line; and `gate remote match`'s two operands.
+//! usage error, `--help`, and the usage line; `gate remote match`'s two operands; and `gate remote move`'s repo.
 
-use gate_args::{Invocation, RemoteMatchRequest, RemoteRequest, RemoteVerb, USAGE};
+use gate_args::{Invocation, RemoteMatchRequest, RemoteMoveRequest, RemoteRequest, RemoteVerb, USAGE};
 
 use crate::support::{invocation, problems};
 
@@ -107,7 +107,10 @@ fn remote_after_a_separator_every_word_is_a_positional() {
 fn remote_missing_words_are_usage_errors() {
     assert_eq!(
         problems(&["remote"]),
-        ["gate: remote: missing the verb add, remove or match", "gate: remote: missing the section"]
+        [
+            "gate: remote: missing the verb add, remove, match or move",
+            "gate: remote: missing the section"
+        ]
     );
     assert_eq!(problems(&["remote", "add"]), ["gate: remote: missing the section"]);
     assert_eq!(problems(&["remote", "add", "repos"]), ["gate: remote: missing the repo"]);
@@ -118,7 +121,7 @@ fn remote_missing_words_are_usage_errors() {
 fn remote_unknown_verbs_sections_and_options_are_usage_errors() {
     assert_eq!(
         problems(&["remote", "show", "repos", "gate", "x"]),
-        ["gate: remote: unknown verb show; add, remove or match"]
+        ["gate: remote: unknown verb show; add, remove, match or move"]
     );
     assert_eq!(
         problems(&["remote", "add", "warmup", "gate", "x"]),
@@ -299,6 +302,45 @@ fn remote_match_refuses_the_options_of_an_edit() {
 }
 
 #[test]
+fn remote_move_takes_a_repo_and_a_dry_run_in_any_place() {
+    let moving = |dry_run| {
+        Invocation::RemoteMove(RemoteMoveRequest {
+            repo: "gate".to_owned(),
+            dry_run,
+        })
+    };
+    assert_eq!(invocation(&["remote", "move", "gate"]), moving(false));
+    assert_eq!(invocation(&["remote", "move", "--", "gate"]), moving(false));
+    for words in [
+        ["remote", "--dry-run", "move", "gate"],
+        ["remote", "move", "--dry-run", "gate"],
+        ["remote", "move", "gate", "--dry-run"],
+    ] {
+        assert_eq!(invocation(&words), moving(true), "{words:?}");
+    }
+}
+
+#[test]
+fn remote_move_a_missing_repo_or_a_second_operand_is_a_usage_error() {
+    assert_eq!(problems(&["remote", "move"]), ["gate: remote: missing the repo"]);
+    assert_eq!(problems(&["remote", "move", ""]), ["gate: remote: missing the repo"]);
+    assert_eq!(
+        problems(&["remote", "move", "gate", "ex\u{1b}tra"]),
+        ["gate: remote: move takes one repo, and not ex\\u{1b}tra"]
+    );
+}
+
+#[test]
+fn remote_move_refuses_the_options_of_an_edit() {
+    for (option, value) in [("--builder", "one@example"), ("--tag", "census")] {
+        assert_eq!(
+            problems(&["remote", "move", "gate", option, value]),
+            [format!("gate: remote: {option} is for add and remove only; move takes neither")]
+        );
+    }
+}
+
+#[test]
 fn remote_help_is_the_usage_and_the_usage_lists_remote() {
     assert_eq!(invocation(&["remote", "--help"]), Invocation::Help);
     assert_eq!(invocation(&["remote", "add", "repos", "-h"]), Invocation::Help);
@@ -312,6 +354,10 @@ fn remote_help_is_the_usage_and_the_usage_lists_remote() {
     );
     assert!(
         USAGE.contains("[--builder <host>] [--dry-run]\n       gate remote match <repo> <text>\n"),
+        "{USAGE}"
+    );
+    assert!(
+        USAGE.contains("gate remote match <repo> <text>\n       gate remote move <repo> [--dry-run]\n"),
         "{USAGE}"
     );
     let prune = USAGE.find("gate prune").expect("prune is listed");

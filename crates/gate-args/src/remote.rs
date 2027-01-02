@@ -1,6 +1,7 @@
 //! `gate remote add|remove <section> <repo> <pattern>... [--builder <host>] [--tag <word>] [--dry-run]`: the words in
 //! any order, the options before, between or after the positionals; a `--` makes every later word a positional.
-//! `gate remote match <repo> <text>` reads the same way and takes none of the options.
+//! `gate remote match <repo> <text>` reads the same way and takes none of the options; `gate remote move <repo>` takes
+//! `--dry-run` alone.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -15,6 +16,17 @@ use crate::values::escaped;
 pub(crate) const MAX_TAG: usize = 40;
 /// The verb that asks which pattern matches, in place of an edit.
 const MATCH: &str = "match";
+/// The verb that writes the repo's own routing declaration, in place of an edit.
+const MOVE: &str = "move";
+
+/// A valid `gate remote move`: one repo's own routing declaration is written from what `remote.json` has for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMoveRequest {
+    /// The repo name as given.
+    pub repo: String,
+    /// `--dry-run`: say what would change, write nothing.
+    pub dry_run: bool,
+}
 
 /// Reads the words after `gate remote`.
 pub(crate) fn parse(words: impl Iterator<Item = OsString>) -> Result<Invocation, Vec<Problem>> {
@@ -95,10 +107,32 @@ impl Read {
 
     /// The invocation the words make; else every problem found.
     fn finish(self) -> Result<Invocation, Vec<Problem>> {
-        if self.positional.first().is_some_and(|verb| verb == MATCH) {
-            self.finish_match().map(Invocation::RemoteMatch)
+        match self.positional.first().map(String::as_str) {
+            Some(MATCH) => self.finish_match().map(Invocation::RemoteMatch),
+            Some(MOVE) => self.finish_move().map(Invocation::RemoteMove),
+            _ => self.finish_edit().map(Invocation::Remote),
+        }
+    }
+
+    /// The `move` request the words make; else every problem found.
+    fn finish_move(mut self) -> Result<RemoteMoveRequest, Vec<Problem>> {
+        let mut operands = std::mem::take(&mut self.positional).into_iter().skip(1);
+        let repo = operands.next().unwrap_or_default();
+        let refused = [(self.builder.is_some(), "--builder"), (self.tag.is_some(), "--tag")]
+            .into_iter()
+            .filter(|(given, _)| *given)
+            .map(|(_, option)| RemoteProblem::NotOnMove(option));
+        let found = repo
+            .is_empty()
+            .then_some(RemoteProblem::Missing("the repo"))
+            .into_iter()
+            .chain(operands.next().map(RemoteProblem::ExtraMoveOperand))
+            .chain(refused);
+        self.problems.extend(found.map(Problem::Remote));
+        if self.problems.is_empty() {
+            Ok(RemoteMoveRequest { repo, dry_run: self.dry_run })
         } else {
-            self.finish_edit().map(Invocation::Remote)
+            Err(self.problems)
         }
     }
 
@@ -186,9 +220,9 @@ fn set(slot: &mut Option<String>, spelled: &str, value: Option<String>, problems
 /// A `gate remote` line it cannot take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteProblem {
-    /// One of its words is missing: `the verb add, remove or match`, `the section`, `the repo`, `a pattern` or `the text`.
+    /// One of its words is missing: `the verb add, remove, match or move`, `the section`, `the repo`, `a pattern` or `the text`.
     Missing(&'static str),
-    /// A verb other than `add`, `remove` or `match`, as given.
+    /// A verb other than `add`, `remove`, `match` or `move`, as given.
     UnknownVerb(String),
     /// A section other than the ones it edits, as given.
     UnknownSection(String),
@@ -202,13 +236,17 @@ pub enum RemoteProblem {
     NotOnMatch(&'static str),
     /// A word after `match`'s repo and text, as given.
     ExtraOperand(String),
+    /// An option of an edit given to `move`, by its name.
+    NotOnMove(&'static str),
+    /// A word after `move`'s repo, as given.
+    ExtraMoveOperand(String),
 }
 
 impl fmt::Display for RemoteProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RemoteProblem::Missing(what) => write!(f, "missing {what}"),
-            RemoteProblem::UnknownVerb(verb) => write!(f, "unknown verb {}; add, remove or match", escaped(verb)),
+            RemoteProblem::UnknownVerb(verb) => write!(f, "unknown verb {}; add, remove, match or move", escaped(verb)),
             RemoteProblem::UnknownSection(section) => write!(f, "unknown section {}; one of {}", escaped(section), REMOTE_SECTIONS.join(", ")),
             RemoteProblem::NotABuilderSection(section) => write!(
                 f,
@@ -224,6 +262,8 @@ impl fmt::Display for RemoteProblem {
             ),
             RemoteProblem::NotOnMatch(option) => write!(f, "{option} is for add and remove only; match changes nothing"),
             RemoteProblem::ExtraOperand(word) => write!(f, "match takes a repo and one text, and not {}", escaped(word)),
+            RemoteProblem::NotOnMove(option) => write!(f, "{option} is for add and remove only; move takes neither"),
+            RemoteProblem::ExtraMoveOperand(word) => write!(f, "move takes one repo, and not {}", escaped(word)),
         }
     }
 }
@@ -238,7 +278,7 @@ fn verb_of(word: Option<&str>, problems: &mut Vec<Problem>) -> Option<RemoteVerb
             None
         }
         None => {
-            problems.push(Problem::Remote(RemoteProblem::Missing("the verb add, remove or match")));
+            problems.push(Problem::Remote(RemoteProblem::Missing("the verb add, remove, match or move")));
             None
         }
     }

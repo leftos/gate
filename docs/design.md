@@ -38,7 +38,7 @@ A `--help` or `-h` before the `--` of a `run`, `stop-tree`, `cutover`, `push`, `
 | `gate drain` | Raise a barrier on a builder and wait until no routed run is going there, so it can be redeployed; `--lift` lifts it, `--status` reports ([`gate drain`](#gate-drain)). |
 | `gate desktop hold` | Hold a Windows builder's desktop lock for an agent driving apps on its console desktop, so locked desktop runs wait for it, until the gate ends or its ceiling passes ([`gate desktop hold`](#gate-desktop-hold)). |
 | `gate prune --builders` | Mark the worktree records whose worktree is gone, and prune the work folder of each one that has been gone an hour on every builder `remote.json` lists, then remove what this PC keeps of the key ([`gate prune`](#gate-prune)). |
-| `gate remote` | Add or remove entries (patterns, names, folder globs or kinds) in one list of `remote.json`, keeping the rest of the file as it is, or ask which pattern of a repo matches a text with `match` ([`gate remote`](#gate-remote)). |
+| `gate remote` | Add or remove entries (patterns, names, folder globs or kinds) in one list of `remote.json`, keeping the rest of the file as it is, ask which pattern of a repo matches a text with `match`, or write a repo's `.gate/routing.toml` from it with `move` ([`gate remote`](#gate-remote)). |
 | `gate check` | Say what this PC lacks for the repo in the current folder, and how to install it. |
 | `gate burn` | Spin the CPU for a set time, for the load-burn tool. |
 | `gate expect` | Print the expected time of a command here and on each builder, from the durations store. |
@@ -1008,7 +1008,7 @@ It is not said outside a worktree, in another repo's, with `--builder`, without 
 
 Exit 0 on success, 1 on a refusal and 2 on usage.
 
-Usage errors print their `gate: ` line before the usage: `gate: remote: missing the verb add, remove or match` (likewise a missing section, repo, pattern or, for `match`, `the text`), `unknown verb <v>; add, remove or match`, `<option> is for add and remove only; match changes nothing`, `match takes a repo and one text, and not <word>`.
+Usage errors print their `gate: ` line before the usage: `gate: remote: missing the verb add, remove, match or move` (likewise a missing section, repo, pattern or, for `match`, `the text`), `unknown verb <v>; add, remove, match or move`, `<option> is for add and remove only; match changes nothing`, `match takes a repo and one text, and not <word>`, `<option> is for add and remove only; move takes neither` and `move takes one repo, and not <word>`.
 
 Others are `unknown section <s>; one of repos, first, outputs, failureOutputs, noOutputs, onlyReports, inputs, desktop, desktopSession, critical, siblings, carriedFolders, repoRouting`, `a builder has no section <s>; with --builder, one of repos, first, outputs, failureOutputs`, `--tag is for add only; remove makes no backup to name` and `--tag must be 1 to 40 ASCII letters, digits, '_' and '-', got '<v>'`.
 
@@ -1023,6 +1023,47 @@ A refusal prints one `remote: ` line on stderr and leaves the file as it was:
 - `refused: <section> is not an object of lists; edit it by hand; nothing written` (and `.<repo> is not a list`), and `refused: <path> is not UTF-8 text; nothing written`;
 - `changed while editing; nothing written` when the re-read differs;
 - `cannot read <path>[ again]: <error>`, `cannot make the backup <path>: <error>; nothing written` (the path is the numbered file the gate made, which it removes again; `; <path> may be left partly written` is added before `; nothing written` when that removal fails too), `cannot make the backup <path>: it and every numbered name up to -99 are taken; nothing written` and `cannot write <path>: <error>; it is left as it was, and <backup> holds it`.
+
+#### `gate remote move`
+
+`gate remote move <repo> [--dry-run]` writes the repo's `.gate/routing.toml` from what `remote.json` has for the repo, then adds the `repoRouting` consent for the kinds written ([remote.json](#remotejson)). It deletes nothing from `remote.json`, so a worktree without the file routes as before.
+
+It is run in a worktree of the repo, which is the repo whose checkout gives `<repo>`, in any ASCII letter case (`gate_router::repo_name`); anywhere else it refuses.
+
+The root keys come from the top-level sections: `inputs`, `outputs`, `failureOutputs`, `noOutputs` and `carriedFolders` as listed, an empty list written empty, and `sendBuild = true` and `requireSiblings = true` where `remote.json` lists or requires the repo. A builder entry's own `outputs` and `failureOutputs` stay in `remote.json`.
+
+`patterns.windows` comes from the repo's `repos` list of every Windows builder, the top-level one included, and `patterns.macos` from every macOS one's, whether or not that list routes. Two lists for one system that differ are refused, since the file holds one list for each.
+
+A declared list governs every routed builder of its system: after a move, a builder of that system routes the repo by it even where its own entry listed nothing for the repo.
+
+A new file starts with a comment line and holds the root keys, then the `patterns` table, each list one entry a line. A file that is there keeps its text, comments, byte order mark and line endings and gains only the keys it lacks: root keys after the ones it has, and `patterns` lists at the end of that table, which is made when missing (`move_lists`, through `toml_edit`).
+
+A key it already declares with the same value is left. One it declares otherwise refuses the move, as does a file with a problem or a result `read_lists` refuses.
+
+The file is the worktree's `.gate/routing.toml`. A repo with a declarations folder ([remote.json](#remotejson), Declarations folder) gets it there instead, unless the worktree has a `routing.toml` of its own, which is then the one edited.
+
+The consent edit is `gate remote add repoRouting`'s, backup included. It is tried dry before anything is written, so one that would be refused writes nothing, and it is made after the file: a file without the consent changes no run, and the command run again finishes the job.
+
+`remote.json` is checked twice to still be the bytes the lists were read from: before the file is written, together with a check that the declaration there has not changed, and again by the consent edit before its write.
+
+Output on stdout, one line per key `remote.json` has a value for: `remote: <file>: + <key> (<value>)`, the value a list's count of entries or `true`, or `remote: <file>: unchanged (already declares <key>)`. `<file>` is `.gate/routing.toml`, or the full path, escaped, of a declarations-folder copy.
+
+Then `remote: wrote <path>` when the file was written, and the consent edit's lines. A file written into the worktree ends with `remote: commit .gate/routing.toml; another worktree of <repo> keeps remote.json's lists until it has the file`.
+
+`--dry-run` prints the key lines and the consent's lines, then `remote: dry run; nothing written` when either would change, and writes nothing.
+
+A refusal or failure prints `remote: ` lines on stderr. The lines for `remote.json` itself (missing, unreadable, not UTF-8, unusable) and those of the consent edit are the ones above. The others are:
+
+- `run this in a worktree of <repo>` and `cannot find the git worktree: <why>`;
+- `<path> is not a folder; nothing written` for a `.gate` that is not one, `<file>: <problem>` for a declaration that cannot be read, and `declarations for <repo> not usable: <why>; nothing written`;
+- `refused: <why>; nothing written`, where `<why>` is one of `<list> and <list> differ, and the file holds one list for <system>; make them equal first`, `remote.json has nothing of <repo> that its own file may hold`, `the file has a problem: <problem>`, `the file already declares <key>, and not as remote.json has it; make them equal first`, `the file would have a problem: <problem>`.
+
+  `<why>` may also be the reason a `remote.json` section or the repo's `repoRouting` entry cannot be used, or the comments and trailing commas text above;
+- `changed while editing; nothing written`, `cannot read <path> again: <error>; nothing written`, `cannot make <folder>: <error>; nothing written` and `cannot write <path>: <error>; nothing written`.
+
+A consent refused after the file is written adds `remote: <file> is written but not read until remote.json lets it; run this again`.
+
+Exit 0 when the move is done or there is nothing to do, 1 on a refusal or failure and 2 on usage.
 
 ### `gate box`
 
@@ -1656,7 +1697,7 @@ For any other root, every kernel object name carries `<h>`, the first 8 lower-ca
 | `remote\prune-sweep.log` | the background prune sweep's process, as its stdout and stderr | nobody | The output of the last background sweep, replaced at each start. |
 `<start>` everywhere in a name is the process start time in Unix epoch milliseconds. Claims, tickets, counts, the nothing-back record and the outputs cap record are written to a temporary sibling (`<file>.<pid>.<n>.tmp`, where `<n>` is a per-process counter so two threads of one process never share one) and moved over the target, so a reader never sees a torn file (kept, L1, Q1).
 
-The temporary file is flushed to disk before the move for `remote.json` as `gate remote` rewrites it, the slot-counts files as `write_slot_counts` and `apply_slot_count` write them, and the cutover flag, so each outlives a power loss. No other file of the state root is flushed before its move.
+The temporary file is flushed to disk before the move for `remote.json` as `gate remote` rewrites it, a `routing.toml` as `gate remote move` writes it, the slot-counts files as `write_slot_counts` and `apply_slot_count` write them, and the cutover flag, so each outlives a power loss. No other file of the state root is flushed before its move.
 
 A `remote-cutover.flag` or `remote-cutover.draining` left in a state root is ignored: nothing reads or writes either file.
 
@@ -2373,7 +2414,7 @@ Any problem counts the change as unknown ([Routing](#routing), Windows paths). `
 
 Each `env.toml` entry must be ASCII letters, digits and `_` (`prefixes[<i>] is not ASCII letters, digits and _: "<text>"`) and not start `GATE_` in any letter case (`prefixes[<i>] starts with GATE_, whose names are the gate's: "<text>"`).
 
-A repo's `.gate/routing.toml`, which declares the input globs a routed run of the repo sends, the output and failure output globs it brings back, its rules for a command, the patterns that route it and whether it requires its siblings, is read by `gate_router::routing_file::read_lists`.
+A repo's `.gate/routing.toml`, which declares the input globs a routed run of the repo sends, the output and failure output globs it brings back, its rules for a command, the patterns that route it and whether it requires its siblings, is read by `gate_router::routing_file::read_lists`. [`gate remote move`](#gate-remote-move) writes one from what `remote.json` has for the repo.
 
 Its keys are `inputs`, `outputs`, `failureOutputs`, `noOutputs` and `carriedFolders`, each an array of at most 64 non-empty strings; `sendBuild` and `requireSiblings`, booleans; and `patterns`, a table of `windows` and `macos`, each such an array. A leading byte order mark is skipped and any other key is a problem.
 
@@ -7829,13 +7870,13 @@ The profile builds the workspace's own crates unoptimised, which cargo prints as
 | `gate-inputs` | What the Windows box and the Unix box must judge alike about a routed run's inputs and outputs: the path-name rules (`names`), the stream SHA-256 (`hash`) and the manifest (`Manifest`, `Held`, `Stamp`, `read_sent`, and `refused_path`, the check of the paths a sent manifest names) and the archive member reader (`archive`: `read_members`, its limits and refusals, and the `Place` trait each box writes through), the archive writer's core (`pack`: `Packer`, `Packed`, `window_log`), the output globs (`glob`: `Globs`, `regex_upto`) and the walk's result types (`walk`: `Found`, `Walked`, `relative_path`); `manifest` also holds `Listing`, `Chosen`, `select` and `hash_possible_copies`; `threads` runs indexed work on several threads and answers in index order (`in_order`, `parallelism`). No OS calls. | yes; a pure crate |
 | `gate-watchdog` | Free-share, load-adjusted clock, stall, ceiling and backstop arithmetic over samples with the kill lines, and the box heartbeat, on an injected clock; the cores-hint verdict. | yes; a pure crate |
 | `gate-args` | The gate's own argv: the subcommand CLI, the compatibility layer, the C-runtime and cmd.exe quoting, the `%VAR%` refusals and the PATHEXT resolution rules over an injected environment and file lookup. | yes; a pure crate |
-| `gate-router` | The routing rules (T2-T4) over strings: what routes, the path rewrite, the `--no-build` drop (`test` and `run` only), the wrapped dotnet form, the builder warm-up's file, hash and judge (`warm.rs`), the caller's variables a routed run does not send, the repo-declared prefixes that add to them (`env.rs`) and the line it says for them (`watch.rs`), the repo's `.gate/local.toml` patterns that keep a command here (`local.rs`), and the one-key list reader the declaration files share (`list.rs`). | yes; a pure crate |
+| `gate-router` | The routing rules (T2-T4) over strings: what routes, the path rewrite, the `--no-build` drop (`test` and `run` only), the wrapped dotnet form, the builder warm-up's file, hash and judge (`warm.rs`), the caller's variables a routed run does not send, the repo-declared prefixes that add to them (`env.rs`) and the line it says for them (`watch.rs`), the repo's `.gate/local.toml` patterns that keep a command here (`local.rs`), the one-key list reader the declaration files share (`list.rs`), and the text of a repo's `.gate/routing.toml` made from what `remote.json` has for it (`routing_move.rs`). | yes; a pure crate |
 | `gate` | The `gate` binary: the subcommands, the wait loop, the run, the journal writes, the remote client and `gate box`. | no |
 
 Rules:
 
 - No pure crate's API exposes `windows` or `windows-sys` types; Windows-only code sits in `cfg(windows)` modules. `proc-table` is not a pure crate: its `win32` module's API carries `windows-sys` handle and access-right types.
-- `gate-state` and `proc-table` are also ops-tower's dependencies, by one pinned git rev, so their types unify there. `gate-state` depends on `gate-router` (for `remote.json`'s `builders` and the pool id), so ops-tower's build brings `gate-router` and its `toml` with it.
+- `gate-state` and `proc-table` are also ops-tower's dependencies, by one pinned git rev, so their types unify there. `gate-state` depends on `gate-router` (for `remote.json`'s `builders` and the pool id), so ops-tower's build brings `gate-router` and its `toml` and `toml_edit` with it.
 - The pure crates are kept buildable off Windows, but nothing builds them there: the repo has no CI.
 
 ## Black-box suite harness

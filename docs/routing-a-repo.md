@@ -100,6 +100,8 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 
    `patterns` is a table of `windows` and `macos` lists, each replacing `remote.json`'s `repos` patterns for the builders of that system, and with its consent alone the repo routes with no `repos` entry ([design.md, remote.json](design.md#remotejson)).
 
+   To start such a file from what `remote.json` already has for the repo, run `gate remote move <repo>` in a worktree of it ([design.md, gate remote move](design.md#gate-remote-move)): it writes the file, adds the consent for the kinds written and deletes nothing from `remote.json`. `--dry-run` says what it would do.
+
    Give the consent with `gate remote add repoRouting <repo> <kind>...`, commit the file, and run `gate check` in the repo, whose `check: here:` line for each kind says whose list is used ([design.md, gate check](design.md#the-routing-declaration-items)).
 
    A declared value replaces `remote.json`'s for that repo on every builder, except that a builder with an entry of its own keeps its `outputs` and `failureOutputs`. An empty list names nothing of its kind, and `sendBuild = false` stops the send `remote.json`'s `sendBuild` would allow.

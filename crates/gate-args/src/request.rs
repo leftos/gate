@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::problem::Spelling;
+use crate::remote::RemoteMoveRequest;
 
 /// The stall window when `--stall` is not given.
 pub const DEFAULT_STALL_SECONDS: u64 = 120;
@@ -51,6 +52,8 @@ pub enum Invocation {
     Remote(RemoteRequest),
     /// `gate remote match`.
     RemoteMatch(RemoteMatchRequest),
+    /// `gate remote move`.
+    RemoteMove(RemoteMoveRequest),
     /// The hidden `gate box <verb> --stdin`, `gate box register-desktop`, or `gate box prune --root <folder>
     /// [--keys <key>...]`.
     Box(BoxRequest),
