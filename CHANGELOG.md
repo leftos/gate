@@ -2,7 +2,7 @@
 
 What changed in each version of gate, newest first. `gate --version` prints the version and, after a `+`, the commit the build came from. Builds before 0.2.0 all called themselves 0.1.0 and were never released.
 
-## Unreleased
+## 0.2.0 - 2027-01-01
 
 The first release. This section describes gate as a whole; later ones list what changed.
 
@@ -27,5 +27,6 @@ The first release. This section describes gate as a whole; later ones list what 
 ### For agents
 
 - Repos call gate through a committed `tools/gate.ps1`; `help agents` prints the calling rules.
+- For a repo with a routing file of its own, run `gate remote add` and `gate remote remove` in one of its worktrees, then commit the file.
 - A run exits with its command's own status; 124 means gate ended it for a stall, its time limit or the backstop.
 - Options, output lines and file formats may change until 1.0; each such change is listed under this heading.

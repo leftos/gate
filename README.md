@@ -10,7 +10,7 @@ It can also send heavy and light commands, and a measurement that needs a machin
 
 ## Status
 
-gate is in daily use on its author's machines and builders, and it is still changing: the CLI, the output lines and the file formats can change between commits, and there are no releases yet. It runs on Windows 11; its pure crates (formats, watchdog arithmetic, routing and quoting rules) also build and test on Linux, and a Mac builder runs its own box, built from this repo.
+gate is in daily use on its author's machines and builders, and it is still changing: the CLI, the output lines and the file formats can change between releases until 1.0, and [CHANGELOG.md](CHANGELOG.md) lists each such change. It runs on Windows 11; its pure crates (formats, watchdog arithmetic, routing and quoting rules) also build and test on Linux, and a Mac builder runs its own box, built from this repo.
 
 gate replaces a PowerShell gate, its predecessor: a fresh machine never needs it, and `gate cutover` is only for migrating from it.
 

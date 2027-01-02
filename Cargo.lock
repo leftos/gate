@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "gate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "flate2",
@@ -214,14 +214,14 @@ dependencies = [
 
 [[package]]
 name = "gate-args"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "gate-box-unix"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "gate-args",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "gate-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "gate-win32",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "gate-inputs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gate-router",
  "gate-wire",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "gate-router"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "serde_json",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "gate-state"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "gate-args",
@@ -293,11 +293,11 @@ dependencies = [
 
 [[package]]
 name = "gate-watchdog"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "gate-win32"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proc-table",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "gate-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "gate-args",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "proc-table"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "windows-sys",
@@ -730,7 +730,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "ssh-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "object",
  "windows-sys",
