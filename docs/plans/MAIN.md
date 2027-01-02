@@ -327,16 +327,16 @@
 - [ ] GATE-1336 Run the gate's own transfers above Normal priority, so a busy PC does not starve them
 - [!] GATE-1338 Route career-driver's Godot exports once its own export template is on the builder
 - [!] GATE-1339 Route craft-tester's prek run to the builder
-- [ ] GATE-1385 Keep a nothing-back record a routed run wrote while another build of the worktree ran
+- [ ] GATE-1385 Keep a nothing-back record a routed run wrote while another build of the worktree ran · release vNext
 - [ ] GATE-1402 Let a builder go at once when a critical run leaves it without running
 - [ ] GATE-1406 Let a macOS builder run a command that draws in a window
 - [!] GATE-1424 Compare the Windows builder at 7 slots with 10 after a week's trial
 - [!] GATE-1435 Give the Windows builder a fixed 64 GB page file at its next reboot
-- [ ] GATE-1440 Tie outputs-from's whole claim to the output globs it was made under
+- [ ] GATE-1440 Tie outputs-from's whole claim to the output globs it was made under · release vNext
 - [ ] GATE-1444 Keep files that name this PC's folders out of routed inputs
 - [!] GATE-1448 Route vs-chromium-mcp's dotnet test to the Windows builder
-- [ ] GATE-1462 Hold --no-build runs after builds whose configuration the nothing-back record cannot tell
-- [ ] GATE-1483 Clear a script's unfinished install by a whole claim of its own builder folder and globs
+- [ ] GATE-1462 Hold --no-build runs after builds whose configuration the nothing-back record cannot tell · release vNext
+- [ ] GATE-1483 Clear a script's unfinished install by a whole claim of its own builder folder and globs · release vNext
 - [ ] GATE-1490 Have a run under a declared empty outputs list end the PC's whole set
 - [ ] GATE-1495 Leave a Mac a Windows-only light run cannot use out of its line wait
 - [ ] GATE-1498 Keep a pair's commit stage from removing the main tree's globbed inputs
