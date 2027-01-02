@@ -4,9 +4,6 @@
 
 ## Do first
 
-- [ ] GATE-1457 Read a repo's routed patterns and flags from its .gate/routing.toml · release vNext — High · Remote
-- [ ] GATE-1497 Route by the patterns and requireSiblings a repo's .gate/routing.toml declares · release vNext — High · Remote
-- [ ] GATE-1499 Have the local-run watch read a repo's own routed patterns · release vNext — High · Remote
 - [ ] GATE-1458 Move the caller repos' routing settings from remote.json to their .gate/routing.toml · release vNext — High · Remote
 
 ## Local gate
@@ -177,6 +174,10 @@
 - [ ] GATE-625 Redact the journal's command field and the kill diagnostics' command lines
 - [ ] GATE-626 Journal the rest of where a run's time went: phase bytes, nested gates, ready time
 - [ ] GATE-627 Read a repo's routing settings from its tracked .gate/, not remote.json
+  - [ ] GATE-1506 Let a routed builders entry in remote.json name no repo · release vNext
+  - [ ] GATE-1507 Write a repo's .gate/routing.toml from remote.json with gate remote move · release vNext
+  - [ ] GATE-1508 Edit a repo's own routing file with gate remote add and remove · release vNext
+  - [ ] GATE-1509 Take a moved repo's entries out of remote.json with gate remote move --finish · release vNext
 - [ ] GATE-633 Give a commit hook gate's heavy fallback build its durations
 - [ ] GATE-639 Test the macOS snapshot from a subfolder and list the repo once per decision
 - [ ] GATE-640 Refuse a macOS builder root holding ':' when remote.json is read
@@ -346,6 +347,9 @@
 - [ ] GATE-1498 Keep a pair's commit stage from removing the main tree's globbed inputs
 - [ ] GATE-1500 Try a builder again that a run passed over after a failover
 - [ ] GATE-1503 Count a new process as life in a Mac builder's heartbeat too
+- [ ] GATE-1510 Move each caller repo's routing settings into its own file by inbox note · release vNext+1
+- [ ] GATE-1514 List a Mac builder's Godot install by name when its version check cannot be killed
+- [ ] GATE-1517 Say that a declarations folder cannot be used when a repo's patterns live in it
 
 ## Cutover sweep
 
@@ -509,13 +513,13 @@
 - [ ] GATE-1372 Fall back here when a partial clone cannot give git write-tree an object
 - [ ] GATE-1395 Split or map the oversized remote, router and suite files agents re-read · ships when ready
   - [ ] GATE-1449 Split docs/design.md by subject, behind the area docs · ships when ready
-  - [ ] GATE-1450 Split the suite's remote_client.rs by what the client does · ships when ready
 - [ ] GATE-1425 Count the queue and an unreadable claim in an unknown builder's wait
 - [ ] GATE-1428 Keep git's own answer when a run is released during a durations store rebuild
 - [ ] GATE-1446 Stop reading -s as a package source in the cross build of dotnet build
 - [ ] GATE-1479 End a command whose gate was killed before it resumed it
 - [ ] GATE-1480 Follow the two testing conventions the suite does not meet yet · ships when ready
 - [ ] GATE-1481 Say when gate csharp format's file is compiled by no project it opens
+- [ ] GATE-1511 Find why the nested-run sweep case takes up to five minutes · ships when ready
 
 ## Design files
 
