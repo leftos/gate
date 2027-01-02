@@ -309,12 +309,16 @@ fn removing_the_last_failure_outputs_glob_of_a_builder_deletes_its_key() {
 }
 
 #[test]
-fn removing_the_only_repo_of_a_routed_builder_is_refused() {
-    let refusal = edit(BUILDERS, EditVerb::Remove, "repos", Some("two@example"), "gate", &["y*"]).expect_err("refused");
+fn removing_the_only_repo_of_a_routed_builder_leaves_it_naming_none() {
+    let edited = edit(BUILDERS, EditVerb::Remove, "repos", Some("two@example"), "gate", &["y*"]).expect("the edit is made");
     assert_eq!(
-        refusal,
-        EditRefusal::Guard("the result would be refused: builders[1].repos must name at least one repo".to_owned())
+        edited.lines,
+        [
+            "remote: builders[1].repos.gate: - y*",
+            "remote: builders[1].repos.gate: removed the empty list"
+        ]
     );
+    assert_eq!(value(&edited.text)["builders"][1]["repos"], serde_json::json!({}));
 }
 
 #[test]

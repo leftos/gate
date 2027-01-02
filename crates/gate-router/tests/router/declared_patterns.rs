@@ -191,6 +191,21 @@ fn a_declared_windows_list_replaces_the_pc_s_and_leaves_the_macos_one() {
 }
 
 #[test]
+fn a_routed_entry_that_names_no_repo_takes_the_patterns_the_repo_s_own_file_declares() {
+    let file = "[patterns]\nmacos = ['cargo clippy*']\n";
+    let command = ["cargo", "clippy", "--workspace"];
+    for repos in [r#", "repos": {}"#, ""] {
+        let pc = format!(r#"{UNLISTED}, "builders": [{{"host": "mac-1", "os": "macos", "root": "/m"{repos}}}]"#);
+        assert_eq!(
+            goes(&command, &consented(&pc, Some(file))),
+            Some(to("mac-1", "cargo clippy*")),
+            "{repos:?}"
+        );
+        assert_eq!(goes(&command, &consented(&pc, None)), None, "{repos:?}");
+    }
+}
+
+#[test]
 fn a_repo_only_its_file_lists_routes() {
     assert_eq!(
         goes(&["cargo", "test"], &consented(UNLISTED, Some(WINDOWS))),

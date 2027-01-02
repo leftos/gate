@@ -1493,12 +1493,6 @@ fn a_builder_entry_marked_not_routed_is_read_with_no_repos() {
         );
         assert_eq!(config.builder_entries().count(), 1, "{entry}");
     }
-    let routed = Config::parse(&builders_file(r#"[{"host": "mac-1", "os": "macos", "root": "/m", "routed": true}]"#));
-    assert_eq!(
-        routed.err(),
-        Some("builders[0].repos is missing".to_owned()),
-        "a routed entry still needs its repos"
-    );
 }
 
 #[test]
@@ -1677,8 +1671,6 @@ fn a_bad_builders_entry_makes_the_whole_file_unusable() {
             format!(r#"[{{"host": "win", "os": "windows", {repos}}}, {{"host": "WIN", "os": "windows", {repos}}}]"#),
             "builders[1].host repeats builders[0].host",
         ),
-        (entry(r#""root": "/m", "repos": {}"#), "builders[0].repos must name at least one repo"),
-        (entry(r#""root": "/m""#), "builders[0].repos is missing"),
         (entry(r#""root": "/m", "repos": []"#), "builders[0].repos must be a JSON object"),
         (
             entry(r#""root": "/m", "repos": {"gate": [""]}"#),

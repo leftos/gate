@@ -1134,8 +1134,8 @@ fn named_already(alias: &str, host: &str, hosts: &[(usize, &str)], entries: &[Bu
 
 /// One `builders` entry, its reasons starting with `prefix` (`builders[0].`): `host` checked as the top-level one is,
 /// `os` `windows` or `macos` in any ASCII letter case, `root` ([`read_builder_root`]), `slots` as the top-level one,
-/// `routed` `true` (the default) or `false`, `repos` an object naming at least one repo, which a not-routed entry may
-/// leave empty or missing, and `first`, `outputs` and `failureOutputs` as the top-level ones.
+/// `routed` `true` (the default) or `false`, and `repos`, `first`, `outputs` and `failureOutputs` as the top-level
+/// ones, any of them empty or missing.
 fn read_builder_entry(object: &Map<String, Value>, prefix: &str) -> Result<BuilderEntry, String> {
     let host = property(object, "host").ok_or_else(|| format!("{prefix}host is missing"))?;
     let alias = checked_host(host, &HOST_REFUSALS).map_err(|reason| format!("{prefix}{reason}"))?;
@@ -1147,10 +1147,7 @@ fn read_builder_entry(object: &Map<String, Value>, prefix: &str) -> Result<Build
         Some(Value::Bool(routed)) => *routed,
         Some(_) => return Err(format!("{prefix}routed must be true or false")),
     };
-    let repos = read_table(object, "repos", routed, prefix)?;
-    if routed && repos.is_empty() {
-        return Err(format!("{prefix}repos must name at least one repo"));
-    }
+    let repos = read_table(object, "repos", false, prefix)?;
     let first = read_table(object, "first", false, prefix)?;
     let outputs = read_table(object, "outputs", false, prefix)?;
     let failure_outputs = read_table(object, "failureOutputs", false, prefix)?;
