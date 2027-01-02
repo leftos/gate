@@ -1,5 +1,7 @@
 //! What a box run gives its command: its start marker, its subfolder, its environment and its `PATH`.
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -176,14 +178,20 @@ fn box_run_s_back_push_starts_no_gc_in_a_bare_due_for_one() {
         git(&[&format!("--git-dir={}", shown(&bare)), "config", setting, value]);
     }
     passed(&gate_box(&case, "preflight", &self::payload(&payload), None));
-    let loose_in_17 = || fs::read_dir(bare.join(r"objects\17")).map_or(0, Iterator::count);
-    assert_eq!(loose_in_17(), 2, "the bare is due for a gc");
+    // The objects named, never counted: the id of a commit the case or the run makes may start with 17 too.
+    let loose_in_17 = || -> BTreeSet<OsString> {
+        let entries = fs::read_dir(bare.join(r"objects\17")).map(|entries| entries.flatten().map(|entry| entry.file_name()).collect());
+        entries.unwrap_or_default()
+    };
+    let due = loose_in_17();
+    assert!(due.len() >= 2, "the bare is due for a gc: {due:?}");
 
     let outcome = run_box(&case, &payload);
 
     assert_eq!(outcome.code, Some(0), "{outcome:?}");
     assert!(has_ref(&payload, "refs/gate-back/k"), "the run pushed its back commit: {outcome:?}");
-    assert_eq!(loose_in_17(), 2, "no gc packed them: {outcome:?}");
+    let left = loose_in_17();
+    assert!(left.is_superset(&due), "no gc packed them: {left:?} of {due:?}: {outcome:?}");
 }
 
 #[test]
