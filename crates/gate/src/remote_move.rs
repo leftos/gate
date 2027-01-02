@@ -17,6 +17,7 @@ use jiff::Timestamp;
 use crate::answer::FAILED_STATUS;
 use crate::console::Console;
 use crate::remote_cmd::{edit_read, unchanged};
+use crate::remote_finish::{Finishing, finish};
 use crate::resolve::Environment;
 use crate::route::{self, Machine, RepoRead, Source};
 
@@ -52,6 +53,16 @@ fn run(request: &RemoteMoveRequest, environment: &Environment, console: &mut Con
         .ok_or_else(|| "remote: no remote.json: LOCALAPPDATA is not an absolute folder".to_owned())?;
     let (text, config) = read_remote(&path)?;
     let worktree = Worktree::of(&request.repo, environment, &config)?;
+    if request.finish {
+        let asked = Finishing {
+            root: &worktree.root,
+            repo: &worktree.repo,
+            config: &config,
+            path: &path,
+            text: &text,
+        };
+        return finish(&asked, request.dry_run, console).map_err(Refusal);
+    }
     let plan = Plan::of(&worktree, &path, &text)?;
     let dry = plan.consent(true, |path| fs::read(path))?;
     if request.dry_run {

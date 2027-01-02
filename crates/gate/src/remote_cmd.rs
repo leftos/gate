@@ -233,18 +233,30 @@ pub(crate) fn edit_read(
         lines.push("remote: dry run; nothing written".to_owned());
         return Ok(lines);
     }
+    lines.extend(replace_read(path, (original, &new_text), request.tag.as_deref(), reread, now)?);
+    Ok(lines)
+}
+
+/// Replaces the file at `path`, read as `original`, with `new_text` once a second read through `reread` finds it the
+/// same, a backup of it made first, named for `tag` and `now`: the lines naming both; else the one refusal line.
+pub(crate) fn replace_read(
+    path: &Path,
+    (original, new_text): (&[u8], &str),
+    tag: Option<&str>,
+    reread: impl FnOnce(&Path) -> io::Result<Vec<u8>>,
+    now: Timestamp,
+) -> Result<Vec<String>, String> {
+    let shown = path.display();
     unchanged(path, original, reread)?;
-    let first = backup_path(path, request.tag.as_deref(), now);
+    let first = backup_path(path, tag, now);
     let backup = back_up(&first, original, write_backup)?;
-    gate_state::write_text_replacing_synced(path, &new_text).map_err(|error| {
+    gate_state::write_text_replacing_synced(path, new_text).map_err(|error| {
         format!(
             "remote: cannot write {shown}: {error}; it is left as it was, and {} holds it",
             backup.display()
         )
     })?;
-    lines.push(format!("remote: backup {}", backup.display()));
-    lines.push(format!("remote: wrote {shown}"));
-    Ok(lines)
+    Ok(vec![format!("remote: backup {}", backup.display()), format!("remote: wrote {shown}")])
 }
 
 /// Refuses when the file at `path`, read again through `reread`, is not the bytes `original` any more.
@@ -271,7 +283,7 @@ fn edit_of(request: &RemoteRequest) -> Edit<'_> {
 }
 
 /// The line of an edit of the file at `path` that `refusal` refused.
-fn refusal_line(refusal: &EditRefusal, path: &Path) -> String {
+pub(crate) fn refusal_line(refusal: &EditRefusal, path: &Path) -> String {
     match refusal {
         EditRefusal::Unusable(reason) => format!("remote: ignored {}: {reason}", path.display()),
         EditRefusal::UnknownBuilder(_) => format!("remote: {refusal}"),

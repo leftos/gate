@@ -36,6 +36,23 @@ impl fmt::Display for MovedValue {
     }
 }
 
+/// A key of the repo's own file that the PC's routing file has a value for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldKey {
+    /// The kind of the key.
+    pub kind: ListKind,
+    /// The system of a key of the `patterns` table; `None` for a root key.
+    pub os: Option<BuilderOs>,
+}
+
+impl HeldKey {
+    /// The key as the lines name it: `outputs`, `patterns.windows`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.os.map_or(self.kind.name(), patterns_key)
+    }
+}
+
 /// One key the PC's routing file has a value for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MovedKey {
@@ -204,19 +221,54 @@ fn declared_table(own: &[u8]) -> Result<toml::Table, String> {
     table_of(own)
 }
 
-/// What the routing file whose text is `remote_json` has for each key of `repo`'s own file, in the order a new one
-/// holds them: the root keys, then the lists of `patterns`.
-fn held_keys(remote_json: &str, repo: &str) -> Result<Vec<Key>, MoveRefusal> {
+/// The keys of `repo`'s own file that the routing file whose text is `remote_json` has a value for, in the order a new file
+/// holds them; none is an empty list, and two lists of one system that differ are one key.
+///
+/// # Errors
+///
+/// [`MoveRefusal`]: a routing file that cannot be read or holds comments, or a section of it that cannot be used.
+pub fn remote_keys(remote_json: &str, repo: &str) -> Result<Vec<HeldKey>, MoveRefusal> {
+    let (file, config) = parsed(remote_json)?;
+    let mut keys: Vec<HeldKey> = root_keys(&file, &config, repo)?
+        .iter()
+        .map(|key| HeldKey { kind: key.kind, os: key.os })
+        .collect();
+    for os in [BuilderOs::Windows, BuilderOs::Macos] {
+        if !matches!(patterns_for(&file, &config, os, repo), Ok(None)) {
+            keys.push(HeldKey {
+                kind: ListKind::Patterns,
+                os: Some(os),
+            });
+        }
+    }
+    Ok(keys)
+}
+
+/// The routing file whose text is `remote_json`, as its value and as it reads.
+fn parsed(remote_json: &str) -> Result<(Value, Config), MoveRefusal> {
     let config = Config::parse(remote_json).map_err(|reason| MoveRefusal::Remote(EditRefusal::Unusable(reason)))?;
     let body = remote_json.strip_prefix('\u{feff}').unwrap_or(remote_json);
-    let file: Value = serde_json::from_str(body).map_err(|_| MoveRefusal::Remote(EditRefusal::Comments))?;
+    let file = serde_json::from_str(body).map_err(|_| MoveRefusal::Remote(EditRefusal::Comments))?;
+    Ok((file, config))
+}
+
+/// What the routing file has for each root key of `repo`'s own file.
+fn root_keys(file: &Value, config: &Config, repo: &str) -> Result<Vec<Key>, MoveRefusal> {
     let unusable = |why: &str| MoveRefusal::Unusable(why.to_owned());
     config.repo_kinds(repo).map_err(unusable)?;
     let mut keys = Vec::new();
     for kind in ListKind::ALL {
-        let held = held_at_root(&file, &config, kind, repo).map_err(unusable)?;
+        let held = held_at_root(file, config, kind, repo).map_err(unusable)?;
         keys.extend(held.map(|held| Key { kind, os: None, held }));
     }
+    Ok(keys)
+}
+
+/// What the routing file whose text is `remote_json` has for each key of `repo`'s own file, in the order a new one
+/// holds them: the root keys, then the lists of `patterns`.
+fn held_keys(remote_json: &str, repo: &str) -> Result<Vec<Key>, MoveRefusal> {
+    let (file, config) = parsed(remote_json)?;
+    let mut keys = root_keys(&file, &config, repo)?;
     for os in [BuilderOs::Windows, BuilderOs::Macos] {
         let list = patterns_for(&file, &config, os, repo)?;
         keys.extend(list.map(|entries| Key {

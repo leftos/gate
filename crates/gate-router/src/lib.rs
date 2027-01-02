@@ -52,13 +52,13 @@ pub use decide::{
     names_bin_folder, names_git_or_prek, names_program, pattern_and_list_for, pattern_for, positional_target, pre_restore_words, sdk_build_target,
     sibling_root, stays_local, target, without_no_build, without_no_restore,
 };
-pub use edit::{BUILDER_SECTIONS, EDIT_SECTIONS, Edit, EditRefusal, EditVerb, Edited, edit_remote_json};
+pub use edit::{BUILDER_SECTIONS, EDIT_SECTIONS, Edit, EditRefusal, EditVerb, Edited, edit_remote_json, remove_repo_lists};
 pub use escape::{escaped, is_reordering_mark};
 pub use godot::{GodotAhead, GodotRun, godot_run, is_godot_build, misses_godot_s_build};
 pub use governed::config_at;
 pub use key::{MOST_LANES, is_layout_char, is_layout_name, lane_key, repo_name, work_folder_key};
 pub use like::{InvalidPattern, Pattern};
 pub use rewrite::{RewritePlace, Rewritten, SiblingRoot, rewrite_words};
-pub use routing_move::{MoveRefusal, Moved, MovedKey, MovedValue, move_lists};
+pub use routing_move::{HeldKey, MoveRefusal, Moved, MovedKey, MovedValue, move_lists, remote_keys};
 pub use warm::{parse_failure, spelled};
 pub use watch::{dropped_env, dropped_env_line};

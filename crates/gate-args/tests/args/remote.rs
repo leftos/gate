@@ -307,6 +307,7 @@ fn remote_move_takes_a_repo_and_a_dry_run_in_any_place() {
         Invocation::RemoteMove(RemoteMoveRequest {
             repo: "gate".to_owned(),
             dry_run,
+            finish: false,
         })
     };
     assert_eq!(invocation(&["remote", "move", "gate"]), moving(false));
@@ -357,10 +358,39 @@ fn remote_help_is_the_usage_and_the_usage_lists_remote() {
         "{USAGE}"
     );
     assert!(
-        USAGE.contains("gate remote match <repo> <text>\n       gate remote move <repo> [--dry-run]\n"),
+        USAGE.contains("gate remote match <repo> <text>\n       gate remote move <repo> [--finish] [--dry-run]\n"),
         "{USAGE}"
     );
     let prune = USAGE.find("gate prune").expect("prune is listed");
     let remote = USAGE.find("gate remote").expect("remote is listed");
     assert!(prune < remote, "remote follows prune");
+}
+
+#[test]
+fn remote_move_takes_finish_in_any_place() {
+    let finishing = |dry_run| {
+        Invocation::RemoteMove(RemoteMoveRequest {
+            repo: "gate".to_owned(),
+            dry_run,
+            finish: true,
+        })
+    };
+    assert_eq!(invocation(&["remote", "move", "gate", "--finish"]), finishing(false));
+    assert_eq!(invocation(&["remote", "--finish", "move", "gate"]), finishing(false));
+    assert_eq!(invocation(&["remote", "move", "--finish", "--dry-run", "gate"]), finishing(true));
+}
+
+#[test]
+fn remote_finish_given_twice_or_to_another_verb_is_a_usage_error() {
+    assert_eq!(
+        problems(&["remote", "move", "gate", "--finish", "--finish"]),
+        ["gate: --finish is given twice"]
+    );
+    for line in [
+        &["remote", "add", "repos", "gate", "x", "--finish"][..],
+        &["remote", "remove", "repos", "gate", "x", "--finish"][..],
+        &["remote", "match", "gate", "x", "--finish"][..],
+    ] {
+        assert_eq!(problems(line), ["gate: remote: --finish is for move only"], "{line:?}");
+    }
 }

@@ -104,6 +104,8 @@ A repo's first routed run to a builder pushes its reachable history in one pack,
 
    Give the consent with `gate remote add repoRouting <repo> <kind>...`, commit the file, and run `gate check` in the repo, whose `check: here:` line for each kind says whose list is used ([design.md, gate check](design.md#the-routing-declaration-items)).
 
+   As the last step, once every worktree of the repo has the committed file, run `gate remote move <repo> --finish` in one of them: it takes the repo's entries that the file replaces out of `remote.json`, and refuses while a worktree lacks a key ([design.md, --finish](design.md#gate-remote-move---finish)). `--dry-run` says what would go.
+
    A declared value replaces `remote.json`'s for that repo on every builder, except that a builder with an entry of its own keeps its `outputs` and `failureOutputs`. An empty list names nothing of its kind, and `sendBuild = false` stops the send `remote.json`'s `sendBuild` would allow.
 
    Each tree of a sibling pair takes its `inputs` from its own file under its own repo's consent, and a sibling's other keys are not read. A consented repo's file with a problem keeps the run here ([design.md, remote.json](design.md#remotejson), the `.gate` readers, which give the globs' rules).

@@ -1,7 +1,7 @@
 //! `gate remote add|remove <section> <repo> <pattern>... [--builder <host>] [--tag <word>] [--dry-run]`: the words in
 //! any order, the options before, between or after the positionals; a `--` makes every later word a positional.
 //! `gate remote match <repo> <text>` reads the same way and takes none of the options; `gate remote move <repo>` takes
-//! `--dry-run` alone.
+//! `--finish` and `--dry-run` alone.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -26,6 +26,8 @@ pub struct RemoteMoveRequest {
     pub repo: String,
     /// `--dry-run`: say what would change, write nothing.
     pub dry_run: bool,
+    /// `--finish`: take the repo's entries out of `remote.json`, in place of writing its file.
+    pub finish: bool,
 }
 
 /// Reads the words after `gate remote`.
@@ -55,6 +57,7 @@ struct Read {
     builder: Option<String>,
     tag: Option<String>,
     dry_run: bool,
+    finish: bool,
     problems: Vec<Problem>,
 }
 
@@ -72,6 +75,12 @@ impl Read {
                     self.problems.push(Problem::GivenTwice("--dry-run".to_owned()));
                 }
                 self.dry_run = true;
+            }
+            ("finish", None) => {
+                if self.finish {
+                    self.problems.push(Problem::GivenTwice("--finish".to_owned()));
+                }
+                self.finish = true;
             }
             ("builder", _) => {
                 let value = self.value("--builder", inline, words);
@@ -130,7 +139,11 @@ impl Read {
             .chain(refused);
         self.problems.extend(found.map(Problem::Remote));
         if self.problems.is_empty() {
-            Ok(RemoteMoveRequest { repo, dry_run: self.dry_run })
+            Ok(RemoteMoveRequest {
+                repo,
+                dry_run: self.dry_run,
+                finish: self.finish,
+            })
         } else {
             Err(self.problems)
         }
@@ -156,7 +169,8 @@ impl Read {
         let refused = options
             .into_iter()
             .filter(|(given, _)| *given)
-            .map(|(_, option)| RemoteProblem::NotOnMatch(option));
+            .map(|(_, option)| RemoteProblem::NotOnMatch(option))
+            .chain(self.finish.then_some(RemoteProblem::FinishOnlyOnMove));
         let found = missing
             .map(RemoteProblem::Missing)
             .into_iter()
@@ -181,7 +195,10 @@ impl Read {
             Some(missing) => Some(RemoteProblem::Missing(missing)),
             None => section_problem(&section, self.builder.is_some()),
         };
-        let found = positional_problem.into_iter().chain(tag_problem(self.tag.as_deref(), verb));
+        let found = positional_problem
+            .into_iter()
+            .chain(tag_problem(self.tag.as_deref(), verb))
+            .chain(self.finish.then_some(RemoteProblem::FinishOnlyOnMove));
         self.problems.extend(found.map(Problem::Remote));
         match verb {
             Some(verb) if self.problems.is_empty() => Ok(RemoteRequest {
@@ -240,6 +257,8 @@ pub enum RemoteProblem {
     NotOnMove(&'static str),
     /// A word after `move`'s repo, as given.
     ExtraMoveOperand(String),
+    /// `--finish` given to `add`, `remove` or `match`.
+    FinishOnlyOnMove,
 }
 
 impl fmt::Display for RemoteProblem {
@@ -264,6 +283,7 @@ impl fmt::Display for RemoteProblem {
             RemoteProblem::ExtraOperand(word) => write!(f, "match takes a repo and one text, and not {}", escaped(word)),
             RemoteProblem::NotOnMove(option) => write!(f, "{option} is for add and remove only; move takes neither"),
             RemoteProblem::ExtraMoveOperand(word) => write!(f, "move takes one repo, and not {}", escaped(word)),
+            RemoteProblem::FinishOnlyOnMove => f.write_str("--finish is for move only"),
         }
     }
 }

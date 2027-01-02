@@ -333,7 +333,7 @@ pub(crate) fn drive_root(root: &str) -> Option<String> {
 
 /// What `git --git-dir=<common> worktree list --porcelain` said on stdout, asked about `common`, run as [`git_run`]
 /// runs git; else why it said nothing.
-fn worktree_list(common: &str, git: &Git) -> Result<String, String> {
+pub(crate) fn worktree_list(common: &str, git: &Git) -> Result<String, String> {
     let git_dir = format!("--git-dir={common}");
     let args = [git_dir.as_str(), "worktree", "list", "--porcelain"];
     let at = GitAt {

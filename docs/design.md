@@ -1026,7 +1026,7 @@ A refusal prints one `remote: ` line on stderr and leaves the file as it was:
 
 #### `gate remote move`
 
-`gate remote move <repo> [--dry-run]` writes the repo's `.gate/routing.toml` from what `remote.json` has for the repo, then adds the `repoRouting` consent for the kinds written ([remote.json](#remotejson)). It deletes nothing from `remote.json`, so a worktree without the file routes as before.
+`gate remote move <repo> [--dry-run]`, without `--finish` ([below](#gate-remote-move---finish)), writes the repo's `.gate/routing.toml` from what `remote.json` has for the repo, then adds the `repoRouting` consent for the kinds written ([remote.json](#remotejson)). This move deletes nothing from `remote.json`, so a worktree without the file routes as before.
 
 It is run in a worktree of the repo, which is the repo whose checkout gives `<repo>`, in any ASCII letter case (`gate_router::repo_name`); anywhere else it refuses.
 
@@ -1064,6 +1064,37 @@ A refusal or failure prints `remote: ` lines on stderr. The lines for `remote.js
 A consent refused after the file is written adds `remote: <file> is written but not read until remote.json lets it; run this again`.
 
 Exit 0 when the move is done or there is nothing to do, 1 on a refusal or failure and 2 on usage.
+
+##### `gate remote move --finish`
+
+`gate remote move <repo> --finish [--dry-run]`, run in a worktree of the repo, takes out of `remote.json` the entries the repo's own `routing.toml` replaces (`gate_router::remove_repo_lists`). `--finish` given to `add`, `remove` or `match` is a usage error, `remote: --finish is for move only`.
+
+The repo's entries go, its name matched in any letter case: its `repos` lists, the top-level one and each `builders` entry's; its top-level `inputs`, `outputs`, `failureOutputs`, `noOutputs` and `carriedFolders` lists; and its name in `sendBuild` and `requireSiblings`. A section left empty stays.
+
+A `builders` entry's own `outputs`, `failureOutputs` and `crossBuild` stay, as does every section the file cannot hold, `repoRouting` among them.
+
+It goes ahead only when all of the following hold, checked in this order:
+
+- `remote.json` has a value for at least one key the file may hold (`gate_router::remote_keys`). Lists of one system that differ count as one key, so they do not refuse the finish. With no key it says `remote: nothing to take out: remote.json has nothing of <repo> that its own file may hold` and exits 0.
+- `repoRouting` lets the repo's file declare the kind of each of those keys. Else it says `remote: remote.json does not let <repo>'s own file declare <kinds>; run gate remote move <repo> first; nothing written`.
+- Every live worktree of the repo reads a file that has each of those keys: the worktrees git lists, without the bare one and those it calls prunable, each read as a run there reads it, so a declarations-folder copy counts.
+- A worktree's own file has each of those keys in its `HEAD` too, since a worktree cut later has only what is committed. A declarations-folder copy is committed nowhere and needs none.
+
+The last two checks compare which keys a file has and not their values, since a branch may have edited its lists on purpose: an empty list and `sendBuild = false` count, as do entries beyond `remote.json`'s.
+
+Each worktree that falls short is named, `remote: <worktree> lacks <keys>` or `remote: <worktree>: <problem>` for a file that cannot be read, or `remote: <worktree> has not committed <keys> in .gate/routing.toml`, followed by `remote: <n> of <m> worktrees of <repo> still need remote.json's lists; nothing written`.
+
+A committed file that cannot be read says `remote: <worktree>: the committed .gate/routing.toml has a problem: <problem>`.
+
+Another clone of the repo is not checked. A worktree cut later from a branch without the file finds no list for the repo in `remote.json`, so its commands run on this PC.
+
+The change is one write of `remote.json`, as `gate remote` makes it: the file's layout is kept, the result is refused when it differs outside those entries, and the file is read again just before the write and backed up beside it as `remote.json.bak-<UTC stamp>`.
+
+Output on stdout is a line for each entry that goes, `remote: <section>.<repo>: removed (<count>)` (a builder's is `builders[<n>].repos.<repo>`) or `remote: <section>: - <repo>` for `sendBuild` and `requireSiblings`, then `remote: backup <path>` and `remote: wrote <path>`.
+
+`--dry-run` makes the same checks, prints the entry lines and `remote: dry run; nothing written`, and writes nothing.
+
+Refusals go to stderr, and the exit status is as for a move. The lines for `remote.json` and for the worktree it is run in are the move's; a routing file or `repoRouting` entry that cannot be used says `remote: refused: <why>; nothing written`, and git failing to list the worktrees says `remote: <why>; nothing written`. A write refused says the lines of `gate remote`'s write.
 
 ### `gate box`
 

@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::config::{Config, SoftProblemKey, soft_table_problems};
 use crate::escape::escaped;
 use crate::like::eq_ignoring_case;
-use crate::routing_file::read_consent;
+use crate::routing_file::{ListKind, read_consent};
 
 /// The sections `gate remote` edits: each an object of repo names to lists of strings.
 pub const EDIT_SECTIONS: [&str; 13] = [
@@ -119,36 +119,107 @@ impl fmt::Display for EditRefusal {
 /// or that has a soft problem the file did not have.
 pub fn edit_remote_json(text: &str, edit: &Edit<'_>) -> Result<Edited, EditRefusal> {
     check_section(edit)?;
-    let before = Config::parse(text).map_err(EditRefusal::Unusable)?;
-    let (bom, body) = text.strip_prefix('\u{feff}').map_or(("", text), |body| ("\u{feff}", body));
-    let original: Value = serde_json::from_str(body).map_err(|_| EditRefusal::Comments)?;
-    let mut edited = original.clone();
+    let file = Read::of(text)?;
+    let mut edited = file.value.clone();
     let (lines, changed) = apply(&mut edited, edit)?;
     if !changed {
-        return Ok(Edited {
-            text: text.to_owned(),
-            lines,
-            changed,
-        });
+        return Ok(file.unchanged(lines));
     }
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut new_text = bom.to_owned();
-    render(
-        &edited,
-        &Layout {
-            indent: &indent_of(body),
-            eol,
+    let only = Only {
+        without: &|value| without_list(value, edit),
+        what: "the one list",
+    };
+    file.written(&edited, lines, &only)
+}
+
+/// Takes out of the routing file's `text` every entry of `repo`, its name matched in any letter case, that the repo's
+/// own file replaces: its `repos` lists, the top-level one and each `builders` entry's, its top-level lists of files and
+/// commands, and its name in `sendBuild` and `requireSiblings`. A section left empty stays.
+///
+/// # Errors
+///
+/// [`EditRefusal`]: a file [`Config::parse`] refuses or that holds comments or trailing commas, or a result that
+/// [`Config::parse`] refuses, that differs from the file outside those entries, or that has a soft problem the file did
+/// not have.
+pub fn remove_repo_lists(text: &str, repo: &str) -> Result<Edited, EditRefusal> {
+    let file = Read::of(text)?;
+    let mut edited = file.value.clone();
+    let lines = strip_repo(&mut edited, repo);
+    if lines.is_empty() {
+        return Ok(file.unchanged(lines));
+    }
+    let only = Only {
+        without: &|value| {
+            let mut copy = value.clone();
+            strip_repo(&mut copy, repo);
+            copy
         },
-        0,
-        &mut new_text,
-    );
-    new_text.push_str(eol);
-    guard(&before, &original, &edited, &new_text[bom.len()..], edit)?;
-    Ok(Edited {
-        text: new_text,
-        lines,
-        changed,
-    })
+        what: "the repo's entries",
+    };
+    file.written(&edited, lines, &only)
+}
+
+/// A routing file as read, ready to be changed.
+struct Read<'t> {
+    text: &'t str,
+    /// The byte order mark, empty when the file has none.
+    bom: &'t str,
+    /// The text after it.
+    body: &'t str,
+    config: Config,
+    value: Value,
+}
+
+/// The one difference a change may make: `without` takes it out of either side, `what` names it.
+struct Only<'a> {
+    without: &'a dyn Fn(&Value) -> Value,
+    what: &'a str,
+}
+
+impl<'t> Read<'t> {
+    fn of(text: &'t str) -> Result<Read<'t>, EditRefusal> {
+        let config = Config::parse(text).map_err(EditRefusal::Unusable)?;
+        let (bom, body) = text.strip_prefix('\u{feff}').map_or(("", text), |body| ("\u{feff}", body));
+        let value: Value = serde_json::from_str(body).map_err(|_| EditRefusal::Comments)?;
+        Ok(Read {
+            text,
+            bom,
+            body,
+            config,
+            value,
+        })
+    }
+
+    /// The edit that changes nothing.
+    fn unchanged(&self, lines: Vec<String>) -> Edited {
+        Edited {
+            text: self.text.to_owned(),
+            lines,
+            changed: false,
+        }
+    }
+
+    /// The edit to `edited`, written in the file's layout, once it passes the guards.
+    fn written(&self, edited: &Value, lines: Vec<String>, only: &Only<'_>) -> Result<Edited, EditRefusal> {
+        let eol = if self.body.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut new_text = self.bom.to_owned();
+        render(
+            edited,
+            &Layout {
+                indent: &indent_of(self.body),
+                eol,
+            },
+            0,
+            &mut new_text,
+        );
+        new_text.push_str(eol);
+        guard(self, edited, &new_text[self.bom.len()..], only)?;
+        Ok(Edited {
+            text: new_text,
+            lines,
+            changed: true,
+        })
+    }
 }
 
 /// Refuses a section `gate remote` does not edit, or one a builder lacks when the edit names a builder.
@@ -319,17 +390,71 @@ fn drop_list(scope: &mut Map<String, Value>, section: &str, repo: &str) {
 }
 
 /// The guards a changed file's `new_text` (without its byte order mark) must pass before it is written.
-fn guard(before: &Config, original: &Value, edited: &Value, new_text: &str, edit: &Edit<'_>) -> Result<(), EditRefusal> {
+fn guard(file: &Read<'_>, edited: &Value, new_text: &str, only: &Only<'_>) -> Result<(), EditRefusal> {
     let after = Config::parse(new_text).map_err(|reason| EditRefusal::Guard(format!("the result would be refused: {reason}")))?;
     let read_back: Value =
         serde_json::from_str(new_text).map_err(|error| EditRefusal::Guard(format!("the rewritten file does not read back: {error}")))?;
     if read_back != *edited {
         return Err(EditRefusal::Guard("the rewritten file does not read back as the edit".to_owned()));
     }
-    if without_list(original, edit) != without_list(&read_back, edit) {
-        return Err(EditRefusal::Guard("the result changes more than the one list".to_owned()));
+    if (only.without)(&file.value) != (only.without)(&read_back) {
+        return Err(EditRefusal::Guard(format!("the result changes more than {}", only.what)));
     }
-    refuse_new_problems(before, original, &after, &read_back)
+    refuse_new_problems(&file.config, &file.value, &after, &read_back)
+}
+
+/// Takes `repo`'s entries out of the file's value, as [`remove_repo_lists`] says, a line for each.
+fn strip_repo(file: &mut Value, repo: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(top) = file.as_object_mut() else {
+        return lines;
+    };
+    strip_table(top, "repos", repo, ("", &mut lines));
+    let entries = key_of(top, "builders").and_then(|key| top.get_mut(&key)).and_then(Value::as_array_mut);
+    for (index, entry) in entries.into_iter().flatten().enumerate() {
+        if let Some(entry) = entry.as_object_mut() {
+            strip_table(entry, "repos", repo, (&format!("builders[{index}]."), &mut lines));
+        }
+    }
+    for kind in ListKind::ALL {
+        match kind {
+            ListKind::Inputs | ListKind::Outputs | ListKind::FailureOutputs | ListKind::NoOutputs | ListKind::CarriedFolders => {
+                strip_table(top, kind.name(), repo, ("", &mut lines));
+            }
+            ListKind::SendBuild | ListKind::RequireSiblings => strip_names(top, kind.name(), repo, &mut lines),
+            ListKind::Patterns => {}
+        }
+    }
+    lines
+}
+
+/// Takes `repo`'s keys out of the table `section` of `scope`, its lines carrying `prefix`.
+fn strip_table(scope: &mut Map<String, Value>, section: &str, repo: &str, (prefix, lines): (&str, &mut Vec<String>)) {
+    let Some(table) = key_of(scope, section).and_then(|key| scope.get_mut(&key)).and_then(Value::as_object_mut) else {
+        return;
+    };
+    table.retain(|name, list| {
+        let gone = eq_ignoring_case(name, repo);
+        if gone {
+            let count = list.as_array().map_or(0, Vec::len);
+            lines.push(format!("remote: {prefix}{section}.{}: removed ({count})", escaped(name)));
+        }
+        !gone
+    });
+}
+
+/// Takes `repo`'s name out of the list `section` of `scope`.
+fn strip_names(scope: &mut Map<String, Value>, section: &str, repo: &str, lines: &mut Vec<String>) {
+    let Some(names) = key_of(scope, section).and_then(|key| scope.get_mut(&key)).and_then(Value::as_array_mut) else {
+        return;
+    };
+    names.retain(|item| {
+        let Some(name) = item.as_str().filter(|name| eq_ignoring_case(name, repo)) else {
+            return true;
+        };
+        lines.push(format!("remote: {section}: - {}", escaped(name)));
+        false
+    });
 }
 
 /// Refuses the edit when the result has a soft problem the file did not have: the first problem of a table an edit
